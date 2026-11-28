@@ -31,7 +31,7 @@ on master); the gap record lives here.
 | G126 | Small multiplies (8x8 and below) go to DSP; Vivado uses LUTs. Copy Vivado's thresholds. | Landed on fm/qor-size-4.5 at 0399a4c7 (cherry-pick of 333098ce) |
 | G125 | VHDL multiply on DSP; reuse the G3 path. | Landed via the coverage lane (see below) |
 | Coverage | The 10-bit decision must cover every multiply form, not just bare a*b / a*b+c over plain idents. | Landed (this lane, hashes in the report) |
-| G127 | Popcount and hamming as LUT trees. | Open |
+| G127 | Popcount and hamming as LUT trees. | Landed (this lane, hashes in the report) |
 | G130 | Ibex over 62 GB; ibex_multdiv_fast mac_res_signed_6 huge cone; remove unobservable logic first, multipliers to DSP. | Open |
 | G128 | Rest of the LUT tail, one cause at a time. | Open |
 | CPUs | PicoRV32 and Ibex at most 1.2x Vivado LUTs. | Open |
@@ -205,6 +205,126 @@ lane moves the decision to one place and covers every form.
   cluster harness, not the repo; DeepSeek runs exactly the sub-10-bit
   units from his harness and reports before/after LUT and DSP counts
   vs Vivado per unit.
+
+## G127 status (this lane)
+
+Landed at 248fa6e0 on fm/qor-size-4.5-g127 (base 47ed5d3f).
+
+Popcount / Hamming weight was a serial carry-adder chain (popcount32:
+167 LUTs / 54 Carry4 in Helion vs 53 LUTs / 0 Carry4 in Vivado,
+RESEARCH.md 1.8.3), and the common forms were worse than slow: the
+manual bit-sum was dropped by the flatten cap (0 cells, output
+undriven), `$countones` at 32 bits drove only its low 3 output bits,
+and `$countones(a ^ b)` was wrong on 68 of 75 sim vectors.
+
+- Single decision point: `apply_popcount_lut_pass` in
+  `crates/helion-sv/src/ug901.rs`, called from `synth_rtl_inner`
+  right after `apply_ug901_dsp_pass`. It scans assigns and NBAs for a
+  whole-RHS popcount form, emits a LUT compressor tree, and removes
+  the consumed entries. The matcher (`match_popcount_form`) is a pure
+  Add tree whose leaves are all 1-bit terms: bit selects, 1-bit
+  idents, NOT/XOR/AND/OR of 1-bit terms, 0/1 constants, and
+  zero-extended 1-bit concats (`{5'b00000, a[i]}`). Any sum of 1-bit
+  terms is a population count, so the match is semantics-preserving
+  by construction; a wider leaf, a Sub/Mul mixed in, or fewer than 3
+  leaves falls through to the generic lowering. The flatten-cap
+  exemption consults the same matcher (`popcount_form_eligible`), and
+  the cap path itself lowers popcount forms (`lower_popcount`), so a
+  capped module keeps its popcounts the way the coverage lane keeps
+  its small multiplies.
+- Emitter: a Wallace tree of LUT6 full/half adders. A full adder is
+  two LUT6 (XOR3 for the sum, MAJ3 for the carry); a half adder is
+  two LUT6 (XOR2, AND2). Values are carried as LUT6 truth tables
+  over up to 6 input nets (`LutVal`, composed by truth-table
+  composition), so compound leaves fold into the first-level
+  full-adder LUTs: the per-bit XOR of a Hamming form costs no
+  separate XOR LUTs, and NOT leaves fold the same way. Reduction is
+  greedy per round, lowest weight first: triples become full adders,
+  pairs become half adders only when no carry can arrive from the
+  weight below in a later round (otherwise the pair waits for the
+  carry and becomes a full adder, one LUT cheaper than two half
+  adders). Final compressor LUTs drive the lhs bit nets directly
+  (combinational case) or HFFs (NBA case). popcount32 is 26 full
+  adders plus 5 half adders, 62 LUTs and 0 Carry4: the optimum for a
+  full/half-adder Wallace tree (each full adder removes one bit, so
+  26 are forced; each weight needs one half adder to clear its last
+  pair). Against Vivado's 53 LUTs that is 1.17x, inside the 1.2x stop
+  condition. A GPC-based tree ((6,3) counters, 3 LUTs per 6 inputs)
+  could reach ~53; that is a follow-up, not this lane.
+- `$countones` / `$countbits` reroute: `lower_countbits_rexpr` in
+  `crates/helion-sv/src/lib.rs` now builds a balanced Add tree over
+  the 1-bit terms instead of the serial ripple counter, so both the
+  system-function form and the manual bit-sum go through the one
+  popcount decision. Bit terms come from `countbits_bit_terms`, which
+  descends through Xor/And/Or/Not/Shr/Shl to true 1-bit terms (the
+  old `bit_extract` path returned `Shr(e, k)`, the whole shifted
+  expression, which the ripple counter then miscounted; that is why
+  `$countones(a ^ b)` was wrong). When the terms cannot be extracted
+  (an exotic argument), the ripple counter is kept as before. The
+  balanced tree keeps every intermediate width small and avoids the
+  deep spine a left-nested sum builds.
+- Forms now covered (each with exact counts plus a helion-sim value
+  test, 75 deterministic vectors each where a sim test applies):
+  manual popcount32/16/8 (62 / 30 / 14 LUTs, 0 Carry4, 0 DSP),
+  registered popcount32 (62 LUTs, 0 Carry4, 6 HFFs),
+  `$countones` 32/16/8 and a 16-bit slice (62 / 30 / 14 LUTs),
+  registered `$countones`32 (62 LUTs, 6 HFFs), hamming
+  `$countones(a ^ b)` combinational and registered (62 LUTs, 0
+  Carry4; the XOR folds into the tree), `$countbits(a, '0)`
+  (counting zeros, 62 LUTs), the ip/h_popcount wire-plus-register
+  form (62 tree LUTs plus 6 BUF LUTs from the generic reg loop, see
+  below), a popcount in a capped module (62 LUTs, FLATTEN_CAP still
+  set), and zero-extended concat terms `{5'b00000, a[i]}` (62 LUTs).
+  VHDL: the explicit-sum popcount translates to the zero-extended
+  form and lowers as the same 62-LUT tree (32-bit) and 14-LUT tree
+  (8-bit).
+- Guards (exact):
+  - helion-sim value tests are the effective guard: 22 new G127
+    tests in `crates/helion-sv/src/lib.rs` include 6 sim value tests
+    (75 deterministic vectors each: 10 corners plus 65 xorshift),
+    all pass. The tree, the `$countones` reroute, and the hamming
+    fold compute the exact popcount / Hamming distance on every
+    vector, including 0, all-ones, and alternating patterns.
+  - Full helion-sv lib suite on the G127 tip: 309 passed, 0 failed
+    (287 coverage tip + 22 new). Full helion-sv suite (all targets):
+    451 passed, 0 failed across 22 targets (429 coverage tip + 22
+    new). helion-vhdl: 62 passed, 0 failed (60 coverage tip + 2 new
+    G127 tests).
+  - svcheck: BLOCKED on this VM, not passed. Same pre-existing
+    E0061 as the coverage lane (`helion-ultrascale` bitgen.rs:1761,
+    `write_frame_bit` called with 9 args, takes 3); the hnf release
+    binary cannot build from this branch. The fix has since landed
+    on its own branch, fm/ultra-bitgen-e0061fix at d5f40815 (Nov 28,
+    2026), and the release build works there, so svcheck is unblocked
+    once that fix reaches the QoR-size line; merging it in is a
+    parent decision, not this lane (no merges). The popcount tree
+    uses only Lut6 and HFF cells, both modelled by svcheck's LUT/FF
+    handling, so the blocker is the build, not the new cells. x7v
+    verify: not feasible on this VM (same reasons as the coverage
+    lane). The bitstream-level check belongs on the cluster run.
+- Residuals (pre-existing or out of scope, not changed by this lane):
+  - Procedural-accumulation popcount (an `always_comb` / VHDL
+    `process` `for` loop doing `out = out + a[i]`, or `c := c + 1`
+    under an `if`) still produces 0 cells (SV) / 1 LUT (VHDL loop).
+    It is not a whole-RHS Add tree, so no RHS matcher can see it;
+    it needs loop unrolling into an Add tree, which is a front-end
+    change, not a lowering decision. The ip/h_popcount explicit-sum
+    form is the one that matters for the IP, and it works.
+  - The h_popcount wire-plus-register form costs 68 LUTs, not 62:
+    the generic reg loop emits one BUF LUT per D bit even for a plain
+    wire read (`count <= pc`), pre-existing behaviour verified on a
+    plain `q <= d` register (6 LUTs / 6 HFFs). Eliminating those BUFs
+    would help every registered wire in every design and belongs in
+    G128, not the popcount decision.
+  - A mixed-width sum (`a[0] + a[1] + b`, an 8-bit bus leaf) is not a
+    popcount form and stays on the generic LUT adder path (25 LUTs,
+    0 Carry4, identical on the base commit). Its values are wrong
+    there (it computes `b - (a[0]+a[1])`, a pre-existing generic
+    adder bug, identical on base); the G127 guard test pins routing
+    only, not values. Fixing that adder is G128 scope.
+  - A GPC-based tree could close the remaining 62-vs-53 gap
+    (1.17x). Not attempted: the full/half-adder tree already meets
+    the 1.2x stop condition, and GPCs change the compressor model.
 
 ## G128 status
 
