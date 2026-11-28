@@ -17,7 +17,7 @@ use crate::{
     emit_carry4_sub_buses, emit_small_lut, extract_arith_operand_nets,
     lut6_from_i012, normalize_mul_operands, rexpr_post_order, sig_depth, sig_width,
     simple_word_enable, str_param_hash, unpacked_word_q, word_ce_mux, Aig, Expr, RExpr,
-    Rtl, Signal, Tok,
+    RIPPLE_ADD_MAX, Rtl, Signal, Tok,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2629,6 +2629,30 @@ fn emit_small_sub_lut(
     }
 }
 
+/// Per-module state for the step-1c splice: one shared temp per unique
+/// multiply (`mul_cache`) and per unique embedded add (`add_cache`),
+/// with a counter each for temp naming. Bundled so the splice helpers
+/// stay under clippy's argument limit.
+struct SpliceState<'a> {
+    arena: &'a Bump,
+    mul_cache: HashMap<String, (&'a str, usize)>,
+    mul_counter: usize,
+    add_cache: HashMap<String, (&'a str, usize)>,
+    add_counter: usize,
+}
+
+impl<'a> SpliceState<'a> {
+    fn new(arena: &'a Bump) -> Self {
+        Self {
+            arena,
+            mul_cache: HashMap::new(),
+            mul_counter: 0,
+            add_cache: HashMap::new(),
+            add_counter: 0,
+        }
+    }
+}
+
 /// Try to lower one multiply node to a shared temp product. Returns the
 /// temp signal name on success, None when the multiply stays for the DSP
 /// steps (wide operands, unresolvable widths, non-flat operands, or a
@@ -2639,9 +2663,7 @@ fn try_splice_mul<'a>(
     d: &mut Design,
     rtl: &mut Rtl<'a>,
     wmap: &mut HashMap<&'a str, usize>,
-    arena: &'a Bump,
-    cache: &mut HashMap<String, (&'a str, usize)>,
-    counter: &mut usize,
+    state: &mut SpliceState<'a>,
 ) -> Option<&'a str> {
     if !mul_operand_flat(a, rtl) || !mul_operand_flat(b, rtl) {
         return None;
@@ -2655,14 +2677,14 @@ fn try_splice_mul<'a>(
         return None;
     }
     let key = format!("{a:?}|{b:?}");
-    if let Some(&(temp, _)) = cache.get(&key) {
+    if let Some(&(temp, _)) = state.mul_cache.get(&key) {
         return Some(temp);
     }
-    let n = *counter + 1;
+    let n = state.mul_counter + 1;
     let a_bits = mul_operand_bits(d, rtl, a, wmap, &format!("mul_u{n}_a"))?;
     let b_bits = mul_operand_bits(d, rtl, b, wmap, &format!("mul_u{n}_b"))?;
-    *counter = n;
-    let temp: &'a str = arena.alloc_str(&format!("u_mul_{n}"));
+    state.mul_counter = n;
+    let temp: &'a str = state.arena.alloc_str(&format!("u_mul_{n}"));
     let prod_w = wa + wb;
     emit_carry4_array_multiplier(d, &a_bits, &b_bits, temp, prod_w, None);
     rtl.signals.push(Signal {
@@ -2674,7 +2696,105 @@ fn try_splice_mul<'a>(
         force_bram: false,
     });
     wmap.insert(temp, prod_w);
-    cache.insert(key, (temp, prod_w));
+    state.mul_cache.insert(key, (temp, prod_w));
+    Some(temp)
+}
+
+/// G128: try to lower one embedded whole-vector add to a shared temp sum.
+/// Mirrors `try_splice_mul`: the enable-wrapped MAC flattens to one NBA
+/// per bit of `c`, each containing the same `Add(c, Mul(a, b))`; after the
+/// multiply is spliced the Add is left behind and the NBA loop bit-blasts
+/// it (172 LUTs for 16 bits) because no Carry4 helper ever sees it. A
+/// temp sum emitted once via `emit_carry4_add_buses` lets the per-bit
+/// NBAs mux the sum bits instead. Returns the temp signal name on
+/// success, None when the add stays for the generic lowering (non-bus
+/// operands, a width the ripple cannot cover, or a temp whose high bits
+/// the ripple would leave undriven).
+fn try_splice_add<'a>(
+    a: &RExpr<'a>,
+    b: &RExpr<'a>,
+    d: &mut Design,
+    rtl: &mut Rtl<'a>,
+    wmap: &mut HashMap<&'a str, usize>,
+    state: &mut SpliceState<'a>,
+    out_w: usize,
+) -> Option<&'a str> {
+    // Only plain buses: Ident, or a low-anchored Range whose bits are the
+    // signal's low bits. A Const operand is a different lowering (const
+    // add); a Bit operand is 1 bit wide and never worth a ripple.
+    fn bus_operand<'a>(
+        e: &RExpr<'a>,
+        rtl: &Rtl,
+        wmap: &HashMap<&'a str, usize>,
+    ) -> Option<(&'a str, usize)> {
+        match e {
+            RExpr::Ident(s) => {
+                if sig_depth(rtl, s) != 0 {
+                    return None;
+                }
+                let w = wmap.get(s).copied()?;
+                if w == 0 {
+                    None
+                } else {
+                    Some((*s, w))
+                }
+            }
+            RExpr::Range(s, lo, hi) => {
+                if *lo != 0 || sig_depth(rtl, s) != 0 {
+                    return None;
+                }
+                let sw = wmap.get(s).copied()?;
+                if *hi >= sw {
+                    return None;
+                }
+                Some((*s, hi - lo + 1))
+            }
+            _ => None,
+        }
+    }
+    let (mut a_name, mut wa) = bus_operand(a, rtl, wmap)?;
+    let (mut b_name, mut wb) = bus_operand(b, rtl, wmap)?;
+    if wa == 0 || wb == 0 || wa > RIPPLE_ADD_MAX || wb > RIPPLE_ADD_MAX || out_w == 0 {
+        return None;
+    }
+    // The ripple drives exactly the low `out_w` sum bits. When both
+    // operands are narrower than the result, the high sum bits (the
+    // carry-out and the zeros above it) would have no driver, so leave
+    // the add for the generic path.
+    if wa.max(wb) < out_w {
+        return None;
+    }
+    // Addition commutes: canonicalize the cache key by operand so the
+    // same add written in either order shares one temp.
+    let ka = format!("{a:?}");
+    let kb = format!("{b:?}");
+    let (first, second) = if ka <= kb { (ka, kb) } else { (kb, ka) };
+    let key = format!("add|{first}|{second}|{out_w}");
+    if let Some(&(temp, _)) = state.add_cache.get(&key) {
+        return Some(temp);
+    }
+    // `emit_carry4_add_buses` only wires the second operand's bits where
+    // the first has a bit, so put the wider bus first.
+    if wa < wb {
+        std::mem::swap(&mut a_name, &mut b_name);
+        std::mem::swap(&mut wa, &mut wb);
+    }
+    let n = state.add_counter + 1;
+    let temp: &'a str = state.arena.alloc_str(&format!("u_add_{n}"));
+    if !emit_carry4_add_buses(d, temp, out_w, a_name, wa, b_name, wb) {
+        return None;
+    }
+    state.add_counter = n;
+    rtl.signals.push(Signal {
+        name: temp,
+        width: out_w,
+        depth: 0,
+        keep: false,
+        mark_debug: false,
+        force_bram: false,
+    });
+    wmap.insert(temp, out_w);
+    state.add_cache.insert(key, (temp, out_w));
     Some(temp)
 }
 
@@ -2685,15 +2805,22 @@ fn try_splice_mul<'a>(
 /// an ordinary bus. Wide multiplies stay in place for the DSP steps.
 /// IndexPart and WordAt subtrees are opaque (address math is not a DSP
 /// multiply); Call args are left as written (calls are inlined by now).
-/// Iterative post-order rebuild, like `normalize_mul_operands`.
+/// G128: in an NBA (never an assign), a non-root whole-vector Add is
+/// likewise replaced by an Ident of a shared temp sum emitted via
+/// `emit_carry4_add_buses` (`splice_adds`, `out_w` is the NBA lhs width).
+/// The root Add keeps its existing lowering (whole-RHS forms are absorbed
+/// in step 1, plain root adds in assigns have the ripple paths), and
+/// assigns keep the multiply splice only, so their dedicated Add paths
+/// are untouched. Iterative post-order rebuild, like
+/// `normalize_mul_operands`.
 fn splice_small_muls<'a, 'e>(
     e: &'e RExpr<'a>,
     d: &mut Design,
     rtl: &mut Rtl<'a>,
     wmap: &mut HashMap<&'a str, usize>,
-    arena: &'a Bump,
-    cache: &mut HashMap<String, (&'a str, usize)>,
-    counter: &mut usize,
+    state: &mut SpliceState<'a>,
+    splice_adds: bool,
+    out_w: usize,
 ) -> RExpr<'a>
 where
     'a: 'e,
@@ -2709,9 +2836,9 @@ where
             RExpr::Mul(a, b) => {
                 let ra = (*kid(&memo, *a as *const RExpr<'a>)).clone();
                 let rb = (*kid(&memo, *b as *const RExpr<'a>)).clone();
-                match try_splice_mul(&ra, &rb, d, rtl, wmap, arena, cache, counter) {
+                match try_splice_mul(&ra, &rb, d, rtl, wmap, state) {
                     Some(temp) => RExpr::Ident(temp),
-                    None => RExpr::Mul(arena.alloc(ra), arena.alloc(rb)),
+                    None => RExpr::Mul(state.arena.alloc(ra), state.arena.alloc(rb)),
                 }
             }
             RExpr::Not(x) => RExpr::Not(kid(&memo, *x as *const _)),
@@ -2726,7 +2853,19 @@ where
             RExpr::Eq(a, b) => RExpr::Eq(kid(&memo, *a as *const _), kid(&memo, *b as *const _)),
             RExpr::Ne(a, b) => RExpr::Ne(kid(&memo, *a as *const _), kid(&memo, *b as *const _)),
             RExpr::Lt(a, b) => RExpr::Lt(kid(&memo, *a as *const _), kid(&memo, *b as *const _)),
-            RExpr::Add(a, b) => RExpr::Add(kid(&memo, *a as *const _), kid(&memo, *b as *const _)),
+            RExpr::Add(a, b) => {
+                let ra = (*kid(&memo, *a as *const RExpr<'a>)).clone();
+                let rb = (*kid(&memo, *b as *const RExpr<'a>)).clone();
+                let spliced = if splice_adds && !std::ptr::eq(n, e) {
+                    try_splice_add(&ra, &rb, d, rtl, wmap, state, out_w)
+                } else {
+                    None
+                };
+                match spliced {
+                    Some(temp) => RExpr::Ident(temp),
+                    None => RExpr::Add(state.arena.alloc(ra), state.arena.alloc(rb)),
+                }
+            }
             RExpr::Sub(a, b) => RExpr::Sub(kid(&memo, *a as *const _), kid(&memo, *b as *const _)),
             RExpr::Shr(a, b) => RExpr::Shr(kid(&memo, *a as *const _), kid(&memo, *b as *const _)),
             RExpr::Ashr(a, b) => {
@@ -2745,7 +2884,7 @@ where
             RExpr::IndexPart { .. } | RExpr::WordAt { .. } | RExpr::Call { .. } => (*n).clone(),
             other => (*other).clone(),
         };
-        memo.insert(n as *const RExpr<'a>, arena.alloc(rebuilt));
+        memo.insert(n as *const RExpr<'a>, state.arena.alloc(rebuilt));
     }
     (*memo.get(&(e as *const RExpr<'a>)).copied().unwrap_or(e)).clone()
 }
@@ -2858,9 +2997,12 @@ pub(crate) fn apply_ug901_dsp_pass<'a>(
     // module and shared: the enable-wrapped MAC flattens to one NBA per
     // bit of `c`, all containing the same Mul, and one temp product
     // serves all of them.
+    // G128: the same splice also routes an embedded whole-vector Add in
+    // an NBA through a shared Carry4 temp sum, so the per-bit NBAs mux
+    // the sum bits instead of bit-blasting the add. Assigns keep the
+    // multiply splice only.
     {
-        let mut splice_cache: HashMap<String, (&'a str, usize)> = HashMap::new();
-        let mut splice_counter = 0usize;
+        let mut state = SpliceState::new(arena);
         for idx in 0..rtl.nbas.len() {
             if !ug.effective_for(rtl.nbas[idx].0).use_dsp.is_none() {
                 continue;
@@ -2873,14 +3015,9 @@ pub(crate) fn apply_ug901_dsp_pass<'a>(
                     care: u128::MAX,
                 },
             );
+            let out_w = wmap.get(rtl.nbas[idx].0).copied().unwrap_or(0);
             let new_rhs = splice_small_muls(
-                &rhs,
-                d,
-                rtl,
-                &mut wmap,
-                arena,
-                &mut splice_cache,
-                &mut splice_counter,
+                &rhs, d, rtl, &mut wmap, &mut state, true, out_w,
             );
             rtl.nbas[idx].2 = new_rhs;
         }
@@ -2896,14 +3033,9 @@ pub(crate) fn apply_ug901_dsp_pass<'a>(
                     care: u128::MAX,
                 },
             );
+            let out_w = wmap.get(rtl.assigns[idx].0).copied().unwrap_or(0);
             let new_rhs = splice_small_muls(
-                &rhs,
-                d,
-                rtl,
-                &mut wmap,
-                arena,
-                &mut splice_cache,
-                &mut splice_counter,
+                &rhs, d, rtl, &mut wmap, &mut state, false, out_w,
             );
             rtl.assigns[idx].2 = new_rhs;
         }

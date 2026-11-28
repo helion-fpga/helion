@@ -26543,7 +26543,9 @@ endmodule
         // to LUTs (one shared product, muxes kept), where G126 left it
         // on the DSP path (16 DSPs, mux conditions dropped). Same source
         // and counts as cov_enable_wrapped_mac_8x8_maps_to_luts, which
-        // carries the LUT breakdown and the sim proof.
+        // carries the LUT breakdown and the sim proof. G128 re-pins both
+        // to 96 LUTs and 18 Carry4: the embedded add now routes through
+        // one shared Carry4 temp sum.
         let src = r#"
 module mac #(parameter DW = 8, parameter OW = 16) (
   input clk, input clear, input en,
@@ -26560,8 +26562,8 @@ endmodule
         let (luts, carry4s, hffs, dsps) = g126_counts(&d);
         assert_eq!(dsps, 0, "mux-wrapped 8x8 MAC must not use a DSP, got {dsps}");
         assert_eq!(hffs, 16, "mux-wrapped MAC registers all 16 bits, got {hffs}");
-        assert_eq!(luts, 291, "mux-wrapped 8x8 MAC is 291 LUTs, got {luts}");
-        assert_eq!(carry4s, 14, "mux-wrapped 8x8 MAC is 14 Carry4, got {carry4s}");
+        assert_eq!(luts, 96, "mux-wrapped 8x8 MAC is 96 LUTs, got {luts}");
+        assert_eq!(carry4s, 18, "mux-wrapped 8x8 MAC is 18 Carry4, got {carry4s}");
     }
 
     // Coverage (fm/qor-size-4.5): the UG902 10-bit decision must cover every
@@ -26770,16 +26772,16 @@ endmodule
         let (luts, carry4s, hffs, dsps) = g126_counts(&d);
         assert_eq!(dsps, 0, "enable-wrapped 8x8 MAC must not use a DSP, got {dsps}");
         assert_eq!(hffs, 16, "enable-wrapped MAC registers all 16 bits, got {hffs}");
-        // One shared 8x8 product (64 LUTs, 14 Carry4) plus the per-bit
-        // bit-blast of the 16-bit add (172 LUTs, no Carry4: the if/else
-        // flattens to per-bit NBAs, so the add never reaches the Carry4
-        // ripple helper) and the clear/enable muxes (53 LUTs). 291 is
-        // heavy against Vivado's ~80; the whole-vector reconstruction
-        // that would route the add through Carry4 is G128 scope, not a
-        // decision-coverage gap: the decision itself is right (one
-        // shared product, 0 DSPs) and the sim test proves the values.
-        assert_eq!(luts, 291, "enable-wrapped 8x8 MAC is 291 LUTs, got {luts}");
-        assert_eq!(carry4s, 14, "enable-wrapped 8x8 MAC is 14 Carry4, got {carry4s}");
+        // G128: the splice routes the embedded Add through one shared
+        // Carry4 temp sum, so the per-bit NBAs mux the sum bits instead
+        // of bit-blasting the 16-bit add. Breakdown: one shared 8x8
+        // product (64 LUTs, 14 Carry4) plus the Carry4 add (16 XOR LUTs,
+        // 4 Carry4) plus the clear/enable muxes (16 LUTs, one per bit).
+        // 96 against Vivado's ~80; the remaining 16 LUTs are the muxes,
+        // which Vivado folds into the FFs' CE/SR pins. Folding them is
+        // the next G128 cause, not this lane.
+        assert_eq!(luts, 96, "enable-wrapped 8x8 MAC is 96 LUTs, got {luts}");
+        assert_eq!(carry4s, 18, "enable-wrapped 8x8 MAC is 18 Carry4, got {carry4s}");
     }
 
     #[test]
@@ -26815,6 +26817,82 @@ endmodule
         step(&mut sim, 1, 1, 255, 255, 0);
         step(&mut sim, 0, 1, 255, 255, 65025);
         step(&mut sim, 0, 0, 1, 1, 65025);
+    }
+
+    // G128: a plain registered add behind an enable is the same cause as
+    // the MAC with the multiply removed: the if/else flattens to per-bit
+    // NBAs and the add bit-blasts. The splice routes it through one
+    // shared Carry4 temp sum: 16 XOR LUTs plus 4 Carry4 for the add and
+    // 16 LUTs for the enable muxes, against 214 LUTs and 0 Carry4 before.
+    #[test]
+    fn g128_addreg_enable_add_through_carry4() {
+        let src = r#"
+module addreg(input clk, input en, input [15:0] x, output reg [15:0] c);
+  always @(posedge clk) if (en) c <= c + x;
+endmodule
+"#;
+        let mut d = synth_sv(src, "addreg.sv").expect("synth");
+        let (luts, carry4s, hffs, dsps) = g126_counts(&d);
+        assert_eq!(dsps, 0, "enable-wrapped add must not use a DSP, got {dsps}");
+        assert_eq!(hffs, 16, "enable-wrapped add registers all 16 bits, got {hffs}");
+        assert_eq!(luts, 32, "enable-wrapped 16-bit add is 32 LUTs, got {luts}");
+        assert_eq!(carry4s, 4, "enable-wrapped 16-bit add is 4 Carry4, got {carry4s}");
+        g126_bit_blast_ports(&mut d);
+        let mut sim = helion_sim::Sim::new(&d);
+        // (en, x, want) with c starting at 0 and accumulating.
+        let cases: &[(u64, u64, u64)] = &[
+            (1, 1, 1),
+            (1, 2, 3),
+            (0, 0xffff, 3),
+            (1, 0xfff0, 0xfff3),
+            (1, 0x10, 0x3),
+        ];
+        for (en, x, want) in cases {
+            g126_drive(&mut sim, "en", 1, *en);
+            g126_drive(&mut sim, "x", 16, *x);
+            sim.step_posedge(10);
+            let got = g126_sample(&sim, "c", 16).expect("c must be driven");
+            assert_eq!(got, *want, "c after en={en} x={x:#x}");
+        }
+    }
+
+    // G128 scope pins: these two forms carry the same bit-blasted add,
+    // but the fix in this lane is NBA-only and non-root, so they are
+    // deliberately unchanged here. Each is the next G128 cause.
+    #[test]
+    fn g128_assign_mux_add_unchanged() {
+        // An embedded add in an assign mux: the assigns loop has its own
+        // ripple paths for root adds, and the splice stays out of it.
+        // 82 LUTs (a bit-blasted add plus muxes) against an ideal 32.
+        let src = r#"
+module addmux(input sel, input [15:0] x, input [15:0] y, input [15:0] z, output [15:0] out);
+  assign out = sel ? (x + y) : z;
+endmodule
+"#;
+        let d = synth_sv(src, "addmux.sv").expect("synth");
+        let (luts, carry4s, hffs, dsps) = g126_counts(&d);
+        assert_eq!(dsps, 0, "mux-wrapped add must not use a DSP, got {dsps}");
+        assert_eq!(hffs, 0, "mux-wrapped add is combinational, got {hffs} HFFs");
+        assert_eq!(luts, 82, "mux-wrapped assign add is 82 LUTs, got {luts}");
+        assert_eq!(carry4s, 0, "mux-wrapped assign add is 0 Carry4, got {carry4s}");
+    }
+
+    #[test]
+    fn g128_root_add_nba_unchanged() {
+        // A root Add in an NBA: the splice only routes embedded adds,
+        // so a plain registered add keeps its per-bit lowering. 129
+        // LUTs against 16 LUTs plus 4 Carry4 through the ripple path.
+        let src = r#"
+module addplain(input clk, input [15:0] x, input [15:0] y, output reg [15:0] p);
+  always @(posedge clk) p <= x + y;
+endmodule
+"#;
+        let d = synth_sv(src, "addplain.sv").expect("synth");
+        let (luts, carry4s, hffs, dsps) = g126_counts(&d);
+        assert_eq!(dsps, 0, "plain registered add must not use a DSP, got {dsps}");
+        assert_eq!(hffs, 16, "plain registered add registers all 16 bits, got {hffs}");
+        assert_eq!(luts, 129, "plain registered add is 129 LUTs, got {luts}");
+        assert_eq!(carry4s, 0, "plain registered add is 0 Carry4, got {carry4s}");
     }
 
     #[test]
