@@ -443,6 +443,56 @@ Logged causes (open, not fixed here; one cause at a time, in gap order):
   clear/hold/accumulate). Fix is whole-vector reconstruction that routes
   the add through Carry4. Not this lane.
 
+### G128 progress: enable-wrapped MAC fixed (first cause)
+
+Branch fm/qor-size-4.5-g128. The splice in step 1c of
+`apply_ug901_dsp_pass` (`crates/helion-sv/src/ug901.rs`) now routes an
+embedded whole-vector Add in an NBA through one shared Carry4 temp sum
+(new `try_splice_add`, same single decision point as the multiply
+splice): the temp is emitted once per unique add via
+`emit_carry4_add_buses` and registered as a signal, so the per-bit NBAs
+mux the sum bits instead of bit-blasting the add. The per-module splice
+state (multiply cache/counter, add cache/counter, arena) is bundled in
+`SpliceState` so the helpers stay under clippy's argument limit. Scope
+is deliberately narrow: NBAs only, non-root Adds only, both operands
+plain buses (Ident or low-anchored Range) with widths up to
+RIPPLE_ADD_MAX and the wider operand at least as wide as the NBA lhs,
+so every temp bit is driven. Root Adds keep their existing lowering and
+assigns keep the multiply splice only, so the assigns loop's ripple
+paths are untouched.
+
+Before/after, all 0 DSP:
+
+- Enable-wrapped MAC (`cov_enable_wrapped_mac_8x8_maps_to_luts`,
+  `g126_mux_wrapped_mac_8x8_maps_to_luts`): 291 LUTs / 14 Carry4 /
+  16 HFFs to 96 LUTs / 18 Carry4 / 16 HFFs. Breakdown now: one shared
+  8x8 product (64 LUTs, 14 Carry4) plus the Carry4 add (16 XOR LUTs,
+  4 Carry4) plus the clear/enable muxes (16 LUTs, one per bit). 96
+  against Vivado's ~80 is 1.2x, at the stop. Sim values exact
+  (`cov_enable_wrapped_mac_sim_values`).
+- Plain registered add behind an enable, same cause without the
+  multiply (`g128_addreg_enable_add_through_carry4`): 214 LUTs /
+  0 Carry4 / 16 HFFs to 32 LUTs / 4 Carry4 / 16 HFFs, sim values exact.
+
+Deliberately unchanged, pinned as the next G128 causes:
+
+- Assign-side embedded add (`g128_assign_mux_add_unchanged`):
+  `assign out = sel ? (x + y) : z` stays 82 LUTs / 0 Carry4 against an
+  ideal 32.
+- Root Add in an NBA (`g128_root_add_nba_unchanged`): plain
+  `p <= x + y` stays 129 LUTs / 0 Carry4 against 16 LUTs plus 4 Carry4
+  through the ripple path.
+- The remaining 16 LUTs on the MAC form are the per-bit clear/enable
+  muxes, which Vivado folds into the FFs' CE/SR pins. Folding them is
+  the next cause after the two pins above.
+
+Guards: full helion-sv 457 passed, 0 failed across 22 targets (lib
+312/0, baseline 454/0 with lib 309/0); full helion-vhdl 62/0. Clippy
+lib: no new warnings (too_many_arguments count 17 to 14; the refactor
+also fixes the pre-existing `try_splice_mul` 8/7 warning). svcheck and
+x7v still blocked on this VM (no verilator 5.x, no prjxray DB), same as
+the coverage lane; helion-sim value checks cover the changed forms.
+
 ## Residuals (pre-existing, not changed by this lane)
 
 - A wide `a*b-c` still goes to `emit_mac27`, which wires P = A*B and
