@@ -480,15 +480,17 @@ Deliberately unchanged, pinned as the next G128 causes:
 - Root Add in an NBA (`g128_root_add_nba_unchanged`): plain
   `p <= x + y` stays 129 LUTs / 0 Carry4 against 16 LUTs plus 4 Carry4
   through the ripple path. Fixed by the third cause below; the
-  measured count is 32 LUTs, not 16, because the generic reg loop
-  adds one BUF LUT per FF D bit (see the third-cause section).
+  measured count was 32 LUTs, not 16, because the generic reg loop
+  added one BUF LUT per FF D bit (see the third-cause section).
+  The fifth cause below folds those BUFs away, so the form is
+  16 LUTs now.
 - The remaining 16 LUTs on the MAC form are the per-bit clear/enable
   muxes, which Vivado folds into the FFs' CE/SR pins. Folding them is
   the next cause after the pin above.
 - Wire+register BUF LUTs: the generic reg loop emits one LUT6 per FF
   D bit even for a plain wire (6 BUFs on the G127 wire+register form,
   16 on the plain root-add form). Folding those is the cause after
-  the MAC muxes.
+  the MAC muxes. Fixed by the fifth cause below.
 
 Guards: full helion-sv 457 passed, 0 failed across 22 targets (lib
 312/0, baseline 454/0 with lib 309/0); full helion-vhdl 62/0. Clippy
@@ -669,6 +671,65 @@ the re-pinned tests, reshaped only because the counted values
 changed (96 to 80, 32 to 16). svcheck and x7v still blocked on
 this VM (no verilator 5.x, no prjxray DB), same as the coverage
 lane.
+
+### G128 progress: plain-wire D connects straight to the FF (fifth cause)
+
+Branch fm/qor-size-4.5-g128-5. The generic reg loop in
+`synth_rtl_inner` now checks the D cone's AIG right after it is
+built: a cone with one PI, no ANDs, and the PI itself as the
+output is a plain wire, so the FF D connects straight to that net
+through the existing `emit_mapped_ff` helper and no LUT is emitted
+for the bit at all. Scope is deliberately narrow: only the
+un-inverted identity folds. An inverted single wire still needs
+its NOT LUT (pinned by `g128_inverted_wire_reg_keeps_not_lut`,
+6 LUTs), and anything wider keeps the existing AIG path. The
+check sits after the CE/SR fold, which takes precedence for mux
+cones, and before the wide-cone path, which a one-PI cone never
+reaches. No back-end work was needed: the FF D pin already takes
+any net, and helion-sim already models a wire-fed FF.
+
+Before/after, all 0 DSP:
+
+- Plain registered add (`g128_root_add_nba_through_carry4`,
+  re-pinned): 32 LUTs / 4 Carry4 / 16 HFFs to 16 LUTs / 4 Carry4 /
+  16 HFFs. The 16 XOR LUTs for the add remain; the 16 BUF LUTs
+  (init 0xAAAA, O = `d{k}`, I = `u_add_1_k`) are gone. 16 is the
+  structural ideal for this form.
+- Wire+register popcount (`g127_hpopcount_style_wire_reg_maps_to_lut_tree`,
+  re-pinned): 68 LUTs / 0 Carry4 / 6 HFFs to 62 LUTs / 0 Carry4 /
+  6 HFFs. The 62-LUT tree remains; the 6 reg BUFs are gone.
+- Plain wire register (`g128_plain_wire_reg_costs_no_lut`, new):
+  `q <= d` is 0 LUTs / 0 Carry4 / 6 HFFs, down from 6 LUTs.
+  Wiring proof: every FF D is the input bit straight, and no LUT
+  cell exists in the design at all.
+
+Value proof, full, no sampler split: the add sim values
+(`g128_root_add_nba_sim_values`, 5 cases including wraps) still
+pass unchanged, as do the new wire-register sim values
+(`g128_plain_wire_reg_sim_values`, 5 cases). The legacy-sampler
+gap from the second cause does not bite here: every asserted
+output is a registered output observed through the compiled
+schedule.
+
+Deliberately unchanged: the multiply, add, and CE/SR-fold lowering
+are untouched, and the third cause's DSP guard is untouched:
+`g126_reg_mac_16x16_stays_dsp` still reports 1 DSP in the full
+suite. The only other test whose counts moved is
+`inverter_and_buffer_and_zero_differ`, re-pinned to the new
+behaviour: a buffer D now has no LUT (`lut_init_of` returns
+"no lut"), while the inverter (0x5555) and zero (0) keep their
+distinct LUT inits. No other test's counts moved, so the fold's
+blast radius is exactly the plain-wire register forms.
+
+Guards: full helion-sv 465 passed, 0 failed across 22 targets (lib
+320/0, baseline 462/0 with lib 317/0, plus the 3 new tests); full
+helion-vhdl 62/0. Clippy lib: 664 warnings, 0 errors, identical to
+the base run (count and warning text, verified by stash
+comparison). `cargo fmt --check`: 1111 diff hunks, exactly the
+baseline count; the added production code is fmt-clean and the new
+tests are written in rustfmt form, so no new hunk is mine. svcheck
+and x7v still blocked on this VM (no verilator 5.x, no prjxray DB),
+same as the coverage lane.
 
 ## Residuals (pre-existing, not changed by this lane)
 
