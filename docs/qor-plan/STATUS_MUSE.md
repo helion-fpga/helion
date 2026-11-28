@@ -206,6 +206,20 @@ lane moves the decision to one place and covers every form.
   units from his harness and reports before/after LUT and DSP counts
   vs Vivado per unit.
 
+## G128 status
+
+Logged causes (open, not fixed here; one cause at a time, in gap order):
+
+- Enable-wrapped MAC: 291 LUTs against Vivado's ~80 for the same form
+  (pinned by `cov_enable_wrapped_mac_8x8_maps_to_luts`, 291 LUTs / 14 Carry4 /
+  16 HFFs / 0 DSP). Breakdown: one shared 8x8 product (64 LUTs, 14 Carry4)
+  plus the per-bit bit-blast of the 16-bit add (172 LUTs, no Carry4: the
+  if/else flattens to per-bit NBAs, so the add never reaches the Carry4
+  ripple helper) plus the clear/enable muxes (53 LUTs). The decision is
+  right (one shared product, 0 DSPs) and the values are correct (sim proves
+  clear/hold/accumulate). Fix is whole-vector reconstruction that routes
+  the add through Carry4. Not this lane.
+
 ## Residuals (pre-existing, not changed by this lane)
 
 - A wide `a*b-c` still goes to `emit_mac27`, which wires P = A*B and
