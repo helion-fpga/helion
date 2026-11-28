@@ -26928,11 +26928,15 @@ endmodule
         }
     }
 
+    // G128 third cause: a root Add in a whole-bus NBA routes through
+    // Carry4 now, like the embedded adds in the first two causes. The
+    // NBA loop has no ripple path, so the root Add used to bit-blast.
+    // 16 XOR LUTs plus 4 Carry4 for the add, against 129 LUTs and
+    // 0 Carry4 before. The other 16 LUTs are BUF LUTs on the FF D
+    // inputs: the generic reg loop emits one LUT6 per D bit even for a
+    // plain wire. Those 16 are the wire+register cause, not this lane.
     #[test]
-    fn g128_root_add_nba_unchanged() {
-        // A root Add in an NBA: the splice only routes embedded adds,
-        // so a plain registered add keeps its per-bit lowering. 129
-        // LUTs against 16 LUTs plus 4 Carry4 through the ripple path.
+    fn g128_root_add_nba_through_carry4() {
         let src = r#"
 module addplain(input clk, input [15:0] x, input [15:0] y, output reg [15:0] p);
   always @(posedge clk) p <= x + y;
@@ -26942,8 +26946,40 @@ endmodule
         let (luts, carry4s, hffs, dsps) = g126_counts(&d);
         assert_eq!(dsps, 0, "plain registered add must not use a DSP, got {dsps}");
         assert_eq!(hffs, 16, "plain registered add registers all 16 bits, got {hffs}");
-        assert_eq!(luts, 129, "plain registered add is 129 LUTs, got {luts}");
-        assert_eq!(carry4s, 0, "plain registered add is 0 Carry4, got {carry4s}");
+        assert_eq!(luts, 32, "plain registered add is 32 LUTs, got {luts}");
+        assert_eq!(carry4s, 4, "plain registered add is 4 Carry4, got {carry4s}");
+    }
+
+    #[test]
+    fn g128_root_add_nba_sim_values() {
+        let src = r#"
+module addplain(input clk, input [15:0] x, input [15:0] y, output reg [15:0] p);
+  always @(posedge clk) p <= x + y;
+endmodule
+"#;
+        let mut d = synth_sv(src, "addplain.sv").expect("synth");
+        g126_bit_blast_ports(&mut d);
+        let mut sim = helion_sim::Sim::new(&d);
+        // (x, y, want) with p starting at 0.
+        let cases: &[(u64, u64, u64)] = &[
+            (1, 2, 3),
+            (0xffff, 1, 0),
+            (0x1234, 0x5678, 0x68ac),
+            (0, 0, 0),
+            (0x8000, 0x8000, 0),
+        ];
+        for (x, y, want) in cases {
+            g126_drive(&mut sim, "x", 16, *x);
+            g126_drive(&mut sim, "y", 16, *y);
+            sim.step_posedge(10);
+            let got_sum = g126_sample(&sim, "u_add_1", 16).expect("u_add_1 must be driven");
+            assert_eq!(
+                got_sum, *want,
+                "temp sum: {x:#x} + {y:#x} = {want}, sim gave {got_sum}"
+            );
+            let got = g126_sample(&sim, "p", 16).expect("p must be driven");
+            assert_eq!(got, *want, "p after x={x:#x} y={y:#x}");
+        }
     }
 
     #[test]

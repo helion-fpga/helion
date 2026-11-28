@@ -2808,11 +2808,13 @@ fn try_splice_add<'a>(
 /// G128: in an NBA, a non-root whole-vector Add is likewise replaced by
 /// an Ident of a shared temp sum emitted via `emit_carry4_add_buses`
 /// (`splice_adds`, `out_w` is the NBA lhs width). The root Add keeps its
-/// existing lowering (whole-RHS forms are absorbed in step 1, plain root
-/// adds in assigns have the ripple paths). G128 second cause: assigns get
-/// the same non-root treatment, so an add in a mux arm routes through
-/// Carry4 while a root add keeps its ripple path. Iterative post-order
-/// rebuild, like `normalize_mul_operands`.
+/// existing lowering here (whole-RHS forms are absorbed in step 1, plain
+/// root adds in assigns have the ripple paths); a root Add in a whole-bus
+/// NBA is routed through the same temp sum by the loop below, since the
+/// NBA loop has no ripple path. G128 second cause: assigns get the same
+/// non-root treatment, so an add in a mux arm routes through Carry4
+/// while a root add keeps its ripple path. Iterative post-order rebuild,
+/// like `normalize_mul_operands`.
 fn splice_small_muls<'a, 'e>(
     e: &'e RExpr<'a>,
     d: &mut Design,
@@ -2887,6 +2889,16 @@ where
         memo.insert(n as *const RExpr<'a>, state.arena.alloc(rebuilt));
     }
     (*memo.get(&(e as *const RExpr<'a>)).copied().unwrap_or(e)).clone()
+}
+
+/// G128 third cause: true when a root-Add operand is a multiply register
+/// that step 3 folds into a DSP48E1 accumulate. Only a whole Ident can
+/// be such a register; a Range of one is not a step-3 form.
+fn add_operand_is_mul_reg(e: &RExpr<'_>, mul_reg_lhs: &HashSet<&str>) -> bool {
+    match e {
+        RExpr::Ident(s) => mul_reg_lhs.contains(s),
+        _ => false,
+    }
 }
 
 pub(crate) fn apply_ug901_dsp_pass<'a>(
@@ -2988,6 +3000,27 @@ pub(crate) fn apply_ug901_dsp_pass<'a>(
             .retain(|(lhs, _, _)| !no_dsp_assigns.contains(lhs));
     }
 
+    // G128 third cause: multiply registers that step 3 folds into a
+    // DSP48E1 accumulate (MREG/PREG). A root Add with such an operand
+    // must keep its existing lowering: splicing it would strand the DSP
+    // fold and pay a Carry4 add instead. Computed here, after step 1
+    // absorption, with the same detection step 3 uses (a bare multiply
+    // pair as the peeled core); it is a superset of step 3's set, since
+    // step 1c can only remove mul cores by splicing, never add one.
+    let mul_reg_lhs: HashSet<&'a str> = rtl
+        .nbas
+        .iter()
+        .filter(|(lhs, bit, rhs)| {
+            bit.is_none()
+                && !matches!(
+                    ug.effective_for(lhs).use_dsp,
+                    Some(UseDspMode::No | UseDspMode::Logic)
+                )
+                && extract_mul_pair(peel_sync_reset_or_en(rhs, lhs)).is_some()
+        })
+        .map(|(lhs, _, _)| *lhs)
+        .collect();
+
     // 1c. Coverage: splice small multiplies embedded in a larger RHS (a
     // mux arm, a wider Add tree, a per-bit NBA from if/else flattening)
     // to a shared temp product, leaving the rest of the expression to
@@ -3004,7 +3037,10 @@ pub(crate) fn apply_ug901_dsp_pass<'a>(
     // arm, `assign out = sel ? (x + y) : z`); a root Add still keeps its
     // existing lowering (whole-RHS forms are absorbed in step 1, plain
     // root adds have the ripple paths), because the splice skips the
-    // root node.
+    // root node. G128 third cause: a root Add in a whole-bus NBA gets
+    // the same temp sum in the loop below (NBAs have no ripple path, so
+    // the root Add would bit-blast), unless an operand is a multiply
+    // register that step 3 folds into a DSP48E1 accumulate.
     {
         let mut state = SpliceState::new(arena);
         for idx in 0..rtl.nbas.len() {
@@ -3020,9 +3056,34 @@ pub(crate) fn apply_ug901_dsp_pass<'a>(
                 },
             );
             let out_w = wmap.get(rtl.nbas[idx].0).copied().unwrap_or(0);
+            let whole_bus = rtl.nbas[idx].1.is_none();
             let new_rhs = splice_small_muls(
                 &rhs, d, rtl, &mut wmap, &mut state, true, out_w,
             );
+            // G128 third cause: a root Add in a whole-bus NBA has no
+            // ripple path (unlike assigns, where packed_add_pair routes
+            // it through Carry4), so it bit-blasts in the NBA loop.
+            // Route it through the same shared Carry4 temp sum, unless
+            // an operand is a multiply register that step 3 folds into
+            // a DSP48E1 accumulate. Per-bit NBAs keep the existing
+            // lowering: a full temp sum for one bit would cost more
+            // than the bit-blast.
+            let new_rhs = if whole_bus {
+                match new_rhs {
+                    RExpr::Add(a, b)
+                        if !add_operand_is_mul_reg(a, &mul_reg_lhs)
+                            && !add_operand_is_mul_reg(b, &mul_reg_lhs) =>
+                    {
+                        match try_splice_add(a, b, d, rtl, &mut wmap, &mut state, out_w) {
+                            Some(temp) => RExpr::Ident(temp),
+                            None => RExpr::Add(a, b),
+                        }
+                    }
+                    other => other,
+                }
+            } else {
+                new_rhs
+            };
             rtl.nbas[idx].2 = new_rhs;
         }
         for idx in 0..rtl.assigns.len() {
