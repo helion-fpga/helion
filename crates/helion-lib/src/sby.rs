@@ -733,16 +733,49 @@ impl FormalSystem {
             }
         }
 
+        // Bit-blasted vector ports: the front end keeps one `Port` per vector
+        // while the nets are per-bit (`a_0`, `a_1`, ...). Expand In/Out ports
+        // to one model input/output per existing bit net so a vector port
+        // does not collapse to a single bit (or a dead PI) in the AIGER.
+        // Gaps are allowed: a sliced operand (a[15:8]) leaves low bits
+        // unconnected, and only the bits that exist are modeled.
+        let bits_for = |name: &str| -> Vec<Spur> {
+            let mut bits = Vec::new();
+            for i in 0..1024 {
+                if let Some(n) = d.net(&format!("{name}_{i}")) {
+                    bits.push(n.name);
+                }
+            }
+            bits
+        };
+
         for p in &d.ports {
             if matches!(p.dir, PortDir::In | PortDir::Inout) {
-                if clock_nets.contains(&p.name) && d.ports.len() > 1 {
-                    continue;
+                let bits = bits_for(resolve(p.name));
+                if bits.is_empty() {
+                    if clock_nets.contains(&p.name) && d.ports.len() > 1 {
+                        continue;
+                    }
+                    let ix = sys.inputs.len();
+                    let pname = resolve(p.name).to_string();
+                    sys.inputs.push(pname);
+                    let nid = sys.intern_node(BNode::Input(ix));
+                    net_to_node.insert(p.name, nid);
+                } else {
+                    // Vector port: one PI per existing bit net, in bit
+                    // order. The bare port name has no net of its own, so
+                    // no bare PI is created (the old code created a dead
+                    // one, e.g. `sw` alongside `sw_0`..`sw_4`).
+                    for bit in bits {
+                        if clock_nets.contains(&bit) && d.ports.len() > 1 {
+                            continue;
+                        }
+                        let ix = sys.inputs.len();
+                        sys.inputs.push(resolve(bit).to_string());
+                        let nid = sys.intern_node(BNode::Input(ix));
+                        net_to_node.insert(bit, nid);
+                    }
                 }
-                let ix = sys.inputs.len();
-                let pname = resolve(p.name).to_string();
-                sys.inputs.push(pname);
-                let nid = sys.intern_node(BNode::Input(ix));
-                net_to_node.insert(p.name, nid);
             }
         }
 
@@ -909,14 +942,25 @@ impl FormalSystem {
                             }
                         }
                         let mut cin = sys.c0();
+                        let mut cin_from_pin = false;
                         for ci_pin in ["CI", "CYINIT"] {
                             if let Some(net) = pin_idx.net_on(cname, ci_pin) {
+                                cin_from_pin = true;
                                 if let Some(&nid) = net_to_node.get(&net) {
                                     cin = sys.mk_or(cin, nid);
                                 } else if is_driven_by_comb(d, net) {
                                     ready = false;
                                 }
                             }
+                        }
+                        // Chain heads carry CYINIT as a cell attribute, not
+                        // a pin (v2/lower.rs); honor it when no CI/CYINIT
+                        // pin is connected so a subtractor does not model
+                        // cin=0.
+                        if !cin_from_pin
+                            && matches!(c.attrs.get("CYINIT"), Some("1" | "true" | "TRUE"))
+                        {
+                            cin = sys.c1();
                         }
                         if !ready {
                             continue;
@@ -930,10 +974,25 @@ impl FormalSystem {
                             {
                                 net_to_node.insert(onet, sum_i);
                             }
-                            if let Some(conet) = pin_idx
+                            // The v2 front end emits a single `CO` pin for a
+                            // chain carry-out (the final carry, i.e. CO[3]);
+                            // `CO[0..2]`/`CO0..CO2` never exist there.
+                            // Without this fallback the carry net is never
+                            // published, the next cell in the chain waits
+                            // forever (`is_driven_by_comb` sees the `CO`
+                            // pin), and every LUT past the first four adder
+                            // bits drops out of the model as const 0.
+                            let conet = pin_idx
                                 .net_on(cname, co_pins[i].0)
                                 .or_else(|| pin_idx.net_on(cname, co_pins[i].1))
-                            {
+                                .or_else(|| {
+                                    if i == 3 {
+                                        pin_idx.net_on(cname, "CO")
+                                    } else {
+                                        None
+                                    }
+                                });
+                            if let Some(conet) = conet {
                                 net_to_node.insert(conet, co_i);
                             }
                             cin = co_i;
@@ -990,8 +1049,19 @@ impl FormalSystem {
 
         for p in &d.ports {
             if matches!(p.dir, PortDir::Out) {
-                let nid = net_to_node.get(&p.name).copied().unwrap_or(sys.c0());
-                sys.outputs.push((resolve(p.name).to_string(), nid));
+                let bits = bits_for(resolve(p.name));
+                if bits.is_empty() {
+                    let nid = net_to_node.get(&p.name).copied().unwrap_or(sys.c0());
+                    sys.outputs.push((resolve(p.name).to_string(), nid));
+                } else {
+                    // Vector port: one output per existing bit net. The bare
+                    // port name resolves (via the shared IobOut PAD net) to
+                    // a single bit's cone, so it is not emitted as well.
+                    for bit in bits {
+                        let nid = net_to_node.get(&bit).copied().unwrap_or(sys.c0());
+                        sys.outputs.push((resolve(bit).to_string(), nid));
+                    }
+                }
             }
         }
 
@@ -1518,27 +1588,178 @@ pub fn emit_aiger_ascii(design: &Design) -> Result<String, String> {
         out.push_str(&format!("{lhs} {r0} {r1}\n"));
     }
 
-    for (ix, name) in sys.inputs.iter().enumerate() {
+    // Symbol names must be unique across inputs, latches, outputs, and
+    // covers: a vector output that is a register shares its bit names with
+    // the latch state vars (e.g. `output reg [31:0] mm_rdata` and its Q nets
+    // `mm_rdata_0`..`mm_rdata_31`), and aigtoblif rejects the resulting
+    // BLIF as "defined more than once". Outputs keep the clean net names;
+    // covers, latches, and inputs take a suffix on collision, in that
+    // priority order.
+    let mut used: HashSet<String> = HashSet::new();
+    let mut dedup = |name: &str| -> String {
+        if used.insert(name.to_string()) {
+            return name.to_string();
+        }
+        let mut n = 2;
+        loop {
+            let cand = format!("{name}__{n}");
+            if used.insert(cand.clone()) {
+                return cand;
+            }
+            n += 1;
+        }
+    };
+    let out_names: Vec<String> = sys.outputs.iter().map(|(n, _)| dedup(n)).collect();
+    let cover_names: Vec<String> = sys
+        .covers
+        .iter()
+        .map(|(n, _)| dedup(&format!("cover:{n}")))
+        .collect();
+    let latch_names: Vec<String> = sys.states.iter().map(|st| dedup(&st.name)).collect();
+    let in_names: Vec<String> = sys.inputs.iter().map(|n| dedup(n)).collect();
+    // Bads and constraints live in their own AIGER symbol namespaces, but
+    // aigtoblif puts every symbol in one BLIF namespace, so they join the
+    // same dedup at the lowest priority.
+    let bad_names: Vec<String> = sys.bads.iter().map(|(n, _)| dedup(n)).collect();
+    let constraint_names: Vec<String> = sys
+        .constraints
+        .iter()
+        .map(|(n, _)| dedup(n))
+        .collect();
+
+    for (ix, name) in in_names.iter().enumerate() {
         out.push_str(&format!("i{ix} {name}\n"));
     }
-    for (ix, st) in sys.states.iter().enumerate() {
-        out.push_str(&format!("l{ix} {}\n", st.name));
+    for (ix, name) in latch_names.iter().enumerate() {
+        out.push_str(&format!("l{ix} {name}\n"));
     }
-    for (ix, (name, _)) in sys.outputs.iter().enumerate() {
+    for (ix, name) in out_names.iter().enumerate() {
         out.push_str(&format!("o{ix} {name}\n"));
     }
-    for (ix, (name, _)) in sys.covers.iter().enumerate() {
+    for (ix, name) in cover_names.iter().enumerate() {
         let oix = sys.outputs.len() + ix;
-        out.push_str(&format!("o{oix} cover:{name}\n"));
+        out.push_str(&format!("o{oix} {name}\n"));
     }
-    for (ix, (name, _)) in sys.bads.iter().enumerate() {
+    for (ix, name) in bad_names.iter().enumerate() {
         out.push_str(&format!("b{ix} {name}\n"));
     }
-    for (ix, (name, _)) in sys.constraints.iter().enumerate() {
+    for (ix, name) in constraint_names.iter().enumerate() {
         out.push_str(&format!("c{ix} {name}\n"));
     }
     out.push_str(&format!("c\nHelion AIGER 1.9 export for {}\n", resolve(design.name)));
     Ok(out)
+}
+
+/// A hard cell in the AIGER model: a `BlackBox` cell whose function the model
+/// does not evaluate (DSP, BRAM, LUTRAM, MMCM, ...). Formal `BlackBox` cells
+/// (`$assert`, `$bad`, ...) are not hard cells: their conditions are already
+/// modeled as bads/constraints/covers.
+fn is_hard_cell(kind: &CellKind) -> bool {
+    if let CellKind::BlackBox { module } = kind {
+        !matches!(
+            resolve(*module).to_ascii_lowercase().as_str(),
+            "$assert"
+                | "formal_assert"
+                | "assert"
+                | "$bad"
+                | "formal_bad"
+                | "bad"
+                | "$assume"
+                | "formal_assume"
+                | "assume"
+                | "$cover"
+                | "formal_cover"
+                | "cover"
+                | "$fair"
+                | "formal_fair"
+                | "fair"
+        )
+    } else {
+        false
+    }
+}
+
+/// A modeled-logic output pin: a `Lut6` `O`, a `Carry4` `O`/`CO` (including
+/// the v2 single `CO` pin), or an `Hff` `Q`.
+fn is_modeled_driver_pin(kind: &CellKind, pin: &str) -> bool {
+    match kind {
+        CellKind::Lut6 { .. } => pin == "O",
+        CellKind::Carry4 => {
+            pin == "O0"
+                || pin == "O1"
+                || pin == "O2"
+                || pin == "O3"
+                || pin.starts_with("O[")
+                || pin == "CO"
+                || pin.starts_with("CO")
+        }
+        CellKind::Hff => pin == "Q",
+        _ => false,
+    }
+}
+
+/// Add one `Out` port per net that feeds a hard-cell input and would
+/// otherwise be unobservable in the AIGER model, and return the added port
+/// names in sorted order.
+///
+/// The model evaluates only `Lut6`, `Carry4`, and `Hff` cells, so logic
+/// whose only consumer is a hard cell (a DSP data pin, a LUTRAM write-data
+/// pin, a BRAM address pin) is built as AIG nodes but unreachable from any
+/// output; ABC then sweeps it and undercounts the design. A net qualifies
+/// when it is driven by modeled logic and every consumer endpoint sits on a
+/// hard cell. Nets that also feed modeled logic, a top-level output, or a
+/// register are already observable and are left alone; nets driven by a
+/// hard-cell output or by a top-level input are already primary inputs of
+/// the model. Hard cells are not removed: the model ignores them either way,
+/// so stripping is a no-op for the emission.
+pub fn add_observed_outputs_for_hard_cells(design: &mut Design) -> Vec<String> {
+    let hard_cells: HashSet<Spur> = design
+        .cells
+        .iter()
+        .filter(|c| is_hard_cell(&c.kind))
+        .map(|c| c.name)
+        .collect();
+    if hard_cells.is_empty() {
+        return Vec::new();
+    }
+    let mut to_add: Vec<String> = Vec::new();
+    for net in &design.nets {
+        let has_modeled_driver = net.endpoints.iter().any(|e| {
+            design
+                .cell(resolve(e.cell))
+                .is_some_and(|c| is_modeled_driver_pin(&c.kind, resolve(e.pin)))
+        });
+        if !has_modeled_driver {
+            continue;
+        }
+        // Consumers are every endpoint except the modeled driver(s). All
+        // must sit on hard cells for the net to be a dead frontier.
+        let consumers: Vec<_> = net
+            .endpoints
+            .iter()
+            .filter(|e| {
+                !design
+                    .cell(resolve(e.cell))
+                    .is_some_and(|c| is_modeled_driver_pin(&c.kind, resolve(e.pin)))
+            })
+            .collect();
+        if consumers.is_empty() {
+            continue;
+        }
+        if !consumers.iter().all(|e| hard_cells.contains(&e.cell)) {
+            continue;
+        }
+        let name = resolve(net.name).to_string();
+        if design.ports.iter().any(|p| resolve(p.name) == name) {
+            continue;
+        }
+        to_add.push(name);
+    }
+    to_add.sort();
+    for name in &to_add {
+        design.add_port(name, PortDir::Out);
+    }
+    to_add
 }
 
 /// Parse an `AIGER 1.9` ASCII (`.aag`) text into [`AigerAscii`].

@@ -397,10 +397,22 @@ impl CombGraph {
                                 net_to_node.insert(onet, sum_i);
                                 ordered_internal_nets.push((resolve(onet).to_string(), sum_i));
                             }
-                            if let Some(conet) = pin_idx
+                            // The v2 front end emits a single `CO` pin for
+                            // a chain carry-out (the final carry, i.e.
+                            // CO[3]); without this fallback the carry net is
+                            // never published and the next cell in the chain
+                            // waits forever (see sby.rs).
+                            let conet = pin_idx
                                 .net_on(cname, co_pins[i].0)
                                 .or_else(|| pin_idx.net_on(cname, co_pins[i].1))
-                            {
+                                .or_else(|| {
+                                    if i == 3 {
+                                        pin_idx.net_on(cname, "CO")
+                                    } else {
+                                        None
+                                    }
+                                });
+                            if let Some(conet) = conet {
                                 net_to_node.insert(conet, co_i);
                                 ordered_internal_nets.push((resolve(conet).to_string(), co_i));
                             }
@@ -1005,10 +1017,22 @@ impl SeqModel {
                             {
                                 net_to_node.insert(onet, sum_i);
                             }
-                            if let Some(conet) = pin_idx
+                            // The v2 front end emits a single `CO` pin for
+                            // a chain carry-out (the final carry, i.e.
+                            // CO[3]); without this fallback the carry net is
+                            // never published and the next cell in the chain
+                            // waits forever (see sby.rs).
+                            let conet = pin_idx
                                 .net_on(cname, co_pins[i].0)
                                 .or_else(|| pin_idx.net_on(cname, co_pins[i].1))
-                            {
+                                .or_else(|| {
+                                    if i == 3 {
+                                        pin_idx.net_on(cname, "CO")
+                                    } else {
+                                        None
+                                    }
+                                });
+                            if let Some(conet) = conet {
                                 net_to_node.insert(conet, co_i);
                             }
                             cin = co_i;

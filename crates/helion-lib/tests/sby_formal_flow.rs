@@ -1,8 +1,9 @@
-use helion_ir::{CellKind, Design, PortDir};
+use helion_ir::{intern, CellKind, Design, PortDir};
 use helion_lib::sby::{
-    add_formal_assert, add_formal_assume, add_formal_cover, add_formal_fair, emit_aiger_ascii,
-    emit_btor2, emit_smtlib2_qfbv, parse_aiger_ascii, parse_btor2, parse_sby_config, run_sby_task,
-    set_ff_init, ProofMethod, SbyEngine, SbyMode, SbyStatus,
+    add_formal_assert, add_formal_assume, add_formal_cover, add_formal_fair,
+    add_observed_outputs_for_hard_cells, emit_aiger_ascii, emit_btor2, emit_smtlib2_qfbv,
+    parse_aiger_ascii, parse_btor2, parse_sby_config, run_sby_task, set_ff_init, AigerAscii,
+    ProofMethod, SbyEngine, SbyMode, SbyStatus,
 };
 
 #[test]
@@ -353,4 +354,253 @@ onehot_ring.sv
         "expected k-induction (k>=2) or PDR proof, got {:?}",
         res.method
     );
+}
+
+// AIGER bit-accuracy (QoR-size AIGER lane): vector ports emit one output per
+// bit, Carry4 chains resolve past the first cell (v2 `CO` pin), the CYINIT
+// cell attribute is honored, and logic feeding only hard cells is observable.
+
+/// Evaluate a parsed combinational `.aag` (no latches) under one input
+/// assignment, in parsed input order. Returns one bit per output.
+fn eval_aag_comb(aag: &AigerAscii, inputs: &[bool]) -> Vec<bool> {
+    assert_eq!(aag.num_latches, 0, "evaluator handles combinational AIGERs only");
+    assert_eq!(aag.inputs.len(), inputs.len());
+    let mut vals = vec![false; aag.max_var + 1];
+    for (ix, &lit) in aag.inputs.iter().enumerate() {
+        vals[lit / 2] = inputs[ix];
+    }
+    for &(lhs, r0, r1) in &aag.ands {
+        let v0 = vals[r0 / 2] ^ (r0 & 1 == 1);
+        let v1 = vals[r1 / 2] ^ (r1 & 1 == 1);
+        vals[lhs / 2] = v0 && v1;
+    }
+    aag.outputs
+        .iter()
+        .map(|&lit| vals[lit / 2] ^ (lit & 1 == 1))
+        .collect()
+}
+
+/// Bits of `v`, LSB first, matching the per-bit input order (a_0, a_1, ...).
+fn bits_lsb(v: u64, width: usize) -> Vec<bool> {
+    (0..width).map(|i| (v >> i) & 1 == 1).collect()
+}
+
+fn out_bits(outs: &[bool]) -> u64 {
+    outs.iter()
+        .enumerate()
+        .fold(0u64, |acc, (i, &b)| acc | ((b as u64) << i))
+}
+
+/// Wire one adder bit `j` into Carry4 cell `cell` (bit position `j % 4`):
+/// propagate p_{j} = a_j ^ b_j and generate g_{j} = a_j & b_j as LUTs, and
+/// the sum net is the port bit net `s_{j}` on the cell's O pin.
+fn wire_adder_bit(d: &mut Design, cell: &str, j: usize) {
+    let px = format!("px_{cell}_{j}");
+    d.add_cell(&px, CellKind::Lut6 { init: 0x6666_6666_6666_6666 });
+    d.connect(&format!("a_{j}"), &px, "I0");
+    d.connect(&format!("b_{j}"), &px, "I1");
+    d.connect(&format!("p_{j}"), &px, "O");
+    let ga = format!("ga_{cell}_{j}");
+    d.add_cell(&ga, CellKind::Lut6 { init: 0x8888_8888_8888_8888 });
+    d.connect(&format!("a_{j}"), &ga, "I0");
+    d.connect(&format!("b_{j}"), &ga, "I1");
+    d.connect(&format!("g_{j}"), &ga, "O");
+    d.connect(&format!("p_{j}"), cell, &format!("S{}", j % 4));
+    d.connect(&format!("g_{j}"), cell, &format!("DI{}", j % 4));
+    d.connect(&format!("s_{j}"), cell, &format!("O{}", j % 4));
+}
+
+#[test]
+fn aiger_vector_port_emits_one_output_per_bit_and_carry_chain_resolves() {
+    let mut d = Design::new("adder8");
+    d.add_port("a", PortDir::In);
+    d.add_port("b", PortDir::In);
+    d.add_port("s", PortDir::Out);
+    // Chain head: bits 0..3, carry-out on the v2 single `CO` pin.
+    d.add_cell("c0", CellKind::Carry4);
+    d.set_cell_attr("c0", "CYINIT", "0").expect("CYINIT");
+    for j in 0..4 {
+        wire_adder_bit(&mut d, "c0", j);
+    }
+    d.connect("co0", "c0", "CO");
+    // Second cell: CI = co0, bits 4..7.
+    d.add_cell("c1", CellKind::Carry4);
+    d.connect("co0", "c1", "CI");
+    for j in 4..8 {
+        wire_adder_bit(&mut d, "c1", j);
+    }
+    let aag = emit_aiger_ascii(&d).expect("emit");
+    let parsed = parse_aiger_ascii(&aag).expect("parse");
+    // One output per bit, no bare `s`; one input per bit, no bare `a`/`b`.
+    assert_eq!(parsed.num_outputs, 8, "{aag}");
+    assert_eq!(parsed.num_inputs, 16, "{aag}");
+    assert_eq!(parsed.symbols[0], "i0 a_0");
+    assert_eq!(parsed.symbols[7], "i7 a_7");
+    assert_eq!(parsed.symbols[8], "i8 b_0");
+    assert_eq!(parsed.symbols[15], "i15 b_7");
+    assert_eq!(parsed.symbols[16], "o0 s_0");
+    assert_eq!(parsed.symbols[23], "o7 s_7");
+    assert!(!parsed.symbols.iter().any(|s| s == "o0 s"), "{aag}");
+    // Every output is a real node, not const 0: before the `CO` fix the
+    // second cell never resolved and s_4..s_7 were const 0.
+    assert!(parsed.outputs.iter().all(|&o| o != 0), "{aag}");
+    // Value checks: the inter-cell carry must propagate (0x0f + 0x01 = 0x10).
+    let mut ins = bits_lsb(0x0f, 8);
+    ins.extend(bits_lsb(0x01, 8));
+    assert_eq!(out_bits(&eval_aag_comb(&parsed, &ins)), 0x10);
+    let mut ins = bits_lsb(0xff, 8);
+    ins.extend(bits_lsb(0x01, 8));
+    assert_eq!(out_bits(&eval_aag_comb(&parsed, &ins)), 0x00);
+    let mut ins = bits_lsb(0x00, 8);
+    ins.extend(bits_lsb(0x00, 8));
+    assert_eq!(out_bits(&eval_aag_comb(&parsed, &ins)), 0x00);
+}
+
+#[test]
+fn aiger_carry4_cyinit_attr_is_honored() {
+    let mut d = Design::new("adder4cy");
+    d.add_port("a", PortDir::In);
+    d.add_port("b", PortDir::In);
+    d.add_port("s", PortDir::Out);
+    d.add_cell("c0", CellKind::Carry4);
+    d.set_cell_attr("c0", "CYINIT", "1").expect("CYINIT");
+    for j in 0..4 {
+        wire_adder_bit(&mut d, "c0", j);
+    }
+    let aag = emit_aiger_ascii(&d).expect("emit");
+    let parsed = parse_aiger_ascii(&aag).expect("parse");
+    assert_eq!(parsed.num_outputs, 4, "{aag}");
+    // a=0, b=0, cin=1: bit 0 sums to 1, the carry dies, bits 1..3 are 0.
+    // Without the CYINIT fix the chain models cin=0 and s is 0.
+    let mut ins = bits_lsb(0x00, 4);
+    ins.extend(bits_lsb(0x00, 4));
+    assert_eq!(out_bits(&eval_aag_comb(&parsed, &ins)), 0x1);
+    // a=0x0e, b=0, cin=1: 0x0e + 0x01 = 0x0f.
+    let mut ins = bits_lsb(0x0e, 4);
+    ins.extend(bits_lsb(0x00, 4));
+    assert_eq!(out_bits(&eval_aag_comb(&parsed, &ins)), 0x0f);
+}
+
+#[test]
+fn aiger_hard_cell_input_cone_stays_observable() {
+    let mut d = Design::new("ram_feed");
+    d.add_port("clk", PortDir::In);
+    d.add_port("x", PortDir::In);
+    d.add_port("y", PortDir::Out);
+    // w = ~x feeds only the RAM32M write-data pin: a dead frontier.
+    d.add_cell("lut0", CellKind::Lut6 { init: 0x5555_5555_5555_5555 });
+    d.connect("x", "lut0", "I0");
+    d.connect("w", "lut0", "O");
+    d.add_cell("ram0", CellKind::BlackBox { module: intern("RAM32M") });
+    d.connect("w", "ram0", "DIA0");
+    d.connect("clk", "ram0", "WCLK");
+    // y = x is a normally observable output.
+    d.add_cell("lut1", CellKind::Lut6 { init: 0xAAAA_AAAA_AAAA_AAAA });
+    d.connect("x", "lut1", "I0");
+    d.connect("y", "lut1", "O");
+    let added = add_observed_outputs_for_hard_cells(&mut d);
+    assert_eq!(added, vec!["w".to_string()]);
+    let aag = emit_aiger_ascii(&d).expect("emit");
+    let parsed = parse_aiger_ascii(&aag).expect("parse");
+    assert_eq!(parsed.num_outputs, 2, "{aag}");
+    assert_eq!(parsed.symbols[2], "o0 y");
+    assert_eq!(parsed.symbols[3], "o1 w");
+    assert!(parsed.outputs.iter().all(|&o| o != 0), "{aag}");
+    // Inputs are clk, x (in port order); w = ~x, y = x.
+    let outs = eval_aag_comb(&parsed, &[false, false]);
+    assert_eq!(outs, vec![false, true]);
+    let outs = eval_aag_comb(&parsed, &[false, true]);
+    assert_eq!(outs, vec![true, false]);
+}
+
+#[test]
+fn aiger_hard_cell_input_shared_with_logic_is_not_duplicated() {
+    let mut d = Design::new("ram_feed_shared");
+    d.add_port("clk", PortDir::In);
+    d.add_port("x", PortDir::In);
+    d.add_port("y", PortDir::Out);
+    d.add_port("z", PortDir::Out);
+    // w = ~x feeds the RAM32M pin AND a LUT whose output is the port z,
+    // so w is already observable through z: no observed output is added.
+    d.add_cell("lut0", CellKind::Lut6 { init: 0x5555_5555_5555_5555 });
+    d.connect("x", "lut0", "I0");
+    d.connect("w", "lut0", "O");
+    d.add_cell("ram0", CellKind::BlackBox { module: intern("RAM32M") });
+    d.connect("w", "ram0", "DIA0");
+    d.connect("clk", "ram0", "WCLK");
+    d.add_cell("lut1", CellKind::Lut6 { init: 0xAAAA_AAAA_AAAA_AAAA });
+    d.connect("w", "lut1", "I0");
+    d.connect("z", "lut1", "O");
+    d.add_cell("lut2", CellKind::Lut6 { init: 0xAAAA_AAAA_AAAA_AAAA });
+    d.connect("x", "lut2", "I0");
+    d.connect("y", "lut2", "O");
+    let added = add_observed_outputs_for_hard_cells(&mut d);
+    assert!(added.is_empty(), "{added:?}");
+    let aag = emit_aiger_ascii(&d).expect("emit");
+    let parsed = parse_aiger_ascii(&aag).expect("parse");
+    assert_eq!(parsed.num_outputs, 2, "{aag}");
+    assert!(!parsed.symbols.iter().any(|s| s.ends_with(" w")), "{aag}");
+}
+
+#[test]
+fn aiger_formal_blackbox_is_not_a_hard_cell() {
+    let mut d = Design::new("assert_feed");
+    d.add_port("x", PortDir::In);
+    d.add_port("y", PortDir::Out);
+    // w = ~x feeds only a $assert cell: a formal property, not a hard cell,
+    // so it is not added as an observed output (it is already modeled as a
+    // bad).
+    d.add_cell("lut0", CellKind::Lut6 { init: 0x5555_5555_5555_5555 });
+    d.connect("x", "lut0", "I0");
+    d.connect("w", "lut0", "O");
+    d.add_cell("as0", CellKind::BlackBox { module: intern("$assert") });
+    d.connect("w", "as0", "A");
+    d.add_cell("lut1", CellKind::Lut6 { init: 0xAAAA_AAAA_AAAA_AAAA });
+    d.connect("x", "lut1", "I0");
+    d.connect("y", "lut1", "O");
+    let added = add_observed_outputs_for_hard_cells(&mut d);
+    assert!(added.is_empty(), "{added:?}");
+    let aag = emit_aiger_ascii(&d).expect("emit");
+    let parsed = parse_aiger_ascii(&aag).expect("parse");
+    assert_eq!(parsed.num_outputs, 1, "{aag}");
+    assert_eq!(parsed.num_bads, 1, "{aag}");
+}
+
+#[test]
+fn aiger_output_register_bit_names_do_not_collide_with_latch_names() {
+    // A vector output that is a register shares its bit names with the
+    // latch state vars (Q nets `q_0`, `q_1`). Symbols must stay unique or
+    // aigtoblif rejects the BLIF as "defined more than once": outputs keep
+    // the clean net names, latches take a suffix.
+    let mut d = Design::new("outreg2");
+    d.add_port("clk", PortDir::In);
+    d.add_port("d", PortDir::In);
+    d.add_port("q", PortDir::Out);
+    for j in 0..2 {
+        let ff = format!("ff{j}");
+        d.add_cell(&ff, CellKind::Hff);
+        d.connect("clk", &ff, "CLK");
+        d.connect(&format!("d_{j}"), &ff, "D");
+        d.connect(&format!("q_{j}"), &ff, "Q");
+        set_ff_init(&mut d, &ff, false);
+    }
+    let aag = emit_aiger_ascii(&d).expect("emit");
+    let parsed = parse_aiger_ascii(&aag).expect("parse");
+    assert_eq!(parsed.num_inputs, 2, "{aag}");
+    assert_eq!(parsed.num_latches, 2, "{aag}");
+    assert_eq!(parsed.num_outputs, 2, "{aag}");
+    assert_eq!(parsed.symbols[0], "i0 d_0");
+    assert_eq!(parsed.symbols[1], "i1 d_1");
+    assert_eq!(parsed.symbols[2], "l0 q_0__2");
+    assert_eq!(parsed.symbols[3], "l1 q_1__2");
+    assert_eq!(parsed.symbols[4], "o0 q_0");
+    assert_eq!(parsed.symbols[5], "o1 q_1");
+    let mut names: Vec<&str> = parsed
+        .symbols
+        .iter()
+        .map(|s| s.split_once(' ').map(|(_, n)| n).unwrap_or(s.as_str()))
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    assert_eq!(names.len(), parsed.symbols.len(), "{aag}");
 }
