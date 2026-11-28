@@ -458,8 +458,9 @@ is deliberately narrow: NBAs only, non-root Adds only, both operands
 plain buses (Ident or low-anchored Range) with widths up to
 RIPPLE_ADD_MAX and the wider operand at least as wide as the NBA lhs,
 so every temp bit is driven. Root Adds keep their existing lowering and
-assigns keep the multiply splice only, so the assigns loop's ripple
-paths are untouched.
+assigns kept the multiply splice only, so the assigns loop's ripple
+paths were untouched. That assign-side exclusion was the second cause
+below.
 
 Before/after, all 0 DSP:
 
@@ -476,15 +477,12 @@ Before/after, all 0 DSP:
 
 Deliberately unchanged, pinned as the next G128 causes:
 
-- Assign-side embedded add (`g128_assign_mux_add_unchanged`):
-  `assign out = sel ? (x + y) : z` stays 82 LUTs / 0 Carry4 against an
-  ideal 32.
 - Root Add in an NBA (`g128_root_add_nba_unchanged`): plain
   `p <= x + y` stays 129 LUTs / 0 Carry4 against 16 LUTs plus 4 Carry4
   through the ripple path.
 - The remaining 16 LUTs on the MAC form are the per-bit clear/enable
   muxes, which Vivado folds into the FFs' CE/SR pins. Folding them is
-  the next cause after the two pins above.
+  the next cause after the pin above.
 
 Guards: full helion-sv 457 passed, 0 failed across 22 targets (lib
 312/0, baseline 454/0 with lib 309/0); full helion-vhdl 62/0. Clippy
@@ -492,6 +490,47 @@ lib: no new warnings (too_many_arguments count 17 to 14; the refactor
 also fixes the pre-existing `try_splice_mul` 8/7 warning). svcheck and
 x7v still blocked on this VM (no verilator 5.x, no prjxray DB), same as
 the coverage lane; helion-sim value checks cover the changed forms.
+
+### G128 progress: assign-side embedded add fixed (second cause)
+
+Branch fm/qor-size-4.5-g128-2. The step-1c splice in
+`apply_ug901_dsp_pass` now enables the add splice for assigns too
+(one flag flip, `false` to `true` in the assigns loop): a non-root
+whole-vector Add in an assign RHS is replaced by an Ident of the same
+shared Carry4 temp sum. The splice already skips the root node, so a
+root Add in an assign keeps its existing lowering (whole-RHS forms
+absorbed in step 1, plain root adds through the ripple paths) and no
+other assign path changes. The mux then selects the sum bits instead
+of bit-blasting the add.
+
+Before/after, all 0 DSP:
+
+- Assign-side embedded add (`g128_assign_mux_add_through_carry4`,
+  was `g128_assign_mux_add_unchanged`): `assign out = sel ? (x + y)
+  : z` goes 82 LUTs / 0 Carry4 to 32 LUTs / 4 Carry4, exactly the
+  ideal (16 XOR LUTs plus 4 Carry4 for the add, 16 LUTs for the mux).
+  Vivado's count for this exact form was never recorded; 32 is the
+  structural ideal, so no ratio is claimed.
+
+Value proof, split across the two paths helion-sim can observe
+(`g128_assign_mux_add_sim_values`, 6 cases): the shared temp sum
+`u_add_1` samples exact (x+y mod 2^16) through the compiled
+schedule, and `out` samples exact for the sel=0 arm (z through the
+mux). The sel=1 arm of `out` is NOT asserted: the legacy sampler
+(`pin_net_value` in crates/helion-sim/src/lib.rs) returns false for
+any net driven by a Carry4 O pin (`net_lut_o` only tracks Lut6 O
+pins), so a LUT downstream of a Carry4 reads 0 there. Pre-existing
+helion-sim gap, verified identical on the base commit (the
+bit-blasted arm read 0 there too); the netlist is verified by wiring
+(mux I0=sel, I1=u_add_1 bit, I2=z bit, correct 0xD8 mux init;
+Carry4 DI/S/O/CO3 wiring) plus the temp and sel=0 samples. Fixing
+the sampler is out of this lane (helion-sv inference/lowering only)
+and is recorded as a residual below.
+
+Guards: full helion-sv 458 passed, 0 failed across 22 targets (lib
+313/0, baseline 457/0 with lib 312/0); full helion-vhdl 62/0. svcheck
+and x7v still blocked on this VM (no verilator 5.x, no prjxray DB),
+same as the coverage lane.
 
 ## Residuals (pre-existing, not changed by this lane)
 
@@ -521,3 +560,11 @@ the coverage lane; helion-sim value checks cover the changed forms.
   whole-bus nets: its Mul model reads operand bits `a_0`, `a_1`, ...
   but `emit_mac27` connects the whole bus `a`, so the bus reads as
   one bit. That is why the DSP-path sim value tests were not kept.
+- helion-sim's legacy sampler cannot observe a LUT downstream of a
+  Carry4: `pin_net_value` returns false for any net driven by a
+  Carry4 O pin (`net_lut_o` only tracks Lut6 O pins), so the mux
+  output of a Carry4-fed add reads 0 even though the compiled
+  schedule evaluates the same nets correctly (the temp sum samples
+  exact there). Found by the G128 second cause; verified identical
+  on the base commit. Fixing the sampler is helion-sim scope, not
+  this lane.
