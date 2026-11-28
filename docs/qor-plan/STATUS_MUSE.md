@@ -870,3 +870,173 @@ deleted), so the tip carries the 782e052f baselines: full helion-sv
 still blocked on this VM (no verilator 5.x, no prjxray DB). Probe logs:
 `~/workspace/cpus-probe-pico.log`, `~/workspace/cpus-probe-ibex.log`,
 `~/workspace/cpus-mux-probe.log` (3 micro-tests passed).
+
+## Native area-flow mapper status (this lane, Nov 28, 2026)
+
+Branch `fm/qor-size-4.5-mapper`, base 213efbf1. Implements RESEARCH
+rank 3 follow-up: borrow the ABC area-flow cover plus area recovery
+natively in the v2 mapper (`crates/helion-sv/src/v2/lower.rs`), no ABC
+port. The ABC experiment proved the mechanism (the mapper enumerated
+priority cuts but `emit` always took `cuts[0]`, the depth-optimal cut)
+and is the reference for the table below; its full numbers are on
+`fm/qor-size-4.5-abc`.
+
+What was built:
+
+- Diverse cut set. Each node keeps all 24 depth-sorted cuts plus the
+  8 cheapest area-flow cuts of the same candidate set (32 total).
+  Sorting purely by depth dropped the deep-but-cheap cuts, so designs
+  whose win is sharing a subfunction across cones could never move.
+  Candidate generation still runs on the depth-only lists only, so
+  the enumeration is exactly the old mapper's and the baseline cover
+  is reproducible; the flow cuts are for selection only.
+- Two flows per node. `flow` is the old depth-priced flow (the
+  depth-optimal cut's flow over its fanouts), which downstream
+  candidate generation prices with, so the enumeration never drifts.
+  `aflow` is the ABC area-flow recursion (cheapest merged cut's area
+  flow over its fanouts), which the cover choice compares.
+- Level-capped cover choice. Each node emits the lowest-area-flow cut
+  whose worst-case level fits its baseline level plus
+  `AREA_LEVEL_SLACK` (0, shipped). The baseline level `level0[i]` is
+  the depth-optimal cover's level for the node, from the baseline
+  cut's leaves, so the baseline cover is always reachable and the cap
+  bounds the emitted cover depth by the baseline depth plus slack.
+  A deeper cut is only taken when its flow is at most 0.8x the best
+  cut at the shallowest level (`FLOW_WORTH_IT`).
+- Area recovery. After the flow cover, a top-down pass (every user
+  before its leaves, so reference counts are final when a node is
+  visited) re-selects each node's cut by EXACT area: the LUT delta
+  of switching cuts, counted from reference counts (a new leaf's cone
+  adds only LUTs nothing else references; an old leaf's cone drops
+  only LUTs that lose their last reference). It repeats until a full
+  pass changes nothing (at most 3 passes). The pass never leaves the
+  cover worse than the old mapper's depth-optimal cover: if the
+  recovered cover has more LUTs or a deeper max depth than that
+  baseline, the whole pass reverts to the baseline.
+
+Per-design packed LUTs, before (Helion baseline on 213efbf1) to after,
+with cover depth (all depths exactly at baseline) and the ABC
+experiment's numbers for reference. Counts are the 7-series flow
+(`xdc_flow::synth` v2 plus `pack::pack`); `depth_cover` is the true
+emitted LUT levels.
+
+| design | Helion before | Helion after | depth | ABC full | ABC map-only | Vivado |
+| --- | --- | --- | --- | --- | --- | --- |
+| h_rot_mm | 1489 | 1301 | 4 | 1266 | 1562 | 199 |
+| carry_add_sub_cmp | 181 | 165 | 3 | 140 | 207 | 44 |
+| zedboard_mmcm | 155 | 155 | 3 | 280* | 280* | 46 |
+| h_hamming | 210 | 210 | 3 | 170 | 178 | 63 |
+| h_iir_biquad | 176 | 176 | 1 | 115 | 115 | 53 |
+| dsp_wide_regs | 1191 | 1191 | 1 | 272 | 272 | 367 |
+| h_popcount | 174 | 174 | 2 | 99 | 100 | 60 |
+| serv_aligner | 98 | 98 | 1 | 21 | 21 | 35 |
+| dsp_comb | 92 | 92 | 2 | 14 | 14 | 33 |
+| h_mask_gen | 345 | 345 | 4 | 355 | 373 | 137 |
+| pico | 1464 | 1452 | 6 | 859 | 1041 | 877 |
+| ibex | 5980 | 5677 | 18 | 4080 | 4634 | 3532 |
+
+* zedboard_mmcm ABC 280 is the carry-loss artifact recorded in the ABC
+lane. Vivado 199 for h_rot_mm is as recorded in the ABC table; it is
+an outlier against every other design's ratio and is not verified
+here.
+
+What moved and why:
+
+- h_rot_mm 1489 to 1301 (-188, -12.6 percent): the barrel rotate
+  amount fans out to every result bit, so the cover choice decides
+  whether the amount logic is shared or duplicated. Now beats ABC
+  map-only (1562) and is close to ABC full (1266).
+- carry_add_sub_cmp 181 to 165 (-16): the flow cover plus recovery
+  shares the add/sub/compare subcones.
+- Ibex 5980 to 5677 (-303, -5.1 percent): 5980 to 5785 from the
+  flow cover plus one recovery pass, then to 5677 from iterating the
+  recovery to convergence. Still 1.61x Vivado (3532); the 1.2x target
+  is NOT met.
+- PicoRV32 1464 to 1452 (-12, -0.8 percent): barely moves. Still
+  1.66x Vivado (877); the parity target is NOT met.
+- The other eight designs do not move. dsp_wide_regs, serv_aligner,
+  and dsp_comb are NOT mapper gaps at all (see the AIGER correction
+  below); h_hamming, h_iir_biquad, h_popcount, zedboard_mmcm, and
+  h_mask_gen are already at their cover optimum for this cut set
+  (h_mask_gen was 367 under the flow cover alone and recovery
+  restored it to 345).
+
+Measurements that shaped the design (probe logs below):
+
+- Flow cover alone is not enough and is sometimes worse than
+  baseline: with the level cap at slack 0 it gave pico 1487 (+23),
+  ibex 6007 (+26), mask_gen 366 (+21). Area flow double-counts
+  shared cones, so it is a guide, not a decider; the recovery pass
+  is what fixes those regressions and finds the gains.
+- Slack 0 then 1, both measured. With the cap enforced on CURRENT
+  cover levels, slack 1 blew depth up (ibex cover 18 to 23, pico 6
+  to 10) because a leaf re-selected deeper after its parent pushes
+  the parent above its cap; the guard reverted the whole pass to
+  baseline. The cap is now enforced on WORST-CASE levels (a leaf's
+  baseline level plus slack), which is order-independent: with that
+  fix, slack 1 gives byte-identical results to slack 0 on all 12
+  designs, depths at baseline, so the extra slack admits no cut the
+  recovery can use. Shipped slack is 0.
+- 32 depth cuts (instead of 24) were tried and REJECTED: pico -45
+  and ibex -78 more, but depth regressed on mmcm (cover 3 to 4),
+  pico (cover 6 to 7), and ibex map depth (20 to 21), and the larger
+  set drifts the baseline the guard compares against. Kept at 24.
+- Iterating the recovery to convergence (at most 3 passes) gained
+  ibex -108 (5785 to 5677), rot_mm -14, pico -1.
+
+CORRECTION to the ABC experiment table (found by this lane, verified
+in code): `emit_aiger_ascii` (`crates/helion-lib/src/sby.rs`, via
+`FormalSystem::from_design`) emits one AIGER output per PORT looked
+up by port name, so multi-bit vector outputs collapse to one bit or
+const 0, and logic feeding hard-cell inputs (DSP/BRAM/LUTRAM) is dead
+in the model and swept by ABC. In `~/workspace/abc-exp/aag/*.aag`:
+dsp_comb 13 outputs, 10 const 0, 1 const 1, 2 real; pico 34 outputs,
+28 const 0, 6 real; serv_aligner 4 outputs all real but each is one
+bit of a 32-bit vector. Consequence: the ABC numbers for dsp_comb
+(14), dsp_wide_regs (272), and serv_aligner (21) are FRAGMENTS, not
+full-design counts, and are NOT comparable to Helion's full-design
+counts; do not cite them as mapper gaps. The pico (859) and ibex
+(4080) rows are mostly trustworthy (latch cones dominate and are
+per-bit accurate), but their output-port cones and DSP-input cones
+are still dropped, so ABC's map-only figures (1041, 4634) undercount
+the full design too. The AIGER emission needs a bit-accurate fix (or
+an ABC re-run on a correct model) in a follow-up lane, and the ABC
+STATUS record needs the same correction.
+
+Tests pinned (`crates/helion-sv/tests/v2_xilinx_mapping.rs`): Ibex
+(v2 front end 6,371 LUTs, was 6,671; depth 20; flow counts 5,678,
+was 5,981), PicoRV32 (v2 front end 2,257 LUTs; depth 6; flow counts
+1,452, was 1,464), h_rot_mm (1,301 LUTs, was 1,489; depth 4), and a
+shared-cone design (at most 24 LUTs, with a helion-sim value check on
+four input triples). Note the v2 front end and the 7-series flow count
+differently (Ibex 6,371 vs 5,678; Pico 2,257 vs 1,452): the flow
+applies further passes after the front end. Both moved down with this
+lane; the pins use the front-end numbers because that is what the
+test measures.
+
+Guards: full helion-sv 468/0 across 22 targets (lib 320/0; baseline
+465/0 plus the 3 new tests), helion-vhdl 62/0, on the final committed
+tree. Log paths: `~/workspace/mapper-full-sv.log`,
+`~/workspace/mapper-full-vhdl.log`. Probe logs (final run):
+`~/workspace/mapper-probe-final.log` (slack 0, 24 cuts, iterated
+recovery); earlier runs `~/workspace/mapper-probe-level0*.log`,
+`~/workspace/mapper-probe-rec*.log`, `~/workspace/mapper-probe-cut32.log`.
+svcheck and x7v still blocked on this VM (no verilator 5.x, no
+prjxray DB). Probe files were TEMP and deleted before committing.
+
+Residuals:
+
+- CPU targets NOT met: PicoRV32 1,452 vs Vivado 877 (parity wanted),
+  Ibex 5,677 vs Vivado 3,532 (1.61x; 1.2x wanted). The mapper cover
+  plus recovery captures the sharing inside the current AIG; the
+  remaining gap is in the AIG structure itself (resynthesis: the
+  `rewrite_aig_4cut` / `fraig_sat_sweep` helpers in helion-ir are
+  test-only today and were NOT wired in here) and in front-end
+  recognition (barrel-shifter recognition, G127 port to v2, VHDL
+  carry inference, S-LUT pass-through), which are separate lanes.
+- The AIGER bit-accuracy fix and ABC re-run (see the correction
+  above) is a follow-up lane; until then, do not reuse the three
+  fragment rows as mapper gaps.
+- The recovery is a single greedy top-down pass (iterated to
+  convergence); a second, bottom-up pass or a different cut order
+  might find more, but was not measured.
