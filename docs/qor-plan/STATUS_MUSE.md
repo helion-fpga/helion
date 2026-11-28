@@ -34,7 +34,7 @@ on master); the gap record lives here.
 | G127 | Popcount and hamming as LUT trees. | Landed (this lane, hashes in the report) |
 | G130 | Ibex over 62 GB; ibex_multdiv_fast mac_res_signed_6 huge cone; remove unobservable logic first, multipliers to DSP. | Landed on fm/qor-size-4.5-g130 at 377c14b3 |
 | G128 | Rest of the LUT tail, one cause at a time. | Open |
-| CPUs | PicoRV32 and Ibex at most 1.2x Vivado LUTs. | Open |
+| CPUs | PicoRV32 and Ibex at most 1.2x Vivado LUTs. | Open; first pass measured Nov 28, 2026 (no code change; two apparent causes exonerated, next causes named in the CPUs status section) |
 
 ## G126 status
 
@@ -767,3 +767,106 @@ same as the coverage lane.
   exact there). Found by the G128 second cause; verified identical
   on the base commit. Fixing the sampler is helion-sim scope, not
   this lane.
+
+## CPUs status (this lane, Nov 28, 2026)
+
+Branch fm/qor-size-4.5-cpus, base 782e052f. No code change landed in
+this pass: the two largest apparent causes both turned out not to be
+causes (see below), and the remaining gap is diffuse. The measurement,
+the two exonerations, and the next causes are recorded here so the next
+lane does not redo them.
+
+Re-pinned on this tip (probe: `crates/helion-xilinx7/tests/cpus_probe.rs`,
+TEMP, deleted; logs `~/workspace/cpus-probe-pico.log` and
+`~/workspace/cpus-probe-ibex.log`):
+
+- PicoRV32: 1464 LUTs / 516 FFs / 74 Carry4 / 0 DSP / 11 LUTRAM,
+  depth 6. Identical to the Nov 25 baseline. 1.67x Vivado's 877 (raw;
+  run.py lut_ratio 1.64 after the 26 route-throughs).
+- Ibex: 5980 packed LUTs (synth 5981) / 2246 FFs / 107 Carry4 / 1 DSP /
+  0 LUTRAM, depth 20. Identical to the Nov 25 baseline. 1.69x Vivado's
+  3532 (raw; run.py lut_ratio 1.62 after the 251 route-throughs).
+- 8 GB pack target HOLDS with huge margin: Ibex packs at 86 MB peak RSS
+  (probe run; synth 12.3 s, pack 0.3 s). No Ibex unit is near 8 GB on
+  this tip.
+
+Method note: the probe must call `v2::dag::set_carry_arith(true)`
+(matching `xdc_flow.rs` synth_v2); without it PicoRV32 measures 2748
+LUTs / 0 carry, which is wrong. Ibex needs `HELION_DEFINES=VERILATOR`;
+PicoRV32 needs none.
+
+Attribution correction: the earlier first-terminal-sorted attribution
+inflated the regfile share (it assigned every shared LUT to its
+alphabetically-first terminal). The rerun counts LUTs under EVERY
+terminal they reach and adds per-bit cones. Ibex: 3488 multi-terminal
+LUTs, 64 dead. Each regfile FF bit's D cone is about 1575-1635 LUTs
+(union 2714): the write data depends on the whole datapath cloud (read
+muxes, ALU, write mux), so per-terminal numbers are cones, not
+partitions.
+
+Apparent cause 1, EXONERATED: carry-chain S buffer LUTs.
+
+- Measured: Pico S inputs BUF=30, NOT=60, CONST=2, real-LUT=196;
+  Ibex S inputs BUF=251, NOT=33, CONST=2, real-LUT=134. DI: Pico from
+  LUT=63, direct=225; Ibex from LUT=223, direct=197.
+- Micro-test (TEMP, deleted): a 32-bit incrementer synths to 32 LUTs
+  (31 BUF + 1 NOT) plus 8 Carry4. The writer in `v2/lower.rs` always
+  emits a LUT for each Carry4 S input, even when S is a plain wire or a
+  constant.
+- NOT a ratio cause: run.py already subtracts these as `lut_rt` (Pico
+  26, Ibex 251 in baseline.json), so removing them would not move
+  lut_ratio (1.64 Pico, 1.62 Ibex). It would move the raw ratio only
+  (Ibex 1.69x to 1.62x, Pico 1.67x to 1.63x).
+- Removal is BLOCKED in this lane anyway: `pack.rs`
+  `fracture_adder_luts` hard-requires every adder carry S net to be
+  driven by a LUT (it fractures the S LUT into a dual O5/O6 LUT:
+  propagate in O6, generate in O5) and returns an error otherwise
+  (`pack: carry {} S{} net ... is not driven by a LUT`). And `pack.rs`
+  `prepare_prim_carries` states the silicon model: S is fed only by
+  its letter's LUT O6. A direct FF-Q-to-S connection would need
+  packer, placer, router, and bitgen support for non-LUT-driven carry
+  S: DeepSeek's territory, out of this lane's scope. Do not attempt
+  the removal without that support in place.
+- The NOT S LUTs (60 Pico, 33 Ibex) cannot be removed either: a
+  Carry4 S input has no inversion, and the propagate bit genuinely
+  needs the complement (incrementer bit 0: S0 = ~q0).
+
+Apparent cause 2, EXONERATED: the Ibex regfile read mux.
+
+- First-terminal attribution said 1208 LUTs reach the regfile flops.
+  That figure is sorting bias (see above): shared datapath LUTs were
+  assigned to the alphabetically-first regfile terminal.
+- Micro-test (TEMP, deleted): a clean 32:1 mux, 32 bits, two read
+  ports, synths to exactly 704 LUTs (11 per bit-port: 8 + 2 + 1), and
+  with x0-zero plus write-bypass to 712 LUTs. The mapper finds the 4:1
+  cuts; the mux is at structural LUT6 cost. The repeated init
+  0x084c2a6e195d3b7f (x441) is the 4:1 mux level of the read mux (two
+  instruction bits plus four reg bits).
+- Consequence for MUXF: a 32:1 mux with MUXF7/F8 costs 9 LUTs per
+  bit-port instead of 11, so MUXF mapping would save only about 2
+  LUTs per bit-port (about 128 LUTs on Ibex, about 2 percent), not
+  about 500. MUXF is a small follow-up, not the big cause.
+
+What remains (next causes, in order):
+
+1. The diffuse logic-optimization gap. After the two exonerations,
+   no single structure accounts for the remaining gap (Ibex effective
+   5729 vs Vivado 3532; Pico effective 1438 vs 877). The datapath is
+   one shared cloud; the mapper produces correct but unoptimized
+   logic against Vivado's rewriting. The lever is RESEARCH rank 3,
+   the ABC-as-subprocess experiment (oss-cad-suite ships ABC's aig*
+   tools; no yosys on this VM). That is a dedicated lane with cluster
+   validation, not a one-cause fix.
+2. MUXF mapping (packer), worth about 128 LUTs on Ibex per the
+   micro-test. Small; follow the ABC lane.
+3. 81 Ibex LUTs with init 0 (constant-0 functions) and the Pico
+   operand-mux cones (reg_op1 252, reg_next_pc 161, alu_out_q 161,
+   reg_out 161, all cones with heavy sharing) are unexamined; they are
+   small next probes, not known causes.
+
+Guards: no source changed in this pass (probe files were TEMP and
+deleted), so the tip carries the 782e052f baselines: full helion-sv
+465/0 across 22 targets (lib 320/0), helion-vhdl 62/0. svcheck and x7v
+still blocked on this VM (no verilator 5.x, no prjxray DB). Probe logs:
+`~/workspace/cpus-probe-pico.log`, `~/workspace/cpus-probe-ibex.log`,
+`~/workspace/cpus-mux-probe.log` (3 micro-tests passed).
