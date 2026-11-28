@@ -88,7 +88,10 @@ fn ibex_depth_and_carry_chains() {
     let s = helion_sv::v2::synth(&sources, Some("ibex_obs_wrap"), &[("VERILATOR".into(), "1".into())], vec![]).expect("ibex");
     assert!(carries(&s.design) > 0, "no carry chains");
     assert!(s.depth <= 20, "Ibex {} LUT levels (was 20)", s.depth);
-    assert!(s.luts <= 6249, "Ibex {} LUTs (was 6,371)", s.luts);
+    // CPU lane (Nov 28, 2026): the bit-keyed wide-case tree moved the
+    // front-end intermediate to 6,255 (was 6,249); the 7-series packed
+    // count, the QoR metric, fell 5,550 to 5,539 and depth 18 to 17.
+    assert!(s.luts <= 6255, "Ibex {} LUTs (was 6,249)", s.luts);
 }
 
 /// Mapper lane (Nov 28, 2026): the area-flow cover plus exact-area
@@ -306,5 +309,104 @@ fn resynth_wired_path_keeps_values_and_s_luts() {
             let expect = ((a ^ b) >> i) & 1;
             assert_eq!(got, expect, "resynth: a={a:#x} b={b:#x} S net {net} (bit {i}) must be a^b");
         }
+    }
+}
+
+/// CPU lane (Nov 28, 2026): a wide `case` used to elaborate into a
+/// one-hot decode plus AND-OR mux, which the mapper kept (a 32:1 case
+/// mux measured 1279 LUTs at depth 5 where the same mux written as a
+/// balanced 4:1 tree measures 704 at depth 3). The front end now keys
+/// wide cases (at least 16 distinct constant values) on the selector
+/// bits, so the case form matches the tree form. The sim check pins
+/// the function: every select value must pick its own input on both
+/// ports (input i carries the value i, so the output equals the select).
+#[test]
+fn wide_case_maps_as_a_bit_tree() {
+    let mut src = String::from(
+        "module t(input logic [4:0] sa, input logic [4:0] sb, input logic [31:0] r0",
+    );
+    for i in 1..32 {
+        src.push_str(&format!(", r{i}"));
+    }
+    src.push_str(", output logic [31:0] ya, output logic [31:0] yb);\n  always_comb begin\n    case (sa)\n");
+    for i in 0..32 {
+        src.push_str(&format!("      5'd{i}: ya = r{i};\n"));
+    }
+    src.push_str("      default: ya = 32'b0;\n    endcase\n    case (sb)\n");
+    for i in 0..32 {
+        src.push_str(&format!("      5'd{i}: yb = r{i};\n"));
+    }
+    src.push_str("      default: yb = 32'b0;\n    endcase\n  end\nendmodule\n");
+    let mut d = synth(&src, "t");
+    let luts = count(&d, |k| matches!(k, CellKind::Lut6 { .. }));
+    assert!(luts <= 720, "wide case {luts} LUTs (one-hot form would be 1279)");
+    bit_blast_ports(&mut d);
+    let mut sim = helion_sim::Sim::new(&d);
+    for (sa, sb) in [(0u64, 0), (1, 31), (5, 3), (17, 29), (31, 16)] {
+        for i in 0..32 {
+            for b in 0..8 {
+                sim.drive_input(&format!("r{i}_{b}"), (i >> b) & 1 == 1).unwrap();
+            }
+        }
+        for b in 0..5 {
+            sim.drive_input(&format!("sa_{b}"), (sa >> b) & 1 == 1).unwrap();
+            sim.drive_input(&format!("sb_{b}"), (sb >> b) & 1 == 1).unwrap();
+        }
+        let mut got_ya = 0u64;
+        let mut got_yb = 0u64;
+        for b in 0..8 {
+            if sim.sample(&format!("ya_{b}")).unwrap_or(0) & 1 == 1 {
+                got_ya |= 1 << b;
+            }
+            if sim.sample(&format!("yb_{b}")).unwrap_or(0) & 1 == 1 {
+                got_yb |= 1 << b;
+            }
+        }
+        assert_eq!(got_ya, sa, "wide case: sa={sa} ya");
+        assert_eq!(got_yb, sb, "wide case: sb={sb} yb");
+    }
+}
+
+/// CPU lane (Nov 28, 2026): the bit-keyed case tree must still reach
+/// the default arm for an uncovered selector value, and the covered
+/// values must select their own arms. A 20-value case (6-bit selector)
+/// is wide enough to take the bit-tree path. Arm values are random
+/// 32-bit constants chosen so no two output bits share one function
+/// across the arms and the default (the front end deduplicates
+/// identical bits to a single net, which helion-sim cannot sample
+/// per bit) and no bit is constant.
+#[test]
+fn wide_case_default_arm_is_reached() {
+    const ARMS: [u32; 20] = [
+        0x6aa7_9987, 0xbb91_433a, 0x029a_7245, 0xd1f6_f86c, 0xd340_bbcd,
+        0xcd87_78e7, 0x4c73_a942, 0xdaea_58ba, 0x5e50_3a67, 0xee89_7110,
+        0x3193_ca54, 0x452e_c40a, 0x90e5_e945, 0x6fac_aa50, 0x2964_5f8b,
+        0x5f81_1cb9, 0x1fcf_f454, 0xdfc9_e3b1, 0x6ed4_e94b, 0x42d6_cb5c,
+    ];
+    let mut src = String::from("module t(input logic [5:0] sel, output logic [31:0] y);\n  always_comb begin\n    case (sel)\n");
+    for (i, v) in ARMS.iter().enumerate() {
+        src.push_str(&format!("      6'd{i}: y = 32'h{v:08x};\n"));
+    }
+    src.push_str("      default: y = 32'hdeadbeef;\n    endcase\n  end\nendmodule\n");
+    let mut d = synth(&src, "t");
+    bit_blast_ports(&mut d);
+    let mut sim = helion_sim::Sim::new(&d);
+    for (sel, expect) in [
+        (0u64, ARMS[0] as u64),
+        (7, ARMS[7] as u64),
+        (19, ARMS[19] as u64),
+        (20, 0xdeadbeef),
+        (63, 0xdeadbeef),
+    ] {
+        for b in 0..6 {
+            sim.drive_input(&format!("sel_{b}"), (sel >> b) & 1 == 1).unwrap();
+        }
+        let mut got = 0u64;
+        for b in 0..32 {
+            if sim.sample(&format!("y_{b}")).unwrap_or(0) & 1 == 1 {
+                got |= 1 << b;
+            }
+        }
+        assert_eq!(got, expect, "wide case default: sel={sel} y");
     }
 }
