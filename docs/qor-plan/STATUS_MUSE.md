@@ -479,10 +479,16 @@ Deliberately unchanged, pinned as the next G128 causes:
 
 - Root Add in an NBA (`g128_root_add_nba_unchanged`): plain
   `p <= x + y` stays 129 LUTs / 0 Carry4 against 16 LUTs plus 4 Carry4
-  through the ripple path.
+  through the ripple path. Fixed by the third cause below; the
+  measured count is 32 LUTs, not 16, because the generic reg loop
+  adds one BUF LUT per FF D bit (see the third-cause section).
 - The remaining 16 LUTs on the MAC form are the per-bit clear/enable
   muxes, which Vivado folds into the FFs' CE/SR pins. Folding them is
   the next cause after the pin above.
+- Wire+register BUF LUTs: the generic reg loop emits one LUT6 per FF
+  D bit even for a plain wire (6 BUFs on the G127 wire+register form,
+  16 on the plain root-add form). Folding those is the cause after
+  the MAC muxes.
 
 Guards: full helion-sv 457 passed, 0 failed across 22 targets (lib
 312/0, baseline 454/0 with lib 309/0); full helion-vhdl 62/0. Clippy
@@ -529,6 +535,63 @@ and is recorded as a residual below.
 
 Guards: full helion-sv 458 passed, 0 failed across 22 targets (lib
 313/0, baseline 457/0 with lib 312/0); full helion-vhdl 62/0. svcheck
+and x7v still blocked on this VM (no verilator 5.x, no prjxray DB),
+same as the coverage lane.
+
+### G128 progress: root Add in an NBA fixed (third cause)
+
+Branch fm/qor-size-4.5-g128-3. The step-1c NBA loop in
+`apply_ug901_dsp_pass` now routes a root Add in a whole-bus NBA
+through the same shared Carry4 temp sum (`try_splice_add`) after
+`splice_small_muls` returns: the NBA loop has no ripple path, so the
+root Add used to bit-blast there (129 LUTs for a plain `p <= x + y`).
+Scope is deliberately narrow: whole-bus NBAs only (`bit.is_none()`);
+per-bit NBAs keep their existing lowering, since a full temp sum for
+one bit would cost more than the bit-blast. Assigns are untouched:
+root Adds there already have the ripple path.
+
+Guard, new with this cause: a root Add with a multiply-register
+operand is NOT spliced. Step 3 folds such an Add into a DSP48E1
+accumulate (MREG/PREG), and splicing it would strand that fold and
+pay a Carry4 add instead. The guard set is computed before 1c, after
+step 1 absorption, with the same detection step 3 uses (the NBA's
+peeled core, via `peel_sync_reset_or_en`, is a bare multiply pair
+via `extract_mul_pair`, and `use_dsp` is not No/Logic). It is a
+superset of step 3's set, since 1c can only remove mul cores by
+splicing, never add one. A Range of a multiply register needs no
+guard (step 3 only matches an exact Ident), and a small multiply
+absorbed in step 1 as LUTs is not in the set, so its accumulate Add
+still gets spliced. Guard evidence: `g126_reg_mac_16x16_stays_dsp`
+still reports 1 DSP in the full suite.
+
+Before/after, all 0 DSP:
+
+- Plain registered add (`g128_root_add_nba_through_carry4`, was
+  `g128_root_add_nba_unchanged`): `p <= x + y` goes 129 LUTs /
+  0 Carry4 / 16 HFFs to 32 LUTs / 4 Carry4 / 16 HFFs. Breakdown,
+  verified by LUT-init count: 16 XOR LUTs (init 0x6666...) plus
+  4 Carry4 for the add, and 16 BUF LUTs (init 0xAAAA...) on the FF
+  D inputs. Those 16 BUFs are the generic reg loop, which emits one
+  LUT6 per D bit even for a plain wire; they are the wire+register
+  cause, not this lane. The "16 LUTs plus 4 Carry4" in the earlier
+  pin was the structural ideal for the add alone, excluding the
+  reg-loop BUFs; the measured total is 32. Vivado's count for this
+  exact form was never recorded, so no ratio is claimed.
+
+Value proof, full, no sampler split (`g128_root_add_nba_sim_values`,
+5 cases): the shared temp sum `u_add_1` samples exact (x+y mod
+2^16) through the compiled schedule, and the registered output `p`
+samples exact on the same cases, including the wraps (0xffff + 1
+= 0, 0x8000 + 0x8000 = 0). The legacy-sampler gap from the second
+cause does not bite here: `p` is a registered output, observed
+through the compiled schedule, not a combinational LUT downstream
+of a Carry4.
+
+Guards: full helion-sv 459 passed, 0 failed across 22 targets (lib
+314/0, baseline 458/0 with lib 313/0); full helion-vhdl 62/0.
+Clippy lib: 664 warnings, 0 errors, identical to the base run
+(warning text identical, `too_many_arguments` count 16 in both).
+`cargo fmt --check`: 6638 diffs, exactly the baseline count. svcheck
 and x7v still blocked on this VM (no verilator 5.x, no prjxray DB),
 same as the coverage lane.
 
