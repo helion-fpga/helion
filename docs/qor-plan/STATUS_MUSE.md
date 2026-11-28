@@ -1461,3 +1461,227 @@ verified to fail identically on the stashed base (0 passed, 4
 failed); the lane's only xilinx7 change is a log line in
 `xdc_flow.rs`. svcheck and x7v blocked on this VM, reported honestly
 (no verilator 5.x, no prjxray DB).
+## CPUs status, second pass (this lane, Nov 28, 2026)
+
+Branch fm/qor-size-4.5-cpus2, base 0d043f58 (the resynthesis tip).
+One fix landed (wide case as a bit tree); it saves 11 LUTs on Ibex
+and 0 on PicoRV32. 1.2x is NOT reached on either CPU, and the lane
+stopped there per the task instruction: the top-3 sinks were
+measured, the one in-scope cause was fixed, and the remaining gap
+has no further in-scope cause (see below).
+
+Re-measurement on this tip (probe
+`crates/helion-xilinx7/tests/cpus2_probe.rs`, TEMP, deleted; logs
+`~/workspace/cpus2-probe-pico.log` and
+`~/workspace/cpus2-probe-ibex.log`) confirmed the resynthesis table
+exactly:
+
+- PicoRV32: 1405 packed LUTs / 516 FFs / 74 Carry4 / 0 DSP / 11
+  LUTRAM, synth LUTs 1405, emitted depth 6. 1.60x Vivado's 877
+  (target at most 1052, needs minus 353).
+- Ibex: 5550 packed LUTs (synth 5558) / 2246 FFs / 107 Carry4 / 1
+  DSP / 0 LUTRAM, emitted depth 18. 1.57x Vivado's 3532 (target at
+  most 4238, needs minus 1312).
+
+Attribution by module (probe
+`crates/helion-xilinx7/tests/cpus2_cones.rs`, TEMP, deleted; script
+`~/workspace/cpus2-attr.py`; logs `~/workspace/cpus2-cones-pico.log`
+and `~/workspace/cpus2-cones-ibex.log`, the Ibex log is 2,717,090
+bytes). Method: per-LUT terminal sets by bitset DP over the LUT DAG
+in reverse topological order (Python ints as bitsets), each terminal
+mapped to a module by deepest matching instance token in its
+flattened hierarchical name; packed names are generated, so
+attribution uses the SYNTH design. Exclusive totals count LUTs
+reaching one module only; shared LUTs reach two or more; dead LUTs
+reach no FF or output.
+
+PicoRV32 top 3 sinks (exclusive total 976, shared 0, dead 429):
+
+1. picorv32 938 (per-bit register cones, union over bits: reg_op1
+   184, reg_out 137, reg_op2 118, alu_out_q 94, mem_do_rinst 76,
+   decoded_imm 72, reg_next_pc 63, reg_sh 54, cpu_state 47,
+   decoder_trigger 40).
+2. zedboard_pico_soc 38.
+3. Dead 429, of which 250 are Carry4-feeding S/DI LUTs (already
+   exonerated, subtracted as lut_rt in run.py), 32 feed BlackBox
+   (LUTRAM inputs), 117 feed only dead LUTs, about 14 drive FF
+   CE/SR/CLK pins, 8 feed IobOut (terminal-set artifact).
+
+Ibex top 3 sinks (exclusive total 2764, shared 1974, dead 820):
+
+1. ibex_cs_registers 708 (per-bit cones, heavily shared: minstret
+   counter 1535, mcycle 1531, mtval csr_rdata_q 1397, mepc 1376,
+   depc 1310, mscratch/dscratch1/dscratch0 1235 each, mtvec 1135).
+2. ibex_register_file_ff 658 (regfile read mux cloud 2354 per bit,
+   shared across the whole datapath).
+3. ibex_id_stage 298 (then ibex_simple_system 295, ibex_if_stage
+   287, ibex_fetch_fifo 143, ibex_multdiv 112, ibex_prefetch_buffer
+   40, ibex_controller 39, ibex_load_store_unit 29, ibex_top 4,
+   plus about 151 in OTHER sig_* obs-wrap registers). Top shared
+   module-sets: cs_registers + regfile 452; cs_registers + id_stage
+   + multdiv + regfile 371; controller + cs_registers + fetch_fifo
+   + id_stage + if_stage + regfile 219.
+
+### Fix 1: wide case maps as a bit tree
+
+`crates/helion-sv/src/v2/exec.rs` (`case_bits` +
+`case_bits_tree`), commit aed6077b.
+
+Root cause, proven by a cone dump of one arm (probe
+`cpus2_cone1.rs`, TEMP, deleted; log
+`~/workspace/cpus2-cone1.log`): `exec.rs` `case_tree` merges on the
+OR of one-hot decodes (sel == value per arm), so every group mux
+depends on all selector bits through its decode ANDs (4 data + 5
+select = 9 inputs, past the 6-input cut), and the mapper keeps the
+decode/AND-OR form. The explicit balanced tree uses raw sel bits as
+mux selects (4 data + 2 sel = 6 inputs = one LUT6).
+
+Micro-benchmarks (probe `cpus2_micro.rs`, TEMP, deleted; logs
+`~/workspace/cpus2-micro.log`, `cpus2-micro2.log`,
+`cpus2-micro3.log`): mux40 (40:1 x 32-bit case) 648 to 449
+(structural ideal 448); mux32x2 (two 32:1 x 32-bit cases) 1279 to
+705 (ideal 704); explicit balanced 4:1 tree 704 (exactly ideal);
+shift32 barrel shifter 160 (exactly ideal); ifchain8 linear 8-way
+if-else chain 128, which IS the floor for a priority mux (7 muxes
+paired 2-per-LUT gives 4 LUTs/bit; the 3/bit ideal assumes a
+binary-encoded select, which does not apply to independent priority
+conditions). So if-chains, the shifter, and array reads (balanced
+`select()` tree in `exec.rs:173`, already optimal) were already at
+their structural optimum; only the case form was suboptimal.
+
+The fix: a balanced decision tree keyed on raw selector bits,
+splitting on the highest discriminating bit, merging Envs with
+select = `dag.slice(sel, bit, 1)`. Eligibility: plain
+`CaseKind::Case` only, at least 16 distinct constant arm values, no
+ranges, no wildcards, no x/z bits, no non-constant items, no
+duplicate values, selector width 1..=128; anything else returns
+None and the caller falls back to `case_tree`. Same (any-matched,
+merged-env) contract as `case_tree`; any is the OR of conds.
+
+Gate history: the ungated version gave Pico 1395 LUTs but depth 7
+(baseline 6); an 8-value gate gave 1384 depth 7; root cause of the
+depth regression is mapper-cover ripple (proved by stash test:
+base packed critical path is 6 LUTs ending at decoder_trigger_d
+via n773, fixed path is 7 via n754 then n756; the bit tree itself
+is not deeper, the changed DAG shifted the cover; logs
+`~/workspace/cpus2-pdepth.log` and `cpus2-pdepth-base.log`). The
+16-value gate restored Pico exactly to baseline (1405, depth 6)
+because Pico's cases are all under 16 values (its 8-arm load-data
+case over mem_rdata_latched[15:13] was the one that fired at the
+8-gate).
+
+Per-fix table (packed LUTs; flow probe log
+`~/workspace/cpus2-flow.log`):
+
+| design | Helion LUTs | Vivado LUTs | ratio | commit |
+|--------|------------:|------------:|------:|--------|
+| PicoRV32 | 1405 | 877 | 1.60x | aed6077b |
+| Ibex | 5539 | 3532 | 1.57x | aed6077b |
+
+Ibex still needs minus 1301 to reach 4238 (1.2x); Pico still needs
+minus 353 to reach 1052 (1.2x).
+
+### Tests
+
+Two new tests in `crates/helion-sv/tests/v2_xilinx_mapping.rs`,
+both with helion-sim value checks:
+`wide_case_maps_as_a_bit_tree` (32:1 x 2-port case mux, asserts
+front-end LUTs at most 720 and values over 5 select pairs) and
+`wide_case_default_arm_is_reached` (20-value case with default,
+asserts covered values and default 0xdeadbeef for sel 20 and 63).
+Test debugging note: the default test first failed on BOTH the
+fixed tree AND the base `case_tree`, proving the failures were
+test-sampling artifacts, not case_bits bugs: bits constant across
+all arms and the default have no driving net, so sim.sample returns
+None and the test read 0; and the front end deduplicates identical
+output bits to a single net. The final test uses 20 random arm
+constants with all 32 bit-columns pairwise distinct and no constant
+columns (verified in Python with seed 12345), hardcoded in the
+test. `ibex_depth_and_carry_chains` re-pinned: front-end LUTs 6249
+to 6255 (front-end intermediate rose 6 while the 7-series packed
+count fell 11 and depth improved 18 to 17).
+
+### Depth table (12-design flow probe, emitted packed depth)
+
+Flow: `xdc_flow::synth` v2 (set_hard, srl off, carry_arith) plus
+`pack::pack`; probe `crates/helion-xilinx7/tests/cpus2_flow.rs`,
+TEMP, deleted. No depth regression on any design vs the 0d043f58
+baselines; Ibex improved 18 to 17. Log
+`~/workspace/cpus2-flow.log` (exit 0, 1 passed).
+
+| design | packed LUTs | depth | baseline depth |
+|--------|------------:|------:|---------------:|
+| h_rot_mm | 1301 | 4 | 4 |
+| carry_add_sub_cmp | 158 | 3 | 3 |
+| zedboard_mmcm | 155 | 3 | 3 |
+| h_hamming | 197 | 3 | 3 |
+| h_iir_biquad | 174 | 1 | 1 |
+| dsp_wide_regs | 1110 | 1 | 1 |
+| h_popcount | 170 | 2 | 2 |
+| serv_aligner | 98 | 1 | 1 |
+| dsp_comb | 82 | 2 | 2 |
+| h_mask_gen | 345 | 4 | 4 |
+| pico | 1405 | 6 | 6 |
+| ibex | 5539 | 17 | 18 |
+
+### Residuals
+
+- Dual-output LUT6_2 packing is the largest measured remaining
+  mechanism, but it is BLOCKED from landing in this lane: general
+  pairing requires place/route support for O5 driver nets, which is
+  DeepSeek's territory and explicitly out of scope. Greedy pairing
+  estimate (script `~/workspace/cpus2-pair.py`; pairing rule: two
+  LUTs share a site iff union of input nets at most 6 and min inputs
+  at most 5, neither drives the other; Carry4-feeding S/DI LUTs
+  excluded as already dualed by `fracture_adder_luts`): Pico 221
+  pairs = 221 sites (15.7 percent of 1405); Ibex 713 pairs = 713
+  sites (12.8 percent of 5558). Both exceed the RESEARCH rank-4 gate
+  of more than 5 percent. Evidence place/route cannot consume O5
+  nets today: `route.rs:438` `add_ep` registers only `lut.output_net`
+  as a driver endpoint; `route.rs:670` driven set only contains
+  `output_net`; `place.rs:898` maps `output_net` to LUT index; no
+  place/route/bitgen code references `dual_luts` or `__o5`;
+  `vivado_export.rs:250` lut5 map derives `{name}__o5` and only
+  rewrites Carry4 DI nets (lines 355-359). The packed representation
+  already supports dual LUTs for S+DI (`fracture_adder_luts`
+  rewrites the S LUT init to the combined 64-bit dual init, marks
+  `dual_luts`, removes the DI LUT), and `packed.luts.len()` counts
+  physical sites. RESEARCH 1.9 (Tu and Xu 2023) reports average
+  10.21 percent LUT reduction from maximum-cardinality matching;
+  the Lu arXiv numbers (34.96 percent / 23.39 percent) are marked
+  UNVERIFIED in RESEARCH and must not be cited.
+- If-chains, the barrel shifter, and array reads are already at
+  their structural optimum (see the micro-benchmarks above); no
+  further fix there.
+- The two exonerations from the first CPUs pass still stand
+  (carry-chain S LUTs, subtracted as lut_rt in run.py and removal
+  blocked on packer support; Ibex regfile read mux at structural
+  cost, MUXF worth only about 128 LUTs).
+- 1.2x is NOT reachable from the top-3 sinks with in-scope fixes:
+  case_bits saves 11 on Ibex and 0 on Pico; dual-output packing
+  (minus 221 Pico, minus 713 Ibex) is blocked on place/route O5
+  support; the remaining gap is the diffuse logic-optimization gap
+  (the datapath is one shared cloud; the mapper produces correct
+  but unoptimized logic against Vivado's rewriting). Next causes,
+  in order: dual-output packing once place/route O5 support exists
+  (DeepSeek); MUXF mapping, about 128 LUTs on Ibex; the 81 Ibex
+  init-0 LUTs and the Pico operand-mux cones, unexamined.
+- svcheck and x7v honestly blocked on this VM (no verilator 5.x,
+  no prjxray DB); do not claim them.
+
+Guards: full helion-sv 471/0 across 22 targets (lib 320/0) on the
+final committed tree (log `~/workspace/cpus2-sv-committed.log`; 469
+baseline plus the 2 new wide_case tests, 0 FAILED lines),
+helion-vhdl 62/0 (log `~/workspace/cpus2-vhdl-committed.log`),
+helion-lib 20/0 (log `~/workspace/cpus2-lib-committed.log`),
+helion-ir 44/0 (log `~/workspace/cpus2-ir-committed.log`). The
+resynthesis guard paragraph above cites the pre-commit logs
+(`resynth-sv-final.log`, `resynth-vhdl-tip.log`,
+`resynth-lib-tip.log`, `resynth-ir-tip.log`); the numbers are
+correct, but the committed-tree logs are
+`resynth-sv-committed.log`, `resynth-vhdl-committed.log`,
+`resynth-lib-committed.log`, `resynth-ir-committed.log`, with
+identical totals (sv 469/0 across 22, vhdl 62/0, lib 20/0, ir
+44/0). Flow probe (depth table above, all 12 designs, exit 0):
+log `~/workspace/cpus2-flow.log`. svcheck and x7v blocked on this
+VM, reported honestly (no verilator 5.x, no prjxray DB).
