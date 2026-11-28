@@ -22928,6 +22928,87 @@ fn propagate_const_wires<'a>(rtl: &mut Rtl<'a>, arena: &'a Bump) {
     });
 }
 
+/// Folded FF control for one register bit: D plus optional CE/SR pins.
+/// G128 fourth cause: a register bit whose D cone is a clear/enable mux
+/// (`sr ? v : (ce ? data : q)`, `ce ? data : q`, or `sr ? v : data`)
+/// loads `data` straight into D and moves the mux onto the FF's SR/CE
+/// pins, so no LUT is spent on the mux. Vivado folds the same muxes into
+/// the FFs' CE/SR pins (FDRE: SR has priority over CE, SR loads `srval`).
+/// The packer, placer, router, emitter, and helion-sim all model CE/SR on
+/// Hff already; this only stops emitting the mux LUT.
+struct FfControl {
+    d_net: String,
+    ce_net: Option<String>,
+    sr_net: Option<String>,
+    srval: bool,
+}
+
+/// Split `Or(And(c, t), And(Not(c), f))` into `(c, t, f)`: the exact
+/// expansion `rexpr_to_bit` builds for `Mux(c, t, f)`. The two Ands share
+/// the one `c` allocation, so pointer equality identifies the mux.
+fn expr_mux<'a>(e: &'a Expr<'a>) -> Option<(&'a Expr<'a>, &'a Expr<'a>, &'a Expr<'a>)> {
+    let Expr::Or(a, b) = e else { return None };
+    let (Expr::And(c, t), Expr::And(nc, f)) = (&**a, &**b) else {
+        return None;
+    };
+    let Expr::Not(c2) = &**nc else { return None };
+    if std::ptr::eq(*c, *c2) {
+        Some((c, t, f))
+    } else {
+        None
+    }
+}
+
+fn expr_var_name<'a>(e: &'a Expr<'a>) -> Option<&'a str> {
+    if let Expr::Var(n) = e { Some(*n) } else { None }
+}
+
+/// Match a register-bit D cone that is a clear/enable mux over the bit's
+/// own Q, and return the folded control. `bitn` is the bit's own net name
+/// (`c_3`): the hold arm must be exactly that net, or the mux is not a
+/// hold and the fold does not apply. Conditions and data must be plain
+/// nets; anything else (a computed condition, a computed data arm, an
+/// inverted polarity, a hold arm that is not the bit itself) falls back
+/// to the LUT.
+fn match_ff_control(expr: &Expr<'_>, bitn: &str) -> Option<FfControl> {
+    let (c, t, f) = expr_mux(expr)?;
+    let cond = expr_var_name(c)?;
+    // Reset arm: `sr ? v : ...` with a constant reset value.
+    if let Expr::Const(v) = t {
+        // Reset + enable: `sr ? v : (ce ? data : q)`.
+        let folded = expr_mux(f).and_then(|(ce, data, q)| {
+            let ce_net = expr_var_name(ce)?;
+            let d_net = expr_var_name(data)?;
+            (expr_var_name(q) == Some(bitn)).then_some((ce_net, d_net))
+        });
+        if let Some((ce_net, d_net)) = folded {
+            return Some(FfControl {
+                d_net: d_net.to_string(),
+                ce_net: Some(ce_net.to_string()),
+                sr_net: Some(cond.to_string()),
+                srval: *v,
+            });
+        }
+        // Reset only: `sr ? v : data`.
+        return expr_var_name(f).map(|d_net| FfControl {
+            d_net: d_net.to_string(),
+            ce_net: None,
+            sr_net: Some(cond.to_string()),
+            srval: *v,
+        });
+    }
+    // Enable only: `ce ? data : q`.
+    if expr_var_name(f) == Some(bitn) {
+        return expr_var_name(t).map(|d_net| FfControl {
+            d_net: d_net.to_string(),
+            ce_net: Some(cond.to_string()),
+            sr_net: None,
+            srval: false,
+        });
+    }
+    None
+}
+
 fn synth_rtl(rtl: &Rtl) -> Result<Design, String> {
     synth_rtl_inner(rtl, true)
 }
@@ -23882,6 +23963,33 @@ fn synth_rtl_inner(rtl: &Rtl, is_top: bool) -> Result<Design, String> {
                 let _ = d.mark_debug(&qnet);
             }
         };
+        // G128 fourth cause: a clear/enable mux on this bit folds into
+        // the FF's SR/CE pins instead of spending one LUT on the mux.
+        // D is the data net straight from the cone, so no LUT is emitted
+        // for this bit at all; the wide-cone and AIG paths below never
+        // see a folded bit.
+        if let Some(ctl) = match_ff_control(expr, bitn) {
+            d.add_cell(&ff, CellKind::Hff);
+            d.connect(&bit_clk, &ff, "CLK");
+            d.connect(&ctl.d_net, &ff, "D");
+            if let Some(ce) = &ctl.ce_net {
+                d.connect(ce, &ff, "CE");
+            }
+            if let Some(sr) = &ctl.sr_net {
+                d.connect(sr, &ff, "SR");
+                if ctl.srval {
+                    let _ = d.set_cell_attr(&ff, "SRVAL", "1");
+                }
+            }
+            d.connect(&qnet, &ff, "Q");
+            if keep_bits.contains(bitn) {
+                let _ = d.dont_touch(&ff);
+            }
+            if md_bits.contains(bitn) {
+                let _ = d.mark_debug(&qnet);
+            }
+            continue;
+        }
         // FM-HEL-HANG: exponential Add/cmp Expr trees explode in Aig::from_expr.
         // ITE / OR-of-eq / AND-OR mix still lower without the AIG (Ibex r_state).
         // Soft-cone widen: one named wide_cone diagnostic, then keep mapping
@@ -26544,8 +26652,9 @@ endmodule
         // on the DSP path (16 DSPs, mux conditions dropped). Same source
         // and counts as cov_enable_wrapped_mac_8x8_maps_to_luts, which
         // carries the LUT breakdown and the sim proof. G128 re-pins both
-        // to 96 LUTs and 18 Carry4: the embedded add now routes through
-        // one shared Carry4 temp sum.
+        // to 80 LUTs and 18 Carry4: the embedded add routes through one
+        // shared Carry4 temp sum, and the clear/enable muxes fold into
+        // the FFs' SR/CE pins instead of one LUT per bit.
         let src = r#"
 module mac #(parameter DW = 8, parameter OW = 16) (
   input clk, input clear, input en,
@@ -26562,7 +26671,7 @@ endmodule
         let (luts, carry4s, hffs, dsps) = g126_counts(&d);
         assert_eq!(dsps, 0, "mux-wrapped 8x8 MAC must not use a DSP, got {dsps}");
         assert_eq!(hffs, 16, "mux-wrapped MAC registers all 16 bits, got {hffs}");
-        assert_eq!(luts, 96, "mux-wrapped 8x8 MAC is 96 LUTs, got {luts}");
+        assert_eq!(luts, 80, "mux-wrapped 8x8 MAC is 80 LUTs, got {luts}");
         assert_eq!(carry4s, 18, "mux-wrapped 8x8 MAC is 18 Carry4, got {carry4s}");
     }
 
@@ -26776,11 +26885,10 @@ endmodule
         // Carry4 temp sum, so the per-bit NBAs mux the sum bits instead
         // of bit-blasting the 16-bit add. Breakdown: one shared 8x8
         // product (64 LUTs, 14 Carry4) plus the Carry4 add (16 XOR LUTs,
-        // 4 Carry4) plus the clear/enable muxes (16 LUTs, one per bit).
-        // 96 against Vivado's ~80; the remaining 16 LUTs are the muxes,
-        // which Vivado folds into the FFs' CE/SR pins. Folding them is
-        // the next G128 cause, not this lane.
-        assert_eq!(luts, 96, "enable-wrapped 8x8 MAC is 96 LUTs, got {luts}");
+        // 4 Carry4). The clear/enable muxes fold into the FFs' SR/CE
+        // pins (G128 fourth cause), so no LUT is spent on them: 80
+        // against Vivado's ~80 is at parity.
+        assert_eq!(luts, 80, "enable-wrapped 8x8 MAC is 80 LUTs, got {luts}");
         assert_eq!(carry4s, 18, "enable-wrapped 8x8 MAC is 18 Carry4, got {carry4s}");
     }
 
@@ -26819,11 +26927,10 @@ endmodule
         step(&mut sim, 0, 0, 1, 1, 65025);
     }
 
-    // G128: a plain registered add behind an enable is the same cause as
-    // the MAC with the multiply removed: the if/else flattens to per-bit
-    // NBAs and the add bit-blasts. The splice routes it through one
-    // shared Carry4 temp sum: 16 XOR LUTs plus 4 Carry4 for the add and
-    // 16 LUTs for the enable muxes, against 214 LUTs and 0 Carry4 before.
+    // G128 fourth cause: the enable mux folds into the FFs' CE pins, so
+    // the enable-wrapped add is 16 XOR LUTs plus 4 Carry4 and no mux
+    // LUTs (was 32: 16 XOR plus 16 mux LUTs). Sim values in this test
+    // prove the CE fold holds and accumulates exactly.
     #[test]
     fn g128_addreg_enable_add_through_carry4() {
         let src = r#"
@@ -26835,7 +26942,7 @@ endmodule
         let (luts, carry4s, hffs, dsps) = g126_counts(&d);
         assert_eq!(dsps, 0, "enable-wrapped add must not use a DSP, got {dsps}");
         assert_eq!(hffs, 16, "enable-wrapped add registers all 16 bits, got {hffs}");
-        assert_eq!(luts, 32, "enable-wrapped 16-bit add is 32 LUTs, got {luts}");
+        assert_eq!(luts, 16, "enable-wrapped 16-bit add is 16 LUTs, got {luts}");
         assert_eq!(carry4s, 4, "enable-wrapped 16-bit add is 4 Carry4, got {carry4s}");
         g126_bit_blast_ports(&mut d);
         let mut sim = helion_sim::Sim::new(&d);
@@ -26853,6 +26960,204 @@ endmodule
             sim.step_posedge(10);
             let got = g126_sample(&sim, "c", 16).expect("c must be driven");
             assert_eq!(got, *want, "c after en={en} x={x:#x}");
+        }
+    }
+
+    // G128 fourth cause, wiring proof: every MAC FF loads the temp-sum
+    // bit straight into D and carries the mux on CE/SR, and no LUT in
+    // the design still takes clear or en as an input.
+    #[test]
+    fn g128_mac_mux_folded_to_ce_sr() {
+        let src = r#"
+module mac #(parameter DW = 8, parameter OW = 16) (
+  input clk, input clear, input en,
+  input [DW-1:0] a, input [DW-1:0] b,
+  output reg [OW-1:0] c
+);
+  always @(posedge clk) begin
+    if (clear) c <= 0;
+    else if (en) c <= c + a * b;
+  end
+endmodule
+"#;
+        let d = synth_sv(src, "mac.sv").expect("synth");
+        let (luts, carry4s, hffs, dsps) = g126_counts(&d);
+        assert_eq!(
+            (luts, carry4s, hffs, dsps),
+            (80, 18, 16, 0),
+            "MAC counts after the CE/SR fold"
+        );
+        for k in 0..16 {
+            let q = format!("c_{k}");
+            let ff = d
+                .cells
+                .iter()
+                .find(|c| {
+                    matches!(c.kind, CellKind::Hff)
+                        && d.net_on(c.name, intern("Q"))
+                            .map(|n| resolve(n).to_string())
+                            == Some(q.clone())
+                })
+                .unwrap_or_else(|| panic!("one FF per MAC bit, missing bit {k}"));
+            let pin = |p: &str| {
+                d.net_on(ff.name, intern(p))
+                    .map(|n| resolve(n).to_string())
+                    .unwrap_or_default()
+            };
+            assert_eq!(
+                pin("D"),
+                format!("u_add_1_{k}"),
+                "bit {k} D is the temp-sum bit"
+            );
+            assert_eq!(pin("CE"), "en", "bit {k} CE is en");
+            assert_eq!(pin("SR"), "clear", "bit {k} SR is clear");
+            assert_eq!(pin("CLK"), "clk", "bit {k} CLK is clk");
+            assert_eq!(ff.attrs.get("SRVAL"), None, "bit {k} resets to 0, no SRVAL");
+        }
+        for cell in &d.cells {
+            if let CellKind::Lut6 { .. } = cell.kind {
+                for i in 0..6 {
+                    let n = d
+                        .net_on(cell.name, intern(&format!("I{i}")))
+                        .map(|s| resolve(s).to_string());
+                    assert_ne!(n.as_deref(), Some("clear"), "no LUT still muxes clear");
+                    assert_ne!(n.as_deref(), Some("en"), "no LUT still muxes en");
+                }
+            }
+        }
+    }
+
+    // G128 fourth cause, reset-to-1 arm: `set` loads all ones, so the
+    // fold sets SRVAL=1 on the FFs. Counts and sim values pin it.
+    #[test]
+    fn g128_set_reset_to_one_folds_srval() {
+        let src = r#"
+module addset(input clk, input set, input en, input [15:0] x, output reg [15:0] c);
+  always @(posedge clk) begin
+    if (set) c <= 16'hffff;
+    else if (en) c <= c + x;
+  end
+endmodule
+"#;
+        let mut d = synth_sv(src, "addset.sv").expect("synth");
+        let (luts, carry4s, hffs, dsps) = g126_counts(&d);
+        assert_eq!(dsps, 0, "set-to-one add must not use a DSP, got {dsps}");
+        assert_eq!(hffs, 16, "set-to-one add registers all 16 bits, got {hffs}");
+        assert_eq!(luts, 16, "set-to-one 16-bit add is 16 LUTs, got {luts}");
+        assert_eq!(
+            carry4s, 4,
+            "set-to-one 16-bit add is 4 Carry4, got {carry4s}"
+        );
+        for k in 0..16 {
+            let q = format!("c_{k}");
+            let ff = d
+                .cells
+                .iter()
+                .find(|c| {
+                    matches!(c.kind, CellKind::Hff)
+                        && d.net_on(c.name, intern("Q"))
+                            .map(|n| resolve(n).to_string())
+                            == Some(q.clone())
+                })
+                .unwrap_or_else(|| panic!("one FF per add bit, missing bit {k}"));
+            let pin = |p: &str| {
+                d.net_on(ff.name, intern(p))
+                    .map(|n| resolve(n).to_string())
+                    .unwrap_or_default()
+            };
+            assert_eq!(
+                pin("D"),
+                format!("u_add_1_{k}"),
+                "bit {k} D is the temp-sum bit"
+            );
+            assert_eq!(pin("CE"), "en", "bit {k} CE is en");
+            assert_eq!(pin("SR"), "set", "bit {k} SR is set");
+            assert_eq!(ff.attrs.get("SRVAL"), Some("1"), "bit {k} resets to 1");
+        }
+        g126_bit_blast_ports(&mut d);
+        let mut sim = helion_sim::Sim::new(&d);
+        // (set, en, x, want) with c starting at 0.
+        let cases: &[(u64, u64, u64, u64)] = &[
+            (1, 0, 0, 0xffff),
+            (0, 1, 1, 0),
+            (0, 0, 0xffff, 0),
+            (0, 1, 2, 2),
+            (1, 1, 0xffff, 0xffff),
+            (0, 1, 0, 0xffff),
+        ];
+        for (set, en, x, want) in cases {
+            g126_drive(&mut sim, "set", 1, *set);
+            g126_drive(&mut sim, "en", 1, *en);
+            g126_drive(&mut sim, "x", 16, *x);
+            sim.step_posedge(10);
+            let got = g126_sample(&sim, "c", 16).expect("c must be driven");
+            assert_eq!(got, *want, "c after set={set} en={en} x={x:#x}");
+        }
+    }
+
+    // G128 fourth cause, reset-only arm: no enable mux, just a sync
+    // clear. The fold puts clear on SR and the sum bit straight on D.
+    #[test]
+    fn g128_reset_only_add_folds_sr() {
+        let src = r#"
+module addclr(input clk, input clear, input [15:0] x, output reg [15:0] c);
+  always @(posedge clk) begin
+    if (clear) c <= 0;
+    else c <= c + x;
+  end
+endmodule
+"#;
+        let mut d = synth_sv(src, "addclr.sv").expect("synth");
+        let (luts, carry4s, hffs, dsps) = g126_counts(&d);
+        assert_eq!(dsps, 0, "reset-only add must not use a DSP, got {dsps}");
+        assert_eq!(hffs, 16, "reset-only add registers all 16 bits, got {hffs}");
+        assert_eq!(luts, 16, "reset-only 16-bit add is 16 LUTs, got {luts}");
+        assert_eq!(
+            carry4s, 4,
+            "reset-only 16-bit add is 4 Carry4, got {carry4s}"
+        );
+        for k in 0..16 {
+            let q = format!("c_{k}");
+            let ff = d
+                .cells
+                .iter()
+                .find(|c| {
+                    matches!(c.kind, CellKind::Hff)
+                        && d.net_on(c.name, intern("Q"))
+                            .map(|n| resolve(n).to_string())
+                            == Some(q.clone())
+                })
+                .unwrap_or_else(|| panic!("one FF per add bit, missing bit {k}"));
+            let pin = |p: &str| {
+                d.net_on(ff.name, intern(p))
+                    .map(|n| resolve(n).to_string())
+                    .unwrap_or_default()
+            };
+            assert_eq!(
+                pin("D"),
+                format!("u_add_1_{k}"),
+                "bit {k} D is the temp-sum bit"
+            );
+            assert_eq!(pin("CE"), "", "bit {k} has no CE pin");
+            assert_eq!(pin("SR"), "clear", "bit {k} SR is clear");
+            assert_eq!(ff.attrs.get("SRVAL"), None, "bit {k} resets to 0, no SRVAL");
+        }
+        g126_bit_blast_ports(&mut d);
+        let mut sim = helion_sim::Sim::new(&d);
+        // (clear, x, want) with c starting at 0.
+        let cases: &[(u64, u64, u64)] = &[
+            (1, 0, 0),
+            (0, 3, 3),
+            (0, 0xffff, 2),
+            (1, 5, 0),
+            (0, 0x10, 0x10),
+        ];
+        for (clear, x, want) in cases {
+            g126_drive(&mut sim, "clear", 1, *clear);
+            g126_drive(&mut sim, "x", 16, *x);
+            sim.step_posedge(10);
+            let got = g126_sample(&sim, "c", 16).expect("c must be driven");
+            assert_eq!(got, *want, "c after clear={clear} x={x:#x}");
         }
     }
 
