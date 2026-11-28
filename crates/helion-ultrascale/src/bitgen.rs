@@ -1761,20 +1761,22 @@ pub fn emit_frames(
                     write_frame_bit(
                         &mut frames,
                         &mut written,
-                        &entry.tile,
-                        &entry.feature,
-                        base_far,
-                        b.frame_offset(),
-                        b.bit,
-                        b.set,
-                        // Every measured DSP bit is materialized, cleared
-                        // ones included. The device's base frame has some
-                        // of these bits SET (minor 4 bit 2579 and minor 5
-                        // bit 2611 are 1 in the base bitstream), so a
-                        // measured clear is a real state change, not a
-                        // no-op on a zeroed frame. Passing `b.set` here
-                        // would have silently dropped the clears.
-                        true,
+                        FrameBit {
+                            tile: &entry.tile,
+                            feature: &entry.feature,
+                            base_far,
+                            frame: b.frame_offset(),
+                            bit: b.bit,
+                            want: b.set,
+                            // Every measured DSP bit is materialized, cleared
+                            // ones included. The device's base frame has some
+                            // of these bits SET (minor 4 bit 2579 and minor 5
+                            // bit 2611 are 1 in the base bitstream), so a
+                            // measured clear is a real state change, not a
+                            // no-op on a zeroed frame. Passing `b.set` here
+                            // would have silently dropped the clears.
+                            materialize: true,
+                        },
                     )?;
                 }
                 continue;
