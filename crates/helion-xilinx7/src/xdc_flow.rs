@@ -675,9 +675,15 @@ pub fn run_with_io(
     if !groups.is_empty() {
         say!(log, "zedbit timing: asynchronous clock groups {groups:?}: flop-to-flop crossings between them allowed (timed against the capturing clock)");
     }
-    let ta = crate::timing::analyze_clocks_async(&routed, &|c| periods.get(c).copied(), &|a, b| {
+    let mut ta = crate::timing::analyze_clocks_async(&routed, &|c| periods.get(c).copied(), &|a, b| {
         matches!((group_of(a), group_of(b)), (Some(x), Some(y)) if x != y)
     })?;
+    if ta.endpoints == 0 {
+        // A purely combinational design (no flop, RAM or DSP input on any
+        // clock) has no path to check: report the intended clock, not zero.
+        ta.period_ps = period;
+        ta.wns_ps = period as i64;
+    }
     for (clk, wns) in &ta.clocks {
         say!(log, "zedbit timing: clock {clk}: period {:.3} ns, worst slack {:.3} ns", periods[clk] as f64 / 1000.0, *wns as f64 / 1000.0);
     }
