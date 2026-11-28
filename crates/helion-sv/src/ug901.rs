@@ -1815,6 +1815,578 @@ pub(crate) fn lower_small_whole_mul(
     emit_whole_mul_form(d, rtl, &form, wmap, lhs, out_w, clk_opt, tag)
 }
 
+/// G127: popcount / Hamming weight as a LUT compressor tree.
+///
+/// A popcount form is a pure Add tree whose leaves are all 1-bit terms
+/// (bit selects, 1-bit idents, NOT/XOR/AND/OR of 1-bit terms, 0/1
+/// constants, and zero-extended 1-bit concats such as `{5'b00000, a[i]}`).
+/// Any sum of 1-bit terms is a population count, so the tree
+/// is lowered as a Wallace tree of LUT6 full/half adders instead of the
+/// serial carry-adder chain the generic lowering builds: a full adder is
+/// two LUT6 (XOR3 for the sum, MAJ3 for the carry) and a half adder is
+/// two LUT6 (XOR2, AND2), so popcount32 costs 26 full adders plus 5 half
+/// adders, 62 LUTs and 0 Carry4, against Vivado's 53 LUTs (1.17x, inside
+/// the 1.2x stop condition).
+/// Compound leaves (the XOR of a Hamming form) fold into the first-level
+/// full-adder LUTs by truth-table composition, so no separate XOR LUTs
+/// are emitted. Returns the leaf terms in leaf order, or None when the
+/// RHS is not a popcount form (a wider leaf, a Sub/Mul mixed in, or
+/// fewer than 3 leaves: a 1- or 2-bit sum is cheaper as a plain add).
+pub(crate) fn match_popcount_form<'a>(
+    rhs: &'a RExpr<'a>,
+    rtl: &Rtl<'a>,
+    wmap: &HashMap<&'a str, usize>,
+) -> Option<Vec<&'a RExpr<'a>>> {
+    // A 1-bit term: Bit, a width-1 Range, a width-1 Ident, a 0/1 Const,
+    // or Not/Xor/And/Or built only from 1-bit terms. Also a Concat
+    // whose value is provably 0 or 1: every part above the LSB is a
+    // zero constant and the LSB part is a 1-bit term of width 1 (the
+    // VHDL explicit-sum popcount form is `{5'b00000, a[i]}`).
+    fn is_one_bit_term(e: &RExpr<'_>, rtl: &Rtl<'_>, wmap: &HashMap<&str, usize>) -> bool {
+        let mut stack: Vec<&RExpr<'_>> = vec![e];
+        while let Some(n) = stack.pop() {
+            match n {
+                RExpr::Bit(_, _) => {}
+                RExpr::Range(_, lo, hi) => {
+                    if hi - lo + 1 != 1 {
+                        return false;
+                    }
+                }
+                RExpr::Ident(s) => {
+                    if wmap.get(s).copied().unwrap_or_else(|| sig_width(rtl, s)) != 1 {
+                        return false;
+                    }
+                }
+                RExpr::Const { val, width, .. } => {
+                    if *width != 1 || *val > 1 {
+                        return false;
+                    }
+                }
+                RExpr::Not(x) => stack.push(x),
+                RExpr::Xor(a, b) | RExpr::And(a, b) | RExpr::Or(a, b) => {
+                    stack.push(b);
+                    stack.push(a);
+                }
+                RExpr::Concat(parts) => {
+                    let Some((last, rest)) = parts.split_last() else {
+                        return false;
+                    };
+                    for p in rest {
+                        if !matches!(p, RExpr::Const { val: 0, .. }) {
+                            return false;
+                        }
+                    }
+                    match last {
+                        RExpr::Bit(_, _) => {}
+                        RExpr::Range(_, lo, hi) => {
+                            if hi - lo + 1 != 1 {
+                                return false;
+                            }
+                        }
+                        RExpr::Ident(s) => {
+                            if wmap.get(s).copied().unwrap_or_else(|| sig_width(rtl, s)) != 1 {
+                                return false;
+                            }
+                        }
+                        RExpr::Const { val, width, .. } => {
+                            if *width != 1 || *val > 1 {
+                                return false;
+                            }
+                        }
+                        RExpr::Not(x) => stack.push(x),
+                        RExpr::Xor(a, b) | RExpr::And(a, b) | RExpr::Or(a, b) => {
+                            stack.push(b);
+                            stack.push(a);
+                        }
+                        _ => return false,
+                    }
+                }
+                _ => return false,
+            }
+        }
+        true
+    }
+    let mut leaves: Vec<&'a RExpr<'a>> = Vec::new();
+    let mut stack: Vec<&'a RExpr<'a>> = vec![rhs];
+    while let Some(n) = stack.pop() {
+        match n {
+            RExpr::Add(a, b) => {
+                stack.push(b);
+                stack.push(a);
+            }
+            leaf => {
+                if !is_one_bit_term(leaf, rtl, wmap) {
+                    return None;
+                }
+                leaves.push(leaf);
+            }
+        }
+    }
+    if leaves.len() < 3 {
+        return None;
+    }
+    Some(leaves)
+}
+
+/// G127: the flatten-cap exemption for popcount forms, mirroring
+/// `whole_mul_form_eligible`: a module whose only nested arith is a
+/// popcount sum must not be dropped by the cap before the popcount pass
+/// runs. No `use_dsp` gate applies: popcount never uses a DSP.
+pub(crate) fn popcount_form_eligible(
+    rhs: &RExpr<'_>,
+    rtl: &Rtl<'_>,
+    wmap: &HashMap<&str, usize>,
+) -> bool {
+    match_popcount_form(rhs, rtl, wmap).is_some()
+}
+
+/// Try to lower one NBA/assign RHS as a popcount LUT tree in a capped
+/// module, where the popcount pass never runs. Returns true when the form
+/// was lowered; false means the caller keeps its existing cap-path
+/// behaviour. Mirrors `lower_small_whole_mul`.
+pub(crate) fn lower_popcount(
+    d: &mut Design,
+    rtl: &Rtl<'_>,
+    wmap: &HashMap<&str, usize>,
+    lhs: &str,
+    rhs: &RExpr<'_>,
+    clk_opt: Option<&str>,
+    tag: &str,
+) -> bool {
+    let Some(&out_w) = wmap.get(lhs) else {
+        return false;
+    };
+    let Some(leaves) = match_popcount_form(rhs, rtl, wmap) else {
+        return false;
+    };
+    emit_popcount_lut_tree(d, rtl, &leaves, lhs, out_w, clk_opt, tag)
+}
+
+/// A Boolean value as a LUT6 truth table over at most 6 input nets.
+/// `init` holds the 2^m table for the m inputs (input j is address bit
+/// j); the emitter replicates it across the unused LUT inputs.
+#[derive(Clone, Debug)]
+struct LutVal {
+    init: u64,
+    inputs: Vec<String>,
+}
+
+impl LutVal {
+    fn net(name: &str) -> Self {
+        LutVal {
+            init: 0b10,
+            inputs: vec![name.to_string()],
+        }
+    }
+    fn const_val(v: bool) -> Self {
+        LutVal {
+            init: if v { u64::MAX } else { 0 },
+            inputs: Vec::new(),
+        }
+    }
+    /// Evaluate this value under an assignment of its inputs.
+    fn eval(&self, assign: &[bool]) -> bool {
+        let mut addr = 0usize;
+        for (j, v) in assign.iter().enumerate() {
+            if *v {
+                addr |= 1 << j;
+            }
+        }
+        (self.init >> addr) & 1 == 1
+    }
+}
+
+/// Compose a k-input Boolean function `g` (given as its 2^k table) over
+/// LutVals. Returns None when the union of inputs exceeds 6, in which
+/// case the caller must materialize an input to a net first.
+fn compose_lutvals(g_init: u64, vals: &[LutVal]) -> Option<LutVal> {
+    let mut union: Vec<String> = Vec::new();
+    for v in vals {
+        for inp in &v.inputs {
+            if !union.contains(inp) {
+                union.push(inp.clone());
+            }
+        }
+    }
+    if union.len() > 6 {
+        return None;
+    }
+    let m = union.len();
+    let mut table = 0u64;
+    for addr in 0..(1usize << m) {
+        let assign: Vec<bool> = (0..m).map(|j| (addr >> j) & 1 == 1).collect();
+        let mut g_addr = 0usize;
+        for (k, v) in vals.iter().enumerate() {
+            let sub: Vec<bool> = v
+                .inputs
+                .iter()
+                .map(|inp| {
+                    let j = union.iter().position(|u| u == inp).unwrap();
+                    assign[j]
+                })
+                .collect();
+            if v.eval(&sub) {
+                g_addr |= 1 << k;
+            }
+        }
+        if (g_init >> g_addr) & 1 == 1 {
+            table |= 1 << addr;
+        }
+    }
+    Some(LutVal {
+        init: table,
+        inputs: union,
+    })
+}
+
+/// One compressor step in the planned tree. The sum goes to the step's
+/// weight, the carry to the weight above it.
+struct PcStep {
+    sum_in: LutVal,
+    carry_in: LutVal,
+    sum_net: String,
+    carry_net: String,
+}
+
+/// Plan the Wallace reduction of `leaves` (all weight 0) to one value
+/// per weight. Returns the steps in emission order plus, per output
+/// weight, the net holding the final value there. Reduction is greedy
+/// per round, lowest weight first: triples become full adders, pairs
+/// become half adders only when no carry can arrive from the weight
+/// below in a later round (otherwise the pair waits for the carry and
+/// becomes a full adder, which is one LUT cheaper than two half
+/// adders).
+fn plan_popcount_tree(leaves: Vec<LutVal>, tag: &str) -> (Vec<PcStep>, Vec<String>) {
+    let mut cols: Vec<Vec<LutVal>> = vec![leaves];
+    let mut steps: Vec<PcStep> = Vec::new();
+    let mut seq = 0usize;
+    loop {
+        // Extend columns so a carry into a new top weight has a home.
+        if cols.len() < 33 {
+            cols.resize(33, Vec::new());
+        }
+        let any_over = cols.iter().any(|c| c.len() > 1);
+        if !any_over {
+            break;
+        }
+        // One round: reduce every column, lowest weight first, so a
+        // carry produced below is visible when the column above is
+        // decided in the same round.
+        let mut round_carry_below = false;
+        for w in 0..cols.len() {
+            let mut produced_carry = false;
+            while cols[w].len() >= 3 {
+                let z = cols[w].pop().unwrap();
+                let y = cols[w].pop().unwrap();
+                let x = cols[w].pop().unwrap();
+                seq += 1;
+                let sum_net = format!("n_pc_{tag}_s{w}_{seq}");
+                let carry_net = format!("n_pc_{tag}_c{w}_{seq}");
+                // Three inputs of at most 2 distinct nets each (leaves
+                // are materialized to at most 2 inputs before planning,
+                // compressor outputs are plain nets), so the union never
+                // exceeds one LUT6. A failure here is a bug, not a form
+                // to silently miscompile.
+                let sum_in = compose_lutvals(0x96, &[x.clone(), y.clone(), z.clone()])
+                    .expect("G127: popcount full-adder inputs exceed one LUT6");
+                let carry_in = compose_lutvals(0xE8, &[x, y, z])
+                    .expect("G127: popcount full-adder inputs exceed one LUT6");
+                steps.push(PcStep {
+                    sum_in,
+                    carry_in,
+                    sum_net: sum_net.clone(),
+                    carry_net: carry_net.clone(),
+                });
+                cols[w].push(LutVal::net(&sum_net));
+                if w + 1 >= cols.len() {
+                    cols.push(Vec::new());
+                }
+                cols[w + 1].push(LutVal::net(&carry_net));
+                produced_carry = true;
+            }
+            if cols[w].len() == 2 {
+                // Half-adder the pair only when no carry can arrive from
+                // below in a later round. A carry arrives exactly when
+                // the column below still holds 2 bits (it will be
+                // reduced next round) or produced one this round.
+                let below_pending = round_carry_below || (w > 0 && cols[w - 1].len() >= 2);
+                if !below_pending {
+                    let y = cols[w].pop().unwrap();
+                    let x = cols[w].pop().unwrap();
+                    seq += 1;
+                    let sum_net = format!("n_pc_{tag}_s{w}_{seq}");
+                    let carry_net = format!("n_pc_{tag}_c{w}_{seq}");
+                    let sum_in = compose_lutvals(0x6, &[x.clone(), y.clone()])
+                        .expect("G127: popcount half-adder inputs exceed one LUT6");
+                    let carry_in = compose_lutvals(0x8, &[x, y])
+                        .expect("G127: popcount half-adder inputs exceed one LUT6");
+                    steps.push(PcStep {
+                        sum_in,
+                        carry_in,
+                        sum_net: sum_net.clone(),
+                        carry_net: carry_net.clone(),
+                    });
+                    cols[w].push(LutVal::net(&sum_net));
+                    if w + 1 >= cols.len() {
+                        cols.push(Vec::new());
+                    }
+                    cols[w + 1].push(LutVal::net(&carry_net));
+                    produced_carry = true;
+                }
+            }
+            round_carry_below = produced_carry;
+        }
+    }
+    let mut finals: Vec<String> = Vec::new();
+    for col in &cols {
+        if let Some(v) = col.first() {
+            // A final value is a plain net (leaves and compressor
+            // outputs are all materialized to nets).
+            finals.push(v.inputs.first().cloned().unwrap_or_default());
+        } else {
+            finals.push(String::new());
+        }
+    }
+    // Trim trailing empty weights; the caller only reads 0..out_w.
+    while finals.last().map(|s| s.is_empty()).unwrap_or(false) {
+        finals.pop();
+    }
+    (steps, finals)
+}
+
+/// Materialize one LutVal as a LUT6 cell driving `out`. The table is
+/// replicated across the unused inputs, so unconnected LUT inputs are
+/// don't-cares.
+fn emit_lutval(d: &mut Design, cell: &str, out: &str, v: &LutVal) {
+    let m = v.inputs.len();
+    let mask = if m >= 6 {
+        u64::MAX
+    } else {
+        (1u64 << (1usize << m)) - 1
+    };
+    let table = v.init & mask;
+    let mut init = 0u64;
+    for addr in 0..64usize {
+        if (table >> (addr & ((1usize << m) - 1))) & 1 == 1 {
+            init |= 1 << addr;
+        }
+    }
+    d.add_cell(cell, CellKind::Lut6 { init });
+    let _ = d.dont_touch(cell);
+    for (j, inp) in v.inputs.iter().enumerate() {
+        d.connect(inp, cell, &format!("I{j}"));
+    }
+    d.connect(out, cell, "O");
+}
+
+/// Turn one popcount leaf term into a LutVal: a plain net for bit
+/// selects and 1-bit idents, a composed table for NOT/XOR/AND/OR of
+/// 1-bit terms, a constant for 0/1. Returns None for a term the matcher
+/// should have rejected.
+fn popcount_leaf_val(rtl: &Rtl<'_>, e: &RExpr<'_>) -> Option<LutVal> {
+    match e {
+        RExpr::Bit(name, b) => Some(LutVal::net(&bit_name(name, sig_width(rtl, name), *b))),
+        RExpr::Range(name, lo, hi) => {
+            if hi - lo + 1 != 1 {
+                return None;
+            }
+            Some(LutVal::net(&bit_name(name, sig_width(rtl, name), *lo)))
+        }
+        RExpr::Ident(s) => Some(LutVal::net(s)),
+        RExpr::Const { val, width, .. } => {
+            if *width == 1 && *val <= 1 {
+                Some(LutVal::const_val(*val == 1))
+            } else {
+                None
+            }
+        }
+        RExpr::Not(x) => {
+            let inner = popcount_leaf_val(rtl, x)?;
+            compose_lutvals(0x1, &[inner])
+        }
+        RExpr::Xor(a, b) => {
+            let va = popcount_leaf_val(rtl, a)?;
+            let vb = popcount_leaf_val(rtl, b)?;
+            compose_lutvals(0x6, &[va, vb])
+        }
+        RExpr::And(a, b) => {
+            let va = popcount_leaf_val(rtl, a)?;
+            let vb = popcount_leaf_val(rtl, b)?;
+            compose_lutvals(0x8, &[va, vb])
+        }
+        RExpr::Or(a, b) => {
+            let va = popcount_leaf_val(rtl, a)?;
+            let vb = popcount_leaf_val(rtl, b)?;
+            compose_lutvals(0xE, &[va, vb])
+        }
+        // A zero-extended 1-bit term: the matcher already verified every
+        // part above the LSB is a zero constant, so the value is the LSB
+        // part's value.
+        RExpr::Concat(parts) => {
+            let last = parts.last()?;
+            popcount_leaf_val(rtl, last)
+        }
+        _ => None,
+    }
+}
+
+/// G127: emit a popcount form as a LUT compressor tree. `leaves` are the
+/// 1-bit terms from `match_popcount_form`, `out_w` the LHS width. When
+/// `clk_opt` is set the tree outputs are registered into HFFs driving
+/// `lhs` (NBA case); otherwise the final compressor LUTs drive the
+/// `lhs` bit nets directly (assign case). Returns false when a leaf
+/// could not be materialized, in which case the caller must leave the
+/// assignment on its existing path.
+fn emit_popcount_lut_tree(
+    d: &mut Design,
+    rtl: &Rtl<'_>,
+    leaves: &[&RExpr<'_>],
+    lhs: &str,
+    out_w: usize,
+    clk_opt: Option<&str>,
+    tag: &str,
+) -> bool {
+    let out_w = out_w.clamp(1, 32);
+    let mut leaf_vals: Vec<LutVal> = Vec::with_capacity(leaves.len());
+    for (k, leaf) in leaves.iter().enumerate() {
+        let Some(v) = popcount_leaf_val(rtl, leaf) else {
+            return false;
+        };
+        // A nested compound leaf (XOR of XORs) can span more than 2
+        // nets; materialize it to a net first so every compressor input
+        // spans at most 2 nets and three of them always fit one LUT6.
+        if v.inputs.len() > 2 {
+            let net = format!("n_pc_{tag}_leaf{k}");
+            emit_lutval(d, &format!("u_pc_{tag}_leaf{k}"), &net, &v);
+            leaf_vals.push(LutVal::net(&net));
+        } else {
+            leaf_vals.push(v);
+        }
+    }
+    let (steps, finals) = plan_popcount_tree(leaf_vals, tag);
+    // The final value at each output weight is the O of one compressor
+    // LUT (or, rarely, a leaf net): that LUT drives the lhs bit net
+    // directly in the combinational case, or an HFF in the clocked case.
+    let mut final_step: HashMap<String, usize> = HashMap::new();
+    for (i, net) in finals.iter().enumerate().take(out_w) {
+        if !net.is_empty() {
+            final_step.insert(net.clone(), i);
+        }
+    }
+    for (si, step) in steps.iter().enumerate() {
+        let sum_out = match final_step.get(&step.sum_net) {
+            Some(&w) if clk_opt.is_none() => bit_name(lhs, out_w, w),
+            _ => step.sum_net.clone(),
+        };
+        let carry_out = match final_step.get(&step.carry_net) {
+            Some(&w) if clk_opt.is_none() => bit_name(lhs, out_w, w),
+            _ => step.carry_net.clone(),
+        };
+        emit_lutval(
+            d,
+            &format!("u_pc_{tag}_sum{si}"),
+            &sum_out,
+            &step.sum_in,
+        );
+        emit_lutval(
+            d,
+            &format!("u_pc_{tag}_cry{si}"),
+            &carry_out,
+            &step.carry_in,
+        );
+    }
+    if let Some(clk) = clk_opt {
+        for w in 0..out_w {
+            let Some(net) = finals.get(w).filter(|n| !n.is_empty()) else {
+                continue;
+            };
+            let qnet = bit_name(lhs, out_w, w);
+            if *net == qnet {
+                continue;
+            }
+            let ff = format!("u_pc_{tag}_ff{w}");
+            d.add_cell(&ff, CellKind::Hff);
+            d.connect(clk, &ff, "CLK");
+            d.connect(net, &ff, "D");
+            d.connect(&qnet, &ff, "Q");
+        }
+    } else {
+        // A final value that is a leaf net (no compressor produced it)
+        // still needs a driver: a BUF LUT. This does not happen for a
+        // matched popcount (every weight is reduced), but stay total.
+        for w in 0..out_w {
+            let Some(net) = finals.get(w).filter(|n| !n.is_empty()) else {
+                continue;
+            };
+            let qnet = bit_name(lhs, out_w, w);
+            if *net == qnet {
+                continue;
+            }
+            let produced = steps
+                .iter()
+                .any(|s| s.sum_net == *net || s.carry_net == *net);
+            if !produced {
+                emit_lutval(
+                    d,
+                    &format!("u_pc_{tag}_buf{w}"),
+                    &qnet,
+                    &LutVal::net(net),
+                );
+            }
+        }
+    }
+    true
+}
+
+/// G127: the single popcount decision point. Scans the module's assigns
+/// and NBAs for whole-RHS popcount forms, emits each as a LUT
+/// compressor tree, and removes the consumed entries so no later stage
+/// re-lowers them. Returns the number of forms lowered.
+pub(crate) fn apply_popcount_lut_pass<'a>(
+    rtl: &mut Rtl<'a>,
+    d: &mut Design,
+    clk: &str,
+) -> usize {
+    let wmap = mul_wmap(rtl);
+    let mut lowered = 0usize;
+    let mut tag = 0usize;
+    let assigns = std::mem::take(&mut rtl.assigns);
+    let mut keep_assigns = Vec::new();
+    for (lhs, bit, rhs) in assigns {
+        if bit.is_none() && sig_depth(rtl, lhs) == 0 {
+            let out_w = wmap.get(lhs).copied().unwrap_or(1);
+            if let Some(leaves) = match_popcount_form(&rhs, rtl, &wmap) {
+                tag += 1;
+                let t = format!("a{tag}");
+                if emit_popcount_lut_tree(d, rtl, &leaves, lhs, out_w, None, &t) {
+                    lowered += 1;
+                    continue;
+                }
+            }
+        }
+        keep_assigns.push((lhs, bit, rhs));
+    }
+    rtl.assigns = keep_assigns;
+    let nbas = std::mem::take(&mut rtl.nbas);
+    let mut keep_nbas = Vec::new();
+    for (lhs, bit, rhs) in nbas {
+        if bit.is_none() && sig_depth(rtl, lhs) == 0 {
+            let out_w = wmap.get(lhs).copied().unwrap_or(1);
+            if let Some(leaves) = match_popcount_form(&rhs, rtl, &wmap) {
+                tag += 1;
+                let t = format!("n{tag}");
+                if emit_popcount_lut_tree(d, rtl, &leaves, lhs, out_w, Some(clk), &t) {
+                    lowered += 1;
+                    continue;
+                }
+            }
+        }
+        keep_nbas.push((lhs, bit, rhs));
+    }
+    rtl.nbas = keep_nbas;
+    lowered
+}
+
 /// G126: Carry4-based array multiplier for small unsigned products, the low
 /// `out_w` bits of `a * b` (requires `out_w <= wa + wb`). The operands are
 /// bit nets, LSB first, so slices, constants, and concats lower without a

@@ -3115,6 +3115,13 @@ fn flatten_leftover_signal(rtl: &Rtl, ug: &ug901::Ug901ModuleAttrs) -> Option<St
                         continue;
                     }
                 }
+                // G127: a whole-RHS popcount form lowers exactly in the
+                // popcount pass, so it is not a leftover cone. Without
+                // this the cap drops every combinational popcount sum
+                // before the pass runs.
+                if ug901::popcount_form_eligible(rhs, rtl, &wmap) {
+                    continue;
+                }
                 return Some(lhs.to_string());
             }
         }
@@ -7578,6 +7585,113 @@ fn lower_onehot_rexpr<'a>(
     }
 }
 
+/// G127: bit terms of an expression, LSB first, descending through the
+/// bitwise operators so `$countones(a ^ b)` (Hamming distance) yields
+/// true 1-bit XOR terms instead of whole shifted expressions (the old
+/// `bit_extract` path returns `Shr(e, k)`, the whole expression, which
+/// the ripple counter then miscounts). Returns None for an argument
+/// whose bits cannot be reduced this way; the caller keeps the ripple
+/// counter for those.
+fn countbits_bit_terms<'a>(p: &P<'a>, expr: &RExpr<'a>) -> Option<Vec<RExpr<'a>>> {
+    match expr {
+        RExpr::Ident(_) | RExpr::Range(..) | RExpr::Bit(..) | RExpr::Concat(_) => {
+            Some(extract_expr_bits_lsb(p, expr))
+        }
+        RExpr::Xor(a, b) | RExpr::And(a, b) | RExpr::Or(a, b) => {
+            let ta = countbits_bit_terms(p, a)?;
+            let tb = countbits_bit_terms(p, b)?;
+            let n = ta.len().max(tb.len());
+            let zero = RExpr::Const {
+                val: 0,
+                width: 1,
+                care: 1,
+            };
+            let mut out = Vec::with_capacity(n);
+            for k in 0..n {
+                let x = ta.get(k).cloned().unwrap_or(zero.clone());
+                let y = tb.get(k).cloned().unwrap_or(zero.clone());
+                let node = match expr {
+                    RExpr::Xor(_, _) => RExpr::Xor(p.alloc(x), p.alloc(y)),
+                    RExpr::And(_, _) => RExpr::And(p.alloc(x), p.alloc(y)),
+                    _ => RExpr::Or(p.alloc(x), p.alloc(y)),
+                };
+                out.push(node);
+            }
+            Some(out)
+        }
+        RExpr::Not(a) => {
+            let ta = countbits_bit_terms(p, a)?;
+            Some(ta.into_iter().map(|t| RExpr::Not(p.alloc(t))).collect())
+        }
+        RExpr::Shr(a, sh) => {
+            let k = match **sh {
+                RExpr::Const { val, .. } => val,
+                _ => return None,
+            };
+            let ta = countbits_bit_terms(p, a)?;
+            let n = ta.len();
+            let k = (k as usize).min(n);
+            let mut out: Vec<RExpr<'a>> = ta.into_iter().skip(k).collect();
+            let zero = RExpr::Const {
+                val: 0,
+                width: 1,
+                care: 1,
+            };
+            while out.len() < n {
+                out.push(zero.clone());
+            }
+            Some(out)
+        }
+        RExpr::Shl(a, sh) => {
+            let k = match **sh {
+                RExpr::Const { val, .. } => val,
+                _ => return None,
+            };
+            let ta = countbits_bit_terms(p, a)?;
+            let n = ta.len();
+            let k = (k as usize).min(n);
+            let zero = RExpr::Const {
+                val: 0,
+                width: 1,
+                care: 1,
+            };
+            let mut out: Vec<RExpr<'a>> = vec![zero; k];
+            out.extend(ta.into_iter().take(n - k));
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
+/// G127: pairwise-fold 1-bit terms into a balanced Add tree. A balanced
+/// tree keeps every intermediate width small (an Add's width is the max
+/// of its children) and avoids the deep spine a left-nested sum builds.
+fn balanced_add_tree<'a>(p: &P<'a>, terms: Vec<RExpr<'a>>) -> RExpr<'a> {
+    let mut level = terms;
+    if level.is_empty() {
+        return RExpr::Const {
+            val: 0,
+            width: 1,
+            care: 1,
+        };
+    }
+    while level.len() > 1 {
+        let mut next: Vec<RExpr<'a>> = Vec::with_capacity(level.len().div_ceil(2));
+        let mut i = 0;
+        while i + 1 < level.len() {
+            let a = level[i].clone();
+            let b = level[i + 1].clone();
+            next.push(RExpr::Add(p.alloc(a), p.alloc(b)));
+            i += 2;
+        }
+        if i < level.len() {
+            next.push(level[i].clone());
+        }
+        level = next;
+    }
+    level.pop().unwrap()
+}
+
 fn lower_countbits_rexpr<'a>(
     p: &P<'a>,
     arg: RExpr<'a>,
@@ -7624,6 +7738,20 @@ fn lower_countbits_rexpr<'a>(
             width: out_w,
             care: care_mask(out_w),
         });
+    }
+    // G127: route `$countones` / `$countbits` through the popcount pass:
+    // build a balanced Add tree over the 1-bit terms instead of the
+    // serial ripple counter. The pass lowers the tree as a LUT
+    // compressor tree; the Add tree is also the form a manual bit-sum
+    // takes, so both go through the one decision point. When the bit
+    // terms cannot be extracted (an exotic argument), keep the ripple
+    // counter below, as before.
+    if let Some(terms) = countbits_bit_terms(p, &arg) {
+        let mut terms: Vec<RExpr<'a>> = terms;
+        if !count_1 {
+            terms = terms.into_iter().map(|t| RExpr::Not(p.alloc(t))).collect();
+        }
+        return Ok(balanced_add_tree(p, terms));
     }
     // Build bitwise ripple counter over the 1-bit terms using pure Xor/And/Or (zero RExpr::Add nodes).
     let mut acc_bits: Vec<RExpr<'a>> = vec![
@@ -22902,6 +23030,13 @@ fn synth_rtl_inner(rtl: &Rtl, is_top: bool) -> Result<Design, String> {
                 ) {
                     continue;
                 }
+                // G127: a capped module still gets its popcount forms as
+                // LUT trees, the same lowering the popcount pass applies.
+                if ug901::lower_popcount(
+                    &mut d, &rtl_owned, &cap_wmap, lhs, rhs, Some(clk), &tag,
+                ) {
+                    continue;
+                }
             }
             if is_mac_rhs(rhs) {
                 emit_mac27(&mut d, format!("u_mac{n_mac}"), rhs, lhs, true);
@@ -22924,6 +23059,7 @@ fn synth_rtl_inner(rtl: &Rtl, is_top: bool) -> Result<Design, String> {
                 None,
                 &tag,
             );
+            ug901::lower_popcount(&mut d, &rtl_owned, &cap_wmap, lhs, rhs, None, &tag);
         }
         if n_mac > 0 {
             d.attrs.set("DSP_BEFORE_FLATTEN_CAP", &n_mac.to_string());
@@ -22938,6 +23074,10 @@ fn synth_rtl_inner(rtl: &Rtl, is_top: bool) -> Result<Design, String> {
     let mut lowered_unpacked: HashSet<String> = HashSet::new();
 
     ug901::apply_ug901_dsp_pass(&mut rtl_owned, &mut d, clk, &ug_attrs, prop_arena, &mut n_mac);
+    // G127: popcount / Hamming-weight sums lower as LUT compressor trees
+    // at this one decision point, before the NBA loop's lossy
+    // `rexpr_to_bit` fallback can drop their upper bits.
+    let _n_popcount = ug901::apply_popcount_lut_pass(&mut rtl_owned, &mut d, clk);
     ug901::apply_ug901_srl_pass(
         &mut rtl_owned,
         &mut d,
@@ -26863,6 +27003,424 @@ endmodule
         assert_eq!(hffs, 0, "capped small MAC has no flops");
         assert_eq!(luts, 80, "capped small MAC is 80 LUTs, got {luts}");
         assert_eq!(carry4s, 18, "capped small MAC is 18 Carry4, got {carry4s}");
+    }
+
+    // G127: popcount / Hamming weight as LUT compressor trees, not
+    // serial carry-adder chains. The single decision point is the
+    // popcount pass in ug901.rs; the manual bit-sum, `$countones`, and
+    // `$countones(a ^ b)` (Hamming distance) all route through it.
+    // Vivado reference (RESEARCH.md 1.8.3): popcount32 is 53 LUTs /
+    // 0 Carry4. The compressor tree is 26 full adders plus 5 half
+    // adders, the optimum for a full/half-adder Wallace tree, so
+    // popcount32 is 62 LUTs / 0 Carry4 (1.17x Vivado, inside the 1.2x
+    // stop condition). Each test pins exact cell counts; the sim tests
+    // prove the tree computes the right value.
+    const G127_SUM32: &str = "a[0]+a[1]+a[2]+a[3]+a[4]+a[5]+a[6]+a[7]+a[8]+a[9]+a[10]+a[11]+a[12]+a[13]+a[14]+a[15]+a[16]+a[17]+a[18]+a[19]+a[20]+a[21]+a[22]+a[23]+a[24]+a[25]+a[26]+a[27]+a[28]+a[29]+a[30]+a[31]";
+
+    fn g127_vectors() -> Vec<(u64, u64)> {
+        // Corners plus a deterministic pseudo-random sweep (xorshift, fixed seed).
+        let mut v = vec![
+            (0, 0),
+            (0, 0xffff_ffff),
+            (0xffff_ffff, 0),
+            (0xffff_ffff, 0xffff_ffff),
+            (0xaaaa_aaaa, 0x5555_5555),
+            (0x5555_5555, 0xaaaa_aaaa),
+            (1, 0),
+            (0x8000_0000, 0),
+            (0x1234_5678, 0xdead_beef),
+            (0x0f0f_0f0f, 0xf0f0_f0f0),
+        ];
+        let mut s: u64 = 0x1234_5678_9abc_def0;
+        for _ in 0..65 {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            let x = s & 0xffff_ffff;
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            let y = s & 0xffff_ffff;
+            v.push((x, y));
+        }
+        v
+    }
+
+    #[test]
+    fn g127_comb_popcount32_manual_maps_to_lut_tree() {
+        let src = format!(
+            "module pc(input [31:0] a, output [5:0] out);\n  assign out = {G127_SUM32};\nendmodule\n"
+        );
+        let d = synth_sv(&src, "pc.sv").expect("synth");
+        let (luts, carry4s, hffs, dsps) = g126_counts(&d);
+        assert_eq!(dsps, 0, "popcount32 must not use a DSP");
+        assert_eq!(hffs, 0, "combinational popcount32 has no flops");
+        assert_eq!(carry4s, 0, "popcount32 must use no Carry4, got {carry4s}");
+        assert_eq!(luts, 62, "popcount32 LUT tree is 62 LUTs, got {luts}");
+    }
+
+    #[test]
+    fn g127_reg_popcount32_manual_maps_to_lut_tree() {
+        let src = format!(
+            "module pc(input logic clk, input logic [31:0] a, output logic [5:0] out);\n  always_ff @(posedge clk) out <= {G127_SUM32};\nendmodule\n"
+        );
+        let d = synth_sv(&src, "pc.sv").expect("synth");
+        let (luts, carry4s, hffs, dsps) = g126_counts(&d);
+        assert_eq!(dsps, 0, "registered popcount32 must not use a DSP");
+        assert_eq!(carry4s, 0, "registered popcount32 must use no Carry4, got {carry4s}");
+        assert_eq!(luts, 62, "registered popcount32 LUT tree is 62 LUTs, got {luts}");
+        assert_eq!(hffs, 6, "registered popcount32 registers all 6 bits, got {hffs}");
+    }
+
+    #[test]
+    fn g127_comb_popcount16_manual_maps_to_lut_tree() {
+        let src = r#"
+module pc(input [15:0] a, output [4:0] out);
+  assign out = a[0]+a[1]+a[2]+a[3]+a[4]+a[5]+a[6]+a[7]+a[8]+a[9]+a[10]+a[11]+a[12]+a[13]+a[14]+a[15];
+endmodule
+"#;
+        let d = synth_sv(src, "pc.sv").expect("synth");
+        let (luts, carry4s, _, dsps) = g126_counts(&d);
+        assert_eq!(dsps, 0, "popcount16 must not use a DSP");
+        assert_eq!(carry4s, 0, "popcount16 must use no Carry4, got {carry4s}");
+        assert_eq!(luts, 30, "popcount16 LUT tree is 30 LUTs, got {luts}");
+    }
+
+    #[test]
+    fn g127_comb_popcount8_manual_maps_to_lut_tree() {
+        let src = r#"
+module pc(input [7:0] a, output [3:0] out);
+  assign out = a[0]+a[1]+a[2]+a[3]+a[4]+a[5]+a[6]+a[7];
+endmodule
+"#;
+        let d = synth_sv(src, "pc.sv").expect("synth");
+        let (luts, carry4s, _, dsps) = g126_counts(&d);
+        assert_eq!(dsps, 0, "popcount8 must not use a DSP");
+        assert_eq!(carry4s, 0, "popcount8 must use no Carry4, got {carry4s}");
+        assert_eq!(luts, 14, "popcount8 LUT tree is 14 LUTs, got {luts}");
+    }
+
+    #[test]
+    fn g127_comb_countones32_maps_to_lut_tree() {
+        let src = r#"
+module pc(input [31:0] a, output [5:0] out);
+  assign out = $countones(a);
+endmodule
+"#;
+        let d = synth_sv(src, "pc.sv").expect("synth");
+        let (luts, carry4s, hffs, dsps) = g126_counts(&d);
+        assert_eq!(dsps, 0, "$countones32 must not use a DSP");
+        assert_eq!(hffs, 0, "combinational $countones32 has no flops");
+        assert_eq!(carry4s, 0, "$countones32 must use no Carry4, got {carry4s}");
+        assert_eq!(luts, 62, "$countones32 LUT tree is 62 LUTs, got {luts}");
+    }
+
+    #[test]
+    fn g127_reg_countones32_maps_to_lut_tree() {
+        let src = r#"
+module pc(input logic clk, input logic [31:0] a, output logic [5:0] out);
+  always_ff @(posedge clk) out <= $countones(a);
+endmodule
+"#;
+        let d = synth_sv(src, "pc.sv").expect("synth");
+        let (luts, carry4s, hffs, dsps) = g126_counts(&d);
+        assert_eq!(dsps, 0, "registered $countones32 must not use a DSP");
+        assert_eq!(carry4s, 0, "registered $countones32 must use no Carry4, got {carry4s}");
+        assert_eq!(luts, 62, "registered $countones32 LUT tree is 62 LUTs, got {luts}");
+        assert_eq!(hffs, 6, "registered $countones32 registers all 6 bits, got {hffs}");
+    }
+
+    #[test]
+    fn g127_comb_countones_slice16_maps_to_lut_tree() {
+        let src = r#"
+module pc(input [31:0] a, output [4:0] out);
+  assign out = $countones(a[15:0]);
+endmodule
+"#;
+        let d = synth_sv(src, "pc.sv").expect("synth");
+        let (luts, carry4s, _, dsps) = g126_counts(&d);
+        assert_eq!(dsps, 0, "$countones of a slice must not use a DSP");
+        assert_eq!(carry4s, 0, "$countones of a slice must use no Carry4, got {carry4s}");
+        assert_eq!(luts, 30, "$countones of a 16-bit slice is 30 LUTs, got {luts}");
+    }
+
+    #[test]
+    fn g127_comb_hamming32_maps_to_lut_tree() {
+        let src = r#"
+module pc(input [31:0] a, input [31:0] b, output [5:0] out);
+  assign out = $countones(a ^ b);
+endmodule
+"#;
+        let d = synth_sv(src, "pc.sv").expect("synth");
+        let (luts, carry4s, hffs, dsps) = g126_counts(&d);
+        assert_eq!(dsps, 0, "hamming32 must not use a DSP");
+        assert_eq!(hffs, 0, "combinational hamming32 has no flops");
+        assert_eq!(carry4s, 0, "hamming32 must use no Carry4, got {carry4s}");
+        // The per-bit XOR folds into the first-level full-adder LUTs by
+        // truth-table composition, so hamming costs the same as popcount.
+        assert_eq!(luts, 62, "hamming32 LUT tree is 62 LUTs, got {luts}");
+    }
+
+    #[test]
+    fn g127_reg_hamming32_maps_to_lut_tree() {
+        let src = r#"
+module pc(input logic clk, input logic [31:0] a, input logic [31:0] b, output logic [5:0] out);
+  always_ff @(posedge clk) out <= $countones(a ^ b);
+endmodule
+"#;
+        let d = synth_sv(src, "pc.sv").expect("synth");
+        let (luts, carry4s, hffs, dsps) = g126_counts(&d);
+        assert_eq!(dsps, 0, "registered hamming32 must not use a DSP");
+        assert_eq!(carry4s, 0, "registered hamming32 must use no Carry4, got {carry4s}");
+        assert_eq!(luts, 62, "registered hamming32 LUT tree is 62 LUTs, got {luts}");
+        assert_eq!(hffs, 6, "registered hamming32 registers all 6 bits, got {hffs}");
+    }
+
+    #[test]
+    fn g127_comb_countzeros32_maps_to_lut_tree() {
+        let src = r#"
+module pc(input [31:0] a, output [5:0] out);
+  assign out = $countbits(a, '0);
+endmodule
+"#;
+        let d = synth_sv(src, "pc.sv").expect("synth");
+        let (luts, carry4s, hffs, dsps) = g126_counts(&d);
+        assert_eq!(dsps, 0, "$countbits(a,'0) must not use a DSP");
+        assert_eq!(hffs, 0, "combinational $countbits(a,'0) has no flops");
+        assert_eq!(carry4s, 0, "$countbits(a,'0) must use no Carry4, got {carry4s}");
+        // NOT leaves fold into the first-level full-adder LUTs, so
+        // counting zeros costs the same as counting ones.
+        assert_eq!(luts, 62, "$countbits(a,'0) LUT tree is 62 LUTs, got {luts}");
+    }
+
+    #[test]
+    fn g127_hpopcount_style_wire_reg_maps_to_lut_tree() {
+        // The ip/h_popcount form: a combinational wire holds the sum and
+        // a register holds the count. Before G127 the sum was dropped by
+        // the flatten cap and the count was 6 LUTs / 6 HFFs of nothing.
+        // The 68 LUTs are the 62-LUT tree plus 6 BUF LUTs: the generic
+        // reg loop emits one LUT per D bit even for a plain wire read
+        // (`count <= pc`), pre-existing behaviour (a plain `q <= d`
+        // register is 6 LUTs / 6 HFFs the same way). Eliminating those
+        // BUFs is G128 LUT-tail scope, not the popcount decision.
+        let src = format!(
+            "module pc(input logic clk, input logic [31:0] din, output logic [5:0] count);\n  wire [5:0] pc = {G127_SUM32_DI};\n  always_ff @(posedge clk) count <= pc;\nendmodule\n",
+            G127_SUM32_DI = G127_SUM32.replace("a[", "din[")
+        );
+        let d = synth_sv(&src, "pc.sv").expect("synth");
+        let (luts, carry4s, hffs, dsps) = g126_counts(&d);
+        assert_eq!(dsps, 0, "h_popcount style must not use a DSP");
+        assert_eq!(carry4s, 0, "h_popcount style must use no Carry4, got {carry4s}");
+        assert_eq!(luts, 68, "h_popcount style is 62 tree LUTs + 6 reg BUFs, got {luts}");
+        assert_eq!(hffs, 6, "h_popcount style registers all 6 bits, got {hffs}");
+    }
+
+    #[test]
+    fn g127_cap_path_popcount_maps_to_lut_tree() {
+        // The module is capped by the leftover `r` cone (a sum of two
+        // products plus an addend, which no whole-RHS form matches), but
+        // the popcount `p` must still lower to a LUT tree in the cap
+        // path instead of being dropped with the module.
+        let src = format!(
+            "module m(input [31:0] a,\n  input [15:0] x, input [15:0] y, input [15:0] z, input [15:0] w, input [31:0] v,\n  output [5:0] p, output [31:0] r);\n  assign p = {G127_SUM32};\n  assign r = (x * y) + (z * w) + v;\nendmodule\n"
+        );
+        let d = synth_sv(&src, "m.sv").expect("synth");
+        assert_eq!(d.attrs.get("FLATTEN_CAP"), Some("1"), "the leftover cone must still cap the module");
+        let (luts, carry4s, hffs, dsps) = g126_counts(&d);
+        assert_eq!(dsps, 0, "capped popcount must not use a DSP");
+        assert_eq!(hffs, 0, "capped popcount has no flops");
+        assert_eq!(carry4s, 0, "capped popcount must use no Carry4, got {carry4s}");
+        assert_eq!(luts, 62, "capped popcount is 62 LUTs, got {luts}");
+    }
+
+    #[test]
+    fn g127_comb_popcount32_zero_extended_maps_to_lut_tree() {
+        // Zero-extended 1-bit terms: the form the VHDL explicit-sum
+        // popcount translates to (`{5'b00000, a[i]}`), and a form SV
+        // code writes directly. Each concat's value is 0 or 1, so the
+        // sum is a popcount.
+        let mut terms = String::new();
+        for i in 0..32 {
+            if i > 0 {
+                terms.push_str(" + ");
+            }
+            terms.push_str(&format!("({{5'b00000, a[{i}]}})"));
+        }
+        let src = format!(
+            "module pc(input [31:0] a, output [5:0] out);\n  assign out = {terms};\nendmodule\n"
+        );
+        let d = synth_sv(&src, "pc.sv").expect("synth");
+        let (luts, carry4s, hffs, dsps) = g126_counts(&d);
+        assert_eq!(dsps, 0, "zero-extended popcount32 must not use a DSP");
+        assert_eq!(hffs, 0, "combinational zero-extended popcount32 has no flops");
+        assert_eq!(carry4s, 0, "zero-extended popcount32 must use no Carry4, got {carry4s}");
+        assert_eq!(luts, 62, "zero-extended popcount32 LUT tree is 62 LUTs, got {luts}");
+    }
+
+    #[test]
+    fn g127_comb_popcount32_zero_extended_sim_values() {
+        let mut terms = String::new();
+        for i in 0..32 {
+            if i > 0 {
+                terms.push_str(" + ");
+            }
+            terms.push_str(&format!("({{5'b00000, a[{i}]}})"));
+        }
+        let src = format!(
+            "module pc(input [31:0] a, output [5:0] out);\n  assign out = {terms};\nendmodule\n"
+        );
+        let mut d = synth_sv(&src, "pc.sv").expect("synth");
+        g126_bit_blast_ports(&mut d);
+        let mut sim = helion_sim::Sim::new(&d);
+        for (x, _) in g127_vectors() {
+            g126_drive(&mut sim, "a", 32, x);
+            let got = g126_sample(&sim, "out", 6).expect("out must be driven");
+            let want = (x as u32).count_ones() as u64;
+            assert_eq!(got, want, "zero-extended popcount32: popcount({x:#010x}) = {want}, sim gave {got}");
+        }
+    }
+
+    #[test]
+    fn g127_two_bit_sum_is_not_a_popcount() {
+        // Below the 3-leaf threshold: a 2-bit sum lowers as a plain add,
+        // not through the popcount pass.
+        let src = r#"
+module pc(input [1:0] a, output [1:0] out);
+  assign out = a[0] + a[1];
+endmodule
+"#;
+        let d = synth_sv(src, "pc.sv").expect("synth");
+        let (luts, carry4s, _, dsps) = g126_counts(&d);
+        assert_eq!(dsps, 0, "2-bit sum must not use a DSP");
+        assert_eq!(carry4s, 0, "2-bit sum must use no Carry4, got {carry4s}");
+        assert_eq!(luts, 2, "2-bit sum is 2 LUTs, got {luts}");
+    }
+
+    #[test]
+    fn g127_wide_bus_add_is_not_a_popcount() {
+        // A sum of two multi-bit buses is a normal add, not a popcount:
+        // it must still reach the Carry4 adder.
+        let src = r#"
+module pc(input [7:0] a, input [7:0] b, output [8:0] out);
+  assign out = a + b;
+endmodule
+"#;
+        let d = synth_sv(src, "pc.sv").expect("synth");
+        let (luts, carry4s, _, dsps) = g126_counts(&d);
+        assert_eq!(dsps, 0, "8-bit bus add must not use a DSP");
+        assert_eq!(luts, 9, "8-bit bus add is 9 LUTs, got {luts}");
+        assert_eq!(carry4s, 2, "8-bit bus add is 2 Carry4, got {carry4s}");
+    }
+
+    #[test]
+    fn g127_mixed_sum_is_not_a_popcount() {
+        // A sum with a wide leaf (the 8-bit bus `b`) is not a popcount
+        // form: it must take the generic Carry4 adder path, not the
+        // popcount tree. Counts only: the generic lowering of this
+        // mixed-width form has a pre-existing value bug (it computes
+        // `b - (a[0]+a[1])`, identical on the base commit), so no value
+        // assertion here; fixing that adder is out of G127 scope.
+        let src = r#"
+module pc(input [1:0] a, input [7:0] b, output [8:0] out);
+  assign out = a[0] + a[1] + b;
+endmodule
+"#;
+        let d = synth_sv(src, "pc.sv").expect("synth");
+        let (luts, carry4s, _, dsps) = g126_counts(&d);
+        assert_eq!(dsps, 0, "mixed sum must not use a DSP");
+        // 25 LUTs, 0 Carry4: the generic LUT adder path, identical on
+        // the base commit. A false popcount match would emit a 2-LUT
+        // tree over the three terms instead.
+        assert_eq!(luts, 25, "mixed sum must stay on the generic LUT adder path, got {luts} LUTs");
+        assert_eq!(carry4s, 0, "mixed sum uses no Carry4, got {carry4s}");
+    }
+
+    #[test]
+    fn g127_comb_popcount32_sim_values() {
+        let src = format!(
+            "module pc(input [31:0] a, output [5:0] out);\n  assign out = {G127_SUM32};\nendmodule\n"
+        );
+        let mut d = synth_sv(&src, "pc.sv").expect("synth");
+        g126_bit_blast_ports(&mut d);
+        let mut sim = helion_sim::Sim::new(&d);
+        for (x, _) in g127_vectors() {
+            g126_drive(&mut sim, "a", 32, x);
+            let got = g126_sample(&sim, "out", 6).expect("out must be driven");
+            let want = (x as u32).count_ones() as u64;
+            assert_eq!(got, want, "comb popcount32: popcount({x:#010x}) = {want}, sim gave {got}");
+        }
+    }
+
+    #[test]
+    fn g127_reg_popcount32_sim_values() {
+        let src = format!(
+            "module pc(input logic clk, input logic [31:0] a, output logic [5:0] out);\n  always_ff @(posedge clk) out <= {G127_SUM32};\nendmodule\n"
+        );
+        let mut d = synth_sv(&src, "pc.sv").expect("synth");
+        g126_bit_blast_ports(&mut d);
+        let mut sim = helion_sim::Sim::new(&d);
+        for (x, _) in g127_vectors() {
+            g126_drive(&mut sim, "a", 32, x);
+            sim.step_posedge(10);
+            let got = g126_sample(&sim, "out", 6).expect("out must be driven");
+            let want = (x as u32).count_ones() as u64;
+            assert_eq!(got, want, "reg popcount32: popcount({x:#010x}) = {want}, sim gave {got}");
+        }
+    }
+
+    #[test]
+    fn g127_comb_countones32_sim_values() {
+        let src = r#"
+module pc(input [31:0] a, output [5:0] out);
+  assign out = $countones(a);
+endmodule
+"#;
+        let mut d = synth_sv(src, "pc.sv").expect("synth");
+        g126_bit_blast_ports(&mut d);
+        let mut sim = helion_sim::Sim::new(&d);
+        for (x, _) in g127_vectors() {
+            g126_drive(&mut sim, "a", 32, x);
+            let got = g126_sample(&sim, "out", 6).expect("out must be driven");
+            let want = (x as u32).count_ones() as u64;
+            assert_eq!(got, want, "comb $countones32: popcount({x:#010x}) = {want}, sim gave {got}");
+        }
+    }
+
+    #[test]
+    fn g127_comb_hamming32_sim_values() {
+        let src = r#"
+module pc(input [31:0] a, input [31:0] b, output [5:0] out);
+  assign out = $countones(a ^ b);
+endmodule
+"#;
+        let mut d = synth_sv(src, "pc.sv").expect("synth");
+        g126_bit_blast_ports(&mut d);
+        let mut sim = helion_sim::Sim::new(&d);
+        for (x, y) in g127_vectors() {
+            g126_drive(&mut sim, "a", 32, x);
+            g126_drive(&mut sim, "b", 32, y);
+            let got = g126_sample(&sim, "out", 6).expect("out must be driven");
+            let want = ((x as u32) ^ (y as u32)).count_ones() as u64;
+            assert_eq!(got, want, "comb hamming32: popcount({x:#010x} ^ {y:#010x}) = {want}, sim gave {got}");
+        }
+    }
+
+    #[test]
+    fn g127_comb_countzeros32_sim_values() {
+        let src = r#"
+module pc(input [31:0] a, output [5:0] out);
+  assign out = $countbits(a, '0);
+endmodule
+"#;
+        let mut d = synth_sv(src, "pc.sv").expect("synth");
+        g126_bit_blast_ports(&mut d);
+        let mut sim = helion_sim::Sim::new(&d);
+        for (x, _) in g127_vectors() {
+            g126_drive(&mut sim, "a", 32, x);
+            let got = g126_sample(&sim, "out", 6).expect("out must be driven");
+            let want = 32u64 - (x as u32).count_ones() as u64;
+            assert_eq!(got, want, "comb $countbits(a,'0): zeros({x:#010x}) = {want}, sim gave {got}");
+        }
     }
 
     // G126 value guard: simulate the synthesized netlist with helion-sim
