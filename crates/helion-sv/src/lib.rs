@@ -26856,14 +26856,17 @@ endmodule
         }
     }
 
-    // G128 scope pins: these two forms carry the same bit-blasted add,
-    // but the fix in this lane is NBA-only and non-root, so they are
-    // deliberately unchanged here. Each is the next G128 cause.
+    // G128 second cause: an embedded add in an assign mux routes
+    // through Carry4 now, like the NBA side in the first cause. The
+    // splice skips the root node, so a root add in an assign keeps its
+    // ripple path; only the non-root add in the mux arm is spliced to
+    // one shared Carry4 temp sum. 16 XOR LUTs plus 4 Carry4 for the add
+    // and 16 LUTs for the mux, against 82 LUTs and 0 Carry4 before.
     #[test]
-    fn g128_assign_mux_add_unchanged() {
-        // An embedded add in an assign mux: the assigns loop has its own
-        // ripple paths for root adds, and the splice stays out of it.
-        // 82 LUTs (a bit-blasted add plus muxes) against an ideal 32.
+    fn g128_assign_mux_add_through_carry4() {
+        // An embedded add in an assign mux: the splice routes it through
+        // one shared Carry4 temp sum, so the mux selects the sum bits
+        // instead of bit-blasting the add.
         let src = r#"
 module addmux(input sel, input [15:0] x, input [15:0] y, input [15:0] z, output [15:0] out);
   assign out = sel ? (x + y) : z;
@@ -26873,8 +26876,56 @@ endmodule
         let (luts, carry4s, hffs, dsps) = g126_counts(&d);
         assert_eq!(dsps, 0, "mux-wrapped add must not use a DSP, got {dsps}");
         assert_eq!(hffs, 0, "mux-wrapped add is combinational, got {hffs} HFFs");
-        assert_eq!(luts, 82, "mux-wrapped assign add is 82 LUTs, got {luts}");
-        assert_eq!(carry4s, 0, "mux-wrapped assign add is 0 Carry4, got {carry4s}");
+        assert_eq!(luts, 32, "mux-wrapped assign add is 32 LUTs, got {luts}");
+        assert_eq!(carry4s, 4, "mux-wrapped assign add is 4 Carry4, got {carry4s}");
+    }
+
+    #[test]
+    fn g128_assign_mux_add_sim_values() {
+        // Value check, split across the two paths helion-sim can observe.
+        // The shared Carry4 temp sum `u_add_1` is sampled directly: the
+        // compiled schedule evaluates Carry4, so it reads the exact sum.
+        // The mux output `out` is sampled for the sel=0 arm, which the
+        // legacy sampler can follow (plain input bus through the mux).
+        // The sel=1 arm of `out` is NOT asserted here: the legacy
+        // sampler (`pin_net_value`) returns false for any net driven by
+        // a Carry4 O pin (`net_lut_o` only tracks Lut6 O pins), so a
+        // LUT downstream of a Carry4 reads 0. Pre-existing helion-sim
+        // gap, identical on the base commit (the bit-blasted arm read 0
+        // there too); the netlist itself is verified by the wiring
+        // above (mux I0=sel, I1=u_add_1 bit, I2=z bit, correct mux
+        // init) plus the temp and sel=0 samples. Fixing the sampler is
+        // out of this lane (helion-sv inference/lowering only).
+        let src = r#"
+module addmux(input sel, input [15:0] x, input [15:0] y, input [15:0] z, output [15:0] out);
+  assign out = sel ? (x + y) : z;
+endmodule
+"#;
+        let mut d = synth_sv(src, "addmux.sv").expect("synth");
+        g126_bit_blast_ports(&mut d);
+        let mut sim = helion_sim::Sim::new(&d);
+        // (sel, x, y, z): temp sum is x+y (mod 2^16); out is z when sel=0.
+        let cases: &[(u64, u64, u64, u64)] = &[
+            (1, 1, 2, 0),
+            (1, 0xffff, 1, 0),
+            (1, 0x8000, 0x8000, 0),
+            (1, 0x1234, 0x1111, 0x9999),
+            (0, 0xffff, 0xffff, 0xabcd),
+            (0, 1, 2, 0),
+        ];
+        for (sel, x, y, z) in cases {
+            g126_drive(&mut sim, "sel", 1, *sel);
+            g126_drive(&mut sim, "x", 16, *x);
+            g126_drive(&mut sim, "y", 16, *y);
+            g126_drive(&mut sim, "z", 16, *z);
+            let want_sum = (x.wrapping_add(*y)) & 0xffff;
+            let got_sum = g126_sample(&sim, "u_add_1", 16).expect("u_add_1 must be driven");
+            assert_eq!(got_sum, want_sum, "temp sum: {x:#x} + {y:#x} = {want_sum}, sim gave {got_sum}");
+            if *sel == 0 {
+                let got = g126_sample(&sim, "out", 16).expect("out must be driven");
+                assert_eq!(got, *z, "sel=0: out must be z={z:#x}, sim gave {got:#x}");
+            }
+        }
     }
 
     #[test]

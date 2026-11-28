@@ -2805,14 +2805,14 @@ fn try_splice_add<'a>(
 /// an ordinary bus. Wide multiplies stay in place for the DSP steps.
 /// IndexPart and WordAt subtrees are opaque (address math is not a DSP
 /// multiply); Call args are left as written (calls are inlined by now).
-/// G128: in an NBA (never an assign), a non-root whole-vector Add is
-/// likewise replaced by an Ident of a shared temp sum emitted via
-/// `emit_carry4_add_buses` (`splice_adds`, `out_w` is the NBA lhs width).
-/// The root Add keeps its existing lowering (whole-RHS forms are absorbed
-/// in step 1, plain root adds in assigns have the ripple paths), and
-/// assigns keep the multiply splice only, so their dedicated Add paths
-/// are untouched. Iterative post-order rebuild, like
-/// `normalize_mul_operands`.
+/// G128: in an NBA, a non-root whole-vector Add is likewise replaced by
+/// an Ident of a shared temp sum emitted via `emit_carry4_add_buses`
+/// (`splice_adds`, `out_w` is the NBA lhs width). The root Add keeps its
+/// existing lowering (whole-RHS forms are absorbed in step 1, plain root
+/// adds in assigns have the ripple paths). G128 second cause: assigns get
+/// the same non-root treatment, so an add in a mux arm routes through
+/// Carry4 while a root add keeps its ripple path. Iterative post-order
+/// rebuild, like `normalize_mul_operands`.
 fn splice_small_muls<'a, 'e>(
     e: &'e RExpr<'a>,
     d: &mut Design,
@@ -2999,8 +2999,12 @@ pub(crate) fn apply_ug901_dsp_pass<'a>(
     // serves all of them.
     // G128: the same splice also routes an embedded whole-vector Add in
     // an NBA through a shared Carry4 temp sum, so the per-bit NBAs mux
-    // the sum bits instead of bit-blasting the add. Assigns keep the
-    // multiply splice only.
+    // the sum bits instead of bit-blasting the add. G128 second cause:
+    // assigns get the same treatment for non-root Adds (an add in a mux
+    // arm, `assign out = sel ? (x + y) : z`); a root Add still keeps its
+    // existing lowering (whole-RHS forms are absorbed in step 1, plain
+    // root adds have the ripple paths), because the splice skips the
+    // root node.
     {
         let mut state = SpliceState::new(arena);
         for idx in 0..rtl.nbas.len() {
@@ -3035,7 +3039,7 @@ pub(crate) fn apply_ug901_dsp_pass<'a>(
             );
             let out_w = wmap.get(rtl.assigns[idx].0).copied().unwrap_or(0);
             let new_rhs = splice_small_muls(
-                &rhs, d, rtl, &mut wmap, &mut state, false, out_w,
+                &rhs, d, rtl, &mut wmap, &mut state, true, out_w,
             );
             rtl.assigns[idx].2 = new_rhs;
         }
