@@ -32,7 +32,7 @@ on master); the gap record lives here.
 | G125 | VHDL multiply on DSP; reuse the G3 path. | Landed via the coverage lane (see below) |
 | Coverage | The 10-bit decision must cover every multiply form, not just bare a*b / a*b+c over plain idents. | Landed (this lane, hashes in the report) |
 | G127 | Popcount and hamming as LUT trees. | Landed (this lane, hashes in the report) |
-| G130 | Ibex over 62 GB; ibex_multdiv_fast mac_res_signed_6 huge cone; remove unobservable logic first, multipliers to DSP. | Open |
+| G130 | Ibex over 62 GB; ibex_multdiv_fast mac_res_signed_6 huge cone; remove unobservable logic first, multipliers to DSP. | Landed on fm/qor-size-4.5-g130 at 8b45a5d9 |
 | G128 | Rest of the LUT tail, one cause at a time. | Open |
 | CPUs | PicoRV32 and Ibex at most 1.2x Vivado LUTs. | Open |
 
@@ -325,6 +325,109 @@ and `$countones(a ^ b)` was wrong on 68 of 75 sim vectors.
   - A GPC-based tree could close the remaining 62-vs-53 gap
     (1.17x). Not attempted: the full/half-adder tree already meets
     the 1.2x stop condition, and GPCs change the compressor model.
+
+## G130 status (this lane)
+
+The 62 GB figure never reproduced from a repo-visible unit on the v2
+path. Every Ibex unit the repo can build synths and packs in about
+100 MB on v2. The blowup is on the zb fallback path, reached when v2
+rejects an Ibex configuration: `--front=auto` falls back to zb, zb
+has DSP inference OFF, and Ibex multiplies fall through to LUT cones
+in a front end whose elaborator builds per-bit Expr trees (shared
+subexpressions duplicated at every use site). Measured on the multdiv
+module alone through zb: the wide_cone diagnostic fires for
+`mac_res_signed_6`, then RSS grows about 1.4 GB/min (3.39 GB at 2:14,
+5.37 GB at 3:40), reaching 62 GB in about 45 minutes. The full Ibex
+through zb stack-overflows instead. The zb copies are frozen and must
+not be edited, so the fix keeps Ibex units off the zb path by making
+v2 accept the configurations it rejected. Two v2 gaps, both fixed
+here; a third (RegFileLatch) is a residual.
+
+- Gap 1, RegFileFPGA: v2 failed with "'..._en_latch' is a latch; a
+  latch is only supported as a clock gate". The FPGA register file's
+  memory is a LUT RAM whose WCLK pin carries the gated core clock;
+  lower() built hard-cell inputs as data roots, followed the AND into
+  the latch Read, and errored. Fix in
+  `crates/helion-sv/src/v2/lower.rs`: `hard_clock_pins()` maps each
+  hard cell's clock pin to its enable pins (LUT RAM WCLK to WE,
+  RAMB18E1/RAMB36E1 CLKARDCLK to ENARDEN and CLKBWRCLK to ENBWREN,
+  DSP48E1 CLK to none, its inference already passes the root clock),
+  and the hard_ins build resolves a clock pin through `clock_shape`
+  to the root clock and folds the gate enable into the enable pins
+  (two-pass, so pin order does not matter). The fold is load-bearing:
+  without it the cell would act on root edges the RTL gates off. For
+  a single-port BRAM the gate folds into ENARDEN, the port master
+  enable, which gates both the read and the write, so WEA stays the
+  plain write enable. The fold reads the latch DATA (the enable
+  level), not the latch output: exact for a synchronous enable
+  (stable while clk is high, as in Ibex) and it does not capture an
+  enable that toggles while clk is high.
+- Gap 2, RV32BFull: v2 failed with "internal error: synthesis
+  panicked" at `crates/helion-sv/src/v2/mem.rs:230`, indexing
+  `lv.steps[0]` on an empty step list. Root cause: the RV32B ALU's
+  bit-count partial array (`bitcnt_partial`, 32 words of 6 bits, 192
+  bits total) is written whole in always_comb
+  (`bitcnt_partial = '{default: '0};`), so the lvalue has no element
+  step. Fix in `mem.rs`: an empty step list returns the existing
+  RETRY (the memory is declined and built from flops/LUTs), the same
+  path as the other unsupported write forms. The retry warning is
+  quiet for this memory (192 bits is under MIN_BITS 1024).
+
+Config sweep, ibex_simple_system through v2, 18 combos
+(RV32M Fast/SingleCycle/Slow x RV32B None/Full x RegFile FF/FPGA/
+Latch), logs ~/workspace/g130-v2cfg.log (before) and
+~/workspace/g130-v2cfg3.log (after): 3 of 18 passed before the lane,
+6 of 18 after the clock fix, 12 of 18 after both fixes. Passing
+configs, LUTs/FFs: Fast/BNone/FF 6000/2196, Fast/BNone/FPGA
+5305/1204, Fast/BFull/FF 8675/2202, Fast/BFull/FPGA 7962/1210,
+SingleCycle/BNone/FF 6090/2195, SingleCycle/BNone/FPGA 5322/1203,
+SingleCycle/BFull/FF 8751/2201, SingleCycle/BFull/FPGA 7988/1209,
+Slow/BNone/FF 6291/2195, Slow/BNone/FPGA 5651/1203, Slow/BFull/FF
+8993/2201, Slow/BFull/FPGA 8331/1209. All 6 RegFileLatch configs
+still fail (residual below).
+
+Pack evidence, ibex_obs_wrap through v2 synth plus
+helion-xilinx7 pack (log ~/workspace/g130-pack.log): FF/BNone synth
+11.5 s / 80 MB, pack 289 ms / 87 MB, packed 5980 LUTs / 2246 FFs /
+107 carries / 1 DSP (matches tools/qor/baseline.json); FPGA/BNone
+synth 11.3 s / 89 MB, pack 219 ms / 89 MB, packed 5270 / 1254 /
+107 / 1 DSP; FF/RV32BFull synth 24.0 s / 132 MB, pack 421 ms /
+134 MB, packed 8616 / 2252 / 147 / 1 DSP. Every fixed Ibex unit
+packs in about 100 MB, far under the 8 GB target. The 62 GB was the
+zb fallback, not the packer.
+
+Tests: three new regression tests in
+`crates/helion-sv/tests/v2_hard.rs`:
+`g130_gated_clock_lutram_we_is_folded` (two RAM32M cells, WCLK is
+the root clock, WE is a Lut6 AND of we and the gate enable,
+init 0x8888_8888_8888_8888, no en_q net survives),
+`g130_gated_clock_bram_en_is_folded` (RAMB18E1, CLKARDCLK is the
+root clock, ENARDEN is the gate enable, WEA stays the plain write
+enable), `g130_whole_memory_write_falls_back_to_flops` (no BlackBox
+cell, helion-sim values din+1 exact for 0, 1, 5, 62, 63). The
+behavioral (Verilator co-sim) guard for the gate fold is
+`tools/svcheck/tests_hard/gated_lutram.sv` and `gated_bram.sv`,
+added to the corpus; svcheck could not run on this VM (no
+verilator 5.x installed, apt cannot fetch it), so that guard is
+unrun here and must be run where verilator exists.
+
+Residuals from this lane (not fixed here):
+- RegFileLatch: all 6 configs still fail v2 with "line 7409: a
+  latch must assign the whole signal" (v2/exec.rs:1769). The latch
+  register file's always_latch blocks assign one element mem[i]
+  (32 of 1024 bits) per block; v2 requires the whole signal.
+  Fixing it needs latch-as-storage in the back end (the back end
+  only supports latches as clock gates). Until it lands, the latch
+  config still drops to the zb fallback and still blows up there.
+- ibex_dummy_instr: "streaming operators are not supported (at
+  '<<')" (prim_lfsr, line 25088). Affects SecureIbex /
+  DummyInstructions configs; a separate v2 gap.
+- The DSP-sharing gap is unchanged: the single-cycle Ibex uses 3
+  DSPs where Vivado uses 1 for its ibex build.
+- The zb front end still cannot synth Ibex-scale designs; the
+  cluster-side confirmation of which Ibex configurations the
+  309-design sweep runs, and a rerun of the failing ones on the
+  fixed tip, is still owed by DeepSeek.
 
 ## G128 status
 

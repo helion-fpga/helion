@@ -919,6 +919,36 @@ pub struct Stats {
     pub ands: usize,
 }
 
+/// A hard cell's clock pin and the enable pin(s) a clock gate folds into.
+///
+/// A gated clock is a latch ANDed with a clock (see [`clock_shape`]); the
+/// cell runs on the root clock, and the gate's enables AND into the enable
+/// pin so the cell only acts while the gate is open. Without the fold the
+/// cell would act on root edges the RTL gates off, which is a miscompile.
+/// The latch itself must never reach the data path: reading a latch bit as
+/// data is an error, so a gated clock on a hard-cell pin has to resolve
+/// here, the way flop clocks and DSP clocks already do.
+fn hard_clock_pins(module: &str) -> &'static [(&'static str, &'static [&'static str])] {
+    match module {
+        // LUTRAM (RAM32/64/128/256X1S/D, RAM32M, RAM64M): one write clock,
+        // the write enable carries the gate. The read is asynchronous, so
+        // no other pin needs it.
+        "RAM32X1S" | "RAM32X1D" | "RAM64X1S" | "RAM64X1D" | "RAM128X1S" | "RAM128X1D"
+        | "RAM256X1S" | "RAM256X1D" | "RAM32M" | "RAM64M" => &[("WCLK", &["WE"])],
+        // Block RAM: one clock and one enable per port. The enable also
+        // gates the synchronous read, so folding into it covers both.
+        "RAMB18E1" | "RAMB36E1" => &[
+            ("CLKARDCLK", &["ENARDEN"]),
+            ("CLKBWRCLK", &["ENBWREN"]),
+        ],
+        // DSP48E1: the inference already passes the root clock (a gated
+        // clock refuses the registered-operand path), so there is never
+        // anything to fold; listing it keeps the resolution uniform.
+        "DSP48E1" => &[("CLK", &[])],
+        _ => &[],
+    }
+}
+
 /// Build the netlist of `flat`. Returns it with statistics and the names
 /// of signal bits that nothing drives (they read 0).
 pub fn lower(flat: &Flat) -> Result<(Design, Stats, Vec<String>), String> {
@@ -974,10 +1004,45 @@ pub fn lower(flat: &Flat) -> Result<(Design, Stats, Vec<String>), String> {
         sr: Option<(Lit, bool)>,
     }
     let mut reg_bits: Vec<RegBit> = Vec::new();
-    // Every hard cell is built; its inputs are roots.
+    // Every hard cell is built; its inputs are roots. A clock pin resolves
+    // through `clock_shape` (a gated clock becomes its root clock, and the
+    // gate's enables fold into the cell's enable pins); every other pin is
+    // built as data. Building a gated clock as data would read the latch
+    // bit and fail, so the clock pins must not go through `bl.bit`.
     let mut hard_ins: Vec<Vec<Lit>> = Vec::with_capacity(flat.hard.len());
     for h in &flat.hard {
-        hard_ins.push(h.ins.iter().map(|(_, n, b)| bl.bit(*n, *b)).collect::<Result<_, _>>()?);
+        let clocks = hard_clock_pins(&h.module);
+        let mut ins: Vec<Lit> = Vec::with_capacity(h.ins.len());
+        // (enable pin index, gate enable lits) to fold once all pins exist.
+        let mut folds: Vec<(usize, Vec<Lit>)> = Vec::new();
+        for (pin, n, b) in &h.ins {
+            if let Some((_, en_pins)) = clocks.iter().find(|(c, _)| c == pin) {
+                let ((cn, cb), enables) = clock_shape(flat, *n);
+                let l = bl.bit(cn, cb)?;
+                if !enables.is_empty() {
+                    let mut en_lits = Vec::with_capacity(enables.len());
+                    for (en_n, en_b) in &enables {
+                        en_lits.push(bl.bit(*en_n, *en_b)?);
+                    }
+                    for en_pin in *en_pins {
+                        if let Some(idx) = h.ins.iter().position(|(p, _, _)| p == en_pin) {
+                            folds.push((idx, en_lits.clone()));
+                        }
+                    }
+                }
+                ins.push(l);
+            } else {
+                ins.push(bl.bit(*n, *b)?);
+            }
+        }
+        for (idx, en_lits) in folds {
+            let mut l = ins[idx];
+            for e in en_lits {
+                l = bl.aig.and(l, e);
+            }
+            ins[idx] = l;
+        }
+        hard_ins.push(ins);
     }
     let mut done = 0usize;
     while done < bl.live_regs.len() {
