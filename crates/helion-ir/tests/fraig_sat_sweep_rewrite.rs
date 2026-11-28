@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 
 use helion_ir::{
-    default_pi_pattern, fraig_sat_sweep, intern, partition_candidate_classes, rewrite_aig_4cut,
-    simulate_parallel_64, CellKind, Design, PortDir, Spur, FRAIG_VAR_INIT,
+    default_pi_pattern, fraig_sat_sweep, intern, partition_candidate_classes, resolve,
+    rewrite_aig_4cut, simulate_parallel_64, CellKind, Design, PortDir, Spur, FRAIG_VAR_INIT,
 };
 
 fn eval_comb_dag(d: &Design, inputs: &HashMap<Spur, bool>) -> HashMap<Spur, bool> {
@@ -287,4 +287,129 @@ fn rewrite_aig_4cut_collapses_4input_cascades_and_shares_canonical_4cuts() {
         st.depth_after
     );
     assert_eq!(exhaustive_tt(&d, &inputs, &["y0", "y1"]), before_tt);
+}
+
+/// Two functionally identical cones (`(a & b) | (a & c)` vs `a & (b | c)`),
+/// for the budgeted sweep: budget 0 must merge nothing and report the
+/// stop, a generous budget must merge exactly what the unbounded sweep
+/// merges, and the truth table must hold in both cases.
+fn build_equiv_design() -> Design {
+    let mut d = Design::new("fraig_budget");
+    let inputs = ["a", "b", "c", "d"];
+    for &inp in &inputs {
+        d.add_port(inp, PortDir::In);
+    }
+    d.add_port("y0", PortDir::Out);
+    d.add_port("y1", PortDir::Out);
+    let init_and2 = FRAIG_VAR_INIT[0] & FRAIG_VAR_INIT[1];
+    let init_or2 = FRAIG_VAR_INIT[0] | FRAIG_VAR_INIT[1];
+    let init_xor2 = FRAIG_VAR_INIT[0] ^ FRAIG_VAR_INIT[1];
+    d.add_cell("u_ab", CellKind::Lut6 { init: init_and2 });
+    d.connect("a", "u_ab", "I0");
+    d.connect("b", "u_ab", "I1");
+    d.connect("n_ab", "u_ab", "O");
+    d.add_cell("u_ac", CellKind::Lut6 { init: init_and2 });
+    d.connect("a", "u_ac", "I0");
+    d.connect("c", "u_ac", "I1");
+    d.connect("n_ac", "u_ac", "O");
+    d.add_cell("u_or", CellKind::Lut6 { init: init_or2 });
+    d.connect("n_ab", "u_or", "I0");
+    d.connect("n_ac", "u_or", "I1");
+    d.connect("net_u", "u_or", "O");
+    d.add_cell("v_bc", CellKind::Lut6 { init: init_or2 });
+    d.connect("b", "v_bc", "I0");
+    d.connect("c", "v_bc", "I1");
+    d.connect("n_bc", "v_bc", "O");
+    d.add_cell("v_and", CellKind::Lut6 { init: init_and2 });
+    d.connect("a", "v_and", "I0");
+    d.connect("n_bc", "v_and", "I1");
+    d.connect("net_v", "v_and", "O");
+    d.add_cell("out0", CellKind::Lut6 { init: init_xor2 });
+    d.connect("net_u", "out0", "I0");
+    d.connect("net_v", "out0", "I1");
+    d.connect("y0", "out0", "O");
+    d.add_cell("out1", CellKind::Lut6 { init: init_xor2 });
+    d.connect("net_u", "out1", "I0");
+    d.connect("d", "out1", "I1");
+    d.connect("y1", "out1", "O");
+    d
+}
+
+#[test]
+fn fraig_sat_sweep_budget_stops_early_and_keeps_values() {
+    let inputs = ["a", "b", "c", "d"];
+    let mut d0 = build_equiv_design();
+    let before_tt = exhaustive_tt(&d0, &inputs, &["y0", "y1"]);
+    let st0 = helion_ir::fraig_sat_sweep_with_budget(&mut d0, 0);
+    assert_eq!(st0.total_merged(), 0, "budget 0 must merge nothing");
+    assert!(st0.budget_hit, "budget 0 must report the stop");
+    assert_eq!(exhaustive_tt(&d0, &inputs, &["y0", "y1"]), before_tt);
+
+    let mut d1 = build_equiv_design();
+    let st1 = helion_ir::fraig_sat_sweep_with_budget(&mut d1, 1);
+    assert_eq!(st1.total_merged(), 0, "one query cannot prove a pair (needs both directions)");
+    assert!(st1.budget_hit, "budget 1 must report the stop");
+    assert_eq!(exhaustive_tt(&d1, &inputs, &["y0", "y1"]), before_tt);
+
+    let mut d64 = build_equiv_design();
+    let st64 = helion_ir::fraig_sat_sweep_with_budget(&mut d64, 64);
+    assert!(!st64.budget_hit, "a generous budget must not stop this small sweep");
+    assert!(st64.total_merged() >= 1, "the identical cones must merge");
+    assert_eq!(exhaustive_tt(&d64, &inputs, &["y0", "y1"]), before_tt);
+
+    let mut du = build_equiv_design();
+    let stu = fraig_sat_sweep(&mut du);
+    assert_eq!(st64.total_merged(), stu.total_merged(), "budget 64 must match the unbounded sweep here");
+}
+
+/// The sweep must not merge a LUT into a leaf net when the LUT's output
+/// feeds a hard-cell load: the 7-series packer fractures adder-carry S
+/// LUTs and hard-errors when an S net is not LUT-driven. Regression
+/// test from the QoR-size resynthesis lane (zedboard_mmcm: the
+/// unguarded sweep merged 8 S BUF LUTs into their FF-Q leaf nets and
+/// pack failed on u_cc0_c0.S1).
+#[test]
+fn fraig_sat_sweep_keeps_hard_loads_lut_driven() {
+    let mut d = Design::new("fraig_s_lut_guard");
+    for &inp in &["a", "clk"] {
+        d.add_port(inp, PortDir::In);
+    }
+    d.add_port("y", PortDir::Out);
+    // FF Q net `q` (a sweep leaf) holding `a`.
+    d.add_cell("q_reg", CellKind::Hff);
+    d.connect("a", "q_reg", "D");
+    d.connect("clk", "q_reg", "CLK");
+    d.connect("q", "q_reg", "Q");
+    // BUF LUT `s_net = q` (functionally identical to the leaf `q`).
+    d.add_cell("u_buf", CellKind::Lut6 { init: FRAIG_VAR_INIT[0] });
+    d.connect("q", "u_buf", "I0");
+    d.connect("s_net", "u_buf", "O");
+    // Carry4 with S0 driven by the BUF LUT (a hard-cell load).
+    d.add_cell("u_c", CellKind::Carry4);
+    d.connect("s_net", "u_c", "S0");
+    d.connect("a", "u_c", "DI0");
+    d.connect("a", "u_c", "CI");
+    d.connect("o0", "u_c", "O0");
+    // `y = s_net ^ a` (a LUT load on the BUF, so it is a live candidate).
+    let init_xor2 = FRAIG_VAR_INIT[0] ^ FRAIG_VAR_INIT[1];
+    d.add_cell("u_out", CellKind::Lut6 { init: init_xor2 });
+    d.connect("s_net", "u_out", "I0");
+    d.connect("a", "u_out", "I1");
+    d.connect("y", "u_out", "O");
+
+    let inputs = ["a", "q"];
+    let before_tt = exhaustive_tt(&d, &inputs, &["y"]);
+    let luts_before = d.cells.iter().filter(|c| matches!(c.kind, CellKind::Lut6 { .. })).count();
+    let st = fraig_sat_sweep(&mut d);
+    let luts_after = d.cells.iter().filter(|c| matches!(c.kind, CellKind::Lut6 { .. })).count();
+    assert_eq!(luts_before, 2, "BUF plus XOR LUT");
+    assert_eq!(
+        luts_after, luts_before,
+        "the S-driving BUF LUT must survive the sweep (merging it into the FF-Q leaf would leave the S pin without a LUT driver); merged={st:?}"
+    );
+    assert!(
+        d.cells.iter().any(|c| resolve(c.name) == "u_buf"),
+        "u_buf must still exist"
+    );
+    assert_eq!(exhaustive_tt(&d, &inputs, &["y"]), before_tt);
 }

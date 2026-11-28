@@ -91,6 +91,21 @@ fn synth_v2(paths: &[&str], top: Option<&str>, log: &mut dyn FnMut(&str)) -> Res
     }
     LUT_LEVELS.store(s.depth as usize, std::sync::atomic::Ordering::Relaxed);
     say!(log, "zedbit synth: v2 front end, {} LUTs, {} flops, {} LUT levels", s.luts, s.ffs, s.depth);
+    let rw = &s.resynth.rewrite;
+    match &s.resynth.sweep {
+        Some(sw) => say!(
+            log,
+            "zedbit resynth: rewrite {} -> {} LUTs ({} cones, depth {} -> {}), sweep merged {} (budget_hit={})",
+            rw.luts_before, rw.luts_after, rw.cones_rewritten, rw.depth_before, rw.depth_after,
+            sw.total_merged(), sw.budget_hit
+        ),
+        None => say!(
+            log,
+            "zedbit resynth: rewrite {} -> {} LUTs ({} cones, depth {} -> {}), sweep skipped (over {} LUTs)",
+            rw.luts_before, rw.luts_after, rw.cones_rewritten, rw.depth_before, rw.depth_after,
+            helion_sv::v2::resynth::SWEEP_MAX_LUTS
+        ),
+    }
     Ok((s.design, renames, Some(s.rtl)))
 }
 

@@ -16,6 +16,7 @@ pub mod lutram;
 pub mod mem;
 pub mod parse;
 pub mod pre;
+pub mod resynth;
 pub mod rtl;
 pub mod srl;
 
@@ -47,6 +48,8 @@ pub struct Synth {
     /// LUT levels on the longest register-to-register or pad path.
     pub depth: u32,
     pub warnings: Vec<String>,
+    /// What the resynthesis passes did (see [`resynth`]).
+    pub resynth: resynth::ResynthReport,
     /// Every flop with the source register bit it holds.
     pub regmap: Vec<lower::RegMap>,
     /// The elaborated word-level netlist (see [`rtl`]).
@@ -97,6 +100,15 @@ fn run(sources: &[(String, String)], top: Option<&str>, defines: &[(String, Stri
     if hard() && srl::on() {
         srl::infer(&mut design, &mut st);
     }
+    // Resynthesis (QoR-size lane): the 4-cut rewrite, then the SAT
+    // sweep on small networks. Runs after SRL inference so it sees the
+    // final LUT network the packer consumes. `st.luts` is recomputed
+    // from the Design because both passes change the LUT count;
+    // `st.depth` is left as `lower` computed it (it measures the
+    // AIG/mapper depth including carry chains, not the emitted LUT
+    // depth, which the resynthesis stats record separately).
+    let resynth = resynth::apply(&mut design);
+    st.luts = resynth.luts_after;
     // A module whose outputs are all left undriven has no logic: that is
     // a mistake in the source, not a design to build.
     let out_bits: Vec<String> = flat
@@ -129,7 +141,7 @@ fn run(sources: &[(String, String)], top: Option<&str>, defines: &[(String, Stri
             attrs: helion_ir::Attrs::default(),
         });
     }
-    Ok(Synth { design, luts: st.luts, ffs: st.ffs, depth: st.depth, warnings, regmap: st.regmap, rtl })
+    Ok(Synth { design, luts: st.luts, ffs: st.ffs, depth: st.depth, warnings, resynth, regmap: st.regmap, rtl })
 }
 
 /// Synthesize SystemVerilog sources (name, text). `top` names the top
