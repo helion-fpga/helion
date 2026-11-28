@@ -1416,6 +1416,119 @@ impl Elab {
         Ok((self.dag.or(ca, cb), out))
     }
 
+    /// Case arms as a balanced tree keyed on the selector BITS.
+    ///
+    /// `case_tree` merges on the OR of one-hot decodes (`sel == value` for
+    /// each arm), so every group mux depends on all selector bits through
+    /// its decode ANDs: a 4-data + 5-select function is 9 inputs, past the
+    /// 6-input cut, and the mapper keeps the decode/AND-OR form (a 32:1
+    /// case mux measures 1279 LUTs where the same mux written as a
+    /// balanced 4:1 tree measures 704). Keying the tree on the raw selector
+    /// bits instead makes each merge a 2:1 mux on one bit, and two levels
+    /// fold into one 4:1 LUT6, recovering the tree form.
+    ///
+    /// Only for a plain `case` with at least 16 distinct constant arm
+    /// values (so first-match and only-match agree); narrower cases keep
+    /// the decode form, which the mapper already handles at no depth cost
+    /// (a narrow bit tree can ripple the mapper cover and cost a level,
+    /// as seen on PicoRV32's 8-arm load-data case).
+    /// Anything else returns `None` and the caller falls back to
+    /// `case_tree`. Returns the same `(any-matched, merged-env)` contract
+    /// as `case_tree`.
+    fn case_bits(
+        &mut self,
+        sel: N,
+        w: u32,
+        conds: &[N],
+        bodies: &[&Stmt],
+        arm_values: &[Option<Vec<u128>>],
+        sc: usize,
+        base: &Env,
+    ) -> R<Option<(N, Env)>> {
+        if bodies.len() < 2 || w == 0 || w > 128 || arm_values.len() != bodies.len() {
+            return Ok(None);
+        }
+        let mut entries: Vec<(u128, usize)> = Vec::new();
+        for (i, vals) in arm_values.iter().enumerate() {
+            let Some(vals) = vals else { return Ok(None) };
+            for &v in vals {
+                entries.push((v, i));
+            }
+        }
+        if entries.len() < 16 {
+            return Ok(None);
+        }
+        entries.sort_by_key(|&(v, _)| v);
+        for pair in entries.windows(2) {
+            if pair[0].0 == pair[1].0 {
+                return Ok(None);
+            }
+        }
+        let mut arm_envs = Vec::with_capacity(bodies.len());
+        for b in bodies {
+            let mut e = base.clone();
+            self.exec(b, sc, &mut e)?;
+            arm_envs.push(e);
+        }
+        let mut any = self.dag.bit(false);
+        for &c in conds {
+            any = self.dag.or(any, c);
+        }
+        let hit = self.case_bits_tree(sel, w, &entries, &arm_envs)?;
+        Ok(Some((any, hit)))
+    }
+
+    /// Balanced decision tree over `entries` (selector value, arm index),
+    /// splitting on the highest selector bit that still separates the
+    /// remaining values. Each internal node merges on one raw selector bit.
+    fn case_bits_tree(
+        &mut self,
+        sel: N,
+        w: u32,
+        entries: &[(u128, usize)],
+        arm_envs: &[Env],
+    ) -> R<Env> {
+        debug_assert!(!entries.is_empty());
+        if entries.len() == 1 {
+            return Ok(arm_envs[entries[0].1].clone());
+        }
+        let mut bit: Option<u32> = None;
+        for b in (0..w).rev() {
+            let (mut lo, mut hi) = (false, false);
+            for &(v, _) in entries {
+                if (v >> b) & 1 == 1 {
+                    hi = true;
+                } else {
+                    lo = true;
+                }
+                if lo && hi {
+                    break;
+                }
+            }
+            if lo && hi {
+                bit = Some(b);
+                break;
+            }
+        }
+        let Some(b) = bit else {
+            return Ok(arm_envs[entries[0].1].clone());
+        };
+        let (mut left, mut right) = (Vec::new(), Vec::new());
+        for &(v, i) in entries {
+            if (v >> b) & 1 == 1 {
+                right.push((v, i));
+            } else {
+                left.push((v, i));
+            }
+        }
+        let le = self.case_bits_tree(sel, w, &left, arm_envs)?;
+        let re = self.case_bits_tree(sel, w, &right, arm_envs)?;
+        let c = self.dag.slice(sel, b, 1);
+        let mut out = Env::default();
+        self.merge(c, re, le, &mut out);
+        Ok(out)
+    }
+
     pub fn exec(&mut self, s: &Stmt, sc: usize, env: &mut Env) -> R<()> {
         if self.is_dead(env) {
             return Ok(());
@@ -1476,6 +1589,7 @@ impl Elab {
                 let wild = !matches!(kind, CaseKind::Case);
                 let mut conds = Vec::new();
                 let mut bodies: Vec<&Stmt> = Vec::new();
+                let mut arm_values: Vec<Option<Vec<u128>>> = Vec::new();
                 let mut default: Option<&Stmt> = None;
                 for (items, body) in arms {
                     if items.is_empty() {
@@ -1496,18 +1610,46 @@ impl Elab {
                         };
                         c = self.dag.or(c, hit);
                     }
+                    // Constant arm values, for the bit-keyed case tree.
+                    // None when the arm is not plain constant values
+                    // (ranges, wildcards, x/z bits, non-constant items).
+                    let mut vals: Option<Vec<u128>> = Some(Vec::new());
+                    if wild {
+                        vals = None;
+                    } else {
+                        for it in items {
+                            let InsideItem::Value(e) = it else {
+                                vals = None;
+                                break;
+                            };
+                            if matches!(e, Expr::Num(n) if n.xz.iter().any(|x| *x)) {
+                                vals = None;
+                                break;
+                            }
+                            let v = self.eval(e, w, sg, sc, env)?;
+                            match self.dag.const_u128(v) {
+                                Some(k) => vals.as_mut().expect("vals is Some").push(k),
+                                None => {
+                                    vals = None;
+                                    break;
+                                }
+                            }
+                        }
+                    }
                     // Constant conditions settle at elaboration.
                     match self.dag.as_const(c).map(|k| k[0]) {
                         Some(false) => continue,
                         Some(true) => {
                             conds.push(c);
                             bodies.push(body);
+                            arm_values.push(vals);
                             default = None;
                             break;
                         }
                         None => {
                             conds.push(c);
                             bodies.push(body);
+                            arm_values.push(vals);
                         }
                     }
                 }
@@ -1556,6 +1698,7 @@ impl Elab {
                 if else_body.is_none() && covered && conds.len() > 1 {
                     conds.pop();
                     else_body = bodies.pop();
+                    arm_values.pop();
                 } else if else_body.is_none() && covered && conds.len() == 1 {
                     return self.exec(bodies[0], sc, env);
                 }
@@ -1563,10 +1706,14 @@ impl Elab {
                     if self.dag.as_const(last).map(|k| k[0]) == Some(true) {
                         conds.pop();
                         else_body = bodies.pop();
+                        arm_values.pop();
                     }
                 }
                 let base = env.clone();
-                let (any, hit) = self.case_tree(&conds, &bodies, sc, &base)?;
+                let (any, hit) = match self.case_bits(sel, w, &conds, &bodies, &arm_values, sc, &base)? {
+                    Some(r) => r,
+                    None => self.case_tree(&conds, &bodies, sc, &base)?,
+                };
                 let mut miss = base;
                 let no_else = else_body.is_none();
                 if let Some(d) = else_body {
