@@ -870,3 +870,253 @@ deleted), so the tip carries the 782e052f baselines: full helion-sv
 still blocked on this VM (no verilator 5.x, no prjxray DB). Probe logs:
 `~/workspace/cpus-probe-pico.log`, `~/workspace/cpus-probe-ibex.log`,
 `~/workspace/cpus-mux-probe.log` (3 micro-tests passed).
+
+## AIGER bit-accuracy fix and ABC re-run (this lane, Nov 28, 2026)
+
+Branch fm/qor-size-4.5-aiger, base 213efbf1. Measurement-correctness
+lane only: no v2 mapper, inference, lowering, packer, timing, place,
+or route code changed; helion-ultrascale untouched. The mapper lane
+(fm/qor-size-4.5-mapper, daac81b8) found that the ABC experiment's
+AIGER emission was not bit-accurate; this lane fixes the emission and
+re-runs the experiment. The old ABC table lives on
+fm/qor-size-4.5-abc (b7eb644c); every number in it is withdrawn below.
+
+### Root cause (proven, not inferred)
+
+`emit_aiger_ascii` in crates/helion-lib/src/sby.rs builds a
+FormalSystem via `FormalSystem::from_design`, which emitted one
+AIGER output per PORT looked up by the port's bare name. Two defects:
+
+1. Carry4 chain deadlock. The v2 front end emits Carry4 cells with
+   pins S0..S3, DI0..DI3, O0..O3, CI, and a SINGLE `CO` pin for the
+   chain carry-out (the final carry, i.e. CO[3]; see
+   crates/helion-sv/src/v2/lower.rs, `d.connect(&format!
+   ("cc{ci}_co{g}"), &cell, "CO")`). But `from_design` only looked
+   up CO pins as `CO[0..3]` / `CO0..CO3`, so the carry net was never
+   published into net_to_node. The next cell in the chain saw its CI
+   net as comb-driven and waited forever in the fixpoint loop. Every
+   LUT past the first four adder bits dropped out of the model, and
+   Hff D nets fed by those dead cones became phantom PIs. Proven by
+   a TEMP dump probe on the pico synth design: the raw emit gave
+   header `aag 10409 189 516 1 9704 0 0`, identical to the old
+   pico.aag except outputs; adding the 33 observed-output ports
+   reproduced the old file's output literals exactly, including the
+   28 const 0s.
+2. Vector ports collapsed to one bit. A multi-bit output port
+   resolved to a single net (or const 0), and the 8 IobOut cells of
+   the pico `led` port all share the PAD net `led`, so the bare
+   output resolved to one bit's cone (led_7, last insert wins).
+   Also found while reading the code: chain-head CYINIT is a cell
+   ATTRIBUTE in v2 (lower.rs sets "CYINIT" to "1"/"0" on g==0 cells),
+   not a pin, but `from_design` only looked for a CI/CYINIT PIN, so
+   CYINIT=1 chains modeled cin=0 (wrong function, same LUT count).
+   And per-bit input PIs were created lazily in evaluation order,
+   plus one dead bare PI per vector port.
+
+Old-model inventory (parsed from ~/workspace/abc-exp/aag/*.aag):
+pico 34 outs, 6 real, 28 const 0 (wrdata_4..31); dsp_comb 13 outs,
+2 real, 11 const; dsp_wide_regs 8 outs, 6 real, 2 const; ibex 37
+outs, 35 real, 2 const; serv_aligner 4 outs, all real but each one
+bit of a vector. The old ABC numbers were computed on models
+missing about 30 percent of pico's combinational logic (2961 of
+12665 ANDs) and about 39 percent of ibex's (23806 of 61000 ANDs),
+with most of the datapath replaced by free inputs (pico 189 inputs
+in the old model vs 70 in the fixed one; ibex 808 vs 45).
+
+### The fix (crates/helion-lib/src/sby.rs, plus the same bug class in equiv_sec.rs)
+
+1. Carry4 `CO` pin: the CO lookup now tries `CO[i]`, `COi`, and for
+   i==3 falls back to bare `CO` (the v2 single carry-out pin = final
+   carry). Same fallback added at both equiv_sec.rs sites (with the
+   comment pointing at sby.rs). `is_driven_by_comb` already treats
+   `CO` as comb-driven, so no change needed there; the deadlock is
+   resolved by publishing the net.
+2. CYINIT attribute: after the CI/CYINIT pin loop, if no CI/CYINIT
+   pin was found and the cell attr CYINIT is "1"/"true"/"TRUE",
+   cin = c1. Only affects chain heads (v2 sets the attr only on
+   g==0 cells).
+3. Per-bit port expansion (mirrors the existing
+   g126_bit_blast_ports rule in helion-sv/src/lib.rs): in the input
+   loop and the output loop, if any `{name}_{i}` nets exist for i in
+   0..1024 (gaps allowed), emit one PI/output per existing bit net
+   in bit order and skip the bare port; otherwise keep the bare port
+   behavior. Clock skip applied per bit on the input side. The bare
+   output is NOT also emitted (it would duplicate one bit's cone
+   via the shared IobOut PAD net).
+4. Observed outputs for hard-cell inputs: new public helper
+   `add_observed_outputs_for_hard_cells(design: &mut Design) ->
+   Vec<String>`. A net qualifies when driven by modeled logic
+   (Lut6 O, Carry4 O/CO including bare `CO`, Hff Q) and every
+   consumer endpoint sits on a hard cell (a BlackBox whose module is
+   not a formal kind: $assert/$bad/$assume/$cover/$fair, formal_*
+   variants, case-insensitive); nets feeding modeled logic, a
+   top-level output, or a register are already observable and left
+   alone; nets driven by a hard-cell output or a top-level input are
+   already PIs. Returns added port names sorted. Hard cells are NOT
+   removed (the model ignores them either way, so stripping is a
+   no-op). `emit_aiger_ascii` itself is unchanged for formal flows;
+   observation is opt-in via the helper.
+5. Symbol dedup in `emit_aiger_ascii`: symbol names must be unique
+   across inputs, latches, outputs, covers, bads, and constraints,
+   because aigtoblif rejects the BLIF as "defined more than once"
+   when a vector output that is a register shares bit names with
+   latch state vars (e.g. `output reg [31:0] mm_rdata` and its Q
+   nets `mm_rdata_0`..`mm_rdata_31`). Priority: outputs keep clean
+   net names; then covers (with `cover:` prefix), latches, inputs,
+   bads, constraints take a `__2`, `__3`, ... suffix on collision.
+   First occurrence keeps the clean name.
+
+Residual: the equiv_sec.rs CYINIT attribute handling was NOT fixed
+(only the CO pin was fixed there; the CYINIT attr fallback exists
+only in sby.rs; equiv_sec has the same pin-only CI/CYINIT loop).
+That is a known leftover in the same bug class, not a regression.
+
+### Regression tests (crates/helion-lib/tests/sby_formal_flow.rs, 6 new)
+
+- Vector port emits one output per bit and carry chain resolves:
+  8-bit adder, two chained Carry4s (CO pin, CYINIT "0"), S/DI
+  driven by XOR/AND LUTs; asserts 8 outputs s_0..s_7 (no bare `s`),
+  16 inputs a_0..a_7, b_0..b_7 (no bare `a`/`b`), all outputs real,
+  and value checks via a small AIGER evaluator in the test:
+  0x0f+0x01=0x10, 0xff+0x01=0x00, 0x00+0x00=0x00.
+- CYINIT attribute honored: 4-bit adder with CYINIT "1"; asserts
+  0+0=0x1 and 0x0e+0=0x0f.
+- Hard-cell input cone stays observable: LUT w=~x feeding only a
+  RAM32M DIA0 pin; helper returns ["w"], AIGER has outputs y and w,
+  both real, values checked.
+- Hard-cell input shared with logic is not duplicated: w feeds
+  RAM32M and a LUT driving port z; helper returns [], outputs are y
+  and z only, no `w` output.
+- Formal blackbox is not a hard cell: w feeds only a $assert cell;
+  helper returns [], 1 output, 1 bad.
+- Output register bit names do not collide with latch names: 2-bit
+  output register; asserts symbols i0 d_0, i1 d_1, l0 q_0__2,
+  l1 q_1__2, o0 q_0, o1 q_1, and all symbols unique.
+
+Negative controls: with the CO fallback + output expansion
+temporarily reverted, the vector-port test FAILED (log
+~/workspace/aiger-negctl1.log); with only the CYINIT block
+reverted, the CYINIT test FAILED (log
+~/workspace/aiger-negctl2.log). Fix restored after each control.
+Full helion-lib suite after the fix: 19 passed, 0 failed (log
+~/workspace/aiger-lib-suite.log: lib 2, equiv_cec_sec_flow 3,
+formal_lec_bmc_pdr 5, sby_formal_flow 9).
+
+### Corrected table (Helion packed unchanged by this lane; ABC re-run on the fixed emission)
+
+Method: same 12 designs, same recipes as the ABC lane (Helion v2
+synth, set_hard, srl off, carry_arith, xdc_flow synth_v2; packed
+netlist emitted as AIGER via the fixed `emit_aiger_ascii` with
+`add_observed_outputs_for_hard_cells` applied; ABC 1.01 canonical
+area flow `balance; rewrite; refactor; balance; rewrite; refactor;
+dch; if -K 6 -a` and map-only flow `if -K 6 -a` on the AIGER via
+aigtoblif; Yosys 0.70 `synth_xilinx -top <top> -family xc7` on the
+RTL as the whitebox cross-check; cec equivalence on every ABC run).
+New AIGERs in ~/workspace/abc-exp2/aag/, runners in
+~/workspace/abc-exp2/run_abc.sh, run_maponly.sh, run_yosys.sh.
+Logs: ~/workspace/abc-rerun-abc2.log (full), 
+~/workspace/abc-rerun-maponly.log (map-only),
+~/workspace/abc-rerun-yosys.log (Yosys).
+
+| design | Helion packed | ABC full new (old) | ABC map-only new (old) | Yosys new (old) | Vivado | Helion Carry4 |
+|---|---|---|---|---|---|---|
+| h_rot_mm | 1489 | 1346 (1266) | 1624 (1562) | 1258 (1258) | 199 | 0 |
+| carry_add_sub_cmp | 181 | 148 (140) | 214 (207) | n/a (VHDL) | 44 | 0 |
+| zedboard_mmcm | 155 | 317 (280) | 315 (280) | 33 (31, see note) | 46 | 27 |
+| h_hamming | 210 | 205 (170) | 295 (178) | 73 (73) | 63 | 54 |
+| h_iir_biquad | 176 | 315 (115) | 310 (115) | 119 (119) | 53 | 28 |
+| dsp_wide_regs | 1191 | 1812 (272) | 2439 (272) | 399 (399) | 367 | 305 |
+| h_popcount | 174 | 133 (99) | 200 (100) | 51 (51) | 60 | 54 |
+| serv_aligner | 98 | 95 (21) | 94 (21) | 64 (64) | 35 | 8 |
+| dsp_comb | 92 | 82 (14) | 76 (14) | 16 (16) | 33 | 15 |
+| h_mask_gen | 345 | 385 (355) | 404 (373) | 384 (384) | 137 | 0 |
+| pico | 1464 | 1484 (859) | 1822 (1041) | 1056 (1056) | 877 | 74 |
+| ibex | 5980 | 6157 (4080) | 7837 (4634) | n/a (Yosys parse) | 3532 | 107 |
+
+All 24 ABC runs (12 full, 12 map-only) cec "Networks are
+equivalent"; no "not equivalent" anywhere in the new logs. Yosys
+re-run is byte-identical to the old run on all 11 runnable designs
+(ibex still fails Yosys 0.70 with a syntax error on ysyx_ibex.sv:345,
+n/a as before; carry_add_sub_cmp is VHDL, no Yosys run, n/a as
+before), so the Yosys column is unchanged except mmcm: the old
+table's 31 was a counting error (top-only 30 plus one `por`
+instance); the stated method is LUT1-6 across all modules, which is
+top 30 plus three `por` instances x 1 LUT3 = 33. Corrected to 33.
+
+### What is withdrawn
+
+ALL old ABC full and map-only numbers are withdrawn and superseded
+by the corrected table above. The old models were missing
+chained-adder logic (the CO deadlock) and had phantom inputs, so the
+old numbers understated ABC's LUTs on every row. The fragment rows
+dsp_comb 14, dsp_wide_regs 272, serv_aligner 21 were already
+withdrawn by the mapper lane; now the whole ABC column is withdrawn,
+including the headline numbers pico 859 and ibex 4080. The old
+Yosys mmcm 31 is corrected to 33 (see above). The Helion packed,
+Yosys (other rows), and Vivado columns are unchanged and stand.
+
+### What the corrected table means
+
+The headline flips. "ABC full beats Helion on 10 of 12" is
+withdrawn; the corrected count is 6 of 12 (h_rot_mm, carry,
+h_hamming, h_popcount, serv_aligner, dsp_comb), and ABC full is now
+slightly WORSE than Helion on both CPUs: pico 1484 vs 1464 (+1.4%),
+ibex 6157 vs 5980 (+3.0%). ABC full is also worse on mmcm (317 vs
+155), h_iir_biquad (315 vs 176), dsp_wide_regs (1812 vs 1191), and
+h_mask_gen (385 vs 345). ABC map-only is worse than Helion on 10 of
+12 (only serv_aligner 94 vs 98 and dsp_comb 76 vs 92 are better).
+
+Caveat that cuts the other way, and it matters: ABC's AIG model
+has no Carry4, so adder logic that Helion implements in Carry4s
+(free in the LUT count) is counted as LUTs by ABC. The old mmcm
+footnote ("carry-loss artifact") generalizes to every design with
+Carry4s: the ABC numbers are UPPER BOUNDS on the mapper gap for
+carry-heavy designs, not exact gaps. The per-design Carry4 counts
+are in the table above. The carry LUT-equivalent is unmeasured; do
+not subtract an estimate. The clean mapper-signal rows are the
+carry-free ones: h_rot_mm (ABC full 1346 vs Helion 1489, a real
+10 percent mapper/structure gap, plus the barrel-shifter structure
+gap), carry_add_sub_cmp (148 vs 181, a real 18 percent gap, but
+this is the VHDL carry-inference gap: Helion has 0 Carry4, Vivado
+9), and h_mask_gen (ABC 385 vs Helion 345, Helion beats ABC; the
+mask_gen residual is still unexplained but Helion is ahead).
+
+Implication for the mapper lane (fm/qor-size-4.5-mapper, daac81b8):
+its measured gain stands on its own. It was measured in Helion's
+own flow with carry chains intact (Ibex packed 5980 to 5677, Pico
+1464 to 1452), not via ABC, so the ABC correction does not take it
+away. What the correction takes away is the motivation's size: the
+ABC table no longer shows a large mapper gap on the CPUs, so the
+remaining case for the mapper rests on its own measured packed gain
+and on the clean carry-free rows, not on pico 859 / ibex 4080.
+
+### What is still dropped from the model (documented, with counts)
+
+Remaining const outputs in the new emission: dsp_comb 9 (p_ss,
+p_uu, p_mix, p_trunc, p_wide, p_swap, p_k100, p_kneg are DSP48E1
+P-output ports, unmodeled by design; const1=1 is a true constant);
+dsp_wide_regs 2 (const0=0, const1=1, true constants); h_rot_mm 1
+(mm_ready=1); h_hamming, h_popcount, h_mask_gen, h_iir_biquad 1
+each (st_ready=1). All other designs 0 const outputs. The old
+mmcm const0 observed output is gone in the new run (the helper
+added 0 for mmcm; that net was a constant feeding a hard cell and
+contributes nothing to ABC). The DSP P-output ports are free inputs
+in the AIGER, so logic downstream of a DSP output is present; logic
+feeding a DSP input is kept observable by the helper (dsp_wide_regs
+130 observed outputs, ibex 34, pico 33, h_iir_biquad 44).
+
+Guards: full helion-sv 465/0 across 22 targets (lib 320/0), helion-vhdl
+62/0, both run on the final committed tree (logs
+~/workspace/aiger-sv-final.log and ~/workspace/aiger-vhdl-final.log;
+no FAILED lines in either). Full helion-lib 19/0 on the same tree
+(log ~/workspace/aiger-lib-suite.log: lib 2, equiv_cec_sec_flow 3,
+formal_lec_bmc_pdr 5, sby_formal_flow 9, including the 6 new AIGER
+tests). svcheck and x7v blocked on this VM, reported honestly (no
+verilator 5.x, no prjxray DB). The fixed emission changes no
+Helion-side count: it only changes the AIGER export; the Helion
+packed column above is identical to the ABC lane's. Probe and
+experiment logs: ~/workspace/aiger-rerun.log,
+~/workspace/aiger-rerun2.log, ~/workspace/abc-rerun-abc2.log,
+~/workspace/abc-rerun-maponly.log, ~/workspace/abc-rerun-yosys.log;
+new experiment dir ~/workspace/abc-exp2/ (aag/, logs/); the old
+experiment dir ~/workspace/abc-exp/ is untouched evidence.
