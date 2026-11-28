@@ -1,10 +1,13 @@
 //! Word-level graph to netlist: bit-blast into an and-inverter graph, cover
 //! it with 6-input LUTs, and write LUT, flop and pad cells.
 //!
-//! The cover is depth-optimal over priority cuts (a bounded set of cuts per
-//! node, best depth first, then area flow). Every LUT's truth table is
-//! computed from the graph, so the netlist is the design by construction;
-//! `tools/svcheck` compares it with the RTL anyway.
+//! The cover is area-flow over priority cuts (a bounded set of cuts per
+//! node, best depth first, then area flow): each node emits the lowest-flow
+//! cut whose actual LUT level fits its baseline level plus
+//! `AREA_LEVEL_SLACK`, so with slack 0 no node sits deeper than in the
+//! depth-optimal cover. Every LUT's truth table is computed from the
+//! graph, so the netlist is the design by construction; `tools/svcheck`
+//! compares it with the RTL anyway.
 
 use super::dag::{Dag, Op, N};
 use helion_ir::{CellKind, Design, PortDir};
@@ -835,9 +838,113 @@ fn merge_leaves(a: &[u32], b: &[u32]) -> Option<Vec<u32>> {
 }
 
 struct Mapper {
+    /// Cover cuts per node: the depth list plus the cheapest area-flow
+    /// cuts of the same candidate set. `best[i]` indexes into this
+    /// list; `emit` uses `cuts[i][best[i]]`.
     cuts: Vec<Vec<Cut>>,
+    /// Depth-only cuts per node: exactly the old mapper's cut set
+    /// (sorted by (depth, flow, leaves), truncated). Candidate
+    /// generation runs on this list only, so the enumeration never
+    /// drifts from the old mapper, and `dcuts[i][0]` is the
+    /// depth-optimal cut the old mapper emitted.
+    dcuts: Vec<Vec<Cut>>,
     depth: Vec<u32>,
+    /// Depth-priced flow per node, exactly as the old mapper computed
+    /// it: the depth-optimal cut's flow, shared over its fanouts.
+    /// Downstream candidate generation prices with this, so the
+    /// enumeration stays the old one.
     flow: Vec<f32>,
+    /// Area flow per node, the ABC recursion: the cheapest merged
+    /// cut's area flow, shared over its fanouts. The cover choice
+    /// compares this, and downstream candidates price their area
+    /// flow with it.
+    aflow: Vec<f32>,
+    /// Cover choice per node: index into `cuts[i]` of the cut `emit` uses.
+    /// The depth-optimal (baseline) cover is `best[i]` pointing at
+    /// `dcuts[i][0]` for every node; the area-flow cover picks the
+    /// lowest-area-flow cut within the level budget (see
+    /// [`Mapper::run`]).
+    best: Vec<usize>,
+    /// LUT level of each node in the depth-optimal cover (`dcuts[0]`
+    /// everywhere): 0 for inputs and carry-chain sums (a sum is driven by
+    /// a CARRY4, not a LUT), else 1 + the deepest leaf level. The
+    /// area-flow cover may not raise any node above `level0[i] +
+    /// AREA_LEVEL_SLACK`.
+    level0: Vec<u32>,
+    /// LUT level of each node in the current cover (`best`): same
+    /// convention as `level0`, recomputed as cuts are chosen.
+    level: Vec<u32>,
+}
+
+/// Levels of LUT depth the area-flow cover may add, per node, over the
+/// depth-optimal cover. This is a cap on the ACTUAL level (computed
+/// bottom-up from the chosen cuts), not on a cut's depth field: a cap on
+/// cut depth compounds along a path (every level can add one), while a
+/// cap on the actual level cannot. 0 keeps the emitted cover no deeper
+/// than the depth-optimal one at any node; raise it only with a measured
+/// area/depth trade-off on the QoR designs.
+const AREA_LEVEL_SLACK: u32 = 0;
+
+/// A deeper cut must beat the best cut at the shallowest actual level by
+/// at least this factor of area flow to be worth the level it costs. The
+/// flow is an estimate (it divides by AIG fanout, not by cover usage),
+/// so the bar is a ratio, not an absolute count; the recovery pass below
+/// re-checks the choice against the actual cover.
+const FLOW_WORTH_IT: f32 = 0.8;
+
+/// Choose the cover cut for one node: the lowest-flow cut whose worst-case
+/// level fits `budget`, preferring the shallowest level when flows are
+/// close. `cuts` is sorted by (depth, flow, leaves); `level0` is the
+/// baseline level per node. Returns the index into `cuts`.
+/// The level of a cut is its WORST-CASE level: `1 + the deepest leaf cap
+/// level`, where a leaf's cap level is its baseline level plus `slack`,
+/// the deepest it can ever sit. That makes the check order-independent:
+/// using the current cover levels instead would let a leaf re-selected
+/// deeper after its parent push the parent above its cap, so the final
+/// cover could exceed the budget even though every choice fit it when
+/// made. (Measured: with current levels and slack 1, Ibex's cover
+/// reached depth 23 against a budget of 19.)
+fn select_cut(cuts: &[Cut], level0: &[u32], slack: u32, budget: u32) -> usize {
+    // Worst-case level of each cut under the leaf cap levels.
+    let actual = |c: &Cut| -> u32 {
+        1 + c.leaves.iter().map(|&l| level0[l as usize] + slack).max().unwrap_or(0)
+    };
+    let shallowest = cuts.iter().map(actual).min().unwrap_or(0);
+    let best_at_shallowest = cuts
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| actual(c) == shallowest)
+        .min_by(|(_, a), (_, b)| {
+            a.flow
+                .partial_cmp(&b.flow)
+                .unwrap()
+                .then(a.leaves.len().cmp(&b.leaves.len()))
+        })
+        .map(|(ix, _)| ix)
+        .unwrap_or(0);
+    let best_in_budget = cuts
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| actual(c) <= budget)
+        .min_by(|(_, a), (_, b)| {
+            a.flow
+                .partial_cmp(&b.flow)
+                .unwrap()
+                .then(a.leaves.len().cmp(&b.leaves.len()))
+                .then(actual(a).cmp(&actual(b)))
+        })
+        .map(|(ix, _)| ix)
+        // Fallback: if the current cover has already pushed every leaf
+        // above the budget (an upstream area choice), take the
+        // shallowest cut rather than nothing.
+        .unwrap_or(best_at_shallowest);
+    if actual(&cuts[best_in_budget]) > shallowest
+        && cuts[best_in_budget].flow > FLOW_WORTH_IT * cuts[best_at_shallowest].flow
+    {
+        best_at_shallowest
+    } else {
+        best_in_budget
+    }
 }
 
 impl Mapper {
@@ -852,7 +959,7 @@ impl Mapper {
                 refs[(b / 2) as usize] += 1;
             }
         }
-        let mut m = Mapper { cuts: vec![Vec::new(); n], depth: vec![0; n], flow: vec![0.0; n] };
+        let mut m = Mapper { cuts: vec![Vec::new(); n], dcuts: vec![Vec::new(); n], depth: vec![0; n], flow: vec![0.0; n], aflow: vec![0.0; n], best: vec![usize::MAX; n], level0: vec![0; n], level: vec![0; n] };
         for i in 0..n {
             let (a, b) = aig.nodes[i];
             if a == u32::MAX {
@@ -863,9 +970,19 @@ impl Mapper {
             }
             let (na, nb) = ((a / 2) as usize, (b / 2) as usize);
             let trivial = |k: usize, m: &Mapper| Cut { leaves: vec![k as u32], tt: VAR[0], depth: m.depth[k], flow: m.flow[k] };
-            let ca: Vec<Cut> = std::iter::once(trivial(na, &m)).chain(m.cuts[na].iter().cloned()).collect();
-            let cb: Vec<Cut> = std::iter::once(trivial(nb, &m)).chain(m.cuts[nb].iter().cloned()).collect();
-            let mut cand: Vec<(Vec<u32>, usize, usize, u32, f32)> = Vec::new();
+            // Candidate generation runs on the DEPTH-ONLY lists, so the
+            // enumeration is exactly the old mapper's: the depth list
+            // below is the old `cuts[i]`, and `dcuts[i][0]` is the
+            // depth-optimal cut the old mapper emitted.
+            let ca: Vec<Cut> = std::iter::once(trivial(na, &m)).chain(m.dcuts[na].iter().cloned()).collect();
+            let cb: Vec<Cut> = std::iter::once(trivial(nb, &m)).chain(m.dcuts[nb].iter().cloned()).collect();
+            // Each candidate carries two flows. `flow` is the old
+            // depth-priced flow (1 + the leaves' depth-optimal flows),
+            // which orders the depth list and so reproduces the old
+            // enumeration exactly. `aflow` is the area flow (1 + the
+            // leaves' area flows), the ABC recursion, which orders the
+            // cheap-cut additions and which the cover choice compares.
+            let mut cand: Vec<(Vec<u32>, usize, usize, u32, f32, f32)> = Vec::new();
             for (ia, x) in ca.iter().enumerate() {
                 for (ib, y) in cb.iter().enumerate() {
                     let Some(leaves) = merge_leaves(&x.leaves, &y.leaves) else { continue };
@@ -874,28 +991,406 @@ impl Mapper {
                     }
                     let depth = 1 + leaves.iter().map(|&l| m.depth[l as usize]).max().unwrap_or(0);
                     let flow = 1.0 + leaves.iter().map(|&l| m.flow[l as usize]).sum::<f32>();
-                    cand.push((leaves, ia, ib, depth, flow));
+                    let aflow = 1.0 + leaves.iter().map(|&l| m.aflow[l as usize]).sum::<f32>();
+                    cand.push((leaves, ia, ib, depth, flow, aflow));
                 }
             }
+            // The depth list: the old mapper's cut set, sorted by
+            // (depth, flow, leaves) and truncated. This list is what
+            // downstream candidate generation uses, so the enumeration
+            // never drifts from the old mapper.
+            let keep = cuts();
             cand.sort_by(|p, q| p.3.cmp(&q.3).then(p.4.partial_cmp(&q.4).unwrap()).then(p.0.len().cmp(&q.0.len())));
-            cand.truncate(cuts());
-            let mut out = Vec::with_capacity(cand.len());
-            for (leaves, ia, ib, depth, flow) in cand {
-                let mut ta = expand(ca[ia].tt, &ca[ia].leaves, &leaves);
-                let mut tb = expand(cb[ib].tt, &cb[ib].leaves, &leaves);
+            let by_depth: Vec<(Vec<u32>, usize, usize, u32, f32, f32)> =
+                cand.iter().take(keep).cloned().collect();
+            // The cheap cuts: the lowest area-flow cuts of the same
+            // candidate set, for the cover choice. Sorting purely by
+            // depth and truncating drops the deep-but-cheap cuts, so
+            // designs whose win is sharing a subfunction across cones
+            // could never move.
+            let mut by_flow = cand;
+            by_flow.sort_by(|p, q| p.5.partial_cmp(&q.5).unwrap().then(p.3.cmp(&q.3)).then(p.0.len().cmp(&q.0.len())));
+            by_flow.truncate(keep / 3);
+            let mut merged: Vec<(Vec<u32>, usize, usize, u32, f32, f32)> = by_depth.clone();
+            for c in by_flow {
+                if !merged.iter().any(|m| m.0 == c.0) {
+                    merged.push(c);
+                }
+            }
+            merged.sort_by(|p, q| p.3.cmp(&q.3).then(p.5.partial_cmp(&q.5).unwrap()).then(p.0.len().cmp(&q.0.len())));
+            // Build the Cut structs. The depth list carries the old
+            // flow (it is the old mapper's cut set); the merged list
+            // carries the area flow (the cover choice compares area
+            // flows). The truth tables are the same in both.
+            let mk = |leaves: &Vec<u32>, ia: usize, ib: usize, depth: u32, flow: f32| -> Cut {
+                let mut ta = expand(ca[ia].tt, &ca[ia].leaves, leaves);
+                let mut tb = expand(cb[ib].tt, &cb[ib].leaves, leaves);
                 if a & 1 == 1 {
                     ta = !ta;
                 }
                 if b & 1 == 1 {
                     tb = !tb;
                 }
-                out.push(Cut { leaves, tt: ta & tb, depth, flow });
-            }
+                Cut { leaves: leaves.clone(), tt: ta & tb, depth, flow }
+            };
+            let dout: Vec<Cut> = by_depth
+                .iter()
+                .map(|(leaves, ia, ib, depth, flow, _)| mk(leaves, *ia, *ib, *depth, *flow))
+                .collect();
+            // The baseline cut: the depth-optimal cut the old mapper
+            // emitted (first of the depth-sorted list). Its leaves give
+            // the baseline cover's level.
+            let baseline_leaves: Vec<u32> = by_depth[0].0.clone();
+            let out: Vec<Cut> = merged
+                .iter()
+                .map(|(leaves, ia, ib, depth, _, aflow)| mk(leaves, *ia, *ib, *depth, *aflow))
+                .collect();
             m.depth[i] = out[0].depth;
-            m.flow[i] = out[0].flow / refs[i].max(1) as f32;
+            // Depth-priced flow, exactly as the old mapper computed it:
+            // the depth-optimal cut's flow, shared over its fanouts.
+            // This is what downstream candidate generation prices with,
+            // so the enumeration stays the old one.
+            m.flow[i] = dout[0].flow / refs[i].max(1) as f32;
+            // Area flow, the ABC recursion: the cheapest merged cut's
+            // area flow, shared over its fanouts. This is what the
+            // cover choice compares and what downstream candidates
+            // price their area flow with.
+            m.aflow[i] = out.iter().map(|c| c.flow).fold(f32::INFINITY, f32::min) / refs[i].max(1) as f32;
+            // Baseline level: the depth-optimal (baseline) cover's level
+            // for this node, from the baseline cut's leaves. The
+            // baseline cut is always in budget (its actual level is at
+            // most level0, since every leaf's current level is at most
+            // its baseline level), so the baseline cover is always
+            // reachable: the cap can only ever keep the emitted cover
+            // at or below the baseline cover's depth, and the recovery
+            // pass can always restore the baseline.
+            m.level0[i] = 1 + baseline_leaves.iter().map(|&l| m.level0[l as usize]).max().unwrap_or(0);
+            // Cover choice, capped on the actual level: this node may not
+            // sit above its baseline level plus slack. The cap is on the
+            // level the chosen cut really produces (from the current cover
+            // levels of its leaves), so it cannot compound along a path.
+            m.best[i] = select_cut(&out, &m.level0, AREA_LEVEL_SLACK, m.level0[i] + AREA_LEVEL_SLACK);
+            let chosen = &out[m.best[i]];
+            m.level[i] = 1 + chosen.leaves.iter().map(|&l| m.level[l as usize]).max().unwrap_or(0);
             m.cuts[i] = out;
+            m.dcuts[i] = dout;
         }
         m
+    }
+
+    /// Area recovery: re-select each node's cut by exact area, the number
+    /// of LUTs the cover really emits, keeping depth within the level
+    /// cap. Area flow is only a heuristic: it prices a cone as if its
+    /// leaves' subcones were disjoint, so a cut that looks cheap can
+    /// cost more once shared subcones are counted once, and a cut that
+    /// looks dear can be free because its leaves are already paid for
+    /// by another cone. This pass fixes those mistakes. It walks the
+    /// nodes top-down (every user before its leaves, so a node's
+    /// reference count is final when it is visited) and, for each node
+    /// in the cover, tries every cut within the level cap, keeping the
+    /// one whose exact LUT delta is most negative. The delta is exact:
+    /// a new leaf's cone adds only the LUTs nothing else references,
+    /// and an old leaf's cone drops only the LUTs that lose their last
+    /// reference. The pass never leaves the cover worse than the old
+    /// mapper's depth-optimal cover: if the recovered cover has more
+    /// LUTs or a deeper max depth than that baseline, the whole pass
+    /// is reverted to the baseline.
+    fn recover(&mut self, aig: &Aig, roots: &[u32]) {
+        let n = aig.nodes.len();
+        let is_and = |i: usize| aig.nodes[i].0 != u32::MAX;
+        // The baseline cover: the depth-optimal cut per node, which is
+        // what the old mapper emitted. Its index into the merged list
+        // is found by leaves; the depth list's first cut is always in
+        // the merged list.
+        let baseline_best: Vec<usize> = (0..n)
+            .map(|i| {
+                if !is_and(i) {
+                    usize::MAX
+                } else {
+                    let d0 = &self.dcuts[i][0];
+                    self.cuts[i].iter().position(|c| c.leaves == d0.leaves).unwrap()
+                }
+            })
+            .collect();
+        let (base_luts, base_depth) = self.cover_stats(aig, roots, &baseline_best);
+        // Reference counts under the current (flow) cover, maintained
+        // incrementally as cuts are re-selected. A node gets a LUT
+        // exactly when it is an AND node with a positive count.
+        let mut refc = self.cover_refs(aig, roots, &self.best);
+        // Trial scratch: a timestamp per node so the exact-delta walk
+        // counts each node once per trial.
+        let mut seen = vec![0u32; n];
+        let mut stamp: u32 = 0;
+        // Repeat the re-selection until a full pass changes nothing (at
+        // most 3 passes): one pass's changes create new sharing that
+        // the next pass can use. Each accepted change strictly reduces
+        // the LUT count, so the total only decreases across passes.
+        for _pass in 0..3 {
+            let mut changed = false;
+            // Top-down: descending index visits every user before its
+            // leaves, so a node's reference count is final when visited.
+            // A node nothing references is not in the cover and cannot
+            // change the LUT count.
+            for i in (0..n).rev() {
+                if !is_and(i) || refc[i] == 0 {
+                    continue;
+                }
+                let cur = self.best[i];
+                // Cap level of the current cut, for the shallower-is-better
+                // tie-break below.
+                let cur_level = 1
+                    + self.cuts[i][cur]
+                        .leaves
+                        .iter()
+                        .map(|&l| self.level0[l as usize] + AREA_LEVEL_SLACK)
+                        .max()
+                        .unwrap_or(0);
+                let mut best_delta: i64 = 0;
+                let mut best_ix = cur;
+                let mut best_level = cur_level;
+                for (ix, cut) in self.cuts[i].iter().enumerate() {
+                    if ix == cur {
+                        continue;
+                    }
+                    // Worst-case level, from the leaves' cap levels (see
+                    // `select_cut`): the leaves may be re-selected deeper
+                    // after this node, so the current levels understate it.
+                    let actual = 1
+                        + cut
+                            .leaves
+                            .iter()
+                            .map(|&l| self.level0[l as usize] + AREA_LEVEL_SLACK)
+                            .max()
+                            .unwrap_or(0);
+                    if actual > self.level0[i] + AREA_LEVEL_SLACK {
+                        continue;
+                    }
+                    let delta = self.cover_delta(aig, i, cut, &refc, &mut seen, &mut stamp);
+                    if delta < best_delta || (delta == best_delta && delta < 0 && actual < best_level) {
+                        best_delta = delta;
+                        best_ix = ix;
+                        best_level = actual;
+                    }
+                }
+                if best_ix != cur {
+                    self.commit_cut(aig, i, best_ix, &mut refc);
+                    changed = true;
+                    // `level` is recomputed exactly from the final cover
+                    // below; it is not maintained per commit.
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        // Levels may have dropped as leaves were re-selected shallower;
+        // recompute them exactly, then judge the pass against the
+        // baseline cover, not just against the flow cover it started
+        // from: the lane must not regress on the old mapper.
+        self.recompute_levels(aig);
+        let (luts, depth) = self.cover_stats(aig, roots, &self.best);
+        if luts > base_luts || depth > base_depth {
+            self.best = baseline_best;
+            self.recompute_levels(aig);
+        }
+    }
+
+    /// Reference counts under the cover given by `best`: how many times
+    /// each node is used, as a root or as a leaf of a chosen cut. A
+    /// node is in the cover exactly when its count is positive.
+    fn cover_refs(&self, aig: &Aig, roots: &[u32], best: &[usize]) -> Vec<u32> {
+        let n = aig.nodes.len();
+        let mut refc = vec![0u32; n];
+        let mut stack: Vec<u32> = Vec::new();
+        for &r in roots {
+            if refc[r as usize] == 0 {
+                stack.push(r);
+            }
+            refc[r as usize] += 1;
+        }
+        while let Some(j) = stack.pop() {
+            let j = j as usize;
+            if aig.nodes[j].0 == u32::MAX {
+                continue;
+            }
+            for &l in &self.cuts[j][best[j]].leaves {
+                let l = l as usize;
+                if refc[l] == 0 {
+                    stack.push(l as u32);
+                }
+                refc[l] += 1;
+            }
+        }
+        refc
+    }
+
+    /// (LUTs, max depth) of the cover given by `best`: LUTs are the AND
+    /// nodes reachable from `roots` through the chosen cuts, and depth
+    /// is the deepest root level under that cover.
+    fn cover_stats(&self, aig: &Aig, roots: &[u32], best: &[usize]) -> (usize, u32) {
+        let n = aig.nodes.len();
+        let refc = self.cover_refs(aig, roots, best);
+        let luts = (0..n).filter(|&i| aig.nodes[i].0 != u32::MAX && refc[i] > 0).count();
+        let mut level = vec![0u32; n];
+        for i in 0..n {
+            if aig.nodes[i].0 != u32::MAX {
+                level[i] = 1
+                    + self.cuts[i][best[i]]
+                        .leaves
+                        .iter()
+                        .map(|&l| level[l as usize])
+                        .max()
+                        .unwrap_or(0);
+            }
+        }
+        let depth = roots.iter().map(|&r| level[r as usize]).max().unwrap_or(0);
+        (luts, depth)
+    }
+
+    /// Exact change in total LUTs if node `i` switches from its current
+    /// cut to `cut`. A new leaf's cone adds only the LUTs nothing else
+    /// references; an old leaf's cone drops only the LUTs that lose
+    /// their last reference. Each node is counted at most once per
+    /// trial (via `seen`/`stamp`), and the added and removed walks use
+    /// separate stamps so a node shared by both sides nets to zero.
+    fn cover_delta(
+        &self,
+        aig: &Aig,
+        i: usize,
+        cut: &Cut,
+        refc: &[u32],
+        seen: &mut [u32],
+        stamp: &mut u32,
+    ) -> i64 {
+        let old = &self.cuts[i][self.best[i]];
+        *stamp += 1;
+        let add_stamp = *stamp;
+        let mut added: i64 = 0;
+        for &l in &cut.leaves {
+            let l = l as usize;
+            if old.leaves.contains(&(l as u32)) {
+                continue;
+            }
+            added += Self::activate_count(self, aig, l, refc, seen, add_stamp);
+        }
+        *stamp += 1;
+        let rem_stamp = *stamp;
+        let mut removed: i64 = 0;
+        for &l in &old.leaves {
+            let l = l as usize;
+            if cut.leaves.contains(&(l as u32)) {
+                continue;
+            }
+            removed += Self::deactivate_count(self, aig, l, refc, seen, rem_stamp);
+        }
+        added - removed
+    }
+
+    /// LUTs the cone of `l` would add if `l` became referenced: 0 if
+    /// `l` is already in the cover, else 1 for `l` itself (if it is an
+    /// AND node) plus its cone's additions, following its current cut.
+    fn activate_count(
+        map: &Mapper,
+        aig: &Aig,
+        l: usize,
+        refc: &[u32],
+        seen: &mut [u32],
+        stamp: u32,
+    ) -> i64 {
+        if refc[l] > 0 || seen[l] == stamp {
+            return 0;
+        }
+        seen[l] = stamp;
+        if aig.nodes[l].0 == u32::MAX {
+            return 0;
+        }
+        let mut n: i64 = 1;
+        for &m in &map.cuts[l][map.best[l]].leaves {
+            n += Self::activate_count(map, aig, m as usize, refc, seen, stamp);
+        }
+        n
+    }
+
+    /// LUTs the cone of `l` would drop if `l` lost its last reference:
+    /// 0 if something else still references `l`, else 1 for `l` itself
+    /// (if it is an AND node) plus its cone's drops.
+    fn deactivate_count(
+        map: &Mapper,
+        aig: &Aig,
+        l: usize,
+        refc: &[u32],
+        seen: &mut [u32],
+        stamp: u32,
+    ) -> i64 {
+        if refc[l] != 1 || seen[l] == stamp {
+            return 0;
+        }
+        seen[l] = stamp;
+        if aig.nodes[l].0 == u32::MAX {
+            return 0;
+        }
+        let mut n: i64 = 1;
+        for &m in &map.cuts[l][map.best[l]].leaves {
+            n += Self::deactivate_count(map, aig, m as usize, refc, seen, stamp);
+        }
+        n
+    }
+
+    /// Commit node `i` switching to cut `new_ix`: update the reference
+    /// counts (activating newly referenced cones, deactivating cones
+    /// that lost their last reference) and record the choice.
+    fn commit_cut(&mut self, aig: &Aig, i: usize, new_ix: usize, refc: &mut [u32]) {
+        let old_leaves = self.cuts[i][self.best[i]].leaves.clone();
+        let new_leaves = self.cuts[i][new_ix].leaves.clone();
+        for &l in &old_leaves {
+            if new_leaves.contains(&l) {
+                continue;
+            }
+            Self::deactivate_ref(self, aig, l as usize, refc);
+        }
+        for &l in &new_leaves {
+            if old_leaves.contains(&l) {
+                continue;
+            }
+            Self::activate_ref(self, aig, l as usize, refc);
+        }
+        self.best[i] = new_ix;
+    }
+
+    /// One more reference to `l`: if it just entered the cover, its
+    /// cone (under its current cut) enters with it.
+    fn activate_ref(map: &Mapper, aig: &Aig, l: usize, refc: &mut [u32]) {
+        let was_zero = refc[l] == 0;
+        refc[l] += 1;
+        if was_zero && aig.nodes[l].0 != u32::MAX {
+            for &m in &map.cuts[l][map.best[l]].leaves {
+                Self::activate_ref(map, aig, m as usize, refc);
+            }
+        }
+    }
+
+    /// One fewer reference to `l`: if it just left the cover, its cone
+    /// (under its current cut) leaves with it.
+    fn deactivate_ref(map: &Mapper, aig: &Aig, l: usize, refc: &mut [u32]) {
+        refc[l] -= 1;
+        if refc[l] == 0 && aig.nodes[l].0 != u32::MAX {
+            for &m in &map.cuts[l][map.best[l]].leaves {
+                Self::deactivate_ref(map, aig, m as usize, refc);
+            }
+        }
+    }
+
+    /// Recompute `level` bottom-up from the current `best` cover.
+    fn recompute_levels(&mut self, aig: &Aig) {
+        for i in 0..aig.nodes.len() {
+            if aig.nodes[i].0 == u32::MAX {
+                self.level[i] = 0;
+            } else {
+                let cut = &self.cuts[i][self.best[i]];
+                self.level[i] =
+                    1 + cut.leaves.iter().map(|&l| self.level[l as usize]).max().unwrap_or(0);
+            }
+        }
     }
 }
 
@@ -1190,7 +1685,44 @@ pub fn lower(flat: &Flat) -> Result<(Design, Stats, Vec<String>), String> {
             arrive.insert(ch.sums[k] / 2, src.clone());
         }
     }
-    let map = Mapper::run(&aig, &arrive);
+    let mut map = Mapper::run(&aig, &arrive);
+    // Area recovery: re-select the cover by exact area. The roots are
+    // every literal `emit` starts from below: output and debug bits,
+    // register inputs, hard-cell inputs, and the carry chains' operands
+    // (the S LUT inputs and the DI generate). The chain sums are CARRY4
+    // outputs, not LUTs, so they are not roots.
+    let mut roots: Vec<u32> = Vec::new();
+    for o in &out_bits {
+        roots.push(o.2 / 2);
+    }
+    for o in &debug_bits {
+        roots.push(o.2 / 2);
+    }
+    for rb in &reg_bits {
+        roots.push(rb.d / 2);
+        roots.push(rb.clk / 2);
+        if let Some(a) = rb.arst {
+            roots.push(a.0 / 2);
+        }
+        if let Some(c) = rb.ce {
+            roots.push(c / 2);
+        }
+        if let Some((l, _)) = rb.sr {
+            roots.push(l / 2);
+        }
+    }
+    for ins in &hard_ins {
+        for &l in ins {
+            roots.push(l / 2);
+        }
+    }
+    for ch in &chains {
+        for k in ch.lo..ch.sums.len() {
+            roots.push(ch.xs[k] / 2);
+            roots.push(ch.ys[k] / 2);
+        }
+    }
+    map.recover(&aig, &roots);
 
     let mut d = Design::new(&flat.top);
     for p in &flat.ports {
@@ -1298,7 +1830,7 @@ pub fn lower(flat: &Flat) -> Result<(Design, Stats, Vec<String>), String> {
                 stack.pop();
                 continue;
             }
-            let cut = &map.cuts[node as usize][0];
+            let cut = &map.cuts[node as usize][map.best[node as usize]];
             let mut ready = true;
             for &leaf in &cut.leaves {
                 if !net_of.contains_key(&(leaf * 2)) {
