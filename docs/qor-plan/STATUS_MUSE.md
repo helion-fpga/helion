@@ -870,3 +870,148 @@ deleted), so the tip carries the 782e052f baselines: full helion-sv
 still blocked on this VM (no verilator 5.x, no prjxray DB). Probe logs:
 `~/workspace/cpus-probe-pico.log`, `~/workspace/cpus-probe-ibex.log`,
 `~/workspace/cpus-mux-probe.log` (3 micro-tests passed).
+
+## ABC experiment status (this lane, Nov 28, 2026)
+
+Branch fm/qor-size-4.5-abc, base 213efbf1. Experiment lane only: no
+source changed, no inference/lowering/mapper/packer edit. Method:
+Helion v2 synth (set_hard, srl off, carry_arith, the xdc_flow.rs
+synth_v2 method) plus pack for the Helion counts; the packed netlist
+emitted as AIGER via helion-lib `emit_aiger_ascii` (TEMP probe file,
+deleted; TEMP helion-lib dev-dep, reverted), hard cells (DSP48E1,
+MMCM, LUTRAM) stripped as black boxes with comb-driven boundary nets
+kept as observed outputs; ABC 1.01 (oss-cad-suite yosys-abc) on the
+AIGER via aigtoblif, canonical area flow `balance; rewrite; refactor;
+balance; rewrite; refactor; dch; if -K 6 -a`, LUTs counted as `.names`
+in the mapped BLIF, equivalence checked with ABC `cec` on every
+design (all equivalent). Yosys 0.70 `synth_xilinx -top <top> -family
+xc7` run on each RTL as the whitebox-aware (ABC9) cross-check; LUTs
+summed as LUT1-6 across all modules, MUXF7/8 reported separately.
+
+The 10 worst by current-tip ratio (Vivado LUTs from
+helion_vs_vivado_xc7z020.csv on fm/qor-plan, pico/ibex from
+tools/qor/vivado.json ref jobs):
+
+| design | Helion | ABC full | ABC map-only | Yosys | Vivado |
+|---|---|---|---|---|---|
+| h_rot_mm | 1489 | 1266 | 1562 | 1258 | 199 |
+| carry_add_sub_cmp | 181 | 140 | 207 | n/a (VHDL) | 44 |
+| zedboard_mmcm | 155 | 280* | 280* | 31 | 46 |
+| h_hamming | 210 | 170 | 178 | 73 | 63 |
+| h_iir_biquad | 176 | 115 | 115 | 119 | 53 |
+| dsp_wide_regs | 1191 | 272 | 272 | 399 | 367 |
+| h_popcount | 174 | 99 | 100 | 51 | 60 |
+| serv_aligner | 98 | 21 | 21 | 64 | 35 |
+| dsp_comb | 92 | 14 | 14 | 16 | 33 |
+| h_mask_gen | 345 | 355 | 373 | 384 | 137 |
+| pico | 1464 | 859 | 1041 | 1056 | 877 |
+| ibex | 5980 | 4080 | 4634 | n/a (Yosys parse) | 3532 |
+
+\* mmcm ABC 280 is a carry-loss artifact, not a mapper result: the
+AIGER expands Carry4 cells to AND gates, so ABC must implement the
+counter sums as generic LUT logic instead of the carry chain. The
+real mmcm story is below.
+
+Findings:
+
+1. The mapper gap is real and large. ABC's `if -a` (area-flow cut
+   selection plus area recovery) beats Helion's mapper on 8 of 12
+   designs with mapping alone, and the full flow beats Helion on 10
+   of 12 (all but h_mask_gen and the mmcm artifact). PicoRV32 goes
+   1464 to 859 (0.98x Vivado, at parity); Ibex 5980 to 4080 (1.16x
+   Vivado, inside the 1.2x stop). dsp_wide_regs 1191 to 272 (0.74x),
+   dsp_comb 92 to 14 (0.42x), serv_aligner 98 to 21 (0.60x).
+2. Mechanism, proven by code reading (crates/helion-sv/src/v2/lower.rs):
+   the v2 mapper enumerates priority cuts sorted by (depth, flow,
+   leaf-count), truncated to 24, but `emit` always takes cuts[0],
+   the depth-optimal cut. The cover is depth-optimal with no
+   area-flow cover choice and no area recovery pass. ABC's `if -a`
+   is area-driven. That is the whole mapper gap on the 8 designs.
+   Resynthesis adds a second layer where it helps: h_rot_mm 1562 to
+   1266, carry_add_sub_cmp 207 to 140, pico 1041 to 859, ibex 4634
+   to 4080; on the other 8 designs mapping alone gives the full gain.
+3. mmcm is a front-end gap, not a mapper gap. TEMP audit: 113 of
+   Helion's 156 LUTs have fanin 1 or 0 (112 single-input, 1 const).
+   The chain loop in lower.rs emits an S LUT for every carry-chain
+   sum bit unconditionally, even when S is a single literal that
+   could drive the pin directly. Deleting those pass-through LUTs
+   projects about 43 LUTs, at Vivado parity (46). Yosys gets 31,
+   Vivado 46. Follow-up lane: S-LUT pass-through in the chain loop.
+4. h_rot_mm is a structure gap, not a mapper gap. The RTL is a
+   32-way mux (`{32{n==k}} & rotated` ORed over all 32 amounts),
+   not a barrel shifter; 1264 of 1489 LUTs are 6-input. ABC
+   resynthesis reaches 1266 and Yosys 1258, neither recovers the
+   barrel structure (about 160-200 LUTs). Follow-up lane: barrel-
+   shifter recognition in the front end (or rewrite the RTL).
+5. carry_add_sub_cmp is a carry-inference gap. Helion uses 0 CARRY4
+   on this VHDL add/sub/compare form; Vivado uses 9. ABC reaches
+   140, still 3.18x Vivado 44. Follow-up lane: carry inference for
+   this form in v2.
+6. h_hamming and h_popcount are already solved on the ZB path by
+   G127 and only need the port to v2: the G127 compressor tree
+   gives about 46 LUTs for h_hamming and 62 for popcount32, beating
+   ABC's 170 and 99 (ABC sees only Helion's flattened ripple AIG
+   and cannot recover the tree). Follow-up lane: port
+   apply_popcount_lut_pass to v2.
+7. h_mask_gen is the unexplained residual: ABC 355 and Yosys 384
+   are both worse than Helion 345. Helion's mapper is already best
+   here; the cause needs its own probe.
+8. Inference audit, constructs: ABC handles wide shallow cones
+   (area-flow cut choice), cross-cone sharing (structural hashing
+   on read), and ripple rebalancing better than Helion's mapper.
+   Helion handles better: carry chains (ABC-on-AIG loses them),
+   DSP inference and splitting (ABC sees DSPs only as black boxes;
+   Yosys infers 12 DSPs on dsp_comb vs Helion 10 and Vivado 9, and
+   30 on dsp_wide_regs vs Helion 26 and Vivado 29), LUTRAM, and
+   the G127 popcount trees. Neither handles the barrel shifter from
+   the 32-way mux form, the mask_gen structure, or VHDL carry
+   inference. LUT6_2 dual-output merging (RESEARCH 1.9, about 10
+   percent average) is available in neither number and is a
+   separate follow-up.
+
+Recommendation: DO NOT PORT ABC. Borrow the specific passes
+instead, all native: (a) area-flow cut-cover selection plus area
+recovery in the v2 mapper, modeled on ABC `if -a` (the Mapper
+already computes flow; the cover choice is the cuts[0] line plus
+one recovery pass); (b) resynthesis equivalents where measured to
+help (helion-ir already has `rewrite_aig_4cut` / `fraig_sat_sweep`,
+test-only today); (c) the front-end fixes ABC cannot provide, in
+order: S-LUT pass-through, G127 port to v2, barrel-shifter
+recognition, VHDL carry inference. Porting ABC itself would be
+weeks of FFI and build work for gain the native changes capture
+most of; the native mapper change is a single focused lane.
+
+Projected gain (projection on these 12 designs, not a corpus
+recomputation; the full 309-design sweep needs the cluster run):
+with the native mapper change plus the S-LUT pass-through and the
+G127 port, the 10 worst mostly drop under 2x except h_rot_mm
+(6.36x), h_mask_gen (2.59x) and carry_add_sub_cmp (3.18x); Pico
+at parity, Ibex 1.16x. Corpus p90 (3.00x) projects to about
+1.6-2.0x; the 1.30x target needs the three structure fixes
+(barrel, mask_gen cause, carry inference). Corpus median (1.09x)
+moves modestly: the mapper gain concentrates in the tail.
+
+Caveats: ABC numbers are synthesis `.names` counts with DSP/BRAM/
+LUTRAM black-boxed and no LUT6_2 packing and no route-through
+subtraction, so they are upper bounds on the mapper gain, not
+packed-bitstream counts. Yosys ibex failed to parse
+(ysyx_ibex.sv:345 syntax error, Yosys read_verilog -sv); the
+ibex whitebox number is unavailable and the ABC-on-AIG 4080
+stands as the mapper upper bound. Yosys pico 1056 counts each
+small LUT as one site with no LUT6_2 packing, so it is an upper
+bound too.
+
+Logs: ABC runs `~/workspace/abc-exp/logs/*_abc.log` (full flow),
+`~/workspace/abc-exp/logs/*_maponly.log` (mapping only),
+Yosys `~/workspace/abc-exp/logs/*_yosys.log`; AIGER files
+`~/workspace/abc-exp/aag/`; probe/emit logs
+`~/workspace/abc-probe-run2.log`, `~/workspace/abc-emit2.log`,
+audit `~/workspace/abc-audit.log`; runner scripts
+`~/workspace/abc-exp/run_abc.sh`, `run_maponly.sh`,
+`run_yosys.sh`, `yosys_stats.py`.
+
+Guards: no source changed in this lane (probe file and dev-dep
+were TEMP and reverted), so the tip carries the 213efbf1
+baselines: full helion-sv 465/0 across 22 targets (lib 320/0),
+helion-vhdl 62/0. svcheck and x7v blocked on this VM (no
+verilator 5.x, no prjxray DB).
