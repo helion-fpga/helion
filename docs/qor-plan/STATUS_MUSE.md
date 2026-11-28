@@ -595,6 +595,81 @@ Clippy lib: 664 warnings, 0 errors, identical to the base run
 and x7v still blocked on this VM (no verilator 5.x, no prjxray DB),
 same as the coverage lane.
 
+### G128 progress: clear/enable muxes folded into FF CE/SR pins (fourth cause)
+
+Branch fm/qor-size-4.5-g128-4. The generic reg loop in
+`synth_rtl_inner` now matches a register bit whose D cone is a
+clear/enable mux over the bit's own Q (`sr ? v : (ce ? data : q)`,
+`ce ? data : q`, or `sr ? v : data`) and emits the FF with D = data
+and the mux on the SR/CE pins, spending no LUT on the mux at all.
+The matcher (`match_ff_control`, with `expr_mux` splitting the exact
+`Or(And(c, t), And(Not(c), f))` expansion `rexpr_to_bit` builds for a
+Mux, identified by pointer equality on the shared condition) only
+folds when the conditions and the data arm are plain nets and the
+hold arm is exactly the bit's own Q net; anything else (a computed
+condition, a computed data arm, an inverted polarity, a hold arm
+that is not the bit itself) falls back to the LUT, so the fold cannot
+change a cone it does not understand. The SR arm loads the constant
+reset value through the SRVAL attr (set only when the value is 1;
+absent means 0). This is the lowering Vivado does: the muxes move
+into the FDRE CE/SR pins, SR has priority over CE, and the packer,
+placer, router, emitter, and helion-sim already model CE/SR on Hff,
+so no back-end work was needed.
+
+Before/after, all 0 DSP:
+
+- Enable-wrapped MAC
+  (`cov_enable_wrapped_mac_8x8_maps_to_luts` and
+  `g126_mux_wrapped_mac_8x8_maps_to_luts`, both re-pinned): 96 LUTs
+  / 18 Carry4 / 16 HFFs to 80 LUTs / 18 Carry4 / 16 HFFs. Breakdown:
+  one shared 8x8 product (64 LUTs, 14 Carry4) plus the Carry4 add
+  (16 XOR LUTs, 4 Carry4), and no mux LUTs. 80 against Vivado's
+  ~80 is at parity. Wiring proof (`g128_mac_mux_folded_to_ce_sr`):
+  every FF has D = `u_add_1_k`, CE = en, SR = clear, CLK = clk, no
+  SRVAL, and no LUT in the design takes clear or en as an input.
+- Plain registered add behind an enable
+  (`g128_addreg_enable_add_through_carry4`, re-pinned): 32 LUTs /
+  4 Carry4 / 16 HFFs to 16 LUTs / 4 Carry4 / 16 HFFs (16 XOR LUTs,
+  no mux LUTs).
+
+Two more matcher arms are pinned by new tests with counts, pin
+wiring, and sim values: reset-to-1 (`g128_set_reset_to_one_folds_srval`,
+`if (set) c <= 16'hffff; else if (en) c <= c + x`, 16 LUTs / 4
+Carry4, SR = set with SRVAL = 1, CE = en) and reset-only
+(`g128_reset_only_add_folds_sr`, `if (clear) c <= 0; else c <= c + x`,
+16 LUTs / 4 Carry4, SR = clear, no CE).
+
+Value proof, full, no sampler split: the MAC sim test
+(`cov_enable_wrapped_mac_sim_values`, 7 cases) still passes
+unchanged with the folded FFs (clear loads 0, enable accumulates,
+hold keeps, 65025 wraps exact), as do the addreg sim values
+(5 cases, en-gated accumulation with wrap) and the two new tests'
+sim values (set-to-1: set loads 0xffff even with en high, then
+0xffff + 1 = 0; reset-only: clear loads 0, else accumulates).
+The legacy-sampler gap from the second cause does not bite here:
+every asserted output is a registered output observed through the
+compiled schedule, which models CE/SR exactly as the folded
+netlist needs (SR priority, SRVAL load, CE hold).
+
+Deliberately unchanged: the multiply and add lowering are untouched,
+and the third cause's DSP guard is untouched:
+`g126_reg_mac_16x16_stays_dsp` still reports 1 DSP in the full
+suite. The fold fires only in the generic reg loop, after the
+wide-cone path, so wide cones keep their existing lowering. The
+full lib suite is green with no other test's counts moving, so the
+fold's blast radius is exactly the mux-wrapped register forms.
+
+Guards: full helion-sv 462 passed, 0 failed across 22 targets (lib
+317/0, baseline 459/0 with lib 314/0, plus the 3 new tests); full
+helion-vhdl 62/0. Clippy lib: 664 warnings, 0 errors, identical to
+the base run (count and warning text). `cargo fmt --check`: 1111
+diff hunks, exactly the baseline count; the three hunks whose
+bodies differ from baseline are the pre-existing long asserts in
+the re-pinned tests, reshaped only because the counted values
+changed (96 to 80, 32 to 16). svcheck and x7v still blocked on
+this VM (no verilator 5.x, no prjxray DB), same as the coverage
+lane.
+
 ## Residuals (pre-existing, not changed by this lane)
 
 - A wide `a*b-c` still goes to `emit_mac27`, which wires P = A*B and
