@@ -5,7 +5,7 @@
 //! cargo run --release -p helion-xilinx7 --example zedbit -- \
 //!     design.sv[,more.sv...] pins.xdc out.bit [top] [--board=NAME | --part=PART]
 //!     [--front=auto|v2|zb] [--ignore-timing] [--vivado=PREFIX [--vivado-only]]
-//!     [--unconstrained-io=auto|fail]
+//!     [--unconstrained-io=auto|fail] [--ooc]
 //! ```
 //!
 //! The part is the ZedBoard's (`xc7z020clg484-1`) unless `--board` names a
@@ -30,7 +30,8 @@
 //! form and multi-port / wildcard `get_ports`). Every top-level port bit
 //! must have a pin; a missing pin is an error, never a silent default.
 //! `--unconstrained-io=auto` places an unbound port on a free package pin
-//! (clocks first, on clock-capable pins), as a vendor run does.
+//! (clocks first, on clock-capable pins), as a vendor run does; `--ooc`
+//! builds the design out of context, with no IOBs at all.
 //! The FASM is written next to the bitstream (`out.fasm`).
 //!
 //! `--vivado=PREFIX` also writes Helion's placed design for Vivado to time
@@ -68,12 +69,16 @@ fn main() {
         (None, None) => "xc7z020clg484-1".to_string(),
     };
     let vivado = opt("--vivado=").map(|p| (p, all.iter().any(|a| a == "--vivado-only")));
-    let io = match opt("--unconstrained-io=").as_deref() {
-        Some("auto") => xdc_flow::IoMode::Auto,
-        None | Some("fail") => xdc_flow::IoMode::Strict,
-        Some(o) => {
-            eprintln!("zedbit: --unconstrained-io={o}: use auto or fail");
-            std::process::exit(2);
+    let io = if all.iter().any(|a| a == "--ooc") {
+        xdc_flow::IoMode::None
+    } else {
+        match opt("--unconstrained-io=").as_deref() {
+            Some("auto") => xdc_flow::IoMode::Auto,
+            None | Some("fail") => xdc_flow::IoMode::Strict,
+            Some(o) => {
+                eprintln!("zedbit: --unconstrained-io={o}: use auto or fail");
+                std::process::exit(2);
+            }
         }
     };
     let args: Vec<String> = all.into_iter().filter(|a| !a.starts_with("--")).collect();

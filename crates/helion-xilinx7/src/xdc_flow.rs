@@ -382,6 +382,9 @@ pub enum IoMode {
     /// run does for an unconstrained port: deterministic, clocks first on
     /// clock-capable pins, then every other port in name order.
     Auto,
+    /// Out of context: ports get no IOB at all. The design is placed,
+    /// routed and timed as a block with unconstrained inputs and outputs.
+    None,
 }
 
 /// Unbound ports in [`IoMode::Auto`]. A clock port takes a clock-capable
@@ -531,6 +534,19 @@ pub fn run_with_io(
         IoMode::Strict if !missing.is_empty() => {
             return Err(format!("no PACKAGE_PIN in {xdc_path} for: {}", missing.join(", ")));
         }
+        IoMode::None => {
+            // Out of context: a port is the block's boundary, so there is no
+            // pin and no IOB cell. The port nets stay driven/read from an
+            // imaginary pad at the design's middle, which is where the placer
+            // anchors logic when there is no IOB to anchor it, and the router
+            // stops at the boundary instead of floating the net.
+            let ports: std::collections::HashSet<String> = packed.iobs.iter().flat_map(|i| [i.net.clone(), i.port.clone()]).collect();
+            if !packed.iobs.is_empty() {
+                say!(log, "zedbit: out-of-context: {} port bits are the block boundary; no IOBs placed", packed.iobs.len());
+            }
+            packed.iobs.clear();
+            packed.ooc_ports = ports;
+        }
         IoMode::Auto if !missing.is_empty() => {
             // A vendor run places an unconstrained port on a free pin of the
             // part; a clock cannot go on every pin, so its own clock-capable
@@ -659,15 +675,9 @@ pub fn run_with_io(
     if !groups.is_empty() {
         say!(log, "zedbit timing: asynchronous clock groups {groups:?}: flop-to-flop crossings between them allowed (timed against the capturing clock)");
     }
-    let mut ta = crate::timing::analyze_clocks_async(&routed, &|c| periods.get(c).copied(), &|a, b| {
+    let ta = crate::timing::analyze_clocks_async(&routed, &|c| periods.get(c).copied(), &|a, b| {
         matches!((group_of(a), group_of(b)), (Some(x), Some(y)) if x != y)
     })?;
-    if ta.endpoints == 0 {
-        // A purely combinational design (no flop, RAM or DSP input on any
-        // clock) has no path to check: report the intended clock, not zero.
-        ta.period_ps = period;
-        ta.wns_ps = period as i64;
-    }
     for (clk, wns) in &ta.clocks {
         say!(log, "zedbit timing: clock {clk}: period {:.3} ns, worst slack {:.3} ns", periods[clk] as f64 / 1000.0, *wns as f64 / 1000.0);
     }

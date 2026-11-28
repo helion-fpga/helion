@@ -541,6 +541,11 @@ pub fn place_with_pools(
 
     // 1. IOBs to package pins.
     let mut anchor: Option<(i32, i32)> = None;
+    if packed.iobs.is_empty() {
+        // An out-of-context build has no pad to anchor on: start the logic in
+        // the middle of the slice grid, so it has room on every side.
+        anchor = device.slice_near(30, 60, &HashSet::new()).and_then(|(t, _)| device.tile_xy(&t));
+    }
     let mut net_to_iob: HashMap<String, (String, String, String)> = HashMap::new(); // net -> (tile, site, bank)
     for iob in &packed.iobs {
         let pin = iob.loc.as_deref().ok_or_else(|| {
