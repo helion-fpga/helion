@@ -1277,11 +1277,14 @@ feeding a DSP input is kept observable by the helper (dsp_wide_regs
 
 Guards: full helion-sv 465/0 across 22 targets (lib 320/0), helion-vhdl
 62/0, both run on the final committed tree (logs
-~/workspace/aiger-sv-final.log and ~/workspace/aiger-vhdl-final.log;
-no FAILED lines in either). Full helion-lib 19/0 on the same tree
-(log ~/workspace/aiger-lib-suite.log: lib 2, equiv_cec_sec_flow 3,
-formal_lec_bmc_pdr 5, sby_formal_flow 9, including the 6 new AIGER
-tests). svcheck and x7v blocked on this VM, reported honestly (no
+~/workspace/aiger-sv-tip.log and ~/workspace/aiger-vhdl-tip.log;
+no FAILED lines in either). Full helion-lib 20/0 on the same tree
+(log ~/workspace/aiger-lib-tip.log: lib 2, equiv_cec_sec_flow 3,
+formal_lec_bmc_pdr 5, sby_formal_flow 10, doc 0, including all 6 new
+AIGER tests by name). Correction: an earlier pre-commit lib run
+showed 19 with sby 9 because it predated the 6th new test (the
+latch-collision test, added with the symbol-dedup fix); the tip
+total is 20. svcheck and x7v blocked on this VM, reported honestly (no
 verilator 5.x, no prjxray DB). The fixed emission changes no
 Helion-side count: it only changes the AIGER export; the Helion
 packed column above is identical to the ABC lane's. Probe and
