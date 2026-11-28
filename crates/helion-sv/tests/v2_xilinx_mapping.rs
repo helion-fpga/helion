@@ -88,7 +88,7 @@ fn ibex_depth_and_carry_chains() {
     let s = helion_sv::v2::synth(&sources, Some("ibex_obs_wrap"), &[("VERILATOR".into(), "1".into())], vec![]).expect("ibex");
     assert!(carries(&s.design) > 0, "no carry chains");
     assert!(s.depth <= 20, "Ibex {} LUT levels (was 20)", s.depth);
-    assert!(s.luts <= 6371, "Ibex {} LUTs (was 6,671)", s.luts);
+    assert!(s.luts <= 6249, "Ibex {} LUTs (was 6,371)", s.luts);
 }
 
 /// Mapper lane (Nov 28, 2026): the area-flow cover plus exact-area
@@ -104,7 +104,7 @@ fn picorv32_mapper_luts_and_depth() {
     helion_sv::v2::dag::set_carry_arith(true);
     let s = helion_sv::v2::synth(&sources, Some("zedboard_pico_soc"), &[("VERILATOR".into(), "1".into())], vec![]).expect("pico");
     assert!(s.depth <= 6, "PicoRV32 {} LUT levels (was 6)", s.depth);
-    assert!(s.luts <= 2257, "PicoRV32 {} LUTs", s.luts);
+    assert!(s.luts <= 2211, "PicoRV32 {} LUTs (was 2,257)", s.luts);
 }
 
 /// Mapper lane (Nov 28, 2026): the area-flow cover plus exact-area
@@ -189,5 +189,122 @@ fn shared_cone_is_shared_not_duplicated() {
         }
         assert_eq!(got_y, expect_y, "shared cone: a={a:#x} b={b:#x} c={c:#x} y");
         assert_eq!(got_z, expect_z, "shared cone: a={a:#x} b={b:#x} c={c:#x} z");
+    }
+}
+
+/// Resynthesis lane (Nov 28, 2026): the 4-cut rewrite and the SAT sweep
+/// run inside `v2::synth` (after SRL inference). This design has a
+/// duplicate cone (`(a & b) | (a & c)` vs `a & (b | c)`, functionally
+/// identical) and a carry chain (`s = a + b`). The test pins the value:
+/// the resynthesized netlist must still compute the same outputs, the
+/// rewrite/sweep stats must agree with the reported LUT count, and
+/// every Carry4 S net must still be driven by a LUT (the packer
+/// fractures adder-carry S LUTs and hard-errors otherwise).
+#[test]
+fn resynth_wired_path_keeps_values_and_s_luts() {
+    helion_sv::v2::dag::set_carry_arith(true);
+    let s = helion_sv::synth_sv_v2(
+        "module t(input logic [7:0] a, b, c, output logic [7:0] y, z, s);
+           logic [7:0] u;
+           assign u = (a & b) | (a & c);
+           assign y = u ^ (a & (b | c));
+           assign z = u ^ (b & c);
+           assign s = a + b;
+         endmodule",
+        "t.sv",
+        Some("t"),
+    )
+    .expect("synth");
+    println!(
+        "RESYNTH-TEST rewrite {} -> {} ({} cones, depth {} -> {}), sweep merged {:?}, luts {}",
+        s.resynth.rewrite.luts_before,
+        s.resynth.rewrite.luts_after,
+        s.resynth.rewrite.cones_rewritten,
+        s.resynth.rewrite.depth_before,
+        s.resynth.rewrite.depth_after,
+        s.resynth.sweep.as_ref().map(|sw| sw.total_merged()),
+        s.luts
+    );
+    assert_eq!(s.luts, s.resynth.luts_after, "reported LUTs must be the resynthesized count");
+    assert!(
+        s.resynth.rewrite.depth_after <= s.resynth.rewrite.depth_before,
+        "rewrite must not deepen the LUT network"
+    );
+    // Every Carry4 S net is still driven by a LUT.
+    let pins = s.design.pin_index();
+    let lut_outs: std::collections::HashSet<&str> = s
+        .design
+        .cells
+        .iter()
+        .filter(|c| matches!(c.kind, CellKind::Lut6 { .. }))
+        .filter_map(|c| pins.net_on(resolve(c.name), "O").map(resolve))
+        .collect();
+    assert!(carries(&s.design) > 0, "no carry chain in the design");
+    for c in &s.design.cells {
+        if !matches!(c.kind, CellKind::Carry4) {
+            continue;
+        }
+        let name = resolve(c.name);
+        for j in 0..4 {
+            if let Some(net) = pins.net_on(name, &format!("S{j}")).map(resolve) {
+                assert!(lut_outs.contains(net), "carry {name}.S{j} net {net} lost its LUT driver");
+            }
+        }
+    }
+    // Values: y is always 0 (u ^ u), z = u ^ (b & c). The carry chain's
+    // inputs are checked too: each Carry4 S net is a LUT output holding
+    // a_i ^ b_i (the adder propagate), sampled here. The sum bits
+    // themselves (s = a + b) are NOT sampled: they are Carry4 O outputs,
+    // and helion-sim reads those wrong today (pre-existing gap, NOT a
+    // resynthesis bug: with resynthesis disabled the same design reads
+    // 68 for 0xff + 0x55 = 84, wrong only in bit 4, the first bit of the
+    // second Carry4, i.e. the inter-Carry4 CO to CI chain is read as 0;
+    // fixing that sampler is helion-sim scope, outside this lane).
+    let mut d = s.design.clone();
+    bit_blast_ports(&mut d);
+    // Carry4 S nets in cell order (u_cc0_c0 covers bits 0..3, c1 bits 4..7).
+    let mut s_nets: Vec<String> = Vec::new();
+    let mut carry_cells: Vec<&helion_ir::Cell> = d
+        .cells
+        .iter()
+        .filter(|c| matches!(c.kind, CellKind::Carry4))
+        .collect();
+    carry_cells.sort_by_key(|c| resolve(c.name).to_string());
+    let pins_d = d.pin_index();
+    for c in &carry_cells {
+        let name = resolve(c.name);
+        for j in 0..4 {
+            if let Some(net) = pins_d.net_on(name, &format!("S{j}")).map(resolve) {
+                s_nets.push(net.to_string());
+            }
+        }
+    }
+    assert_eq!(s_nets.len(), 8, "the 8-bit adder needs 8 S nets");
+    let mut sim = helion_sim::Sim::new(&d);
+    for (a, b, c) in [(0u64, 0, 0), (0xff, 0x55, 0xaa), (0x12, 0x34, 0x56), (0xab, 0xcd, 0xef), (0x01, 0x02, 0x04)] {
+        for i in 0..8 {
+            sim.drive_input(&format!("a_{i}"), (a >> i) & 1 == 1).unwrap();
+            sim.drive_input(&format!("b_{i}"), (b >> i) & 1 == 1).unwrap();
+            sim.drive_input(&format!("c_{i}"), (c >> i) & 1 == 1).unwrap();
+        }
+        let u = (a & b) | (a & c);
+        let expect_z = (u ^ (b & c)) & 0xff;
+        let mut got_y = 0u64;
+        let mut got_z = 0u64;
+        for i in 0..8 {
+            if sim.sample(&format!("y_{i}")).unwrap_or(0) & 1 == 1 {
+                got_y |= 1 << i;
+            }
+            if sim.sample(&format!("z_{i}")).unwrap_or(0) & 1 == 1 {
+                got_z |= 1 << i;
+            }
+        }
+        assert_eq!(got_y, 0, "resynth: a={a:#x} b={b:#x} c={c:#x} y must be 0 (u ^ u)");
+        assert_eq!(got_z, expect_z, "resynth: a={a:#x} b={b:#x} c={c:#x} z");
+        for (i, net) in s_nets.iter().enumerate() {
+            let got = sim.sample(net).unwrap_or(0) & 1;
+            let expect = ((a ^ b) >> i) & 1;
+            assert_eq!(got, expect, "resynth: a={a:#x} b={b:#x} S net {net} (bit {i}) must be a^b");
+        }
     }
 }

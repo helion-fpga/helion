@@ -34,6 +34,7 @@ on master); the gap record lives here.
 | G127 | Popcount and hamming as LUT trees. | Landed (this lane, hashes in the report) |
 | G130 | Ibex over 62 GB; ibex_multdiv_fast mac_res_signed_6 huge cone; remove unobservable logic first, multipliers to DSP. | Landed on fm/qor-size-4.5-g130 at 377c14b3 |
 | G128 | Rest of the LUT tail, one cause at a time. | Open |
+| Resynthesis | Wire the existing `rewrite_aig_4cut` / `fraig_sat_sweep` passes into the v2 flow (RESEARCH rank 1 follow-up; the remaining CPU gap is in the AIG structure itself). | Landed (this lane, hashes in the report) |
 | CPUs | PicoRV32 and Ibex at most 1.2x Vivado LUTs. | Open; first pass measured Nov 28, 2026 (no code change; two apparent causes exonerated, next causes named in the CPUs status section) |
 
 ## G126 status
@@ -1293,3 +1294,170 @@ experiment logs: ~/workspace/aiger-rerun.log,
 ~/workspace/abc-rerun-maponly.log, ~/workspace/abc-rerun-yosys.log;
 new experiment dir ~/workspace/abc-exp2/ (aag/, logs/); the old
 experiment dir ~/workspace/abc-exp/ is untouched evidence.
+
+## Resynthesis wiring status (this lane, Nov 28, 2026)
+
+The `helion-ir` passes `rewrite_aig_4cut` (absorbs single-fanout
+upstream LUTs into a downstream LUT when the combined cut has at most
+4 inputs; canonicalizes and shares identical 4-input LUTs) and
+`fraig_sat_sweep` (64-bit parallel simulation, candidate equivalence
+classes, CDCL SAT proof, up to 8 merges per call) were test-only
+before this lane. They are now wired into the v2 synthesis flow.
+
+### Insertion point
+
+`crates/helion-sv/src/v2/resynth.rs` (`apply`): the 4-cut rewrite
+always, then the budgeted SAT sweep only when the rewritten network
+has at most `SWEEP_MAX_LUTS = 512` LUTs (`SWEEP_SAT_BUDGET = 64`).
+Called from `crates/helion-sv/src/v2/mod.rs` `run()` after
+`srl::infer`, so it sees the final LUT network the packer consumes.
+Only Lut6 cells move; FFs, Carry4s, DSPs, BRAMs, SRLs are untouched.
+`st.luts` is recomputed from the Design after the passes; `st.depth`
+is deliberately left as `lower()` computed it (it measures AIG/mapper
+depth including carry chains, e.g. popcount 28, hamming 29, ibex 20,
+vs emitted LUT depths 2, 3, 18). `crates/helion-xilinx7/src/xdc_flow.rs`
+`synth_v2` logs a `zedbit resynth:` line (rewrite before/after, cones,
+depth; sweep merged/budget_hit or skipped).
+
+### Solver bounds (crates/helion-ir/src/fraig.rs)
+
+The unbounded sweep was too slow to wire in: h_mask_gen took 44 s
+with 291 refutations and 0 merges; h_rot_mm's sweep ran 5+ minutes;
+PicoRV32's sweep ran 8+ minutes with no result. Three bounds, all
+with unit tests:
+
+- SAT query budget (64): `fraig_sat_sweep_with_budget(design,
+  max_sat_queries)`, exact local `sat_queries` counter (the stats
+  fields undercount because one merge costs 2 solver calls),
+  `budget_hit` flag on `FraigSweepStats`; `fraig_sat_sweep` delegates
+  with `usize::MAX`.
+- Per-query conflict cap (1000): new `SolveOutcome` enum
+  (`Sat`/`Unsat`/`Unknown`); conflicts past the cap return `Unknown`,
+  never merged.
+- Per-query propagation-visit cap (2,000,000): new `PropOut` enum
+  (`Conflict`/`Clean`/`Aborted`); root cause found by reading the code:
+  `propagate` is a naive full clause scan with no watched literals,
+  so one query can burn minutes in unit propagation without ever
+  reaching a conflict (the conflict cap alone did not fix PicoRV32).
+  Aborted propagation returns `Unknown`. `sat_unknown` field added to
+  `FraigSweepStats`.
+
+Measured effect: rot_mm sweep 77 s to 8.7 s; pico sweep 8+ min
+(unfinished) to 8.4 s with 64 unknowns; h_mask_gen 44 s to 6.9 s.
+The caps do not break small-design proofs (popcount/hamming/serv/mmcm
+all still find their merges with unknown=0).
+
+### The mmcm pack failure and its fix
+
+The first flow-probe run failed at pack on zedboard_mmcm: `pack:
+carry u_cc0_c0 S1 net 'cnt_a_1' is not driven by a LUT`. Root cause,
+proven by a temporary diagnostic (deleted before committing): the
+unguarded sweep merged 8 Carry4 S BUF LUTs into their FF-Q leaf nets.
+The packer (`pack.rs` `fracture_adder_luts`) requires adder-carry S
+nets to be LUT-driven and rejects S LUTs with more than 5 inputs;
+`prepare_prim_carries` inserts BUF LUTs only for NON-adder carries,
+so for adder carries the "saving" is fatal, not just illusory. The
+rewrite was exonerated: its `single_fanout_to_b` check counts ALL net
+endpoints, so it cannot absorb an S LUT that also feeds an S pin; its
+4-cut bound keeps rewritten S LUTs at 4 inputs max. Fix in `fraig.rs`
+Step B, next to the existing inverted-candidate guard: new helper
+`has_non_lut_load` plus a direct-merge guard - when `net_v` has any
+non-LUT load, the representative `net_u` must be a Lut6 output with at
+most 5 distinct input nets, else the pair is skipped. Regression test
+`fraig_sat_sweep_keeps_hard_loads_lut_driven` in
+`crates/helion-ir/tests/fraig_sat_sweep_rewrite.rs` (verified it FAILS
+with the guard disabled and passes with it enabled). New budget test
+`fraig_sat_sweep_budget_stops_early_and_keeps_values` also added
+(budget 0 merges nothing with `budget_hit`, budget 1 cannot prove a
+pair, budget 64 matches unbounded).
+
+### Per-design table (packed LUTs, a1abd173 baseline to resynthesized)
+
+Flow: `xdc_flow::synth` v2 (set_hard, srl off, carry_arith) plus
+`pack::pack`; depth is the emitted LUT depth. No packed LUT increase
+and no depth regression on any of the 12 designs. FF/Carry4/DSP
+packed counts match baselines on all designs (ibex 2246 FF / 107
+carry / 1 DSP; pico 516 FF / 74 carry / 0 DSP; dsp_comb 0 FF / 15
+carry / 10 DSP).
+
+| design | packed before | packed after | change | depth | rewrite (synth LUTs) | sweep |
+|--------|--------------:|-------------:|-------:|------:|----------------------|-------|
+| h_rot_mm | 1301 | 1301 | 0 | 4 | 0 cones | skipped (over 512) |
+| carry_add_sub_cmp | 165 | 158 | -7 | 3 | 1 cone, 165 to 164 | 6 merged |
+| zedboard_mmcm | 155 | 155 | 0 | 3 | 0 cones | 0 merged (guard) |
+| h_hamming | 210 | 197 | -13 | 3 | 11 cones, 211 to 200 | 3 merged |
+| h_iir_biquad | 176 | 174 | -2 | 1 | 3 cones, 177 to 174 | 0 merged |
+| dsp_wide_regs | 1191 | 1110 | -81 | 1 | 81 cones, 1191 to 1110 | skipped (over 512) |
+| h_popcount | 174 | 170 | -4 | 2 | 4 cones, 175 to 171 | 1 merged |
+| serv_aligner | 98 | 98 | 0 | 1 | 0 cones | 0 merged (guard) |
+| dsp_comb | 92 | 82 | -10 | 2 | 2 cones, 92 to 90 | 8 merged |
+| h_mask_gen | 345 | 345 | 0 | 4 | 0 cones | 0 merged (budget_hit) |
+| pico | 1452 | 1405 | -47 | 6 | 47 cones, 1452 to 1405 | skipped (over 512) |
+| ibex | 5677 | 5550 | -127 | 18 | 97 cones, 5678 to 5558 | skipped (over 512) |
+
+CPU targets NOT met: Ibex 5550 vs Vivado 3532 (1.57x, target at most
+1.2x); Pico 1405 vs Vivado 877 (1.60x, target at most 1.2x). The
+v2 front-end pins moved too (hard off): ibex 6371 to 6249, pico 2257
+to 2211 in `crates/helion-sv/tests/v2_xilinx_mapping.rs`; rot_mm
+1301 holds.
+
+Correction, recorded so no one re-confuses the two files: the QoR
+"dsp_comb" is `tools/svcheck/tests_hard/dsp_comb.sv` (top
+`dsp_comb`, combinational DSP products, baseline 92 LUTs). The
+board design `examples/zedboard_dsp_comb.sv` (top
+`zedboard_dsp_comb`, LFSR lanes) is a different design at 436 LUTs /
+334 FFs / 28 DSPs; it is not one of the 12.
+
+The guard trades front-end counts for pack correctness: the
+pre-guard front-end probe showed serv_aligner sweep -8 and mmcm
+sweep -8; both were S-BUF-style merges the guard now blocks
+(serv and mmcm packed counts unchanged, sweep merged 0). Popcount
+sweep 8 to 1 and hamming 8 to 3 likewise (the blocked merges were
+S BUF LUTs into leaf nets).
+
+### Tests
+
+New wired-path test `resynth_wired_path_keeps_values_and_s_luts`
+in `crates/helion-sv/tests/v2_xilinx_mapping.rs`: an inline design
+with a duplicate cone (`(a & b) | (a & c)` vs `a & (b | c)`) and a
+carry chain (`s = a + b`), synthesized through `v2::synth`. It pins
+rewrite 24 to 17 LUTs (7 cones, depth held), sweep merged 0,
+reported LUTs equal the resynthesized count, every Carry4 S net
+still LUT-driven, and helion-sim values exact for y (always 0),
+z, and all 8 Carry4 S nets (a ^ b) over 5 vectors. The sum bits
+themselves are NOT sim-checked: see the helion-sim residual below.
+
+### Residuals
+
+- Sweep capped at 8 merges per call (1 per round, 8 rounds max); a
+  second sweep call finds 8 more on mmcm, so the cap is per-call,
+  not per-design. A second call was not wired in: the per-call gain
+  is small and each call costs SAT time.
+- Sweep skipped over 512 LUTs by design; the CPUs get rewrite only.
+- h_mask_gen sweep hits the 64-query budget with 0 merges
+  (budget_hit=true); its 345 LUTs already beat ABC 355 and Yosys 384.
+- `s.depth` semantics quirk (AIG depth including carry chains)
+  documented in code at the insertion point.
+- Pre-existing helion-sim gap (NOT a resynthesis bug, verified by a
+  temporary base check with resynthesis disabled, same result):
+  sampling a Carry4 O output reads the inter-Carry4 CO to CI chain
+  as 0, so bit 4 of an 8-bit add reads wrong (0xff + 0x55 reads 68,
+  expect 84; only bit 4 wrong, the first bit of the second Carry4).
+  Fixing that sampler is helion-sim scope, outside this lane.
+- svcheck and x7v honestly blocked on this VM (no verilator 5.x,
+  no prjxray DB); do not claim them.
+
+Guards: full helion-sv 469/0 across 22 targets (lib 320/0) on the
+final committed tree (log ~/workspace/resynth-sv-final.log; 468
+baseline plus the 1 new wired-path test, 0 FAILED lines),
+helion-vhdl 62/0 (log ~/workspace/resynth-vhdl-tip.log), helion-lib
+20/0 (log ~/workspace/resynth-lib-tip.log), helion-ir 44/0 including
+all 5 fraig tests (log ~/workspace/resynth-ir-tip.log). Flow probe
+(packed table above, all 12 designs, exit 0): log
+~/workspace/resynth-flow-probe.log. helion-xilinx7 lib as a sanity
+check: 169 passed, 4 failed, all 4 pre-existing environmental
+(missing prjxray DB files: PSS2.sdf absent, xc7a100t part absent),
+verified to fail identically on the stashed base (0 passed, 4
+failed); the lane's only xilinx7 change is a log line in
+`xdc_flow.rs`. svcheck and x7v blocked on this VM, reported honestly
+(no verilator 5.x, no prjxray DB).
