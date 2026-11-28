@@ -32,7 +32,7 @@ on master); the gap record lives here.
 | G125 | VHDL multiply on DSP; reuse the G3 path. | Landed via the coverage lane (see below) |
 | Coverage | The 10-bit decision must cover every multiply form, not just bare a*b / a*b+c over plain idents. | Landed (this lane, hashes in the report) |
 | G127 | Popcount and hamming as LUT trees. | Landed (this lane, hashes in the report) |
-| G130 | Ibex over 62 GB; ibex_multdiv_fast mac_res_signed_6 huge cone; remove unobservable logic first, multipliers to DSP. | Landed on fm/qor-size-4.5-g130 at 8b45a5d9 |
+| G130 | Ibex over 62 GB; ibex_multdiv_fast mac_res_signed_6 huge cone; remove unobservable logic first, multipliers to DSP. | Landed on fm/qor-size-4.5-g130 at 377c14b3 |
 | G128 | Rest of the LUT tail, one cause at a time. | Open |
 | CPUs | PicoRV32 and Ibex at most 1.2x Vivado LUTs. | Open |
 
