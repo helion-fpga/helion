@@ -24014,6 +24014,14 @@ fn synth_rtl_inner(rtl: &Rtl, is_top: bool) -> Result<Design, String> {
         // LUTs on uart/picorv32). The sw matchers remain as fallback for
         // cones the AIG caps refuse (hang classes).
         let aig = Aig::from_expr(expr);
+        // G128 fifth cause: a D cone that is a plain wire (one PI, no
+        // ANDs, output the PI itself) needs no LUT: the FF D connects
+        // straight to the net. An inverted single PI still needs its
+        // NOT LUT, so only the un-inverted identity folds.
+        if aig.pis.len() == 1 && aig.ands.is_empty() && aig.output.node == 1 && !aig.output.inv {
+            emit_mapped_ff(&mut d, &aig.pis[0]);
+            continue;
+        }
         if aig.pis.len() > 6 {
             if !wide_capped
                 && !wide_aig_over_cap(&aig)
@@ -25851,13 +25859,14 @@ mod tests {
     #[test]
     fn inverter_and_buffer_and_zero_differ() {
         let inv = lut_init_of(&wrap("~q")).expect("inv");
-        let buf = lut_init_of(&wrap("q")).expect("buf");
+        let buf = lut_init_of(&wrap("q"));
         let z = lut_init_of(&wrap("1'b0")).expect("zero");
         assert_eq!(inv, 0x5555_5555_5555_5555);
-        assert_eq!(buf, 0xAAAA_AAAA_AAAA_AAAA);
+        // G128 fifth cause: a plain-wire D needs no LUT at all, so the
+        // buffer case has no LUT to read an init from.
+        assert_eq!(buf, Err("no lut".to_string()));
         assert_eq!(z, 0);
-        assert_ne!(inv, buf);
-        assert_ne!(buf, z);
+        assert_ne!(inv, z);
     }
 
     #[test]
@@ -27236,10 +27245,10 @@ endmodule
     // G128 third cause: a root Add in a whole-bus NBA routes through
     // Carry4 now, like the embedded adds in the first two causes. The
     // NBA loop has no ripple path, so the root Add used to bit-blast.
-    // 16 XOR LUTs plus 4 Carry4 for the add, against 129 LUTs and
-    // 0 Carry4 before. The other 16 LUTs are BUF LUTs on the FF D
-    // inputs: the generic reg loop emits one LUT6 per D bit even for a
-    // plain wire. Those 16 are the wire+register cause, not this lane.
+    // 16 XOR LUTs plus 4 Carry4 for the add. The other 16 LUTs were
+    // BUF LUTs on the FF D inputs; the G128 fifth cause folds those
+    // away (a plain-wire D connects straight to the FF), so the form
+    // is 16 LUTs now.
     #[test]
     fn g128_root_add_nba_through_carry4() {
         let src = r#"
@@ -27251,7 +27260,7 @@ endmodule
         let (luts, carry4s, hffs, dsps) = g126_counts(&d);
         assert_eq!(dsps, 0, "plain registered add must not use a DSP, got {dsps}");
         assert_eq!(hffs, 16, "plain registered add registers all 16 bits, got {hffs}");
-        assert_eq!(luts, 32, "plain registered add is 32 LUTs, got {luts}");
+        assert_eq!(luts, 16, "plain registered add is 16 LUTs, got {luts}");
         assert_eq!(carry4s, 4, "plain registered add is 4 Carry4, got {carry4s}");
     }
 
@@ -27668,11 +27677,9 @@ endmodule
         // The ip/h_popcount form: a combinational wire holds the sum and
         // a register holds the count. Before G127 the sum was dropped by
         // the flatten cap and the count was 6 LUTs / 6 HFFs of nothing.
-        // The 68 LUTs are the 62-LUT tree plus 6 BUF LUTs: the generic
-        // reg loop emits one LUT per D bit even for a plain wire read
-        // (`count <= pc`), pre-existing behaviour (a plain `q <= d`
-        // register is 6 LUTs / 6 HFFs the same way). Eliminating those
-        // BUFs is G128 LUT-tail scope, not the popcount decision.
+        // The 62 LUTs are the tree alone: the G128 fifth cause folds
+        // the 6 reg BUF LUTs away (a plain-wire D connects straight to
+        // the FF), so the register costs no LUTs.
         let src = format!(
             "module pc(input logic clk, input logic [31:0] din, output logic [5:0] count);\n  wire [5:0] pc = {G127_SUM32_DI};\n  always_ff @(posedge clk) count <= pc;\nendmodule\n",
             G127_SUM32_DI = G127_SUM32.replace("a[", "din[")
@@ -27681,8 +27688,109 @@ endmodule
         let (luts, carry4s, hffs, dsps) = g126_counts(&d);
         assert_eq!(dsps, 0, "h_popcount style must not use a DSP");
         assert_eq!(carry4s, 0, "h_popcount style must use no Carry4, got {carry4s}");
-        assert_eq!(luts, 68, "h_popcount style is 62 tree LUTs + 6 reg BUFs, got {luts}");
+        assert_eq!(luts, 62, "h_popcount style is the 62-LUT tree, got {luts}");
         assert_eq!(hffs, 6, "h_popcount style registers all 6 bits, got {hffs}");
+    }
+
+    // G128 fifth cause: a plain-wire D connects straight to the FF, no
+    // BUF LUT. A plain `q <= d` register costs 0 LUTs now (was 6).
+    #[test]
+    fn g128_plain_wire_reg_costs_no_lut() {
+        let src = r#"
+module wirereg(input clk, input [5:0] d, output reg [5:0] q);
+  always @(posedge clk) q <= d;
+endmodule
+"#;
+        let d = synth_sv(src, "wirereg.sv").expect("synth");
+        let (luts, carry4s, hffs, dsps) = g126_counts(&d);
+        assert_eq!(dsps, 0, "plain wire register must not use a DSP");
+        assert_eq!(
+            carry4s, 0,
+            "plain wire register must use no Carry4, got {carry4s}"
+        );
+        assert_eq!(luts, 0, "plain wire register is 0 LUTs, got {luts}");
+        assert_eq!(
+            hffs, 6,
+            "plain wire register registers all 6 bits, got {hffs}"
+        );
+        // Wiring proof: every FF D is the input bit straight, and no
+        // LUT cell exists in the design at all.
+        for cell in &d.cells {
+            assert!(
+                !matches!(cell.kind, CellKind::Lut6 { .. }),
+                "no LUT cell may remain in a plain wire register"
+            );
+        }
+        for k in 0..6 {
+            let q = format!("q_{k}");
+            let ff = d
+                .cells
+                .iter()
+                .find(|c| {
+                    matches!(c.kind, CellKind::Hff)
+                        && d.net_on(c.name, intern("Q"))
+                            .map(|n| resolve(n).to_string())
+                            == Some(q.clone())
+                })
+                .unwrap_or_else(|| panic!("one FF per register bit, missing bit {k}"));
+            let pin = |p: &str| {
+                d.net_on(ff.name, intern(p))
+                    .map(|n| resolve(n).to_string())
+                    .unwrap_or_default()
+            };
+            assert_eq!(pin("D"), format!("d_{k}"), "bit {k} D is the input bit");
+            assert_eq!(pin("CLK"), "clk", "bit {k} CLK is clk");
+        }
+    }
+
+    #[test]
+    fn g128_plain_wire_reg_sim_values() {
+        let src = r#"
+module wirereg(input clk, input [5:0] d, output reg [5:0] q);
+  always @(posedge clk) q <= d;
+endmodule
+"#;
+        let mut d = synth_sv(src, "wirereg.sv").expect("synth");
+        g126_bit_blast_ports(&mut d);
+        let mut sim = helion_sim::Sim::new(&d);
+        for (din, want) in [
+            (0u64, 0u64),
+            (0b101010, 0b101010),
+            (0x3f, 0x3f),
+            (1, 1),
+            (0, 0),
+        ] {
+            g126_drive(&mut sim, "d", 6, din);
+            sim.step_posedge(10);
+            let got = g126_sample(&sim, "q", 6).expect("q must be driven");
+            assert_eq!(got, want, "q after d={din:#b}");
+        }
+    }
+
+    // G128 fifth cause, scope pin: an inverted single wire still needs
+    // its NOT LUT, so the fold only takes the un-inverted identity.
+    #[test]
+    fn g128_inverted_wire_reg_keeps_not_lut() {
+        let src = r#"
+module invreg(input clk, input [5:0] d, output reg [5:0] q);
+  always @(posedge clk) q <= ~d;
+endmodule
+"#;
+        let d = synth_sv(src, "invreg.sv").expect("synth");
+        let (luts, carry4s, hffs, dsps) = g126_counts(&d);
+        assert_eq!(dsps, 0, "inverted wire register must not use a DSP");
+        assert_eq!(
+            carry4s, 0,
+            "inverted wire register must use no Carry4, got {carry4s}"
+        );
+        assert_eq!(
+            luts, 6,
+            "inverted wire register keeps 6 NOT LUTs, got {luts}"
+        );
+        assert_eq!(
+            hffs, 6,
+            "inverted wire register registers all 6 bits, got {hffs}"
+        );
     }
 
     #[test]
