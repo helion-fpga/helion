@@ -1,5 +1,10 @@
 # QoR size status (Muse)
 
+## Cluster run tip (for DeepSeek's 309-design run)
+
+- Measure this hash: `b8c3d51770e3e3b1f0e7026ecc9c114a419de484` (short `b8c3d517`).
+- This docs commit adds only this header; the code tree is identical to `b8c3d517`. The corpus LUT ratio has not been re-measured since Nov 27, 2026; this hash is the scoreboard.
+
 Branch: `fm/qor-size-4.5` (cut from origin/fm/release-4.5 at ce268e05;
 G126 cherry-picked onto it at 0399a4c7). The earlier `fm/qor-size`
 branch (master-based, G126 at 333098ce) is frozen; never force-push it.
