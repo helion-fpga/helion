@@ -2034,6 +2034,7 @@ version = "4.5.0"
 dependencies = [
  "helion-backend",
  "helion-ir",
+ "helion-sim",
  "helion-sv",
  "helion-vhdl",
  "helion-zb-front",

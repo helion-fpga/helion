@@ -15,3 +15,6 @@ helion-zb-front = { workspace = true }
 
 [dev-dependencies]
 helion-vhdl = { workspace = true }
+# Sim-gaps lane (Nov 29, 2026): the carry sim control sim-checks the
+# VHDL/SV equivalence (vhdl_carry_flow.rs), so the sim is a dev-dep here.
+helion-sim = { workspace = true }
