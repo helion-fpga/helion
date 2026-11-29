@@ -3235,5 +3235,165 @@ sampling uses a u64 expected value with mask `0x1_ffff_ffff`
 - The complement fracture case is general (any chain whose DI
   driver complements an S var driver), but only Ibex's fused
   chain triggers it today.
-- Next in recorded order: decompose the remaining about 31
-  LUTs of mapper/resynthesis global effects on the full Pico.
+- Next in recorded order: the about-31-LUT decomposition is done
+  (Pico mapper/resynthesis decomposition status, below); after it,
+  confirm the pico-mux fused chain's route behavior end-to-end with
+  x7v on the cluster, then the two remaining helion-sim Carry4 gaps
+  and the verilate.rs CO pin.
+
+## Pico mapper/resynthesis decomposition status (this lane, Nov 29, 2026)
+
+PROVEN, docs only, no code. The remaining about 31 LUTs are fully
+decomposed: 32 of them are the micro's standalone sum mux, which
+never existed in the full design (the per-bit ALU-result D LUTs
+absorb the add/sub select), and the fusion's real effect on the
+full design is minus 1 LUT at the flow stage. No in-scope fix
+exists: the only structural redundancy left is a duplicate carry
+chain costing 9 Carry4 and 0 LUTs.
+
+### The cause, proven by measurement
+
+Two TEMP probes (both deleted before commit): a front-end cone
+probe `crates/helion-sv/tests/picodc_probe.rs` (logs
+`~/workspace/picodc-base4.log`, `picodc-base6.log`,
+`~/workspace/picodc-tip4.log`, `picodc-tip5.log`,
+`picodc-tip6.log`) and a hard-flow stage probe
+`crates/helion-xilinx7/tests/picodc_flow_probe.rs` (logs
+`~/workspace/picodc-flow-base.log`, `~/workspace/picodc-flow-tip.log`).
+Base is the pre-pico-mux `f42855d0`, tip is `9741d6ee`. The probe
+synths the SoC via `v2::synth` (non-hard, carry_arith on) and
+walks cones back from FF D/CE/SR nets and IobOut inputs through
+LUTs and carry chains; the flow probe runs `xdc_flow::synth`
+plus `pack::pack` and inventories the chains.
+
+Front-end stage (non-hard), totals: base 2073 LUTs, tip 2074
+(+1). MUXF 414, Carry4 74, FF 1540, depth 6 on both. Resynthesis
+4-cut rewrite 2257 to 2211 (46 cones) on base vs 2258 to 2212
+(46 cones) on tip; SAT sweep skipped on both (over 512 LUTs).
+So the front end and the resynthesis behave identically; the
+gap is not a resynthesis effect.
+
+Cone walk (D+CE/SR roots): ONLY `alu_out_q` moves, 155 to 132
+(minus 23); every other group byte-identical in LUTs, MUXF, and
+Carry4. Union over all cones 2036 to 2013 (minus 23); "dead"
+(in no cone) 37 to 61 (plus 24). True dead is 0 on both: every
+"dead" LUT has consumers.
+
+The plus-24 dead are exactly the S LUTs of chain `cc2` (24 of
+33: `cc2_s1, s2, s3, s5, s6, s7, s9, s10, s11, s13, s14, s15,
+s17, s18, s19, s21, s22, s23, s25, s26, s27, s29, s30, s31`).
+S = reg_op1 ^ ~reg_op2, shared between chains `u_cc2` and
+`u_cc3`. The live ones among them are only the S3-per-group
+LUTs (bits 3, 7, 11, 15, 19, 23, 27, 31, reached via the CO
+recursion) plus c8 S0. This is a cone-accounting artifact, not
+physical growth: a chain S LUT drops out of FF-D reachability
+when the chain's sum outputs go unconsumed, while staying
+physically necessary for the comparison carry-out.
+
+Chain inventory (non-hard), verified on both base and tip:
+
+- `u_cc3` is the SUB chain (S = a^~b, DI = a, O = a-b): on the
+  base its O outputs feed `u_cpu_alu_out_q_{1..31}_d_lut` (the
+  ALU result mux); on the tip all its O outputs are unconsumed
+  except c8 O0 to `n588_lut` (comparison carry-out).
+- `u_cc2` is the ULT chain: its O outputs are unconsumed on
+  both base and tip except c8 O0 to `n585_lut`/`n588_lut`
+  (comparison carry-out). Both chains share S LUTs; DI is
+  reg_op1 on both; CYINIT is 1 on both (functionally identical
+  chains, verified by head dump: DI=[reg_op1_0..3], CYINIT
+  attr=1 for both, on both base and tip).
+- `u_cc8` is the ADD chain on the base (CYINIT attr 0) and the
+  FUSED chain on the tip (CYINIT pin = `u_cpu_instr_sub`).
+  Base: TWO chains feed the alu_out_q D LUTs, `u_cc3` (sub)
+  and `u_cc8` (add). Tip: only `u_cc8` (fused).
+- `u_cc1` (DI=reg_op1, CYINIT attr 0) is identical on base
+  and tip and feeds shifter-side LUTs; not part of the delta.
+
+True `alu_out_q` cone, adding back the 24 unreached S LUTs:
+base 155 = 32 add-S + 33 shared-S + 32 D + 58 other; tip 156
+= 32 fused-S + 33 shared-S + 32 D + 59 other. Delta +1. The
+walk's minus 23 is the 24 unreached shared S LUTs plus 1 real
+LUT of other-logic growth. CORRECTION to the carry-out entry's
+"minus 29 on the Pico alu_out_q cone": the true cone delta is
++1; the minus 23 / minus 29 walk figures are the cone-accounting
+artifact above, not a physical saving.
+
+Hard flow stage, per-stage: rewrite base 1452 to 1405 (47
+cones) vs tip 1451 to 1404 (47 cones); sweep skipped on both;
+MUXF 1405 to 1394 vs 1404 to 1393 (21 MUXF7 + 10 MUXF8 both);
+packed 1394 to 1393, FF 516, Carry4 74, depth 6 both. Chain
+inventory byte-identical except `u_cc2` o_live: base 33, tip
+1 (hard numbering: `u_cc1`/`u_cc2` are the 9-group 33-S
+sub/ult pair, `u_cc3` the 8-group 32-S add/fused chain with
+o_live 32 on both). The whole flow minus 1 comes from the
+mapper stage (1452 to 1451); every downstream stage moves
+identically.
+
+### The decomposition, closing the 31
+
+Micro minus 32 = minus 32 (add-chain S LUTs removed) minus 32
+(standalone sum mux removed) plus 32 (fused-chain S LUTs
+added). In the full design:
+
+- The standalone sum mux does not exist. The per-bit ALU-result
+  D LUTs (`u_cpu_alu_out_q_*_d_lut`, 32, one per bit) already
+  implement the add/sub select as one input of a 6-input mux
+  over all ALU result sources: they take add-O and sub-O on
+  the base, fused-O on the tip, same 32 LUTs either way. So 32
+  of the micro's minus 32 never existed in the full design.
+- Chain S LUTs net to zero: add 32 out, fused 32 in; sub/ult
+  33 shared S LUTs persist, still needed for the comparison
+  carry-outs.
+- The sub chain persists as a functionally identical duplicate
+  of the ult chain (same S LUTs, same DI, same CYINIT=1): 9
+  Carry4 wasted, 0 LUTs.
+- Net physical effect: mapper output minus 1 (hard) / plus 1
+  (non-hard); rewrite minus 47 both; MUXF minus 11 both;
+  packed 1394 to 1393 (minus 1). 32 minus 1 = 31. Fully
+  decomposed; nothing left unaccounted.
+
+### Why there is no fix
+
+Removing the duplicate sub chain would save 9 Carry4 and 0
+LUTs: its S LUTs are shared with the ult chain, so no LUT
+count moves. Doing it needs a chain-dedup pass (the same
+interned Add is lowered twice: once for the sub result, once
+for the ult carry-out), with regression risk across all
+designs, for zero LUT payoff. The freed D-LUT input slot on
+the tip did not enable any extra mapper merging: the mapper
+already re-covers globally and netted minus 1. Depth is pinned
+at 6 and all 11 other designs are byte-identical, so there is
+nothing to trade against. Docs-only; the duplicate chain is
+recorded as a residual below.
+
+### Guards (docs-only commit, no code changed)
+
+- helion-sv full suite on the committed tree (to be filled with
+  the run totals and log name after the commit).
+- muxf_flow on the committed tree (to be filled with the run
+  totals and log name after the commit).
+- The code tree is `9741d6ee` plus this STATUS entry, so the
+  `9741d6ee` guard totals stand: helion-sv 497/0, helion-vhdl
+  62/0, helion-lib 20/0, helion-ir 45/0, helion-sim 50/0,
+  helion-xilinx7 lib 171/4 (all 4 environmental: 3 missing
+  PSS2.sdf, 1 xc7a100t not in prjxray DB), muxf_flow 1/0,
+  vhdl_carry_flow 3/0.
+- svcheck and x7v blocked (no verilator 5.x, no prjxray DB on
+  this VM), as on the tip.
+
+### Residuals
+
+- The duplicate sub chain: `u_cc3` on the tip is functionally
+  identical to `u_cc2` (same S LUTs, same DI=reg_op1, same
+  CYINIT=1); its sum outputs are entirely unconsumed, only
+  its top carry-out feeds `n588_lut`, duplicating `u_cc2`'s.
+  A chain-dedup pass could remove it (9 Carry4, 0 LUTs); no
+  LUT payoff, so not built in this lane.
+- The mapper's minus 1 (hard) vs the non-hard plus 1 is a
+  2-LUT hard-vs-non-hard elaboration difference; the single
+  LUT of other-logic growth in the `alu_out_q` cone (58 to
+  59) was not chased further.
+- Next in recorded order: confirm the pico-mux fused chain's
+  route behavior end-to-end with x7v on the cluster, then the
+  two remaining helion-sim Carry4 gaps and the verilate.rs CO
+  pin.
