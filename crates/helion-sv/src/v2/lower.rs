@@ -454,6 +454,148 @@ impl<'a> Blaster<'a> {
         Ok(l)
     }
 
+    /// True when `n` contributes exactly its bit-0 value to a sum: width
+    /// one, or a wider node whose bits above bit 0 are all constant zero.
+    /// Bitwise `And`/`Or`/`Xor` preserve the property (their upper bits
+    /// combine zero upper bits), as does a `Mux` of two such terms;
+    /// `Const`/`Slice`/`Concat` are decided by `const_bit`, which folds
+    /// them. `Not` does NOT preserve it (`~000001` is `111110`), and
+    /// `Add`/`Sub`/`Mul` can carry into the upper bits, so neither is
+    /// accepted here; `const_bit` does not fold those, so the fallback
+    /// rejects them.
+    fn one_bit_term(dag: &Dag, n: N) -> bool {
+        if dag.w(n) == 1 {
+            return true;
+        }
+        match dag.op(n) {
+            Op::And(a, b) | Op::Or(a, b) | Op::Xor(a, b) => {
+                Self::one_bit_term(dag, *a) && Self::one_bit_term(dag, *b)
+            }
+            Op::Mux(_, a, b) => Self::one_bit_term(dag, *a) && Self::one_bit_term(dag, *b),
+            _ => (1..dag.w(n)).all(|k| matches!(const_bit(dag, n, k), Ok(Some(false)))),
+        }
+    }
+
+    /// Collect the one-bit terms of a whole-RHS popcount sum: an `Add`
+    /// tree whose leaves are all one-bit values (width one, or a wider node
+    /// whose bits above bit 0 are all constant zero, i.e. a zero extension
+    /// of one bit). Returns `None` when the node is not such a tree, or
+    /// when it has fewer than three terms (a one- or two-term sum needs no
+    /// tree: the generic adder lowers it as well or better).
+    ///
+    /// Frontend2 lane (G127 port): the zb path recognises this form in
+    /// `apply_popcount_lut_pass` and lowers it as a Wallace LUT compressor
+    /// tree instead of a serial carry chain. The v2 path had no such pass,
+    /// so a manual sum `a[0]+a[1]+...+a[31]` bit-blasted into 31 six-bit
+    /// adds chained on 54 Carry4s (popcount32: 163 LUTs / 54 Carry4; the
+    /// zb G127 tree is 62 LUTs / 0 Carry4). The walker here is the same
+    /// recognition, over the v2 DAG: any one-bit term counts, not only the
+    /// syntactic set the zb matcher lists, because the tree computes the
+    /// sum of the leaf values, and every leaf contributes exactly its bit-0
+    /// value. `$countones` needs no help: `exec.rs` already builds a
+    /// balanced tree for it, and the balanced adds lower well (58 LUTs).
+    fn popcount_leaves(&self, n: N) -> Option<Vec<N>> {
+        let dag = &self.flat.dag;
+        let mut terms = Vec::new();
+        let mut stack = vec![n];
+        while let Some(m) = stack.pop() {
+            match dag.op(m) {
+                Op::Add(a, b) => {
+                    stack.push(*a);
+                    stack.push(*b);
+                }
+                _ => {
+                    if !Self::one_bit_term(dag, m) {
+                        return None;
+                    }
+                    terms.push(m);
+                }
+            }
+        }
+        if terms.len() < 3 {
+            return None;
+        }
+        Some(terms)
+    }
+
+    /// Lower a popcount sum to a Wallace LUT compressor tree over the AIG,
+    /// mirroring `plan_popcount_tree` in `ug901.rs`: rounds over all
+    /// columns, lowest weight first, so a carry produced below is visible
+    /// when the column above is decided in the same round; triples to full
+    /// adders, pairs to half adders only when no carry can arrive from
+    /// below (the column below still holds 2 bits, or produced a carry
+    /// this round). The loop ends only when every column holds at most one
+    /// bit, so the result is just the first bit of each column; a carry
+    /// out of the top column is dropped, which is safe because the caller
+    /// only reads 0..w and the sum of the leaves cannot reach it. The
+    /// caller stores the returned bits in `whole`.
+    fn popcount_wallace(&mut self, leaves: &[N], w: u32) -> Result<Vec<Lit>, String> {
+        let mut cols: Vec<Vec<Lit>> = vec![Vec::new(); (w as usize).max(1)];
+        for &leaf in leaves {
+            cols[0].push(self.bit(leaf, 0)?);
+        }
+        loop {
+            if cols.len() < (w as usize) + 1 {
+                cols.resize((w as usize) + 1, Vec::new());
+            }
+            if !cols.iter().any(|c| c.len() > 1) {
+                break;
+            }
+            let mut round_carry_below = false;
+            for c in 0..cols.len() {
+                let mut produced_carry = false;
+                while cols[c].len() >= 3 {
+                    let z = cols[c].pop().unwrap();
+                    let y = cols[c].pop().unwrap();
+                    let x = cols[c].pop().unwrap();
+                    let (s, co) = self.fa(x, y, z);
+                    cols[c].push(s);
+                    if c + 1 < cols.len() {
+                        cols[c + 1].push(co);
+                    }
+                    produced_carry = true;
+                }
+                if cols[c].len() == 2 {
+                    // Half-adder the pair only when no carry can arrive
+                    // from below in a later round.
+                    let below_pending =
+                        round_carry_below || (c > 0 && cols[c - 1].len() >= 2);
+                    if !below_pending {
+                        let y = cols[c].pop().unwrap();
+                        let x = cols[c].pop().unwrap();
+                        let (s, co) = self.ha(x, y);
+                        cols[c].push(s);
+                        if c + 1 < cols.len() {
+                            cols[c + 1].push(co);
+                        }
+                        produced_carry = true;
+                    }
+                }
+                round_carry_below = produced_carry;
+            }
+        }
+        let mut sums = Vec::with_capacity(w as usize);
+        for c in 0..w as usize {
+            sums.push(cols[c].first().copied().unwrap_or(FALSE));
+        }
+        Ok(sums)
+    }
+
+    fn fa(&mut self, a: Lit, b: Lit, cin: Lit) -> (Lit, Lit) {
+        let ab = self.aig.xor(a, b);
+        let s = self.aig.xor(ab, cin);
+        let aandb = self.aig.and(a, b);
+        let abcin = self.aig.and(ab, cin);
+        let co = self.aig.or(aandb, abcin);
+        (s, co)
+    }
+
+    fn ha(&mut self, a: Lit, b: Lit) -> (Lit, Lit) {
+        let s = self.aig.xor(a, b);
+        let co = self.aig.and(a, b);
+        (s, co)
+    }
+
     /// `xs + ys + cin` on a carry chain. Constant low bits (the `1 + 1` of
     /// `a + b + 1`) fold into the carry in; constant high bits (operands
     /// widened to 32 bits) take only the chain's carry out. A short chain
@@ -664,6 +806,18 @@ impl<'a> Blaster<'a> {
         if let Some(&l) = self.memo.get(&(n, i)) {
             return Ok(l);
         }
+        // Frontend2 lane (G127 port): a whole-RHS popcount sum is lowered
+        // as a Wallace LUT compressor tree, not a serial carry chain. The
+        // tree is built once per Add node, on its first bit, and stored in
+        // `whole` so both Add arms below take it; the matcher only fires
+        // when every leaf is a one-bit term (see `popcount_leaves`).
+        if matches!(self.flat.dag.op(n), Op::Add(..)) && !self.whole.contains_key(&n) {
+            if let Some(leaves) = self.popcount_leaves(n) {
+                let w = self.flat.dag.w(n);
+                let sums = self.popcount_wallace(&leaves, w)?;
+                self.whole.insert(n, sums);
+            }
+        }
         let dag = &self.flat.dag;
         let w = dag.w(n);
         debug_assert!(i < w);
@@ -702,12 +856,20 @@ impl<'a> Blaster<'a> {
                 self.whole[&n][i as usize]
             }
             Op::Add(a, b) | Op::Sub(a, b) => {
-                let inv = matches!(dag.op(n), Op::Sub(..));
-                let c = self.carry(n, a, b, inv, i)?;
-                let x = self.bit(a, i)?;
-                let y = self.bit(b, i)? ^ (inv as u32);
-                let p = self.aig.xor(x, y);
-                self.aig.xor(p, c)
+                // Frontend2 lane (G127 port): a popcount sum matched by the
+                // pre-step above is already in `whole`; a Sub never
+                // matches, so this arm only fires for an accepted Add. The
+                // wide arm takes the same path.
+                if let Some(sums) = self.whole.get(&n) {
+                    sums[i as usize]
+                } else {
+                    let inv = matches!(dag.op(n), Op::Sub(..));
+                    let c = self.carry(n, a, b, inv, i)?;
+                    let x = self.bit(a, i)?;
+                    let y = self.bit(b, i)? ^ (inv as u32);
+                    let p = self.aig.xor(x, y);
+                    self.aig.xor(p, c)
+                }
             }
             Op::Mul(a, b) => {
                 if !self.whole.contains_key(&n) && w > super::dag::PREFIX_MIN_W && super::dag::carry_arith() {
