@@ -3605,3 +3605,183 @@ dsp_comb 82/70, mask_gen 95, pico 1393/1363 depth 6, ibex
   route behavior end-to-end with x7v on the cluster (needs
   DeepSeek/cluster, not runnable from this VM).
 
+## DSP whole-bus Mul sim gap status (this lane, Nov 29, 2026)
+
+Branch fm/qor-size-4.5-dsp-sim, base 209eff5a. Code commit
+8524229f. The last open item in the G128 residuals is fixed in
+scope (helion-sim only; no synth, inference, mapping, pack,
+place, or route code touched). CORRECTION to the sim-gaps entry
+above: the DSP whole-bus Mul sim gap it records as still open is
+closed by this lane.
+
+### The gap, proven first
+
+A TEMP probe `crates/helion-sv/tests/dspsim_probe.rs` (deleted
+before commit; base log `~/workspace/dspsim-probe-base.log`,
+fixed log `~/workspace/dspsim-probe-fixed.log`, shapes log
+`~/workspace/dspsim-probe-shapes.log`) synths `assign p = a * b`
+(16x16) via `synth_sv` and dumps the design: one Dsp48e1 cell
+`u_mac0` (opmode 5, alumode 0, attrs MREG 0, PREG 0,
+sim_mul comb), pin A on the bare bus net `a`, B on `b`, P on
+`p`; ports are the bare buses `a, b, p`; nets are `a`, `b`, `p`
+plus `p_0..p_31` (created by the 32 IobOut cells, I = `p_i`,
+PAD = `p`). There are no `a_0..` or `b_0..` nets anywhere: the
+output bits exist because something consumes them per bit, the
+input buses exist only as bare nets.
+
+On the base, the compiled Mul model read the bare net `a` as a
+single-bit operand (its `bus` closure fell back to the bare net
+when no `a_0` net existed), and the per-bit ports did not exist
+at all:
+
+- `drive_input("a_0")` errors: `no port a_0 (ports: a, b, p)`.
+- a=2, b=3 (only bit 0 visible to the model): P = 0x0, expect
+  0x6, via both `Sim::sample` and `compiled().sample`.
+- a=1, b=1: P = 0x1, correct by luck (the 1-bit case).
+
+### The fix
+
+`crates/helion-sim/src/fast.rs`,
+`LevelizedSchedule::compile`, plus the legacy `Sim` port
+registration in `crates/helion-sim/src/lib.rs`:
+
+1. The `bus` closure synthesizes the pin's architectural bits
+   when a bus has no bit nets at all: A 25, B 18, C 48, P 48
+   (DSP48E1 multiplier/adder port widths, UG479; the
+   multiplier takes A[24:0] by B[17:0], the adder takes
+   C[47:0], P is 48 bits). The synthesized bits are the Mul
+   node's operands, so the multiply sees the whole bus.
+2. Bits synthesized for a top-level input bus are registered as
+   drivable input ports, so `drive_input("a_3", ...)` works.
+3. Driving a bare bus port also drives its bit 0 (in
+   `CompiledSim::drive_input_4state`, mirrored in the legacy
+   `Sim::input_values`), so a 1-bit operand driven through its
+   bare port keeps working: the old behavior was bare net as
+   the 1-bit operand, the new behavior is bare drive as bit 0.
+4. A net driven by a 1-bit data output of a non-Mul cell (LUT
+   `O`, FF `Q`, IobIn `O`, Carry4 `O0`-`O3`, MUXF `O`) is a
+   1-bit signal and keeps the bare net as its bit; synthesis
+   only applies to buses with no such driver. A Mul `P`
+   output is a bus, not a 1-bit driver, so the producer
+   synthesizes the product bits and a downstream Mul reads
+   them by the same names (DSP-to-DSP chaining works).
+   Undriven synthesized bits read 0 in 2-state, matching
+   unconnected DSP inputs in the netlist.
+
+### Before/after sim values (same probe, fixed tree)
+
+Multiply `assign p = a * b`, per-bit drives, both
+`Sim::sample` and `compiled().sample` agree on every vector:
+
+- a=0x3, b=0x5: 0xf (was 0x1: only bit 0 of each operand).
+- a=0xff, b=0x55: 0x54ab (was 0x1: only bit 0 of each operand).
+- a=0x1234, b=0x5678: 0x6260060 (was 0x0).
+- a=0xffff, b=0xffff: 0xfffe0001.
+- a=0x0, b=0x1234: 0x0.
+
+Registered MAC `p <= a * b + c` (one DSP, sim_mul preg,
+PREG 1), product after the clock edge, all exact: (3, 5, 7)
+to 0x16; (0xff, 0x55, 0x1000) to 0x64ab; (0x1234, 0x5678,
+0xdead) to 0x626df0d; (0xffff, 0xffff, 1) to 0xfffe0002.
+Registered multiply `p <= a * b` (sim_mul preg): 0x1234 by
+0x5678 to 0x6260060 after one posedge, 0 before the edge.
+
+1-bit operand `flag * b` driven through the bare `flag` port:
+flag=1 gives 0x1234, flag=0 gives 0. A LUT-driven internal
+1-bit operand (`flag = NOT(x)` on the bare net) also reads
+the bare net: x=0 gives 0x1234, x=1 gives 0.
+
+4-state (`CompiledSim::new_4state`, fully driven per-bit
+operands): 0x1234 by 0x5678 gives exactly 0x6260060, not X;
+one explicitly X-driven input bit poisons the whole product
+to X (pinned by test).
+
+### Tests
+
+- 6 new in `crates/helion-sim/tests/dsp_mul_sim.rs`, one per
+  shape above, each with exact sim values on hand-built IR
+  designs (multiply, MAC with C, preg, bare-port 1-bit,
+  LUT-driven internal 1-bit, 4-state).
+- 3 new in `crates/helion-sv/tests/dsp_mul_sim.rs`, end to
+  end through `synth_sv` (multiply, registered MAC, 1-bit
+  operand). All 9 fail on the base (0 passed, drive errors
+  on the missing per-bit ports) and pass on the fix.
+
+### FLOW table (packed LUTs, 209eff5a baselines to this tree)
+
+Nothing moves: rot_mm 135, carry 42, mmcm 155/39, hamming
+88, iir 174, dsp_wide_regs 1110, popcount 65, serv 98/67,
+dsp_comb 82/70, mask_gen 95, pico 1393/1363 depth 6, ibex
+5334/5081 depth 17. All 12 FLOW lines in
+`~/workspace/pico-dspsim-flow.log` are byte-identical to the
+209eff5a baselines in `~/workspace/pico-sim-guards-flow.log`
+(verified by diff).
+
+### Guards (committed tree 8524229f)
+
+- helion-sim full suite: 61/0 (50 lib + 5 carry4_sim + 6 new
+  dsp_mul_sim) (`~/workspace/pico-dspsim-sim.log`).
+- helion-sv full suite: 500/0
+  (`~/workspace/pico-dspsim-sv.log`, 23 "test result: ok"
+  lines), baseline 497/0 plus the 3 new dsp_mul_sim tests.
+- helion-vhdl: 62/0 (`~/workspace/pico-dspsim-vhdl.log`).
+- helion-lib: 20/0 (`~/workspace/pico-dspsim-lib.log`).
+- helion-ir: 45/0 (`~/workspace/pico-dspsim-ir.log`).
+- helion-xilinx7 lib: 171/4
+  (`~/workspace/pico-dspsim-x7lib.log`), the 4 read directly
+  from the failure output and adjudicated environmental, same
+  set as the 209eff5a baseline: 3 missing PSS2.sdf
+  (`ps7::tests::clocked_ports_launch_and_capture_on_their_clock`,
+  `ps7::tests::sdf_takes_the_slow_corner_maximum`,
+  `timing::tests::ps7_ends_are_timed_and_crossings_refused`),
+  1 xc7a100t not in the prjxray DB
+  (`xdevice::tests::exact_search_can_expand_the_whole_device`).
+- muxf_flow: 2/0 (`~/workspace/pico-dspsim-flow.log`); all 12
+  FLOW lines match the 209eff5a baselines exactly.
+- vhdl_carry_flow: 4/0
+  (`~/workspace/pico-dspsim-vhdlcarry.log`).
+- svcheck and x7v blocked (no verilator 5.x, no prjxray DB
+  on this VM), as on the tip.
+
+Guard process note: the first helion-sv run died at link
+time (`ld terminated with signal 7 [Bus error]` on the
+bus_soft test binary) and the retry could not even write its
+log (`Disk quota exceeded`): the workspace quota was full.
+Freed about 56G by deleting target/ dirs of 5 completed
+lanes (sim-gaps, pico-decomp, ibex-bneg, maskgen, muxf;
+build cache only, no source, those worktrees still clean),
+then the sv suite ran clean at 500/0. The quota filled
+because each lane worktree carries a multi-GB target dir
+(sim-gaps 11G, pico-decomp 7.5G, ibex-bneg 11G, maskgen 11G,
+muxf 16G).
+
+### Residuals
+
+- verilate.rs has no Mul op at all: the emitted C++ and Rust
+  cycle models never assign the DSP product bits (probe:
+  neither emitter contains an `n_p_0 =` assign or any mention
+  of `u_mac0` for a DSP multiply), so P reads 0 in an emitted
+  model. That is a missing model, not the wrong-bits bug fixed
+  here; it needs its own lane.
+- Signed operands: the emitted netlist has no sign extension
+  (emit_mac27 connects the bare bus), so a signed multiply
+  sims the zero-extended product: a=-1, b=2 gives 0x1fffe,
+  while the RTL product is -2 (0xfffffffe). The sim models
+  the netlist faithfully; front-end sign handling for DSP
+  operands is the open question, out of scope here.
+- The assign-side MAC `p = a * b + c` hits the front end's
+  flatten cap and synths to zero cells (diagnostic:
+  flatten_cap on `p`, no_body, cells=0); front-end behavior,
+  out of scope here. The registered NBA MAC is the DSP MAC
+  shape that sims.
+- The G128 enable-wrapped 8x8 MAC maps to LUTs (80 LUTs, 0
+  DSP), so it does not sim through a DSP; the 16-bit
+  registered MAC is the DSP MAC shape tested here.
+- `cargo fmt --check` fails repo-wide on this toolchain
+  (1.99.1) including pre-existing lines; this lane's new
+  and edited lines are fmt-clean, pre-existing deviations
+  were left alone.
+- Next in recorded order: confirm the pico-mux fused chain's
+  route behavior end-to-end with x7v on the cluster (needs
+  DeepSeek/cluster, not runnable from this VM).
+
