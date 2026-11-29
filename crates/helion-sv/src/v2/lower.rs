@@ -456,9 +456,26 @@ impl<'a> Blaster<'a> {
 
     /// `xs + ys + cin` on a carry chain. Constant low bits (the `1 + 1` of
     /// `a + b + 1`) fold into the carry in; constant high bits (operands
-    /// widened to 32 bits) take only the chain's carry out. A short chain,
-    /// or one with a constant side, is plain logic the AIG simplifies (the
-    /// `31 - i` of an array index is `!i`).
+    /// widened to 32 bits) take only the chain's carry out. A short chain
+    /// is plain logic the AIG simplifies; a one-sided ADD wider than 4
+    /// bits belongs on a chain instead (frontend1 lane, Nov 28, 2026):
+    /// the AIG ripple costs a real LUT per bit, while the chain's S
+    /// inputs are pass-throughs (route-thrus, subtracted by run.py as
+    /// `lut_rt`). Only unit increments chain: the constant side must be
+    /// exactly 1, i.e. a counter (`hold + 1`), whose sums are register
+    /// next-values. Three cases stay in LUT logic: the identity `x + 0`
+    /// (the constant side is all zero); subtractions, which arrive here
+    /// with `cin` set (the Sub lowering's `a + ~b + 1`) and whose
+    /// const-minus-variable form simplifies to bitwise NOT (the `31 - i`
+    /// index idiom, pinned by `constant_side_index_math_needs_no_chain`);
+    /// and non-unit constants (`width + 32`, `pc + K`), whose sums feed
+    /// combinational mux/comparator logic: chaining makes the sums
+    /// opaque leaves and that logic loses the sharing it had through
+    /// the ripple (measured on this lane: mask_gen +48 LUTs, pico +11,
+    /// ibex +26 from one such chain each). A chained `+1` increment's
+    /// low bit would otherwise be a NOT S LUT (propagate `~x`); the
+    /// constant 1 folds into the carry-in instead (CYINIT=1 on the
+    /// chain head), making that S a pass-through BUF.
     fn chain(&mut self, xs: Vec<Lit>, ys: Vec<Lit>, cin: bool) -> Vec<Lit> {
         let w = xs.len();
         let (mut c, mut sums) = (cin, Vec::with_capacity(w));
@@ -471,6 +488,21 @@ impl<'a> Blaster<'a> {
         let konst = |l: Lit| l <= TRUE;
         let hi = (lo..w).rev().find(|&k| !konst(xs[k]) || !konst(ys[k])).map_or(lo, |k| k + 1);
         let one_side = (lo..hi).all(|k| konst(xs[k])) || (lo..hi).all(|k| konst(ys[k]));
+        // A one-sided add is a unit increment only when its constant side
+        // is exactly 1 (bit 0 set, every other bit clear). Larger
+        // constants are offsets and comparisons (`width + 32`, `pc + K`):
+        // chaining those made the sums opaque leaves and the downstream
+        // mux/comparator logic lost the sharing it had through the
+        // ripple (mask_gen +48 LUTs, pico +11, ibex +26 on this lane),
+        // while unit increments are counters whose sums feed flops.
+        let const_one = if one_side {
+            let side = if (lo..hi).all(|k| konst(xs[k])) { &xs } else { &ys };
+            side.iter()
+                .enumerate()
+                .all(|(k, &l)| if k == 0 { l == TRUE } else { l == FALSE })
+        } else {
+            false
+        };
         let mut cl = if c { TRUE } else { FALSE };
         let ripple = |bl: &mut Self, sums: &mut Vec<Lit>, cl: &mut Lit, k: usize| {
             let p = bl.aig.xor(xs[k], ys[k]);
@@ -478,7 +510,15 @@ impl<'a> Blaster<'a> {
             let (g, t) = (bl.aig.and(xs[k], ys[k]), bl.aig.and(p, *cl));
             *cl = bl.aig.or(g, t);
         };
-        if hi - lo <= super::dag::PREFIX_MIN_W as usize || (one_side && hi - lo <= 8) {
+        // One-sided adds wider than 4 bits go on a chain (see the doc
+        // comment above): their S inputs are pass-throughs, not logic.
+        // Subtractions, the `x + 0` identity, and non-unit constants
+        // stay in LUT logic.
+        let const_side_zero =
+            (lo..hi).all(|k| xs[k] == FALSE) || (lo..hi).all(|k| ys[k] == FALSE);
+        if hi - lo <= super::dag::PREFIX_MIN_W as usize
+            || (one_side && hi - lo <= 8 && (cin || const_side_zero || !const_one))
+        {
             for k in lo..w {
                 ripple(self, &mut sums, &mut cl, k);
             }
@@ -487,11 +527,32 @@ impl<'a> Blaster<'a> {
         // The chain runs one bit past the varying part, so that bit's sum
         // gives the carry out (both its operands are constants).
         let top = (hi + 1).min(w);
+        // Fold a constant-1 low operand bit into the carry-in (frontend1
+        // lane, Nov 28, 2026): at the chain's first bit, with carry-in 0,
+        // a `+1` low bit makes the propagate `~x` (a NOT S LUT);
+        // rewriting the constant to 0 and the carry-in to 1 keeps the
+        // sum and the carry-out (sum `~x` either way, carry-out `x`
+        // either way) and makes the propagate `x` (a pass-through BUF S
+        // LUT, with CYINIT=1 on the chain head). Only valid with
+        // carry-in 0 into this bit, so it does not apply when the low
+        // bits folded to a 1 carry. Only the chain's copy is patched;
+        // the ripple path above already returned, so it is untouched.
+        let mut cxs = xs[..top].to_vec();
+        let mut cys = ys[..top].to_vec();
+        if !c && lo < top {
+            if cxs[lo] == TRUE {
+                cxs[lo] = FALSE;
+                c = true;
+            } else if cys[lo] == TRUE {
+                cys[lo] = FALSE;
+                c = true;
+            }
+        }
         while sums.len() < top {
             let l = self.aig.input();
             sums.push(l);
         }
-        self.chains.push(Chain { lo, xs: xs[..top].to_vec(), ys: ys[..top].to_vec(), cin: c, sums: sums.clone() });
+        self.chains.push(Chain { lo, xs: cxs, ys: cys, cin: c, sums: sums.clone() });
         if top < w {
             cl = sums[hi] ^ ((xs[hi] ^ ys[hi]) & 1);
             let (g, t) = (self.aig.and(xs[hi], ys[hi]), self.aig.and(xs[hi] ^ ys[hi], cl));
