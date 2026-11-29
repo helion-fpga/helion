@@ -408,6 +408,25 @@ struct Chain {
     /// the head Carry4 takes its carry-in from the `sel` net on CYINIT
     /// instead of a constant. `None` is a plain add/sub chain.
     sel: Option<Lit>,
+    /// Ibex B-negation lane (Nov 29, 2026): when true, `sel` is the
+    /// carry-in on CYINIT (pico fused add/sub). When false, `sel`
+    /// feeds only the S LUTs and the head Carry4 takes its carry-in
+    /// from `cin` (Ibex B-negation: B' = y ^ sel, carry-in 0, so the
+    /// pico CYINIT form would get bit 0 wrong). Only meaningful when
+    /// `sel` is set.
+    sel_cin: bool,
+    /// Ibex B-negation lane: an outer B mux, `Some((sel, bits))`, for
+    /// the multdiv arm. Below `sel_top` the S LUT computes
+    /// `x ^ (outer_sel ? outer : (y ^ sel))`; the DI is still `x`
+    /// (when S = 0, x == the effective B, so the generate is x).
+    b_outer: Option<(Lit, Vec<Lit>)>,
+    /// Ibex B-negation lane: the select and the outer mux apply to
+    /// bits below this index only. The adder's operands are zero
+    /// extended past the mux width (Ibex: 33-bit mux, 34-bit add), so
+    /// at and above `sel_top` the chain is a plain `x ^ y` and the
+    /// top bit is the carry out, as in `chain`. A pico fused chain
+    /// has `sel_top` equal to the full width.
+    sel_top: usize,
     sums: Vec<Lit>,
 }
 
@@ -1022,7 +1041,7 @@ impl<'a> Blaster<'a> {
             let l = self.aig.input();
             sums.push(l);
         }
-        self.chains.push(Chain { lo, xs: cxs, ys: cys, cin: c, sel: None, sums: sums.clone() });
+        self.chains.push(Chain { lo, xs: cxs, ys: cys, cin: c, sel: None, sel_cin: false, b_outer: None, sel_top: sums.len(), sums: sums.clone() });
         if top < w {
             cl = sums[hi] ^ ((xs[hi] ^ ys[hi]) & 1);
             let (g, t) = (self.aig.and(xs[hi], ys[hi]), self.aig.and(xs[hi] ^ ys[hi], cl));
@@ -1042,7 +1061,23 @@ impl<'a> Blaster<'a> {
         while sums.len() < w {
             sums.push(self.aig.input());
         }
-        self.chains.push(Chain { lo: 0, xs, ys, cin: false, sel: Some(sel), sums: sums.clone() });
+        self.chains.push(Chain { lo: 0, xs, ys, cin: false, sel: Some(sel), sel_cin: true, b_outer: None, sel_top: w, sums: sums.clone() });
+        sums
+    }
+
+    /// One carry chain for an Ibex-style B-negation fusion (Nov 29,
+    /// 2026): the adder's B operand is `outer_sel ? outer :
+    /// (base ^ sel)` below `sel_top` and a plain operand at and above
+    /// it (zero extension past the mux width). No constant folding
+    /// (the S LUTs carry the select), the full width on the chain,
+    /// carry-in 0: the select feeds only the S LUTs, never CYINIT.
+    fn chain_bneg(&mut self, xs: Vec<Lit>, ys: Vec<Lit>, sel: Lit, sel_top: usize, b_outer: Option<(Lit, Vec<Lit>)>) -> Vec<Lit> {
+        let w = xs.len();
+        let mut sums = Vec::with_capacity(w);
+        while sums.len() < w {
+            sums.push(self.aig.input());
+        }
+        self.chains.push(Chain { lo: 0, xs, ys, cin: false, sel: Some(sel), sel_cin: false, b_outer, sel_top, sums: sums.clone() });
         sums
     }
 
@@ -1135,6 +1170,216 @@ impl<'a> Blaster<'a> {
         let sel_node = self.bit(s, 0)?;
         let sel = if sub == a { sel_node } else { sel_node ^ 1 };
         Ok(Some(self.chain_sel(xs, ys, sel)))
+    }
+
+    /// Follow a `Read` to the word-level node computing it, when every
+    /// bit of the signal maps to the same node with identity offsets
+    /// (Ibex B-negation lane, Nov 29, 2026): the elaborator keeps a
+    /// named signal (e.g. Ibex's `operand_b_neg`, the micro's `b_neg`)
+    /// as a `Read` in the mux arms, so the shape matcher must see
+    /// through it. Inputs, registers and offset drivers stay as-is.
+    fn deref_word(flat: &Flat, n: N) -> N {
+        let Op::Read(sig) = flat.dag.op(n) else { return n };
+        let s = &flat.sigs[*sig as usize];
+        let w = flat.dag.w(n) as usize;
+        if s.drv.len() != w {
+            return n;
+        }
+        let mut m0: Option<N> = None;
+        for k in 0..w {
+            match s.drv[k] {
+                Drv::Comb(m, b) if b as usize == k => match m0 {
+                    Some(m0) if m0 == m => {}
+                    Some(_) => return n,
+                    None => m0 = Some(m),
+                },
+                _ => return n,
+            }
+        }
+        m0.unwrap_or(n)
+    }
+
+    /// Bitwise-complement test on DAG nodes (Ibex B-negation lane,
+    /// Nov 29, 2026): `Not`, `Xor` with an all-ones constant, and
+    /// `Concat` of complementary parts all count. Reads are followed
+    /// to their drivers first, since the mux arms reference named
+    /// signals. Anything else bails (the matcher is conservative: a
+    /// missed fusion only costs LUTs).
+    fn dag_is_not(flat: &Flat, a: N, b: N) -> bool {
+        let (a, b) = (Self::deref_word(flat, a), Self::deref_word(flat, b));
+        if a == b {
+            return false;
+        }
+        let dag = &flat.dag;
+        let all_ones = |c: N| dag.as_const(c).is_some_and(|v| v.iter().all(|&t| t));
+        match (dag.op(a), dag.op(b)) {
+            (Op::Not(x), _) if Self::deref_word(flat, *x) == b => true,
+            (_, Op::Not(x)) if Self::deref_word(flat, *x) == a => true,
+            (Op::Xor(x, c), _) => {
+                (Self::deref_word(flat, *x) == b && all_ones(*c))
+                    || (Self::deref_word(flat, *c) == b && all_ones(*x))
+            }
+            (_, Op::Xor(x, c)) => {
+                (Self::deref_word(flat, *x) == a && all_ones(*c))
+                    || (Self::deref_word(flat, *c) == a && all_ones(*x))
+            }
+            (Op::Concat(pa), Op::Concat(pb)) if pa.len() == pb.len() => {
+                pa.iter().zip(pb.iter()).all(|(x, y)| Self::dag_is_not(flat, *x, *y))
+            }
+            (Op::Const(va), Op::Const(vb)) if va.len() == vb.len() => {
+                va.iter().zip(vb.iter()).all(|(x, y)| x != y)
+            }
+            _ => false,
+        }
+    }
+
+    /// Follow an Add operand to the word-level node computing its
+    /// non-constant bits: every non-const bit must resolve through
+    /// `wire` to the same node with bit index equal to its position,
+    /// and any constant bits must be a suffix (the zero extension
+    /// past the mux width). Returns the node and the count of
+    /// non-constant bits (the mux width), or None.
+    fn word_node(&self, m: N, w: usize) -> Option<(N, usize)> {
+        let mut node: Option<N> = None;
+        let mut count = 0;
+        for k in 0..w {
+            let (nk, bk) = wire(&self.flat, m, k as u32);
+            if matches!(self.flat.dag.op(nk), Op::Const(_)) {
+                if node.is_none() {
+                    // A const prefix: the mux does not start at bit 0.
+                    return None;
+                }
+                continue;
+            }
+            if bk as usize != k {
+                return None;
+            }
+            match node {
+                Some(n) if n == nk => {}
+                Some(_) => return None,
+                None => node = Some(nk),
+            }
+            count += 1;
+        }
+        let n = node?;
+        if self.flat.dag.w(n) as usize != count {
+            return None;
+        }
+        Some((n, count))
+    }
+
+    /// Unwrap a negated-mux shape to `(sel, sel_inv, outer, base)`,
+    /// where the effective B is `outer_sel ? outer : (base ^ sel)`
+    /// (outer `None` is the simple `base ^ sel`). Three shapes, all
+    /// verified against the real Ibex ALU DAG (Nov 29, 2026):
+    /// simple `Mux(s, ~base, base)`; nested ternary
+    /// `Mux(s1, outer, Mux(s2, ~base, base))` (either arm order);
+    /// case-tree `Mux(Or(s1, s2), Mux(s1, outer, ~base), base)`.
+    /// Anything else returns None and the add lowers normally.
+    fn bneg_shape(&self, m: N) -> Option<(N, bool, Option<(N, bool, N)>, N)> {
+        let flat = &self.flat;
+        let Op::Mux(s, a, b) = flat.dag.op(m) else { return None };
+        let (s, a, b) = (*s, *a, *b);
+        if Self::dag_is_not(flat, a, b) {
+            return Some((s, false, None, b));
+        }
+        if Self::dag_is_not(flat, b, a) {
+            return Some((s, true, None, a));
+        }
+        let a_d = Self::deref_word(flat, a);
+        let b_d = Self::deref_word(flat, b);
+        if let Op::Mux(s2, a2, b2) = flat.dag.op(b_d) {
+            let (s2, a2, b2) = (*s2, *a2, *b2);
+            if Self::dag_is_not(flat, a2, b2) {
+                return Some((s2, false, Some((s, false, a)), b2));
+            }
+            if Self::dag_is_not(flat, b2, a2) {
+                return Some((s2, true, Some((s, false, a)), a2));
+            }
+        }
+        if let Op::Mux(s2, a2, b2) = flat.dag.op(a_d) {
+            let (s2, a2, b2) = (*s2, *a2, *b2);
+            if Self::dag_is_not(flat, a2, b2) {
+                return Some((s2, false, Some((s, true, b)), b2));
+            }
+            if Self::dag_is_not(flat, b2, a2) {
+                return Some((s2, true, Some((s, true, b)), a2));
+            }
+        }
+        let s_d = Self::deref_word(flat, s);
+        if let Op::Or(o1, o2) = flat.dag.op(s_d) {
+            let (o1, o2) = (*o1, *o2);
+            if let Op::Mux(s1, x, y) = flat.dag.op(a_d) {
+                let (s1, x, y) = (*s1, *x, *y);
+                let s2 = if o1 == s1 && o2 != s1 {
+                    Some(o2)
+                } else if o2 == s1 && o1 != s1 {
+                    Some(o1)
+                } else {
+                    None
+                };
+                if let Some(s2) = s2 {
+                    if Self::dag_is_not(flat, y, b) {
+                        return Some((s2, false, Some((s1, false, x)), b));
+                    }
+                    if Self::dag_is_not(flat, x, b) {
+                        return Some((s2, false, Some((s1, true, y)), b));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Ibex B-negation fusion (Nov 29, 2026): an `Add` whose one
+    /// operand is a mux between a value and its bitwise complement
+    /// (optionally under an outer mux arm, as in Ibex's
+    /// `adder_in_b`) is one carry chain: the S LUT computes
+    /// `x ^ (outer_sel ? outer : (y ^ sel))`, DI is `x`, carry-in
+    /// 0. Ibex's 33-bit `operand_b_neg` mux plus one adder (58 LUTs,
+    /// 9 Carry4 on the micro, vs 33 LUTs for a plain add) collapses
+    /// to the chain alone; the multdiv arm fuses into the same S
+    /// LUTs (5 inputs, fits in a LUT6). The `operand_b_neg` node
+    /// itself is untouched, so the bwlogic path's separate use of
+    /// `~b` (RV32BFull) keeps working. Falls back to the plain chain
+    /// on any shape mismatch.
+    fn fused_bneg(&mut self, n: N) -> Result<Option<Vec<Lit>>, String> {
+        let dag = &self.flat.dag;
+        let w = dag.w(n);
+        if w <= super::dag::PREFIX_MIN_W || !super::dag::carry_arith() {
+            return Ok(None);
+        }
+        let Op::Add(a, b) = dag.op(n) else { return Ok(None) };
+        let (a, b) = (*a, *b);
+        for (mux_side, other) in [(a, b), (b, a)] {
+            if let Some(sums) = self.try_bneg(w as usize, mux_side, other)? {
+                return Ok(Some(sums));
+            }
+        }
+        Ok(None)
+    }
+
+    fn try_bneg(&mut self, w: usize, mux_side: N, other: N) -> Result<Option<Vec<Lit>>, String> {
+        let Some((m, wm)) = self.word_node(mux_side, w) else { return Ok(None) };
+        let Some((sel_n, sel_inv, outer, base)) = self.bneg_shape(m) else {
+            return Ok(None);
+        };
+        let xs = self.all(other)?;
+        let mut ys = Vec::with_capacity(w);
+        for k in 0..w {
+            ys.push(if k < wm { self.bit(base, k as u32)? } else { FALSE });
+        }
+        let mut ob: Option<(Lit, Vec<Lit>)> = None;
+        if let Some((os_n, os_inv, outer_n)) = outer {
+            let os = self.bit(os_n, 0)? ^ (os_inv as u32);
+            let mut obits = Vec::with_capacity(w);
+            for k in 0..w {
+                obits.push(if k < wm { self.bit(outer_n, k as u32)? } else { FALSE });
+            }
+            ob = Some((os, obits));
+        }
+        let sel = self.bit(sel_n, 0)? ^ (sel_inv as u32);
+        Ok(Some(self.chain_bneg(xs, ys, sel, wm, ob)))
     }
 
     fn all(&mut self, n: N) -> Result<Vec<Lit>, String> {
@@ -1290,6 +1535,15 @@ impl<'a> Blaster<'a> {
             if let Some(leaves) = self.popcount_leaves(n) {
                 let w = self.flat.dag.w(n);
                 let sums = self.popcount_wallace(&leaves, w)?;
+                self.whole.insert(n, sums);
+            }
+        }
+        // Ibex B-negation lane (Nov 29, 2026): an add over a
+        // negated-mux operand is one fused carry chain, not a mux
+        // forest plus a chain. Runs after the popcount check; a
+        // non-matching add falls through to the plain chain below.
+        if matches!(self.flat.dag.op(n), Op::Add(..)) && !self.whole.contains_key(&n) {
+            if let Some(sums) = self.fused_bneg(n)? {
                 self.whole.insert(n, sums);
             }
         }
@@ -2354,6 +2608,12 @@ pub fn lower(flat: &Flat) -> Result<(Design, Stats, Vec<String>), String> {
             if let Some(sel) = ch.sel {
                 roots.push(sel);
             }
+            // Ibex B-negation lane (Nov 29, 2026): the outer mux select
+            // and arm are S LUT inputs too.
+            if let Some((os, ob)) = &ch.b_outer {
+                roots.push(*os);
+                roots.extend(ob.iter().copied());
+            }
             for k in ch.lo..ch.sums.len() {
                 before.insert(ch.sums[k] / 2, ch.xs[ch.lo..=k].iter().chain(&ch.ys[ch.lo..=k]).map(|l| l / 2).collect());
             }
@@ -2385,6 +2645,14 @@ pub fn lower(flat: &Flat) -> Result<(Design, Stats, Vec<String>), String> {
             if let Some(sel) = ch.sel.as_mut() {
                 *sel = m(*sel).unwrap_or(*sel);
             }
+            // Ibex B-negation lane (Nov 29, 2026): the outer mux select
+            // and arm are S LUT inputs and must be remapped the same way.
+            if let Some((os, ob)) = ch.b_outer.as_mut() {
+                *os = m(*os).unwrap_or(*os);
+                for l in ob.iter_mut() {
+                    *l = m(*l).unwrap_or(*l);
+                }
+            }
         }
         for ins in &mut hard_ins {
             for l in ins.iter_mut() {
@@ -2406,8 +2674,16 @@ pub fn lower(flat: &Flat) -> Result<(Design, Stats, Vec<String>), String> {
         if let Some(sel) = ch.sel {
             src.push(sel / 2);
         }
+        // Ibex B-negation lane (Nov 29, 2026): the outer mux select
+        // feeds every S LUT, the outer arm feeds its own bit's S LUT.
+        if let Some((os, _)) = &ch.b_outer {
+            src.push(os / 2);
+        }
         for k in ch.lo..ch.sums.len() {
             src.extend([ch.xs[k] / 2, ch.ys[k] / 2]);
+            if let Some((_, ob)) = &ch.b_outer {
+                src.push(ob[k] / 2);
+            }
             arrive.insert(ch.sums[k] / 2, src.clone());
         }
     }
@@ -2445,6 +2721,14 @@ pub fn lower(flat: &Flat) -> Result<(Design, Stats, Vec<String>), String> {
     for ch in &chains {
         if let Some(sel) = ch.sel {
             roots.push(sel / 2);
+        }
+        // Ibex B-negation lane (Nov 29, 2026): the outer mux select and
+        // arm are S LUT inputs and are roots like the select.
+        if let Some((os, ob)) = &ch.b_outer {
+            roots.push(os / 2);
+            for l in ob {
+                roots.push(l / 2);
+            }
         }
         for k in ch.lo..ch.sums.len() {
             roots.push(ch.xs[k] / 2);
@@ -2616,16 +2900,18 @@ pub fn lower(flat: &Flat) -> Result<(Design, Stats, Vec<String>), String> {
             d.add_cell(&cell, CellKind::Carry4);
             let _ = d.set_cell_attr(&cell, "ADDER", "1");
             if g == 0 {
-                match ch.sel {
+                match (ch.sel, ch.sel_cin) {
                     // Fused add/sub (pico-mux lane, Nov 29, 2026): the
                     // carry-in is the select net on the CYINIT pin, not
                     // a constant; pack reads the pin and route/emit take
-                    // it to AX.
-                    Some(sel) => {
+                    // it to AX. A B-negation chain (sel_cin false) takes
+                    // its carry-in from the `cin` constant instead: the
+                    // select feeds only the S LUTs.
+                    (Some(sel), true) => {
                         let sel_net = emit(sel, &aig, &map, &mut d, &mut net_of, &hint, &mut taken, &mut n_lut);
                         d.connect(&sel_net, &cell, "CYINIT");
                     }
-                    None => {
+                    _ => {
                         let _ = d.set_cell_attr(&cell, "CYINIT", if ch.cin { "1" } else { "0" });
                     }
                 }
@@ -2653,6 +2939,18 @@ pub fn lower(flat: &Flat) -> Result<(Design, Stats, Vec<String>), String> {
                         ins.push(v);
                     }
                 }
+                // Ibex B-negation lane (Nov 29, 2026): the outer mux
+                // select and arm feed the S LUTs on the bits the mux
+                // covers; at and above sel_top the chain is plain.
+                if k < ch.sel_top {
+                    if let Some((os, ob)) = &ch.b_outer {
+                        for v in [*os & !1, ob[k] & !1] {
+                            if v > TRUE && !ins.contains(&v) {
+                                ins.push(v);
+                            }
+                        }
+                    }
+                }
                 let mut tt = 0u64;
                 for a in 0..64u32 {
                     let val = |l: Lit| -> bool {
@@ -2663,7 +2961,21 @@ pub fn lower(flat: &Flat) -> Result<(Design, Stats, Vec<String>), String> {
                         base ^ (l & 1 == 1)
                     };
                     let sv = ch.sel.is_some_and(|s| val(s));
-                    if val(x) ^ val(y) ^ sv {
+                    // Ibex B-negation lane: below sel_top the effective
+                    // B is outer_sel ? outer : (y ^ sel); at and above
+                    // sel_top the mux does not cover the bit and B is
+                    // the plain y.
+                    let bprime = if k < ch.sel_top {
+                        match &ch.b_outer {
+                            Some((os, ob)) => {
+                                if val(*os) { val(ob[k]) } else { val(y) ^ sv }
+                            }
+                            None => val(y) ^ sv,
+                        }
+                    } else {
+                        val(y)
+                    };
+                    if val(x) ^ bprime {
                         tt |= 1 << a;
                     }
                 }
@@ -2679,7 +2991,9 @@ pub fn lower(flat: &Flat) -> Result<(Design, Stats, Vec<String>), String> {
                 d.connect(&s_net, &cell, &format!("S{j}"));
                 // With the propagate 0 the operands are equal: either is the generate.
                 // On a fused add/sub chain the generate is always x: when
-                // S = 0, x == y ^ sel, so x & (y ^ sel) == x.
+                // S = 0, x == y ^ sel, so x & (y ^ sel) == x. The same
+                // holds on a B-negation chain (Ibex lane, Nov 29, 2026):
+                // S = 0 means x == the effective B, so x & B == x.
                 let generate = if ch.sel.is_some() { x } else if x & 1 == 0 || y & 1 == 1 { x } else { y };
                 let di = emit(generate, &aig, &map, &mut d, &mut net_of, &hint, &mut taken, &mut n_lut);
                 d.connect(&di, &cell, &format!("DI{j}"));

@@ -149,9 +149,12 @@ fn muxf_flow() {
     // rot_mm 199/199/3/0, pico 1405/1375/6/0, ibex 5540/5287/17/0, the
     // other nine designs unchanged. Maskgen lane (Nov 29, 2026): the
     // one-hot shift recognizer moved mask_gen 345 to 95 packed (107
-    // MUXF cells), depth still 4. Vivado LUTs for the moved designs:
-    // h_rot_mm 199 (ABC-table figure, not in vivado.json), pico 877,
-    // ibex 3532.
+    // MUXF cells), depth still 4. Ibex B-negation lane (Nov 29, 2026):
+    // the `operand_b_neg` mux fused into the adder chain, ibex 5361
+    // to 5334 packed (5108 to 5081 effective), depth still 17, MUXF
+    // cells 487 to 447 (the fused-away B-mux LUTs no longer promote).
+    // Vivado LUTs for the moved designs: h_rot_mm 199 (ABC-table
+    // figure, not in vivado.json), pico 877, ibex 3532.
     let cases: &[(&str, &str, &str, (usize, usize, usize, usize))] = &[
         ("rot_mm", "ip/h_rot_mm/h_rot_mm.v", "h_rot_mm", (135, 135, 2, 192)),
         ("carry", "tools/x7v/tests/micro_vhdl/carry_add_sub_cmp.vhd", "top", (42, 42, 1, 0)),
@@ -164,7 +167,7 @@ fn muxf_flow() {
         ("dsp_comb", "tools/svcheck/tests_hard/dsp_comb.sv", "dsp_comb", (82, 70, 2, 0)),
         ("mask_gen", "ip/h_mask_gen/h_mask_gen.v", "h_mask_gen", (95, 95, 4, 107)),
         ("pico", "examples/zedboard_pico_soc.sv,third_party/picorv32/picorv32.v", "zedboard_pico_soc", (1393, 1363, 6, 31)),
-        ("ibex", "examples/ysyx_ibex.sv,examples/ibex_obs_wrap.sv", "ibex_obs_wrap", (5361, 5108, 17, 487)),
+        ("ibex", "examples/ysyx_ibex.sv,examples/ibex_obs_wrap.sv", "ibex_obs_wrap", (5334, 5081, 17, 447)),
     ];
     for (name, paths, top, expect) in cases {
         let got = flow_one(name, paths, top);
