@@ -2940,10 +2940,11 @@ because no test exercises it on this VM.
 ### Residuals
 
 - Next lane candidates, in order: (1) comparison carry-out
-  sharing: expose the fused chain's top carry-out to `carry()`
-  so `alu_ltu`/`alu_lts` use it instead of rebuilding the
-  ripple (the eq's `a ^ b` has no sharing with the fused S
-  LUTs and stays rebuilt); (2) Ibex B-negation fusion: fold
+  sharing: PROVEN NEGATIVE by this lane, see the section
+  below (the fused chain's top carry-out is select-dependent
+  and cannot serve `alu_ltu`/`alu_lts`; the only alternative,
+  a LUT ripple, saves 11 LUTs but regresses depth 1 to 13);
+  (2) Ibex B-negation fusion: fold
   the 33-bit `operand_b_neg` mux into the adder chain
   (B' = b ^ negate, carry-in = negate), accounting for the
   bwlogic path's separate use of `~b`; (3) decompose the
@@ -2954,3 +2955,96 @@ because no test exercises it on this VM.
   confirm end-to-end with x7v on the cluster; (5) the two
   remaining helion-sim Carry4 gaps above (CYINIT attribute,
   LUT-before-Carry4 scheduling) and the verilate.rs CO pin.
+
+## Comparison carry-out sharing probe status (this lane, Nov 29, 2026)
+
+PROVEN NEGATIVE, docs only, no code. The briefed mechanism (expose
+the fused chain's top carry-out to `carry()` so `alu_ltu`/`alu_lts`
+use it instead of rebuilding the ripple) is impossible as stated,
+and the only alternative costs more in depth than it saves in LUTs.
+
+### The cause, proven by measurement
+
+TEMP probe `crates/helion-sv/tests/picocarryout_probe.rs`
+(deleted before commit; logs `~/workspace/picocarryout-probe-tip.log`,
+`~/workspace/picocarryout-probe-base.log`,
+`~/workspace/picocarryout-probe-ripple.log`), front-end
+post-mapper Lut6 counts, carry_arith on, all 32-bit `a`, `b`:
+
+- Sharing premise CONFIRMED on the unfused control
+  (`f42855d0`): `addsub` 97 LUTs / 17 Carry4, `addsub+ltu` 98 /
+  17 (plus 1 LUT, the NOT; plus 0 Carry4). The Ult's Add node
+  IS the Sub arm's Add node: `Dag::ult` returns `not(co)` of
+  `carry_add_plus_one(a, ~b)`, the same interned Add node
+  `Dag::sub` slices for the difference, so one chain serves
+  both. `addsub+lts` is 98 / 26: lts builds its own chain
+  (plus 9 Carry4) whose S LUTs merge fully into the sub
+  chain's, so it costs only the NOT in LUTs.
+- Fusion orphans the Ult (tip `05a025cb`): `addsub` 32 / 8,
+  `addsub+ltu` 66 / 17, `addsub+lts` 66 / 17,
+  `addsub+ltu+lts` 67 / 26, `addsub+eq` 51 / 8,
+  `addsub+eq+ltu+lts` 86 / 26. The Ult builds a duplicate
+  chain (cc1: 33 S LUTs, 9 Carry4); ult and slt share that
+  one duplicate chain's S LUTs, so the pair costs 33 plus 2
+  NOTs. Full comparison set: fused 86 vs unfused control 118,
+  net minus 32. Carry4 parity: both designs end at 26 for the
+  full set, the duplicate Ult chain offsets the removed Add
+  chain. Eq alone is 19 / 0 in both designs.
+
+### Why direct sharing is impossible
+
+Carry4 CO is `S ? CI : DI`. On the fused chain S = a ^ b ^ sel
+and DI = a, so the top carry-out is `sel ? co_sub : co_add`:
+it is select-dependent, while `alu_ltu` needs `co_sub`
+unconditionally, and `co_sub` cannot be recovered from (CO,
+sel) when sel = 0. The writer does not even emit a top CO net
+for the fused chain (CO is only connected when
+`(g+1)*4 < bits`; the top group's CO is dropped). The S LUTs
+are forced too: the fused sums require S = a ^ b ^ sel, so
+the Ult chain's S LUTs (a ^ ~b) cannot merge into them, and
+the eq's `a ^ b` is S ^ sel per bit, the same LUT count either
+way. No sharing exists at any level of the fused chain.
+
+### The only alternative, measured: a LUT ripple
+
+A carry-out computed as explicit LUT ripple (no Add node, so
+no chain), measured on the tip with `v2::synth` for LUTs and
+depth: `ltu` alone 23 LUTs / depth 13 / 0 Carry4 against the
+chain's 34 / depth 1 / 9; `addsub+ltu` 55 / 13 / 8 against
+66 / 1 / 17; `addsub+ltu+lts` 56 / 13 / 8 against 67 / 1 /
+26 (slt shares the ripple's c[31], bits 0..30 of its add are
+identical to the ltu add's, so its top bit is 1 extra LUT).
+It saves 11 LUTs but replaces a Carry4 chain with a 13-level
+LUT path: Pico's pinned depth is 6, a ripple ltu would push
+it to about 14. Implementing it would also need a nontrivial
+lowering change (carry-out-only Add nodes to LUT logic instead
+of a chain), for about 11 LUTs on the micro (about 0.8 percent
+of Pico) at a depth regression that fails the flow pin, with
+the full-Pico benefit unpredictable given the global cover
+effects that already dominate this cone. Not shippable; not
+built.
+
+### Conclusion
+
+The 33-LUT duplicate Ult chain is structurally necessary once
+the Sub arm is fused: the fused chain's carry-out is
+select-dependent and cannot serve a select-independent
+comparison. Fusion still nets minus 32 on the micro (minus 29
+on the Pico alu_out_q cone) because it removes the 32-LUT sum
+mux. The comparison penalty of fusion is the price of the
+fused chain, not a fixable sharing gap. Candidate (1) is
+closed; the next lanes are Ibex B-negation fusion and
+decomposing the remaining about 31 LUTs of mapper/resynthesis
+global effects on the full Pico.
+
+### Guards (docs-only commit, no code changed)
+
+- helion-sv full suite on the committed tree: 491/0
+  (`~/workspace/picocarryout-guard-sv.log`, 22 "test result:
+  ok" lines), matching the `05a025cb` baseline exactly. The
+  TEMP probe file was deleted before commit, so the tree is
+  `05a025cb` plus this STATUS entry.
+- No FLOW re-run: no code changed, the `05a025cb` baselines
+  (pico 1393 depth 6, ibex 5361 depth 17) stand.
+- svcheck and x7v blocked (no verilator 5.x, no prjxray DB on
+  this VM), as on the tip.
