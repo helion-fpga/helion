@@ -2682,10 +2682,82 @@ before commit.
   Largest remaining mechanism is still dual-output LUT6_2 packing,
   BLOCKED on place/route O5 driver-net support, DeepSeek's
   territory.
-- Next in recorded order: small unexamined probes (81 Ibex init-0
-  LUTs, then the Pico operand-mux cones).
+- Next in recorded order: the Pico operand-mux cones (the 81 Ibex
+  init-0 LUTs are resolved, see the ibex-init0 section below).
 - Standing residuals from the tip, unchanged by this lane:
   `$countones` does not take the Wallace path; procedural-loop
   popcount still 0 cells; x-const subtractions still ripple;
   RegFileLatch still fails and drops to zb; single-cycle Ibex uses
   3 DSPs vs Vivado 1; shift-op rotates not fused.
+
+## Ibex init-0 LUTs probe status (this lane, Nov 29, 2026)
+
+### The cause, proven by measurement: already resolved by the resynthesis lane
+
+The CPUs lane counted 81 Ibex LUTs with init
+0x0000000000000000 (constant-0 functions) on the 782e052f tip
+(`cpus-probe-ibex.log` line 480). Re-counted on the bf571676 tip
+with a TEMP probe
+(`crates/helion-xilinx7/tests/ibex_init0_probe.rs`, log
+`~/workspace/ibexinit0-probe.log`): exactly 1 init-0 LUT remains
+in both the IR design and the packed netlist, the front end's
+shared `u_const0` (init 0, no inputs, dual). Its `const0` net
+feeds 767 consumers: 355 LUT inputs, 12 FF D inputs, 2 MUXF
+inputs, and 398 other pins (DSP BlackBox config pins and Carry4
+DI0-DI3 pins). It is the single shared source of constant 0 for
+the whole design and is required; the only way to remove it would
+be tie-off support in pack/place/route, which does not exist in
+this flow. Gain available: 0 LUTs. Proven negative, no code
+change.
+
+Bisection of the init-0 count across tips (TEMP count probe, logs
+`~/workspace/ibexinit0-count-*.log`):
+
+| tip | lane | IR init-0 | packed init-0 |
+| 782e052f | G128-5 (CPUs count) | 81 | 81 |
+| daac81b8 | mapper | 84 | 84 |
+| 0d043f58 | resynthesis | 1 | 1 |
+| 675f0ee1 | cpus2 / wide-case | 1 | 1 |
+| bf571676 | current tip | 1 | 1 |
+
+Mechanism: the single code commit between the mapper and
+resynthesis tips (0d043f58, "wire 4-cut rewrite and SAT sweep into
+the v2 flow") did it. The SAT sweep is not involved: it runs only
+on networks of at most 512 LUTs and Ibex has 5558, so it is
+skipped. The 4-cut rewrite (`rewrite_aig_4cut`,
+`crates/helion-ir/src/fraig.rs`) kills constant LUTs two ways:
+single-fanout absorption re-specializes the downstream LUT with
+the constant folded into its init and sweeps the dead const LUT,
+and identical-4-cut sharing merges every remaining const-0 LUT
+into one representative, because `canonicalize_small_lut` drops
+all don't-care inputs and every const-0 LUT canonicalizes to the
+same key (init 0, no inputs). One shared const-0 LUT is the floor:
+it is multi-fanout to the whole design, so absorption can never
+remove it.
+
+Notes: the mapper lane added 3 const-0 LUTs (81 to 84) before the
+rewrite removed 83. The IR init-1 count is 1 at every tip from
+resynthesis on; the packed init-1 count is 0 at the resynthesis
+and cpus2 tips and 1 at the current tip. A follow-up name probe
+(log `~/workspace/ibexinit0-const-names.log`) confirms the current
+tip's two constant LUTs are the front end's shared pair:
+`u_const0` (init 0, 0 inputs, out `const0`, 767 consumers) and
+`u_const1` (init MAX, 0 inputs, out `const1`, 9 consumers). Both
+are required; the const-1 side has the same shape as const-0, one
+shared LUT feeding the design's constant-1 needs.
+
+### Guards
+
+No source changed in this lane (probe files were TEMP and
+deleted), so the tip carries the bf571676 baselines; the probes
+themselves re-verified Ibex packed at 5361 on the tip, matching
+the baseline. Probe logs: `~/workspace/ibexinit0-probe.log`,
+`~/workspace/ibexinit0-count-g1285.log`,
+`~/workspace/ibexinit0-count-mapper.log`,
+`~/workspace/ibexinit0-count-resynth.log`,
+`~/workspace/ibexinit0-count-cpus2.log`,
+`~/workspace/ibexinit0-const-names.log`.
+
+### Residuals
+
+- Next in recorded order: the Pico operand-mux cones.
