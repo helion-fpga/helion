@@ -739,6 +739,39 @@ fn one_hot_ror(w: usize, d: &str, n: &str) -> String {
         .join(" | ")
 }
 
+/// Maskgen lane (Nov 29, 2026): a one-hot left shift, the same shape
+/// as `one_hot_rol` with the wrapped part replaced by zeros.
+fn one_hot_shl(w: usize, d: &str, n: &str) -> String {
+    let sw = (w as u32).trailing_zeros();
+    (0..w)
+        .map(|k| {
+            let sh = if k == 0 {
+                d.to_string()
+            } else {
+                format!("{{ {d}[{}:0], {}'b0 }}", w - 1 - k, k)
+            };
+            format!("({{{w}{{{n} == {sw}'d{k}}}}} & {sh})")
+        })
+        .collect::<Vec<_>>()
+        .join(" | ")
+}
+
+/// Maskgen lane (Nov 29, 2026): a one-hot right shift.
+fn one_hot_shr(w: usize, d: &str, n: &str) -> String {
+    let sw = (w as u32).trailing_zeros();
+    (0..w)
+        .map(|k| {
+            let sh = if k == 0 {
+                d.to_string()
+            } else {
+                format!("{{ {}'b0, {d}[{}:{}] }}", k, w - 1, k)
+            };
+            format!("({{{w}{{{n} == {sw}'d{k}}}}} & {sh})")
+        })
+        .collect::<Vec<_>>()
+        .join(" | ")
+}
+
 fn sample_u32(sim: &mut helion_sim::Sim, prefix: &str, w: u32) -> u32 {
     let mut got = 0u32;
     for i in 0..w {
@@ -941,5 +974,195 @@ fn wide_selector_one_hot_rotate_is_not_a_barrel_shifter() {
         count(&d, |k| matches!(k, CellKind::Lut6 { .. })),
         640,
         "6-bit-selector rotate stays one-hot"
+    );
+}
+
+/// Maskgen lane (Nov 29, 2026): a one-hot left shift lowers as a
+/// barrel shifter with zero fill, not a 32-way mux per bit. The stage
+/// structure matches the rol32 barrel, but the zero fill folds
+/// differently: FALSE-filled stage muxes are ANDs, not muxes, so fewer
+/// LUTs promote to MUXF (50 vs 96) and the packable count lands at 70
+/// rather than 64. The sim check pins the function, including the zero
+/// fill at the low end (v=1, n=31 shifts the one bit out entirely).
+#[test]
+fn one_hot_shl32_is_a_barrel_shifter() {
+    let shl = one_hot_shl(32, "d", "n");
+    let src = format!(
+        "module t(input logic [31:0] d, input logic [4:0] n, output logic [31:0] y); assign y = {shl}; endmodule"
+    );
+    let mut d = synth(&src, "t");
+    assert_eq!(carries(&d), 0, "shift uses no Carry4");
+    let packable = d
+        .cells
+        .iter()
+        .filter(|c| matches!(c.kind, CellKind::Lut6 { .. }) && !c.is_muxf())
+        .count();
+    let muxf = d.cells.iter().filter(|c| c.is_muxf()).count();
+    assert_eq!(packable, 70, "shl32 barrel packable LUTs");
+    assert_eq!(muxf, 50, "shl32 barrel MUXF cells");
+    bit_blast_ports(&mut d);
+    let mut sim = helion_sim::Sim::new(&d);
+    for (v, n) in [
+        (0u32, 0u32),
+        (1, 1),
+        (1, 31),
+        (0x8000_0000, 1),
+        (0x1234_5678, 5),
+        (0xdead_beef, 31),
+        (0xffff_ffff, 17),
+        (0x5555_5555, 16),
+        (0xaaaa_aaaa, 3),
+    ] {
+        drive_u32(&mut sim, "d", 32, v);
+        drive_u32(&mut sim, "n", 5, n);
+        let got = sample_u32(&mut sim, "y", 32);
+        assert_eq!(got, v << n, "shl32: v={v:#010x} n={n}");
+    }
+}
+
+/// Maskgen lane (Nov 29, 2026): a one-hot right shift is the same
+/// barrel with the fill at the high end (74 packable / 54 MUXF: the
+/// cover's tie-breaking differs slightly from the left shift's 70/50).
+#[test]
+fn one_hot_shr32_is_a_barrel_shifter() {
+    let shr = one_hot_shr(32, "d", "n");
+    let src = format!(
+        "module t(input logic [31:0] d, input logic [4:0] n, output logic [31:0] y); assign y = {shr}; endmodule"
+    );
+    let mut d = synth(&src, "t");
+    assert_eq!(carries(&d), 0, "shift uses no Carry4");
+    let packable = d
+        .cells
+        .iter()
+        .filter(|c| matches!(c.kind, CellKind::Lut6 { .. }) && !c.is_muxf())
+        .count();
+    let muxf = d.cells.iter().filter(|c| c.is_muxf()).count();
+    assert_eq!(packable, 74, "shr32 barrel packable LUTs");
+    assert_eq!(muxf, 54, "shr32 barrel MUXF cells");
+    bit_blast_ports(&mut d);
+    let mut sim = helion_sim::Sim::new(&d);
+    for (v, n) in [
+        (0u32, 0u32),
+        (1, 1),
+        (0x8000_0000, 31),
+        (0x1234_5678, 5),
+        (0xdead_beef, 31),
+        (0xffff_ffff, 17),
+        (0x5555_5555, 16),
+        (0xaaaa_aaaa, 3),
+    ] {
+        drive_u32(&mut sim, "d", 32, v);
+        drive_u32(&mut sim, "n", 5, n);
+        let got = sample_u32(&mut sim, "y", 32);
+        assert_eq!(got, v >> n, "shr32: v={v:#010x} n={n}");
+    }
+}
+
+/// Maskgen lane (Nov 29, 2026): the 8-bit shift is the same barrel at
+/// small width (3 stages; the zero fill folds 2 stage muxes away, so
+/// 14 packable LUTs against rol8's 16, and nothing promotes to MUXF).
+#[test]
+fn one_hot_shl8_is_a_barrel_shifter() {
+    let shl = one_hot_shl(8, "d", "n");
+    let src = format!(
+        "module t(input logic [7:0] d, input logic [2:0] n, output logic [7:0] y); assign y = {shl}; endmodule"
+    );
+    let mut d = synth(&src, "t");
+    assert_eq!(carries(&d), 0, "shift uses no Carry4");
+    let packable = d
+        .cells
+        .iter()
+        .filter(|c| matches!(c.kind, CellKind::Lut6 { .. }) && !c.is_muxf())
+        .count();
+    let muxf = d.cells.iter().filter(|c| c.is_muxf()).count();
+    assert_eq!(packable, 14, "shl8 barrel packable LUTs");
+    assert_eq!(muxf, 0, "shl8 barrel MUXF cells");
+    bit_blast_ports(&mut d);
+    let mut sim = helion_sim::Sim::new(&d);
+    for (v, n) in [
+        (0u8, 0u8),
+        (1, 1),
+        (1, 7),
+        (0x80, 1),
+        (0x12, 5),
+        (0xab, 7),
+        (0xff, 4),
+        (0x55, 3),
+    ] {
+        drive_u32(&mut sim, "d", 8, v as u32);
+        drive_u32(&mut sim, "n", 3, n as u32);
+        let got = sample_u32(&mut sim, "y", 8) as u8;
+        assert_eq!(got, v << (n as u32), "shl8: v={v:#04x} n={n}");
+    }
+}
+
+/// Maskgen lane (Nov 29, 2026): a fused bidirectional shift shares one
+/// shifter like the fused rotate does (160 Lut6-kind cells for 32 bits).
+#[test]
+fn one_hot_bidirectional_shift_is_one_fused_shifter() {
+    let shl = one_hot_shl(32, "d", "n");
+    let shr = one_hot_shr(32, "d", "n");
+    let src = format!(
+        "module t(input logic [31:0] d, input logic [4:0] n, input logic dir, output logic [31:0] y); assign y = dir ? ({shr}) : ({shl}); endmodule"
+    );
+    let mut d = synth(&src, "t");
+    assert_eq!(carries(&d), 0, "shift uses no Carry4");
+    assert_eq!(
+        count(&d, |k| matches!(k, CellKind::Lut6 { .. })),
+        160,
+        "fused bidirectional shift LUTs"
+    );
+    bit_blast_ports(&mut d);
+    let mut sim = helion_sim::Sim::new(&d);
+    for (v, n, dir) in [
+        (0u32, 0u32, false),
+        (1, 1, false),
+        (1, 31, false),
+        (0x8000_0000, 1, false),
+        (0x1234_5678, 5, false),
+        (0xdead_beef, 31, false),
+        (0x5555_5555, 16, false),
+        (1, 1, true),
+        (0x8000_0000, 31, true),
+        (0x1234_5678, 5, true),
+        (0xdead_beef, 31, true),
+        (0x5555_5555, 16, true),
+        (0xaaaa_aaaa, 3, true),
+    ] {
+        drive_u32(&mut sim, "d", 32, v);
+        drive_u32(&mut sim, "n", 5, n);
+        sim.drive_input("dir", dir).unwrap();
+        let got = sample_u32(&mut sim, "y", 32);
+        let want = if dir { v >> n } else { v << n };
+        assert_eq!(got, want, "fused shift: v={v:#010x} n={n} dir={dir}");
+    }
+}
+
+/// Maskgen lane (Nov 29, 2026): the matcher only fires on the full
+/// mux: a 32-bit shift missing one arm stays a one-hot mux. It costs
+/// 410 LUTs, not the rotate's 633: the missing arm's zero fill leaves
+/// fewer live terms in the OR forest.
+#[test]
+fn incomplete_one_hot_shift_is_not_a_barrel_shifter() {
+    let mut arms: Vec<String> = (0..31)
+        .map(|k| {
+            let sh = if k == 0 {
+                "d".to_string()
+            } else {
+                format!("{{ d[{}:0], {}'b0 }}", 31 - k, k)
+            };
+            format!("({{32{{ n == 5'd{k} }}}} & {sh})")
+        })
+        .collect();
+    arms.push("32'd0".to_string());
+    let src = format!(
+        "module t(input logic [31:0] d, input logic [4:0] n, output logic [31:0] y); assign y = {}; endmodule",
+        arms.join(" | ")
+    );
+    let d = synth(&src, "t");
+    assert_eq!(
+        count(&d, |k| matches!(k, CellKind::Lut6 { .. })),
+        410,
+        "31-arm shift stays one-hot"
     );
 }

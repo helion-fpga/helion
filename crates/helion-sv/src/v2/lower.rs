@@ -409,10 +409,14 @@ struct Chain {
 /// A whole-RHS rotate written as a one-hot mux: an OR of
 /// `replicate(sel == k) & rotate(data, k)` arms over the same
 /// `(data, sel)`, one arm per `k` in `0..w`, all the same direction.
+/// A shift is the same shape with the wrapped part replaced by zeros
+/// (maskgen lane, Nov 29, 2026): `shift` marks it, and the barrel
+/// lowering zero-fills instead of wrapping.
 struct RotateSpec {
     data: N,
     sel: N,
     left: bool,
+    shift: bool,
 }
 
 impl<'a> Blaster<'a> {
@@ -632,8 +636,14 @@ impl<'a> Blaster<'a> {
         }
     }
 
-    /// One arm of a one-hot rotate mux: `(sel, k, data, left)`. The arm
-    /// is `And(mask, perm)` in either order, where the mask is a
+    /// True when `n` is an all-zero constant of any width (a shift's
+    /// zero fill, which may be a bare `Const` or a slice/concat of one).
+    fn is_zero_const(dag: &Dag, n: N) -> bool {
+        (0..dag.w(n)).all(|k| matches!(const_bit(dag, n, k), Ok(Some(false))))
+    }
+
+    /// One arm of a one-hot rotate mux: `(sel, k, data, left, shift)`.
+    /// The arm is `And(mask, perm)` in either order, where the mask is a
     /// replicate of `sel == k` and the perm is `data` rotated by `k`:
     /// `data` itself when `k == 0`, else a two-part concat of slices of
     /// one bus. A left rotate by `k` and a right rotate by `w - k`
@@ -643,8 +653,15 @@ impl<'a> Blaster<'a> {
     /// `{d[k-1:0], d[w-1:k]}`. The direction is `None` when the arm
     /// cannot tell it: `k == 0` (identity) and `k == w/2` (a half turn
     /// reads the same either way), so those arms never break the
-    /// direction agreement of the whole mux.
-    fn rotate_arm(dag: &Dag, arm: N, w: u32) -> Option<(N, u32, N, Option<bool>)> {
+    /// direction agreement of the whole mux. The `shift` flag is `None`
+    /// on the same arms: a shift by `k` and a rotate by `k` share the
+    /// identity at `k == 0`, and a half-turn shift is not direction
+    /// neutral, so its `Some` always carries the layout's direction.
+    /// A shift arm is a two-part concat where one part is a slice of
+    /// the data bus and the other is an all-zero constant fill: zeros
+    /// below the data is a left shift by `k`, zeros above it a right
+    /// shift by `k`.
+    fn rotate_arm(dag: &Dag, arm: N, w: u32) -> Option<(N, u32, N, Option<bool>, Option<bool>)> {
         let (x, y) = match dag.op(arm) {
             Op::And(x, y) => (*x, *y),
             _ => return None,
@@ -660,36 +677,53 @@ impl<'a> Blaster<'a> {
                 continue;
             }
             if k == 0 {
-                return Some((sel, 0, perm, None));
+                return Some((sel, 0, perm, None, None));
             }
             let (s1, s2) = match dag.op(perm) {
                 Op::Concat(parts) if parts.len() == 2 => (parts[0], parts[1]),
                 _ => continue,
             };
-            let (d1, lo1) = match dag.op(s1) {
-                Op::Slice(d, lo) => (*d, *lo),
-                _ => continue,
-            };
-            let (d2, lo2) = match dag.op(s2) {
-                Op::Slice(d, lo) => (*d, *lo),
-                _ => continue,
-            };
-            if d1 != d2 || lo1 != 0 {
-                continue;
-            }
             let (w1, w2) = (dag.w(s1), dag.w(s2));
             if w1 + w2 != w {
                 continue;
             }
-            let left = if w1 == w - k && lo2 == w - k && w2 == k {
-                true
-            } else if w1 == k && lo2 == k && w2 == w - k {
-                false
-            } else {
-                continue;
+            let as_slice = |p: N| match dag.op(p) {
+                Op::Slice(d, lo) => Some((*d, *lo)),
+                _ => None,
             };
-            let left = if 2 * k == w { None } else { Some(left) };
-            return Some((sel, k, d1, left));
+            match (as_slice(s1), as_slice(s2)) {
+                (Some((d1, 0)), Some((d2, lo2))) if d1 == d2 => {
+                    let left = if w1 == w - k && lo2 == w - k && w2 == k {
+                        true
+                    } else if w1 == k && lo2 == k && w2 == w - k {
+                        false
+                    } else {
+                        continue;
+                    };
+                    let left = if 2 * k == w { None } else { Some(left) };
+                    return Some((sel, k, d1, left, Some(false)));
+                }
+                // Shift (maskgen lane, Nov 29, 2026): one part is a
+                // slice of the data bus, the other an all-zero constant
+                // fill. Zeros below the data is a left shift by `k`;
+                // zeros above it is a right shift by `k`. The direction
+                // is read off the layout, so there is no `k == w/2`
+                // neutral case: left-by-16 and right-by-16 shifts differ.
+                (Some((d1, 0)), None)
+                    if Self::is_zero_const(dag, s2) && w1 == w - k && w2 == k =>
+                {
+                    return Some((sel, k, d1, Some(true), Some(true)));
+                }
+                (None, Some((d2, lo2)))
+                    if Self::is_zero_const(dag, s1)
+                        && w1 == k
+                        && w2 == w - k
+                        && lo2 == k =>
+                {
+                    return Some((sel, k, d2, Some(false), Some(true)));
+                }
+                _ => continue,
+            }
         }
         None
     }
@@ -697,7 +731,9 @@ impl<'a> Blaster<'a> {
     /// Match a whole-RHS one-hot rotate mux: an `Or` tree of exactly `w`
     /// arms, one per `k` in `0..w`, all over the same `(data, sel)` and
     /// the same direction (the `k == 0` and `k == w/2` arms are
-    /// direction-neutral, see `rotate_arm`). The width must be a power
+    /// direction-neutral, see `rotate_arm`). A shift mux matches the
+    /// same way with every arm a shift arm (see `rotate_arm`); rotate
+    /// and shift arms never mix. The width must be a power
     /// of two of at least 8 and the selector exactly `log2(w)` bits wide, so the barrel shifter has one stage
     /// per selector bit. A partial Or tree (a subtree of the full mux)
     /// fails the arm-count gate, so no subtree is ever built as a
@@ -725,9 +761,10 @@ impl<'a> Blaster<'a> {
         let mut data = None;
         let mut sel = None;
         let mut left = None;
+        let mut shift = None;
         let mut seen = vec![false; w as usize];
         for arm in arms {
-            let (s, k, d, l) = Self::rotate_arm(dag, arm, w)?;
+            let (s, k, d, l, sh) = Self::rotate_arm(dag, arm, w)?;
             if k as usize >= w as usize || seen[k as usize] {
                 return None;
             }
@@ -750,6 +787,13 @@ impl<'a> Blaster<'a> {
                         _ => {}
                     }
                 }
+                if let Some(sh) = sh {
+                    match shift {
+                        None => shift = Some(sh),
+                        Some(prev) if prev != sh => return None,
+                        _ => {}
+                    }
+                }
             }
         }
         if !seen.iter().all(|&b| b) {
@@ -759,7 +803,12 @@ impl<'a> Blaster<'a> {
         if dag.w(sel) != w.trailing_zeros() {
             return None;
         }
-        Some(RotateSpec { data, sel, left: left.unwrap_or(true) })
+        Some(RotateSpec {
+            data,
+            sel,
+            left: left.unwrap_or(true),
+            shift: shift.unwrap_or(false),
+        })
     }
 
     /// Match a fused bidirectional rotate: `Mux(dir, ror, rol)` (either
@@ -777,7 +826,7 @@ impl<'a> Blaster<'a> {
         }
         let ra = self.rotate_mux(a)?;
         let rb = self.rotate_mux(b)?;
-        if ra.data != rb.data || ra.sel != rb.sel || ra.left == rb.left {
+        if ra.data != rb.data || ra.sel != rb.sel || ra.left == rb.left || ra.shift != rb.shift {
             return None;
         }
         Some((ra, rb, s))
@@ -792,7 +841,9 @@ impl<'a> Blaster<'a> {
     /// mapper covers it as one LUT6: the two directions share the one
     /// shifter instead of costing two shifters plus a direction mux.
     /// Stage `s` shifts by `2^s` when `sel[s]` is 1, so the stage count
-    /// is exactly the selector width the matcher enforces.
+    /// is exactly the selector width the matcher enforces. When `shift`
+    /// is set the mux is a shift, not a rotate: bits shifted in from
+    /// outside the word read zero instead of wrapping around.
     fn rotate_barrel(
         &mut self,
         data: N,
@@ -800,6 +851,7 @@ impl<'a> Blaster<'a> {
         left1: bool,
         left0: Option<bool>,
         dir: Option<N>,
+        shift: bool,
     ) -> Result<Vec<Lit>, String> {
         let w = self.flat.dag.w(data) as usize;
         let stages = (w as u32).trailing_zeros() as usize;
@@ -813,8 +865,24 @@ impl<'a> Blaster<'a> {
             };
             let mut next = Vec::with_capacity(w);
             for j in 0..w {
-                let l = v[(j + w - sh) % w];
-                let r = v[(j + sh) % w];
+                let l = if shift {
+                    if j >= sh {
+                        v[j - sh]
+                    } else {
+                        FALSE
+                    }
+                } else {
+                    v[(j + w - sh) % w]
+                };
+                let r = if shift {
+                    if j + sh < w {
+                        v[j + sh]
+                    } else {
+                        FALSE
+                    }
+                } else {
+                    v[(j + sh) % w]
+                };
                 let shifted = match (dbit, left0) {
                     (Some(d), Some(l0)) => {
                         let a = if left1 { l } else { r };
@@ -1066,8 +1134,10 @@ impl<'a> Blaster<'a> {
         // per bit. The fused form `Mux(dir, ror, rol)` shares one
         // bidirectional shifter (160 LUTs for 32 bits) instead of two
         // shifters plus a direction mux; a lone one-hot rotate gets a
-        // single-direction shifter. The matcher only fires on the full
-        // mux (exactly `w` arms, `k = 0..w-1` each once, selector exactly
+        // single-direction shifter. Maskgen lane (Nov 29, 2026): the
+        // same matcher covers shifts (zero fill instead of wraparound),
+        // which is what h_mask_gen's `shifted` net is. The matcher only
+        // fires on the full mux (exactly `w` arms, `k = 0..w-1` each once, selector exactly
         // `log2(w)` bits), so a partial Or subtree never matches.
         if matches!(self.flat.dag.op(n), Op::Mux(..)) && !self.whole.contains_key(&n) {
             if let Some((ra, rb, dir)) = self.fused_rotate(n) {
@@ -1077,14 +1147,21 @@ impl<'a> Blaster<'a> {
                     ra.left,
                     Some(rb.left),
                     Some(dir),
+                    ra.shift,
                 )?;
                 self.whole.insert(n, sums);
             }
         }
         if matches!(self.flat.dag.op(n), Op::Or(..)) && !self.whole.contains_key(&n) {
             if let Some(spec) = self.rotate_mux(n) {
-                let sums =
-                    self.rotate_barrel(spec.data, spec.sel, spec.left, None, None)?;
+                let sums = self.rotate_barrel(
+                    spec.data,
+                    spec.sel,
+                    spec.left,
+                    None,
+                    None,
+                    spec.shift,
+                )?;
                 self.whole.insert(n, sums);
             }
         }
