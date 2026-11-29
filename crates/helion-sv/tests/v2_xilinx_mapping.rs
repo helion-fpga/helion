@@ -88,16 +88,18 @@ fn ibex_depth_and_carry_chains() {
     let s = helion_sv::v2::synth(&sources, Some("ibex_obs_wrap"), &[("VERILATOR".into(), "1".into())], vec![]).expect("ibex");
     assert!(carries(&s.design) > 0, "no carry chains");
     assert!(s.depth <= 20, "Ibex {} LUT levels (was 20)", s.depth);
-    // CPU lane (Nov 28, 2026): the bit-keyed wide-case tree moved the
-    // front-end intermediate to 6,255 (was 6,249); the 7-series packed
-    // count, the QoR metric, fell 5,550 to 5,539 and depth 18 to 17.
-    assert!(s.luts <= 6255, "Ibex {} LUTs (was 6,249)", s.luts);
+    // MUXF lane (Nov 28, 2026): the MUXF7/MUXF8 pass moved the
+    // front-end intermediate to 6,074 (was 6,255); the 7-series packed
+    // count, the QoR metric, fell 5,539 to 5,361 and depth stayed 17.
+    assert!(s.luts <= 6074, "Ibex {} LUTs (was 6,255)", s.luts);
 }
 
-/// Mapper lane (Nov 28, 2026): the area-flow cover plus exact-area
-/// recovery. The 7-series flow counts PicoRV32 at 1,452 synth LUTs
-/// (was 1,464) at depth 6; the v2 front end counts it at 2,257 here
-/// (the flow applies further passes after the front end).
+/// MUXF lane (Nov 28, 2026): the MUXF7/MUXF8 pass. The 7-series flow
+/// counts PicoRV32 at 1,394 synth LUTs (was 1,405) at depth 6; the v2
+/// front end counts it at 2,073 here (was 2,211).
+/// (The flow runs in hard mode, so it sees fewer mux candidates than
+/// the front end pinned here: 21 MUXF7 + 10 MUXF8 in the flow against
+/// 276 + 138 in this non-hard elaboration.)
 #[test]
 fn picorv32_mapper_luts_and_depth() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -107,14 +109,15 @@ fn picorv32_mapper_luts_and_depth() {
     helion_sv::v2::dag::set_carry_arith(true);
     let s = helion_sv::v2::synth(&sources, Some("zedboard_pico_soc"), &[("VERILATOR".into(), "1".into())], vec![]).expect("pico");
     assert!(s.depth <= 6, "PicoRV32 {} LUT levels (was 6)", s.depth);
-    assert!(s.luts <= 2211, "PicoRV32 {} LUTs (was 2,257)", s.luts);
+    assert!(s.luts <= 2073, "PicoRV32 {} LUTs (was 2,211)", s.luts);
 }
 
-/// Mapper lane (Nov 28, 2026): the area-flow cover plus exact-area
-/// recovery cut the rotate MMIO block from 1,489 to 1,301 synth LUTs
-/// at the same depth. The barrel rotate is a shared-cone design: the
-/// rotate amount fans out to every result bit, so the cover choice is
-/// what decides whether the amount logic is shared or duplicated.
+/// MUXF lane (Nov 28, 2026): the MUXF7/MUXF8 pass cut the rotate MMIO
+/// block from 199 to 135 synth LUTs (the shifter lane had already cut it
+/// from 1,301 to 199 without re-pinning the bound). The barrel rotate is
+/// a shared-cone design: the rotate amount fans out to every result bit,
+/// so the cover choice is what decides whether the amount logic is
+/// shared or duplicated.
 #[test]
 fn rot_mm_mapper_luts_and_depth() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -123,7 +126,7 @@ fn rot_mm_mapper_luts_and_depth() {
     helion_sv::v2::dag::set_carry_arith(true);
     let s = helion_sv::v2::synth(&sources, Some("h_rot_mm"), &[], vec![]).expect("h_rot_mm");
     assert!(s.depth <= 4, "h_rot_mm {} LUT levels (was 4)", s.depth);
-    assert!(s.luts <= 1301, "h_rot_mm {} LUTs (was 1,489)", s.luts);
+    assert!(s.luts <= 135, "h_rot_mm {} LUTs (was 1,301)", s.luts);
 }
 
 /// Bit-blast the design's ports to per-bit ports, so helion-sim can
@@ -192,6 +195,78 @@ fn shared_cone_is_shared_not_duplicated() {
         }
         assert_eq!(got_y, expect_y, "shared cone: a={a:#x} b={b:#x} c={c:#x} y");
         assert_eq!(got_z, expect_z, "shared cone: a={a:#x} b={b:#x} c={c:#x} z");
+    }
+}
+
+/// MUXF lane (Nov 28, 2026): a 2:1 mux whose two arms are 6-input LUT
+/// computations, promoted to MUXF7 cells by the pass; the sim check pins
+/// the function, so the promotion cannot silently change what the mux
+/// selects. The network is built directly in IR: the v2 mapper's
+/// area-flow cover re-covers small SV mux cones globally (it inverts an
+/// arm and compensates in the root), so no small SV mux survives as a
+/// clean mux LUT for the pass to promote. The real designs pin the
+/// mapper path instead (see the FLOW test in helion-xilinx7).
+#[test]
+fn two_to_one_mux_with_lut_arms_promotes_to_muxf() {
+    use helion_ir::{PortDir, MUX2_INIT};
+    let mut d = Design::new("mux2x8");
+    d.add_port("sel", PortDir::In);
+    for i in 0..8 {
+        for p in ["a", "b", "c", "d", "e", "f"] {
+            d.add_port(&format!("{p}_{i}"), PortDir::In);
+        }
+        d.add_port(&format!("y_{i}"), PortDir::Out);
+    }
+    // AND6: only the all-ones address is 1. OR6: only the all-zero
+    // address is 0.
+    const AND6: u64 = 0x8000_0000_0000_0000;
+    const OR6: u64 = 0xffff_ffff_ffff_fffe;
+    for i in 0..8 {
+        let arm = |d: &mut Design, name: &str, init: u64| {
+            d.add_cell(name, CellKind::Lut6 { init });
+            for (k, p) in ["a", "b", "c", "d", "e", "f"].iter().enumerate() {
+                d.connect(&format!("{p}_{i}"), name, &format!("I{k}"));
+            }
+            d.connect(&format!("n_{name}"), name, "O");
+        };
+        let f0 = format!("f0_{i}");
+        let f1 = format!("f1_{i}");
+        arm(&mut d, &f0, AND6);
+        arm(&mut d, &f1, OR6);
+        let m = format!("m_{i}");
+        d.add_cell(&m, CellKind::Lut6 { init: MUX2_INIT });
+        // MUX2_INIT computes sel ? I1 : I0, so the sel=0 arm (f1, the OR
+        // arm) goes on I0 and the sel=1 arm (f0, the AND arm) on I1.
+        d.connect(&format!("n_{f1}"), &m, "I0");
+        d.connect(&format!("n_{f0}"), &m, "I1");
+        d.connect("sel", &m, "I2");
+        d.connect(&format!("y_{i}"), &m, "O");
+    }
+    let st = helion_ir::pack_muxf7_muxf8_trees(&mut d);
+    assert_eq!((st.muxf7_packed, st.muxf8_packed), (8, 0), "all 8 roots promote");
+    assert_eq!(carries(&d), 0, "mux uses no Carry4");
+    let packable = d
+        .cells
+        .iter()
+        .filter(|c| matches!(c.kind, CellKind::Lut6 { .. }) && !c.is_muxf())
+        .count();
+    assert_eq!(packable, 16, "16 arm LUTs stay packable LUTs");
+    let mut sim = helion_sim::Sim::new(&d);
+    for (a, b, c, dd, e, f) in [
+        (0u32, 0u32, 0u32, 0u32, 0u32, 0u32),
+        (0xff, 0x55, 0xaa, 0x33, 0x0f, 0xf0),
+        (0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc),
+        (0xab, 0xcd, 0xef, 0x01, 0x23, 0x45),
+    ] {
+        for sel in [false, true] {
+            for (p, v) in [("a", a), ("b", b), ("c", c), ("d", dd), ("e", e), ("f", f)] {
+                drive_u32(&mut sim, p, 8, v);
+            }
+            sim.drive_input("sel", sel).unwrap();
+            let got = sample_u32(&mut sim, "y", 8);
+            let expect = if sel { a & b & c & dd & e & f } else { a | b | c | dd | e | f } & 0xff;
+            assert_eq!(got, expect, "2:1 mux: sel={sel}");
+        }
     }
 }
 
@@ -451,7 +526,18 @@ fn wide_case_maps_as_a_bit_tree() {
     src.push_str("      default: yb = 32'b0;\n    endcase\n  end\nendmodule\n");
     let mut d = synth(&src, "t");
     let luts = count(&d, |k| matches!(k, CellKind::Lut6 { .. }));
-    assert!(luts <= 720, "wide case {luts} LUTs (one-hot form would be 1279)");
+    // MUXF lane (Nov 28, 2026): the pass promotes the tree's 128 4:1
+    // nodes to MUXF7/MUXF8 cells (256 + 128), so the total Lut6-kind
+    // count rises 705 to 961 while the packable LUTs fall to 577. Pin
+    // the packable count, not the total.
+    let packable = d
+        .cells
+        .iter()
+        .filter(|c| matches!(c.kind, CellKind::Lut6 { .. }) && !c.is_muxf())
+        .count();
+    let muxf = luts - packable;
+    assert!(packable <= 577, "wide case {packable} packable LUTs (one-hot form would be 1279)");
+    assert_eq!(muxf, 384, "wide case MUXF cells");
     bit_blast_ports(&mut d);
     let mut sim = helion_sim::Sim::new(&d);
     for (sa, sb) in [(0u64, 0), (1, 31), (5, 3), (17, 29), (31, 16)] {
@@ -677,11 +763,18 @@ fn one_hot_rol32_is_a_barrel_shifter() {
     );
     let mut d = synth(&src, "t");
     assert_eq!(carries(&d), 0, "rotate uses no Carry4");
-    assert_eq!(
-        count(&d, |k| matches!(k, CellKind::Lut6 { .. })),
-        96,
-        "rol32 barrel LUTs"
-    );
+    // MUXF lane (Nov 28, 2026): the pass promotes the 32 per-bit 4:1
+    // mux roots to MUXF7/MUXF8 cells (64 + 32), so the total Lut6-kind
+    // count rises 96 to 160 while the packable LUTs fall to 64. Pin the
+    // packable count and the MUXF count, not the total.
+    let packable = d
+        .cells
+        .iter()
+        .filter(|c| matches!(c.kind, CellKind::Lut6 { .. }) && !c.is_muxf())
+        .count();
+    let muxf = d.cells.iter().filter(|c| c.is_muxf()).count();
+    assert_eq!(packable, 64, "rol32 barrel packable LUTs");
+    assert_eq!(muxf, 96, "rol32 barrel MUXF cells");
     bit_blast_ports(&mut d);
     let mut sim = helion_sim::Sim::new(&d);
     for (v, n) in [
@@ -709,11 +802,16 @@ fn one_hot_ror32_is_a_barrel_shifter() {
     );
     let mut d = synth(&src, "t");
     assert_eq!(carries(&d), 0, "rotate uses no Carry4");
-    assert_eq!(
-        count(&d, |k| matches!(k, CellKind::Lut6 { .. })),
-        96,
-        "ror32 barrel LUTs"
-    );
+    // MUXF lane (Nov 28, 2026): as for rol32 above, 32 per-bit 4:1 mux
+    // roots promote to 64 MUXF7 + 32 MUXF8; packable LUTs fall 96 to 64.
+    let packable = d
+        .cells
+        .iter()
+        .filter(|c| matches!(c.kind, CellKind::Lut6 { .. }) && !c.is_muxf())
+        .count();
+    let muxf = d.cells.iter().filter(|c| c.is_muxf()).count();
+    assert_eq!(packable, 64, "ror32 barrel packable LUTs");
+    assert_eq!(muxf, 96, "ror32 barrel MUXF cells");
     bit_blast_ports(&mut d);
     let mut sim = helion_sim::Sim::new(&d);
     for (v, n) in [

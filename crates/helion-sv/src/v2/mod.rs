@@ -50,6 +50,8 @@ pub struct Synth {
     pub warnings: Vec<String>,
     /// What the resynthesis passes did (see [`resynth`]).
     pub resynth: resynth::ResynthReport,
+    /// What the MUXF7/MUXF8 packing pass did (see below in `run`).
+    pub muxf: helion_ir::MuxPackStats,
     /// Every flop with the source register bit it holds.
     pub regmap: Vec<lower::RegMap>,
     /// The elaborated word-level netlist (see [`rtl`]).
@@ -109,6 +111,18 @@ fn run(sources: &[(String, String)], top: Option<&str>, defines: &[(String, Stri
     // depth, which the resynthesis stats record separately).
     let resynth = resynth::apply(&mut design);
     st.luts = resynth.luts_after;
+    // MUXF packing (QoR-size lane): pack 2:1 and 4:1 LUT mux trees into
+    // dedicated MUXF7/MUXF8 slice muxes. Runs after resynthesis so it
+    // sees the final LUT network the packer consumes. The pass removes
+    // 4:1 root LUTs and converts 2:1 mux LUTs in place; the converted
+    // cells stay Lut6-kind in the IR (PRIM attr marks them), so `st.luts`
+    // is recomputed to count only the cells that still pack as LUTs.
+    let muxf = helion_ir::pack_muxf7_muxf8_trees(&mut design);
+    st.luts = design
+        .cells
+        .iter()
+        .filter(|c| matches!(c.kind, helion_ir::CellKind::Lut6 { .. }) && !c.is_muxf())
+        .count();
     // A module whose outputs are all left undriven has no logic: that is
     // a mistake in the source, not a design to build.
     let out_bits: Vec<String> = flat
@@ -141,7 +155,7 @@ fn run(sources: &[(String, String)], top: Option<&str>, defines: &[(String, Stri
             attrs: helion_ir::Attrs::default(),
         });
     }
-    Ok(Synth { design, luts: st.luts, ffs: st.ffs, depth: st.depth, warnings, resynth, regmap: st.regmap, rtl })
+    Ok(Synth { design, luts: st.luts, ffs: st.ffs, depth: st.depth, warnings, resynth, muxf, regmap: st.regmap, rtl })
 }
 
 /// Synthesize SystemVerilog sources (name, text). `top` names the top
