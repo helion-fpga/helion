@@ -3048,3 +3048,192 @@ global effects on the full Pico.
   (pico 1393 depth 6, ibex 5361 depth 17) stand.
 - svcheck and x7v blocked (no verilator 5.x, no prjxray DB on
   this VM), as on the tip.
+
+## Ibex B-negation fusion status (this lane, Nov 29, 2026)
+
+### The cause, proven by measurement
+
+Ibex's ALU is a different shape from Pico's: a 33-bit
+`operand_b_neg` mux plus one adder, not a `Mux(Add, Sub)`, so
+the pico-mux fusion did not move Ibex (5361 packed LUTs, 1.52x
+Vivado 3532). DAG dump (TEMP probes, logs
+`~/workspace/ibexbneg-probe5.log`, `~/workspace/ibexbneg-probe.log`):
+`adder_result_ext_o` is driven by `Add(1508, 1510)`, 34 bits,
+with operands `Concat([Const(0), Read(adder_in_a)])` and
+`Concat([Const(0), Read(adder_in_b)])` (zero-extended 33-bit
+signals). `adder_in_b` is a case-tree mux:
+`Mux(Or(multdiv_sel_i, adder_op_b_negate), Mux(multdiv_sel_i,
+multdiv_operand_b_i, operand_b_neg), {operand_b_i, 0})`, and
+`operand_b_neg = Concat([Not(operand_b_i), Const(1)])`, the exact
+bitwise complement of `{b, 0}`. No net is named `*negate*`
+anywhere (the select is an operator decode inlined into the
+B-mux LUTs). Flow config is RV32BNone, so `bwlogic_op_b_negate`
+folds to 0, but the fix must stay correct for RV32BFull, where
+bwlogic uses `~b` separately. Bit 0 of the adder result IS used
+(`res_adder_l = alu_adder_ext_i[32:0]` in
+`examples/ysyx_ibex.sv:16741`; also `unused_alu_adder_ext =
+{ext[33], ext[0]}` at line 13707), so the S-only-sel
+formulation is required (exact on all bits), not the pico
+CYINIT form.
+
+Micro-benchmarks (TEMP `crates/helion-sv/tests/ibexbneg_probe.rs`,
+logs `~/workspace/ibexbneg-probe.log`,
+`~/workspace/ibexbneg-probe2.log`,
+`~/workspace/ibexbneg-probe3.log`,
+`~/workspace/ibexbneg-probe4.log`,
+`~/workspace/ibexbneg-probe6.log`,
+`~/workspace/ibexbneg-probe7.log`, front-end post-mapper Lut6
+counts, carry_arith on): exact B mux (`ibex_b`) 58 LUTs / 9
+Carry4 baseline, 34 after fusion; with multdiv arm
+(`ibex_b_md`) 124 to 98; adder plus bwlogic (`ibex_b_bw`) 90 to
+66; explicit-Or case-tree spelling (`ibex_b_casetree`) 34 after
+fusion. Negative control (`ibex_b_nomatch`, mux arms not
+complements) 57 LUTs / 8 Carry4, correctly unfused. Isolated
+real `ibex_alu` 665 LUTs / 9 Carry4 / depth 9 baseline, 642
+after fusion. Full Ibex synth LUTs 5879 to 5814 (minus 65 at
+synth level). Pre-resynth the fused micro is 66 LUTs; the
+4-cut rewrite absorbs only 8 cones (one cone per pass, max 8
+passes, `crates/helion-ir/src/fraig.rs`). A hand-written XOR
+form (`fused_manual`) also lands at 58, so the fix had to be
+at the chain level, not the RTL level.
+
+### The fix (chain fusion plus a pack fallback)
+
+`crates/helion-sv/src/v2/lower.rs`: `Chain` gains `sel_cin`
+(false means sel feeds only the S LUTs and the head Carry4
+takes carry-in from `cin`, Ibex B-negation; true is the pico
+fused add/sub CYINIT form), `b_outer: Option<(Lit, Vec<Lit>)>`
+(outer B mux: S LUT computes `x ^ (outer_sel ? outer :
+(y ^ sel))`, DI still `x`), and `sel_top` (sel/outer apply
+below this bit only; at and above, the chain is plain
+`x ^ y`, so the zero-extension top bit stays the carry-out).
+New `chain_bneg(xs, ys, sel, sel_top, b_outer)` and a
+`fused_bneg` matcher (hooked into `bit()`'s Add pre-step,
+after `fused_addsub`), with `dag_is_not` (complement test:
+`Not`, `Xor` with all-ones const, `Concat` of complementary
+parts, `Const` opposite bits; follows Reads via `deref_word`),
+`word_node` (follows an Add operand through `wire` to the
+word-level node computing its non-const bits), and `bneg_shape`
+for three shapes: simple `Mux(s, ~base, base)`, nested ternary
+`Mux(s1, outer, Mux(s2, ~base, base))` in either arm order,
+and case-tree `Mux(Or(s1, s2), Mux(s1, outer, ~base), base)`.
+`Dag::add` sorts operands by node id, so the matcher tries
+either side as the mux. Fusion only changes the Add lowering;
+the `operand_b_neg` node stays live for bwlogic. The writer,
+balance/remap/arrive/recover sites, and the generate comment
+mirror the existing sel handling for the outer sel and arm
+bits.
+
+The fused chain then failed pack (first FLOW run, log
+`~/workspace/ibexbneg-flow.log`, exit 101): `pack: carry
+u_cc0_c0 DI1 net 'u_ibex_..._i_alu_i_adder_in_a_1' does not
+fit the S1 LUT`. Mechanism (`fracture_adder_luts` in
+`crates/helion-xilinx7/src/pack.rs`): for each adder Carry4
+bit, the generate (DI) must be expressible as a function of
+the S LUT's at most 5 shared vars (LUT6_2 dual output: O6
+propagate, O5 generate share I0-I4). On the fused ALU chain,
+bit 1's S LUT has 5 vars `[n227, n255, adder_op_b_negate,
+n199, n257]`, DI is `adder_in_a_1`, whose driver is a 6-input
+A-mux LUT (init `0xbbb8ffffbbb80000`, inputs `[pc_id_o_0,
+n226, n224, n220, n199, n200]`); merged vars are 7 to 10, so
+it errored. Ground truth (TEMP pack probe, logs
+`~/workspace/ibexbneg-packprobe.log`,
+`~/workspace/ibexbneg-packprobe2.log`): the DI net is EXACTLY
+the complement of the S LUT input net `n227`: `n227`'s driver
+LUT has init `0x444700004447ffff` with the identical 6 inputs
+in the same order, and `~0xbbb8ffffbbb80000 ==
+0x444700004447ffff`. So DI = ~n227, a function of one S var.
+The DI net vs S LUT input split is inherent to `emit()`
+memoizing per lit including polarity: the S LUT takes the
+stripped (positive) net while the DI takes the complemented
+lit's net, producing a complementary LUT pair with the same
+inputs. The baseline has the same split and packs only because
+its 2-input S LUTs leave room for fracture to absorb the DI
+driver. Resynth was exonerated as the source of the split by
+a temporary experiment that skipped `resynth::apply` (synth
+5915, same S/DI split; log
+`~/workspace/ibexbneg-packprobe-noresynth.log`).
+
+Fix in `fracture_adder_luts`: after the existing merged-absorb
+case fails and before the error (ordering matters so baseline
+behavior is unchanged, since baseline bits succeed via the
+merged case), a new case: if the DI net's driving LUT has an
+`input_nets` array exactly equal to the input array of the LUT
+driving one of the S vars, then `di_tt = VAR5[k]` when the
+inits are equal, or `di_tt = !VAR5[k]` when the inits are
+bitwise complements. This uses exact LUT functions, not net
+names, so it is sound. The DI LUT is absorbed like a merged
+one and swept below unless another reader keeps it. Emit takes
+the generate from the S LUT's O5 (`{letter}CY0` for adder
+carries), so the truth table is all fracture needs to supply.
+New regression test `pack_fractures_complement_generate`
+(`crates/helion-xilinx7/src/pack.rs`): a 5-var S LUT whose DI
+driver complements the LUT driving S var 0; asserts the S LUT
+becomes dual with O5 = !VAR5[0] (low half `0x5555_5555`) and
+the DI LUT is swept.
+
+### Results
+
+FLOW (log `~/workspace/ibexbneg-guards-flow.log`, committed
+tree): ibex 5361 to 5334 packed (5108 to 5081 effective),
+depth still 17, MUXF cells 487 to 447 (the fused-away B-mux
+LUTs no longer promote). The other 11 designs are
+byte-identical: rot_mm 135 depth 2, carry 42 depth 1, mmcm
+155/39 depth 3, hamming 88 depth 8, iir 174 depth 1,
+dsp_wide_regs 1110 depth 1, popcount 65 depth 8, serv 98/67
+depth 1, dsp_comb 82/70 depth 2, mask_gen 95 depth 4, pico
+1393/1363 depth 6. Ibex is now 5334 vs Vivado 3532 (1.51x,
+was 1.52x); Pico unchanged at 1393 vs 877 (1.59x). The 1.2x
+CPU targets are still NOT met.
+
+Committed tests (6, appended to
+`crates/helion-sv/tests/v2_xilinx_mapping.rs`, all pass):
+`bneg_mux_is_one_fused_carry_chain` (34 LUTs, 9 Carry4, sim
+check incl. top bit via `sample_u32` low 32 plus
+`sim.sample("y_32")`),
+`bneg_mux_nested_ternary_is_one_fused_carry_chain` (98 LUTs,
+9 Carry4, sim check with multdiv arm bit 32 driven),
+`bneg_mux_casetree_is_one_fused_carry_chain` (34 LUTs, 9
+Carry4, sim check),
+`bneg_mux_with_bwlogic_use_stays_correct` (66 LUTs, 9 Carry4,
+sim checks both `y` and `z`),
+`bneg_mux_noncomplement_stays_mux_and_chain` (57 LUTs, 8
+Carry4, negative control), `ibex_alu_bneg_fusion` (real
+`ibex_alu` from `examples/ysyx_ibex.sv` via
+`helion_sv::v2::synth`, top `ibex_alu`, defines
+`VERILATOR=1`: 642 LUTs, 9 Carry4, depth 9). The 33-bit sim
+sampling uses a u64 expected value with mask `0x1_ffff_ffff`
+(`sample_u32` cannot sample 33 bits).
+
+### Guards (on the committed tree, code commit 2c9dbfa8)
+
+- helion-sv full suite: 497/0 across 22 targets
+  (`~/workspace/ibexbneg-guards-sv.log`; 491 baseline plus
+  the 6 new tests).
+- helion-vhdl: 62/0 (`~/workspace/ibexbneg-guards-vhdl.log`).
+- helion-lib: 20/0 (`~/workspace/ibexbneg-guards-lib.log`).
+- helion-ir: 45/0 (`~/workspace/ibexbneg-guards-ir.log`).
+- helion-sim: 50/0 (`~/workspace/ibexbneg-guards-sim.log`).
+- helion-xilinx7 lib: 171 passed, 4 failed
+  (`~/workspace/ibexbneg-guards-x7lib.log`; 171 is 170
+  baseline plus the new pack test; the 4 failures are the
+  known environmental ones: 3 missing PSS2.sdf, 1 xc7a100t
+  not in prjxray DB).
+- muxf_flow: 1 passed, 0 failed, full 12-design table above
+  (`~/workspace/ibexbneg-guards-flow.log`).
+- vhdl_carry_flow: 3 passed, 0 failed
+  (`~/workspace/ibexbneg-guards-vhdlcarry.log`).
+- svcheck and x7v blocked (no verilator 5.x, no prjxray DB on
+  this VM), as on the tip.
+
+### Residuals
+
+- The `n*` duplicate LUTs seen next to `a_in_*` LUTs in micro
+  dumps pre-exist on the baseline (58 `n*` LUTs in baseline
+  `ibex_b_md` vs 32 fused); they are a mapper/resynth artifact,
+  not caused by this lane.
+- The complement fracture case is general (any chain whose DI
+  driver complements an S var driver), but only Ibex's fused
+  chain triggers it today.
+- Next in recorded order: decompose the remaining about 31
+  LUTs of mapper/resynthesis global effects on the full Pico.
