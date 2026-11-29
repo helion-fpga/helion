@@ -522,3 +522,93 @@ fn wide_case_default_arm_is_reached() {
         assert_eq!(got, expect, "wide case default: sel={sel} y");
     }
 }
+
+/// Frontend2 lane (Nov 28, 2026): a manual popcount sum
+/// (`a[0]+...+a[31]`) is a Wallace LUT compressor tree, not a serial
+/// carry chain. Before this fix the sum bit-blasted into 31 six-bit
+/// adds chained on 54 Carry4s (163 LUTs); the zb G127 tree is 62 LUTs /
+/// 0 Carry4, and the v2 tree measures 58 LUTs / 0 Carry4 (the mapper
+/// absorbs the tree slightly better than the zb pass). The value check
+/// pins the function over edge-case patterns; the outputs are LUT
+/// outputs, so no Carry4 sampler gap applies.
+#[test]
+fn manual_popcount32_is_a_lut_tree() {
+    let sum32 = (0..32).map(|i| format!("a[{i}]")).collect::<Vec<_>>().join("+");
+    let src = format!(
+        "module t(input logic [31:0] a, output logic [5:0] y); assign y = {sum32}; endmodule"
+    );
+    let mut d = synth(&src, "t");
+    assert_eq!(carries(&d), 0, "popcount tree uses no Carry4");
+    assert_eq!(
+        count(&d, |k| matches!(k, CellKind::Lut6 { .. })),
+        58,
+        "popcount32 tree LUTs"
+    );
+    bit_blast_ports(&mut d);
+    let mut sim = helion_sim::Sim::new(&d);
+    for a in [
+        0u32, 1, 0x8000_0000, 0xffff_ffff, 0x5555_5555, 0xaaaa_aaaa, 0x1234_5678, 0xdead_beef,
+    ] {
+        for i in 0..32 {
+            sim.drive_input(&format!("a_{i}"), (a >> i) & 1 == 1).unwrap();
+        }
+        let mut got = 0u64;
+        for i in 0..6 {
+            if sim.sample(&format!("y_{i}")).unwrap_or(0) & 1 == 1 {
+                got |= 1 << i;
+            }
+        }
+        assert_eq!(got, a.count_ones() as u64, "popcount32: a={a:#010x}");
+    }
+}
+
+/// Frontend2 lane (Nov 28, 2026): a manual Hamming sum
+/// (`(a[0]^b[0])+...+(a[31]^b[31])`) is the same Wallace tree with the
+/// per-bit XOR folded into the compressor leaves. Before this fix it was
+/// 186 LUTs / 54 Carry4; the tree measures 77 LUTs / 0 Carry4. The 77
+/// (vs the zb G127 62) is a residual: the v2 mapper materializes about
+/// half the XOR leaves as separate LUTs instead of absorbing them into
+/// the full-adder LUTs (see STATUS). The value check pins the function.
+#[test]
+fn manual_hamming32_is_a_lut_tree() {
+    let h = (0..32)
+        .map(|i| format!("(a[{i}]^b[{i}])"))
+        .collect::<Vec<_>>()
+        .join("+");
+    let src = format!(
+        "module t(input logic [31:0] a, b, output logic [5:0] y); assign y = {h}; endmodule"
+    );
+    let mut d = synth(&src, "t");
+    assert_eq!(carries(&d), 0, "hamming tree uses no Carry4");
+    assert_eq!(
+        count(&d, |k| matches!(k, CellKind::Lut6 { .. })),
+        77,
+        "hamming32 tree LUTs"
+    );
+    bit_blast_ports(&mut d);
+    let mut sim = helion_sim::Sim::new(&d);
+    for (a, b) in [
+        (0u32, 0),
+        (0xffff_ffff, 0),
+        (0xffff_ffff, 0xffff_ffff),
+        (0x5555_5555, 0xaaaa_aaaa),
+        (0x1234_5678, 0x8765_4321),
+        (0xdead_beef, 0xbeef_dead),
+    ] {
+        for i in 0..32 {
+            sim.drive_input(&format!("a_{i}"), (a >> i) & 1 == 1).unwrap();
+            sim.drive_input(&format!("b_{i}"), (b >> i) & 1 == 1).unwrap();
+        }
+        let mut got = 0u64;
+        for i in 0..6 {
+            if sim.sample(&format!("y_{i}")).unwrap_or(0) & 1 == 1 {
+                got |= 1 << i;
+            }
+        }
+        assert_eq!(
+            got,
+            (a ^ b).count_ones() as u64,
+            "hamming32: a={a:#010x} b={b:#010x}"
+        );
+    }
+}
