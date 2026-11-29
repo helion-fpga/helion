@@ -2,8 +2,8 @@
 
 ## Cluster run tip (for DeepSeek's 309-design run)
 
-- Measure this hash: `b8c3d51770e3e3b1f0e7026ecc9c114a419de484` (short `b8c3d517`).
-- This docs commit adds only this header; the code tree is identical to `b8c3d517`. The corpus LUT ratio has not been re-measured since Nov 27, 2026; this hash is the scoreboard.
+- Measure this hash: `7fe87107d2b6a861e2ee5582ee322f27eafaf872` (short `7fe87107`).
+- This docs commit updates only this header and corrects the area-recovery diff stat below (+98 to +102); the code tree is identical to `7fe87107`. The corpus LUT ratio has not been re-measured since Nov 27, 2026; this hash is the scoreboard.
 
 Branch: `fm/qor-size-4.5` (cut from origin/fm/release-4.5 at ce268e05;
 G126 cherry-picked onto it at 0399a4c7). The earlier `fm/qor-size`
@@ -3984,7 +3984,7 @@ runs two rounds and keeps the better one:
   rule is preserved inside `recover_once`), so round 2
   can only help or tie.
 
-Diff: 1 file, +98/-18 in lower.rs (plus pin updates).
+Diff: 1 file, +102/-18 in lower.rs (plus pin updates).
 
 ### FLOW table (packed/effective, depth)
 
