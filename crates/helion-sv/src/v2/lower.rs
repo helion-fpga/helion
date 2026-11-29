@@ -5,7 +5,11 @@
 //! node, best depth first, then area flow): each node emits the lowest-flow
 //! cut whose actual LUT level fits its baseline level plus
 //! `AREA_LEVEL_SLACK`, so with slack 0 no node sits deeper than in the
-//! depth-optimal cover. Every LUT's truth table is computed from the
+//! depth-optimal cover. The cover is then recovered twice by exact local
+//! area: after the first recovery the area flows are recomputed from the
+//! emitted cover and the flow cover is re-selected, so the second
+//! recovery prices shared cones the way the cover uses them; the better
+//! of the two rounds wins. Every LUT's truth table is computed from the
 //! graph, so the netlist is the design by construction; `tools/svcheck`
 //! compares it with the RTL anyway.
 
@@ -2044,24 +2048,104 @@ impl Mapper {
         m
     }
 
-    /// Area recovery: re-select each node's cut by exact area, the number
-    /// of LUTs the cover really emits, keeping depth within the level
-    /// cap. Area flow is only a heuristic: it prices a cone as if its
-    /// leaves' subcones were disjoint, so a cut that looks cheap can
-    /// cost more once shared subcones are counted once, and a cut that
-    /// looks dear can be free because its leaves are already paid for
-    /// by another cone. This pass fixes those mistakes. It walks the
-    /// nodes top-down (every user before its leaves, so a node's
-    /// reference count is final when it is visited) and, for each node
-    /// in the cover, tries every cut within the level cap, keeping the
-    /// one whose exact LUT delta is most negative. The delta is exact:
-    /// a new leaf's cone adds only the LUTs nothing else references,
-    /// and an old leaf's cone drops only the LUTs that lose their last
-    /// reference. The pass never leaves the cover worse than the old
-    /// mapper's depth-optimal cover: if the recovered cover has more
-    /// LUTs or a deeper max depth than that baseline, the whole pass
-    /// is reverted to the baseline.
+    /// Area recovery, two rounds: exact local area after area flow.
+    /// Round 1 is the flow cover plus one exact recovery (the previous
+    /// behaviour). Round 2 recomputes the area flows from the round-1
+    /// cover, re-selects the flow cover from those flows, and recovers
+    /// exactly again. The round-1 flows come from the cheapest-cut
+    /// recursion, which prices every cone as if its leaves' subcones
+    /// were disjoint; the round-2 flows come from the cover that
+    /// really got emitted, so a cone shared by many users prices the
+    /// way the cover uses it. The better of the two rounds wins, by
+    /// exact LUTs then depth, so round 2 can only help; each round
+    /// on its own never leaves the cover worse than the depth-optimal
+    /// baseline (see `recover_once`).
     fn recover(&mut self, aig: &Aig, roots: &[u32]) {
+        self.recover_once(aig, roots);
+        let best1 = self.best.clone();
+        let (luts1, depth1) = self.cover_stats(aig, roots, &best1);
+        self.reflow(aig);
+        self.reselect_flow_cover(aig);
+        self.recover_once(aig, roots);
+        let (luts2, depth2) = self.cover_stats(aig, roots, &self.best);
+        if luts2 > luts1 || (luts2 == luts1 && depth2 > depth1) {
+            self.best = best1;
+            self.recompute_levels(aig);
+        }
+    }
+
+    /// Recompute the area flows from the current cover: each cut's flow
+    /// is 1 plus its leaves' flows under the cover, and each node's
+    /// flow is its chosen cut's flow shared over its AIG fanouts.
+    /// This is the ABC `if` iteration: after a mapping, the flows are
+    /// recomputed from the mapping itself rather than from the
+    /// cheapest-cut recursion, so the next cover choice prices cones
+    /// the way the cover uses them. Nodes are visited bottom-up, so
+    /// every leaf's flow is final when its users are recomputed.
+    fn reflow(&mut self, aig: &Aig) {
+        let n = aig.nodes.len();
+        let mut refs = vec![0u32; n];
+        for &(a, b) in &aig.nodes {
+            if a != u32::MAX {
+                refs[(a / 2) as usize] += 1;
+                refs[(b / 2) as usize] += 1;
+            }
+        }
+        for i in 0..n {
+            if aig.nodes[i].0 == u32::MAX {
+                self.aflow[i] = 0.0;
+                continue;
+            }
+            for cut in self.cuts[i].iter_mut() {
+                cut.flow = 1.0
+                    + cut
+                        .leaves
+                        .iter()
+                        .map(|&l| self.aflow[l as usize])
+                        .sum::<f32>();
+            }
+            let chosen = self.cuts[i][self.best[i]].flow;
+            self.aflow[i] = chosen / refs[i].max(1) as f32;
+        }
+    }
+
+    /// Re-run the area-flow cover choice for every node from the
+    /// recomputed flows, keeping the level cap: no node sits above its
+    /// baseline level plus `AREA_LEVEL_SLACK`. The recovery pass that
+    /// follows re-checks every choice against exact area.
+    fn reselect_flow_cover(&mut self, aig: &Aig) {
+        for i in 0..aig.nodes.len() {
+            if aig.nodes[i].0 == u32::MAX {
+                continue;
+            }
+            self.best[i] = select_cut(
+                &self.cuts[i],
+                &self.level0,
+                AREA_LEVEL_SLACK,
+                self.level0[i] + AREA_LEVEL_SLACK,
+            );
+        }
+        self.recompute_levels(aig);
+    }
+
+    /// One exact area recovery pass: re-select each node's cut by exact
+    /// area, the number of LUTs the cover really emits, keeping depth
+    /// within the level cap. Area flow is only a heuristic: it prices a
+    /// cone as if its leaves' subcones were disjoint, so a cut that
+    /// looks cheap can cost more once shared subcones are counted once,
+    /// and a cut that looks dear can be free because its leaves are
+    /// already paid for by another cone. This pass fixes those
+    /// mistakes. It walks the nodes top-down (every user before its
+    /// leaves, so a node's reference count is final when it is visited)
+    /// and, for each node in the cover, tries every cut within the
+    /// level cap, keeping the one whose exact LUT delta is most
+    /// negative. The delta is exact: a new leaf's cone adds only the
+    /// LUTs nothing else references, and an old leaf's cone drops only
+    /// the LUTs that lose their last reference. The pass never leaves
+    /// the cover worse than the old mapper's depth-optimal cover: if
+    /// the recovered cover has more LUTs or a deeper max depth than
+    /// that baseline, the whole pass is reverted to the baseline.
+    fn recover_once(&mut self, aig: &Aig, roots: &[u32]) {
         let n = aig.nodes.len();
         let is_and = |i: usize| aig.nodes[i].0 != u32::MAX;
         // The baseline cover: the depth-optimal cut per node, which is
