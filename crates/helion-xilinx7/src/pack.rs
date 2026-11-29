@@ -2343,12 +2343,19 @@ fn pack_dsp(
 
 /// Carries of chains built from directly instantiated `CARRY4` primitives:
 /// the chain head wires its `CYINIT` pin.
+///
+/// A v2 adder chain is never a primitive even when its head drives
+/// `CYINIT` from a net (pico-mux lane, Nov 29, 2026: the fused add/sub
+/// chain's variable carry-in): its DI still comes from the S LUT's O5,
+/// so route must not apply the primitive DI0/CYINIT AX check to it and
+/// emit must not take the primitive branch for it.
 pub fn prim_carries(packed: &Packed7) -> HashSet<&str> {
     let co_driver: std::collections::HashMap<&str, &PackedCarry> =
         packed.carries.iter().filter_map(|c| c.co_net.as_deref().map(|co| (co, c))).collect();
     packed
         .carries
         .iter()
+        .filter(|c| !packed.adder_carries.contains(&c.name))
         .filter(|c| {
             let mut cur = *c;
             for _ in 0..packed.carries.len() {

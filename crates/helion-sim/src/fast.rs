@@ -542,6 +542,14 @@ impl LevelizedSchedule {
                         o_nets[i] = resolve_out_pin(cname, &format!("O{i}"), &mut net_names, &mut net_ids);
                         co_nets[i] = resolve_out_pin(cname, &format!("CO{i}"), &mut net_names, &mut net_ids);
                     }
+                    // The v2 front end wires a chain's carry-out to the
+                    // `CO` pin (pack reads it as CO3); without this the
+                    // carry never reaches the next group and every
+                    // multi-group chain sims wrong past bit 3 (pico-mux
+                    // lane, Nov 29, 2026).
+                    if co_nets[3] == NET_UNCONNECTED {
+                        co_nets[3] = resolve_out_pin(cname, "CO", &mut net_names, &mut net_ids);
+                    }
                     raw_nodes.push(CompiledNode {
                         cell_name: cname.to_string(),
                         level: 0,

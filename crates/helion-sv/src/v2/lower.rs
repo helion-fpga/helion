@@ -403,6 +403,11 @@ struct Chain {
     xs: Vec<Lit>,
     ys: Vec<Lit>,
     cin: bool,
+    /// Variable carry-in (pico-mux lane, Nov 29, 2026): a fused add/sub
+    /// chain. When set, the S LUT computes `x ^ y ^ sel`, DI is `x`, and
+    /// the head Carry4 takes its carry-in from the `sel` net on CYINIT
+    /// instead of a constant. `None` is a plain add/sub chain.
+    sel: Option<Lit>,
     sums: Vec<Lit>,
 }
 
@@ -1017,7 +1022,7 @@ impl<'a> Blaster<'a> {
             let l = self.aig.input();
             sums.push(l);
         }
-        self.chains.push(Chain { lo, xs: cxs, ys: cys, cin: c, sums: sums.clone() });
+        self.chains.push(Chain { lo, xs: cxs, ys: cys, cin: c, sel: None, sums: sums.clone() });
         if top < w {
             cl = sums[hi] ^ ((xs[hi] ^ ys[hi]) & 1);
             let (g, t) = (self.aig.and(xs[hi], ys[hi]), self.aig.and(xs[hi] ^ ys[hi], cl));
@@ -1027,6 +1032,109 @@ impl<'a> Blaster<'a> {
             }
         }
         sums
+    }
+
+    /// One carry chain for a fused add/sub: no constant folding (the
+    /// carry-in is the select, a variable), the full width on the chain.
+    fn chain_sel(&mut self, xs: Vec<Lit>, ys: Vec<Lit>, sel: Lit) -> Vec<Lit> {
+        let w = xs.len();
+        let mut sums = Vec::with_capacity(w);
+        while sums.len() < w {
+            sums.push(self.aig.input());
+        }
+        self.chains.push(Chain { lo: 0, xs, ys, cin: false, sel: Some(sel), sums: sums.clone() });
+        sums
+    }
+
+    /// Fused add/sub (pico-mux lane, Nov 29, 2026): `Mux(s, Add(x, y),
+    /// Sub(x, y))` in either arm order, with the same operand pair, is
+    /// one carry chain: B' = y ^ s and carry-in = s computes a + b when
+    /// s = 0 and a - b when s = 1, so the two chains plus the per-bit
+    /// sum mux (97 LUTs, 17 Carry4 for 32 bits) collapse to one chain
+    /// (32 S LUTs, 8 Carry4). The select is the Sub arm's select when
+    /// Sub is the `s = 1` arm, else its complement. Only direct Add/Sub
+    /// arms with the identical operand pair match; anything else falls
+    /// through to the two-chain lowering below.
+    ///
+    /// Wide subtraction never reaches here as `Op::Sub`: `Dag::sub`
+    /// rewrites it as `a + ~b + 1` on a carry chain
+    /// (`carry_add_plus_one`), so the Sub arm is
+    /// `Slice(Add(Concat([0, x, 1]), Concat([0, Not(y), 1])), 1)`.
+    /// The matcher unwraps that shape; an ambiguous or missing shape
+    /// (both sides negated, a negated minuend) falls back safely.
+    fn fused_addsub(&mut self, n: N) -> Result<Option<Vec<Lit>>, String> {
+        let dag = &self.flat.dag;
+        let w = dag.w(n);
+        if w <= super::dag::PREFIX_MIN_W || !super::dag::carry_arith() {
+            return Ok(None);
+        }
+        let (s, a, b) = match dag.op(n) {
+            Op::Mux(s, a, b) => (*s, *a, *b),
+            _ => return Ok(None),
+        };
+        // One side of the `a + ~b + 1` concat: `[const 0, X, const 1]`
+        // (MSB first); returns the middle operand and whether it is
+        // under a `Not` (the subtrahend side).
+        let plus_one_side = |dag: &Dag, m: N| -> Option<(N, bool)> {
+            let Op::Concat(parts) = dag.op(m) else { return None };
+            if parts.len() != 3 {
+                return None;
+            }
+            if dag.as_const(parts[0]) != Some([false].as_slice()) {
+                return None;
+            }
+            if dag.as_const(parts[2]) != Some([true].as_slice()) {
+                return None;
+            }
+            match dag.op(parts[1]) {
+                Op::Not(y) => Some((*y, true)),
+                _ => Some((parts[1], false)),
+            }
+        };
+        // The (x, y) of a Sub arm, in either DAG shape.
+        let sub_operands = |dag: &Dag, m: N| -> Option<(N, N)> {
+            match dag.op(m) {
+                Op::Sub(x, y) => Some((*x, *y)),
+                Op::Slice(add, 1) if dag.w(m) == w => {
+                    let Op::Add(cx, cy) = dag.op(*add) else { return None };
+                    if dag.w(*add) != w + 2 {
+                        return None;
+                    }
+                    let (x1, n1) = plus_one_side(dag, *cx)?;
+                    let (x2, n2) = plus_one_side(dag, *cy)?;
+                    // Exactly one side is negated (the subtrahend).
+                    match (n1, n2) {
+                        (false, true) => Some((x1, x2)),
+                        (true, false) => Some((x2, x1)),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            }
+        };
+        let add_operands = |dag: &Dag, m: N| -> Option<(N, N)> {
+            match dag.op(m) {
+                Op::Add(x, y) => Some((*x, *y)),
+                _ => None,
+            }
+        };
+        let (sub, add) = match (sub_operands(dag, a), sub_operands(dag, b)) {
+            (Some(_), None) => (a, b),
+            (None, Some(_)) => (b, a),
+            _ => return Ok(None),
+        };
+        let Some((sx, sy)) = sub_operands(dag, sub) else { return Ok(None) };
+        let Some((ax, ay)) = add_operands(dag, add) else { return Ok(None) };
+        if !((ax == sx && ay == sy) || (ax == sy && ay == sx)) {
+            return Ok(None);
+        }
+        let xs = self.all(sx)?;
+        let ys = self.all(sy)?;
+        // The select picks the Sub arm when s = 1: `Mux(s, Sub, Add)`
+        // fuses with sel = s; `Mux(s, Add, Sub)` with sel = !s.
+        let sel_node = self.bit(s, 0)?;
+        let sel = if sub == a { sel_node } else { sel_node ^ 1 };
+        Ok(Some(self.chain_sel(xs, ys, sel)))
     }
 
     fn all(&mut self, n: N) -> Result<Vec<Lit>, String> {
@@ -1150,6 +1258,14 @@ impl<'a> Blaster<'a> {
                     ra.shift,
                 )?;
                 self.whole.insert(n, sums);
+            }
+            // Pico-mux lane (Nov 29, 2026): a mux over an add and a sub
+            // with the same operands is one fused carry chain, not two
+            // chains plus a sum mux.
+            if !self.whole.contains_key(&n) {
+                if let Some(sums) = self.fused_addsub(n)? {
+                    self.whole.insert(n, sums);
+                }
             }
         }
         if matches!(self.flat.dag.op(n), Op::Or(..)) && !self.whole.contains_key(&n) {
@@ -2235,6 +2351,9 @@ pub fn lower(flat: &Flat) -> Result<(Design, Stats, Vec<String>), String> {
         let mut before: HashMap<u32, Vec<u32>> = HashMap::new();
         for ch in &chains {
             roots.extend(ch.xs.iter().chain(&ch.ys).chain(&ch.sums[ch.lo..]));
+            if let Some(sel) = ch.sel {
+                roots.push(sel);
+            }
             for k in ch.lo..ch.sums.len() {
                 before.insert(ch.sums[k] / 2, ch.xs[ch.lo..=k].iter().chain(&ch.ys[ch.lo..=k]).map(|l| l / 2).collect());
             }
@@ -2260,6 +2379,12 @@ pub fn lower(flat: &Flat) -> Result<(Design, Stats, Vec<String>), String> {
             for l in ch.xs.iter_mut().chain(ch.ys.iter_mut()).chain(ch.sums.iter_mut()) {
                 *l = m(*l).unwrap_or(*l);
             }
+            // A fused add/sub chain's select is an S LUT input and the
+            // head CYINIT net: it must be remapped like the operands,
+            // or the writer emits a stale literal from the old AIG.
+            if let Some(sel) = ch.sel.as_mut() {
+                *sel = m(*sel).unwrap_or(*sel);
+            }
         }
         for ins in &mut hard_ins {
             for l in ins.iter_mut() {
@@ -2276,6 +2401,11 @@ pub fn lower(flat: &Flat) -> Result<(Design, Stats, Vec<String>), String> {
     let mut arrive: HashMap<u32, Vec<u32>> = HashMap::new();
     for ch in &chains {
         let mut src = Vec::new();
+        // A fused add/sub chain's select feeds every S LUT, like the
+        // operands; it counts toward the sum's arrival time.
+        if let Some(sel) = ch.sel {
+            src.push(sel / 2);
+        }
         for k in ch.lo..ch.sums.len() {
             src.extend([ch.xs[k] / 2, ch.ys[k] / 2]);
             arrive.insert(ch.sums[k] / 2, src.clone());
@@ -2313,6 +2443,9 @@ pub fn lower(flat: &Flat) -> Result<(Design, Stats, Vec<String>), String> {
         }
     }
     for ch in &chains {
+        if let Some(sel) = ch.sel {
+            roots.push(sel / 2);
+        }
         for k in ch.lo..ch.sums.len() {
             roots.push(ch.xs[k] / 2);
             roots.push(ch.ys[k] / 2);
@@ -2483,7 +2616,19 @@ pub fn lower(flat: &Flat) -> Result<(Design, Stats, Vec<String>), String> {
             d.add_cell(&cell, CellKind::Carry4);
             let _ = d.set_cell_attr(&cell, "ADDER", "1");
             if g == 0 {
-                let _ = d.set_cell_attr(&cell, "CYINIT", if ch.cin { "1" } else { "0" });
+                match ch.sel {
+                    // Fused add/sub (pico-mux lane, Nov 29, 2026): the
+                    // carry-in is the select net on the CYINIT pin, not
+                    // a constant; pack reads the pin and route/emit take
+                    // it to AX.
+                    Some(sel) => {
+                        let sel_net = emit(sel, &aig, &map, &mut d, &mut net_of, &hint, &mut taken, &mut n_lut);
+                        d.connect(&sel_net, &cell, "CYINIT");
+                    }
+                    None => {
+                        let _ = d.set_cell_attr(&cell, "CYINIT", if ch.cin { "1" } else { "0" });
+                    }
+                }
             } else {
                 d.connect(&format!("cc{ci}_co{}", g - 1), &cell, "CI");
             }
@@ -2494,9 +2639,16 @@ pub fn lower(flat: &Flat) -> Result<(Design, Stats, Vec<String>), String> {
             for j in 0..4.min(bits - g * 4) {
                 let k = ch.lo + g * 4 + j;
                 let (x, y) = (ch.xs[k], ch.ys[k]);
-                // Propagate x ^ y over the true nets, the polarity in the table.
+                // Propagate x ^ y (x ^ y ^ sel on a fused add/sub chain)
+                // over the true nets, the polarity in the table.
                 let mut ins: Vec<Lit> = Vec::new();
                 for v in [x & !1, y & !1] {
+                    if v > TRUE && !ins.contains(&v) {
+                        ins.push(v);
+                    }
+                }
+                if let Some(sel) = ch.sel {
+                    let v = sel & !1;
                     if v > TRUE && !ins.contains(&v) {
                         ins.push(v);
                     }
@@ -2510,7 +2662,8 @@ pub fn lower(flat: &Flat) -> Result<(Design, Stats, Vec<String>), String> {
                         };
                         base ^ (l & 1 == 1)
                     };
-                    if val(x) ^ val(y) {
+                    let sv = ch.sel.is_some_and(|s| val(s));
+                    if val(x) ^ val(y) ^ sv {
                         tt |= 1 << a;
                     }
                 }
@@ -2525,7 +2678,9 @@ pub fn lower(flat: &Flat) -> Result<(Design, Stats, Vec<String>), String> {
                 n_lut += 1;
                 d.connect(&s_net, &cell, &format!("S{j}"));
                 // With the propagate 0 the operands are equal: either is the generate.
-                let generate = if x & 1 == 0 || y & 1 == 1 { x } else { y };
+                // On a fused add/sub chain the generate is always x: when
+                // S = 0, x == y ^ sel, so x & (y ^ sel) == x.
+                let generate = if ch.sel.is_some() { x } else if x & 1 == 0 || y & 1 == 1 { x } else { y };
                 let di = emit(generate, &aig, &map, &mut d, &mut net_of, &hint, &mut taken, &mut n_lut);
                 d.connect(&di, &cell, &format!("DI{j}"));
                 d.connect(&net_of[&ch.sums[k]], &cell, &format!("O{j}"));
