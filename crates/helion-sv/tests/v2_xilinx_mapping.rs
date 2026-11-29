@@ -634,10 +634,11 @@ fn wide_case_default_arm_is_reached() {
 /// (`a[0]+...+a[31]`) is a Wallace LUT compressor tree, not a serial
 /// carry chain. Before this fix the sum bit-blasted into 31 six-bit
 /// adds chained on 54 Carry4s (163 LUTs); the zb G127 tree is 62 LUTs /
-/// 0 Carry4, and the v2 tree measures 58 LUTs / 0 Carry4 (the mapper
+/// 0 Carry4, and the v2 tree measures 56 LUTs / 0 Carry4 (the mapper
 /// absorbs the tree slightly better than the zb pass). The value check
 /// pins the function over edge-case patterns; the outputs are LUT
-/// outputs, so no Carry4 sampler gap applies.
+/// outputs, so no Carry4 sampler gap applies. Area-recovery round 2
+/// lane (Nov 29, 2026): 58 to 56.
 #[test]
 fn manual_popcount32_is_a_lut_tree() {
     let sum32 = (0..32).map(|i| format!("a[{i}]")).collect::<Vec<_>>().join("+");
@@ -648,7 +649,7 @@ fn manual_popcount32_is_a_lut_tree() {
     assert_eq!(carries(&d), 0, "popcount tree uses no Carry4");
     assert_eq!(
         count(&d, |k| matches!(k, CellKind::Lut6 { .. })),
-        58,
+        56,
         "popcount32 tree LUTs"
     );
     bit_blast_ports(&mut d);
@@ -672,10 +673,11 @@ fn manual_popcount32_is_a_lut_tree() {
 /// Frontend2 lane (Nov 28, 2026): a manual Hamming sum
 /// (`(a[0]^b[0])+...+(a[31]^b[31])`) is the same Wallace tree with the
 /// per-bit XOR folded into the compressor leaves. Before this fix it was
-/// 186 LUTs / 54 Carry4; the tree measures 77 LUTs / 0 Carry4. The 77
+/// 186 LUTs / 54 Carry4; the tree measures 73 LUTs / 0 Carry4. The 73
 /// (vs the zb G127 62) is a residual: the v2 mapper materializes about
 /// half the XOR leaves as separate LUTs instead of absorbing them into
 /// the full-adder LUTs (see STATUS). The value check pins the function.
+/// Area-recovery round 2 lane (Nov 29, 2026): 77 to 73.
 #[test]
 fn manual_hamming32_is_a_lut_tree() {
     let h = (0..32)
@@ -689,7 +691,7 @@ fn manual_hamming32_is_a_lut_tree() {
     assert_eq!(carries(&d), 0, "hamming tree uses no Carry4");
     assert_eq!(
         count(&d, |k| matches!(k, CellKind::Lut6 { .. })),
-        77,
+        73,
         "hamming32 tree LUTs"
     );
     bit_blast_ports(&mut d);
@@ -1586,9 +1588,10 @@ fn bneg_mux_noncomplement_stays_mux_and_chain() {
 }
 
 /// The real `ibex_alu` in isolation: the case-tree `adder_in_b`
-/// fuses (665 to 642 LUTs, 9 Carry4, depth 9). This pins the shape
+/// fuses (665 to 641 LUTs, 9 Carry4, depth 9). This pins the shape
 /// the micros approximate, including the A-side 4-way case mux
-/// that the fusion leaves alone.
+/// that the fusion leaves alone. Area-recovery round 2 lane
+/// (Nov 29, 2026): 642 to 641.
 #[test]
 fn ibex_alu_bneg_fusion() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -1605,7 +1608,7 @@ fn ibex_alu_bneg_fusion() {
     assert_eq!(carries(d), 9, "ibex_alu keeps its 9 Carry4 adder chain");
     assert_eq!(
         count(d, |k| matches!(k, CellKind::Lut6 { .. })),
-        642,
+        641,
         "ibex_alu B-negation fusion (unfused is 665)"
     );
     assert_eq!(s.depth, 9, "ibex_alu depth stays 9");

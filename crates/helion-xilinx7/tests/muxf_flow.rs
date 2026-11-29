@@ -153,20 +153,26 @@ fn muxf_flow() {
     // the `operand_b_neg` mux fused into the adder chain, ibex 5361
     // to 5334 packed (5108 to 5081 effective), depth still 17, MUXF
     // cells 487 to 447 (the fused-away B-mux LUTs no longer promote).
+    // Area-recovery round 2 lane (Nov 29, 2026): the mapper now
+    // recomputes area flows from the round-1 cover, re-selects the
+    // flow cover, and recovers exactly again, keeping the better
+    // round. hamming 88 to 84, h_popcount 65 to 63, pico 1393 to
+    // 1371 packed (1363 to 1341 effective), depth unchanged
+    // everywhere; ibex and the other eight designs do not move.
     // Vivado LUTs for the moved designs: h_rot_mm 199 (ABC-table
     // figure, not in vivado.json), pico 877, ibex 3532.
     let cases: &[(&str, &str, &str, (usize, usize, usize, usize))] = &[
         ("rot_mm", "ip/h_rot_mm/h_rot_mm.v", "h_rot_mm", (135, 135, 2, 192)),
         ("carry", "tools/x7v/tests/micro_vhdl/carry_add_sub_cmp.vhd", "top", (42, 42, 1, 0)),
         ("mmcm", "examples/zedboard_mmcm.sv", "zedboard_mmcm", (155, 39, 3, 0)),
-        ("hamming", "ip/h_hamming/h_hamming.v", "h_hamming", (88, 88, 8, 0)),
+        ("hamming", "ip/h_hamming/h_hamming.v", "h_hamming", (84, 84, 8, 0)),
         ("iir", "ip/h_iir_biquad/h_iir_biquad.v", "h_iir_biquad", (174, 174, 1, 0)),
         ("dsp_wide_regs", "tools/svcheck/tests_hard/dsp_wide_regs.sv", "dsp_wide_regs", (1110, 1110, 1, 0)),
-        ("popcount", "ip/h_popcount/h_popcount.v", "h_popcount", (65, 65, 8, 0)),
+        ("popcount", "ip/h_popcount/h_popcount.v", "h_popcount", (63, 63, 8, 0)),
         ("serv", "examples/serv/serv_aligner.v", "serv_aligner", (98, 67, 1, 0)),
         ("dsp_comb", "tools/svcheck/tests_hard/dsp_comb.sv", "dsp_comb", (82, 70, 2, 0)),
         ("mask_gen", "ip/h_mask_gen/h_mask_gen.v", "h_mask_gen", (95, 95, 4, 107)),
-        ("pico", "examples/zedboard_pico_soc.sv,third_party/picorv32/picorv32.v", "zedboard_pico_soc", (1393, 1363, 6, 31)),
+        ("pico", "examples/zedboard_pico_soc.sv,third_party/picorv32/picorv32.v", "zedboard_pico_soc", (1371, 1341, 6, 31)),
         ("ibex", "examples/ysyx_ibex.sv,examples/ibex_obs_wrap.sv", "ibex_obs_wrap", (5334, 5081, 17, 447)),
     ];
     for (name, paths, top, expect) in cases {
