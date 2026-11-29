@@ -612,3 +612,236 @@ fn manual_hamming32_is_a_lut_tree() {
         );
     }
 }
+
+/// Shifter lane (Nov 28, 2026): one-hot rotate expressions as in
+/// `ip/h_rot_mm/h_rot_mm.v`. A 32-bit rotate written as a 32-way mux
+/// per bit cost 696 LUTs per direction (1266 for both); the v2 front
+/// end now recognises the whole-RHS one-hot mux and lowers it as a
+/// barrel shifter. The single-direction tree measures 96 LUTs (the
+/// mapper pair-merges stages into 4:1 muxes, 3 LUTs per bit); the
+/// fused bidirectional form measures 160 (one LUT6 per bit per stage,
+/// the direction folded into each stage, so no stage pair fits in one
+/// LUT6). The value checks pin the function over edge-case patterns;
+/// the outputs are LUT outputs, so no Carry4 sampler gap applies.
+fn one_hot_rol(w: usize, d: &str, n: &str) -> String {
+    let sw = (w as u32).trailing_zeros();
+    (0..w)
+        .map(|k| {
+            let rot = if k == 0 {
+                d.to_string()
+            } else {
+                format!("{{ {d}[{}:0], {d}[{}:{}] }}", w - 1 - k, w - 1, w - k)
+            };
+            format!("({{{w}{{{n} == {sw}'d{k}}}}} & {rot})")
+        })
+        .collect::<Vec<_>>()
+        .join(" | ")
+}
+
+fn one_hot_ror(w: usize, d: &str, n: &str) -> String {
+    let sw = (w as u32).trailing_zeros();
+    (0..w)
+        .map(|k| {
+            let rot = if k == 0 {
+                d.to_string()
+            } else {
+                format!("{{ {d}[{}:0], {d}[{}:{}] }}", k - 1, w - 1, k)
+            };
+            format!("({{{w}{{{n} == {sw}'d{k}}}}} & {rot})")
+        })
+        .collect::<Vec<_>>()
+        .join(" | ")
+}
+
+fn sample_u32(sim: &mut helion_sim::Sim, prefix: &str, w: u32) -> u32 {
+    let mut got = 0u32;
+    for i in 0..w {
+        if sim.sample(&format!("{prefix}_{i}")).unwrap_or(0) & 1 == 1 {
+            got |= 1 << i;
+        }
+    }
+    got
+}
+
+fn drive_u32(sim: &mut helion_sim::Sim, prefix: &str, w: u32, v: u32) {
+    for i in 0..w {
+        sim.drive_input(&format!("{prefix}_{i}"), (v >> i) & 1 == 1).unwrap();
+    }
+}
+
+#[test]
+fn one_hot_rol32_is_a_barrel_shifter() {
+    let rol = one_hot_rol(32, "d", "n");
+    let src = format!(
+        "module t(input logic [31:0] d, input logic [4:0] n, output logic [31:0] y); assign y = {rol}; endmodule"
+    );
+    let mut d = synth(&src, "t");
+    assert_eq!(carries(&d), 0, "rotate uses no Carry4");
+    assert_eq!(
+        count(&d, |k| matches!(k, CellKind::Lut6 { .. })),
+        96,
+        "rol32 barrel LUTs"
+    );
+    bit_blast_ports(&mut d);
+    let mut sim = helion_sim::Sim::new(&d);
+    for (v, n) in [
+        (0u32, 0u32),
+        (1, 1),
+        (0x8000_0000, 1),
+        (0x1234_5678, 5),
+        (0xdead_beef, 31),
+        (0xffff_ffff, 17),
+        (0x5555_5555, 16),
+        (0xaaaa_aaaa, 3),
+    ] {
+        drive_u32(&mut sim, "d", 32, v);
+        drive_u32(&mut sim, "n", 5, n);
+        let got = sample_u32(&mut sim, "y", 32);
+        assert_eq!(got, v.rotate_left(n), "rol32: v={v:#010x} n={n}");
+    }
+}
+
+#[test]
+fn one_hot_ror32_is_a_barrel_shifter() {
+    let ror = one_hot_ror(32, "d", "n");
+    let src = format!(
+        "module t(input logic [31:0] d, input logic [4:0] n, output logic [31:0] y); assign y = {ror}; endmodule"
+    );
+    let mut d = synth(&src, "t");
+    assert_eq!(carries(&d), 0, "rotate uses no Carry4");
+    assert_eq!(
+        count(&d, |k| matches!(k, CellKind::Lut6 { .. })),
+        96,
+        "ror32 barrel LUTs"
+    );
+    bit_blast_ports(&mut d);
+    let mut sim = helion_sim::Sim::new(&d);
+    for (v, n) in [
+        (0u32, 0u32),
+        (1, 1),
+        (1, 31),
+        (0x1234_5678, 5),
+        (0xdead_beef, 31),
+        (0xffff_ffff, 17),
+        (0x5555_5555, 16),
+        (0xaaaa_aaaa, 3),
+    ] {
+        drive_u32(&mut sim, "d", 32, v);
+        drive_u32(&mut sim, "n", 5, n);
+        let got = sample_u32(&mut sim, "y", 32);
+        assert_eq!(got, v.rotate_right(n), "ror32: v={v:#010x} n={n}");
+    }
+}
+
+#[test]
+fn one_hot_bidirectional_rotate_is_one_fused_shifter() {
+    let rol = one_hot_rol(32, "d", "n");
+    let ror = one_hot_ror(32, "d", "n");
+    let src = format!(
+        "module t(input logic [31:0] d, input logic [4:0] n, input logic dir, output logic [31:0] y); assign y = dir ? ({ror}) : ({rol}); endmodule"
+    );
+    let mut d = synth(&src, "t");
+    assert_eq!(carries(&d), 0, "rotate uses no Carry4");
+    assert_eq!(
+        count(&d, |k| matches!(k, CellKind::Lut6 { .. })),
+        160,
+        "fused bidirectional rotate LUTs"
+    );
+    bit_blast_ports(&mut d);
+    let mut sim = helion_sim::Sim::new(&d);
+    for (v, n, dir) in [
+        (0u32, 0u32, false),
+        (1, 1, false),
+        (0x8000_0000, 1, false),
+        (0x1234_5678, 5, false),
+        (0xdead_beef, 31, false),
+        (0x5555_5555, 16, false),
+        (1, 1, true),
+        (1, 31, true),
+        (0x1234_5678, 5, true),
+        (0xdead_beef, 31, true),
+        (0x5555_5555, 16, true),
+        (0xaaaa_aaaa, 3, true),
+    ] {
+        drive_u32(&mut sim, "d", 32, v);
+        drive_u32(&mut sim, "n", 5, n);
+        sim.drive_input("dir", dir).unwrap();
+        let got = sample_u32(&mut sim, "y", 32);
+        let want = if dir { v.rotate_right(n) } else { v.rotate_left(n) };
+        assert_eq!(got, want, "fused rotate: v={v:#010x} n={n} dir={dir}");
+    }
+}
+
+#[test]
+fn one_hot_rol8_is_a_barrel_shifter() {
+    let rol = one_hot_rol(8, "d", "n");
+    let src = format!(
+        "module t(input logic [7:0] d, input logic [2:0] n, output logic [7:0] y); assign y = {rol}; endmodule"
+    );
+    let mut d = synth(&src, "t");
+    assert_eq!(carries(&d), 0, "rotate uses no Carry4");
+    assert_eq!(
+        count(&d, |k| matches!(k, CellKind::Lut6 { .. })),
+        16,
+        "rol8 barrel LUTs"
+    );
+    bit_blast_ports(&mut d);
+    let mut sim = helion_sim::Sim::new(&d);
+    for (v, n) in [
+        (0u8, 0u8),
+        (1, 1),
+        (0x80, 1),
+        (0x12, 5),
+        (0xab, 7),
+        (0xff, 4),
+        (0x55, 3),
+    ] {
+        drive_u32(&mut sim, "d", 8, v as u32);
+        drive_u32(&mut sim, "n", 3, n as u32);
+        let got = sample_u32(&mut sim, "y", 8) as u8;
+        assert_eq!(got, v.rotate_left(n as u32), "rol8: v={v:#04x} n={n}");
+    }
+}
+
+/// The matcher only fires on the full mux: a 32-bit rotate missing
+/// one arm (31 of 32) stays a one-hot mux at 633 LUTs, not a barrel.
+#[test]
+fn incomplete_one_hot_rotate_is_not_a_barrel_shifter() {
+    let mut arms: Vec<String> = (0..31)
+        .map(|k| {
+            let rot = if k == 0 {
+                "d".to_string()
+            } else {
+                format!("{{ d[{}:0], d[31:{}] }}", 31 - k, 32 - k)
+            };
+            format!("({{32{{ n == 5'd{k} }}}} & {rot})")
+        })
+        .collect();
+    arms.push("32'd0".to_string());
+    let src = format!(
+        "module t(input logic [31:0] d, input logic [4:0] n, output logic [31:0] y); assign y = {}; endmodule",
+        arms.join(" | ")
+    );
+    let d = synth(&src, "t");
+    assert_eq!(
+        count(&d, |k| matches!(k, CellKind::Lut6 { .. })),
+        633,
+        "31-arm rotate stays one-hot"
+    );
+}
+
+/// The matcher only fires when the selector is exactly log2(w) bits:
+/// a 32-bit rotate driven by a 6-bit selector stays a one-hot mux.
+#[test]
+fn wide_selector_one_hot_rotate_is_not_a_barrel_shifter() {
+    let rol = one_hot_rol(32, "d", "n");
+    let src = format!(
+        "module t(input logic [31:0] d, input logic [5:0] n, output logic [31:0] y); assign y = {rol}; endmodule"
+    );
+    let d = synth(&src, "t");
+    assert_eq!(
+        count(&d, |k| matches!(k, CellKind::Lut6 { .. })),
+        640,
+        "6-bit-selector rotate stays one-hot"
+    );
+}
