@@ -2551,8 +2551,139 @@ in dedicated hardware), and the FLOW counts are pinned.
   Largest remaining mechanism is still dual-output LUT6_2 packing,
   BLOCKED on place/route O5 driver-net support, DeepSeek's
   territory.
-- Next in recorded order: h_mask_gen probe, then small unexamined
-  probes (81 Ibex init-0 LUTs, Pico operand-mux cones).
+- Next in recorded order: the h_mask_gen probe is done (see the
+  maskgen section below); next are the small unexamined probes (81
+  Ibex init-0 LUTs, Pico operand-mux cones).
+- Standing residuals from the tip, unchanged by this lane:
+  `$countones` does not take the Wallace path; procedural-loop
+  popcount still 0 cells; x-const subtractions still ripple;
+  RegFileLatch still fails and drops to zb; single-cycle Ibex uses
+  3 DSPs vs Vivado 1; shift-op rotates not fused.
+
+## h_mask_gen probe status (this lane, Nov 29, 2026)
+
+### The cause, proven by measurement (not assumed)
+
+`h_mask_gen` is a one-hot mux forest, not a shifter, to the mapper.
+`ones` is a 33-way OR of `(width_r == k)` and `k`-ones constants;
+`shifted` is a 32-way OR of `(off == k)` and `(ones << k)`; the mask
+is registered. Cone split on the cbf29bb4 tip (TEMP
+`crates/helion-xilinx7/tests/maskgen_probe.rs`, log
+`~/workspace/maskgen-probe.log`): `ones` (width-only leaves) 31 LUTs,
+`shift` (offset-involving leaves) 309 LUTs, load path 3, other 2;
+per-bit mask cones grow from 2 LUTs (mask_0) to 76 (mask_30); union
+341 LUTs. The `ones` cone was already optimal; the whole gap was the
+shift cone.
+
+The resynthesis sweep burns its 64-query budget there with 0 merges
+because it refutes candidate equivalences one by one: on the base
+network consts=0, equiv=0, inverted=0, unsat=0, cex=32, unknown=8,
+budget_hit=true. There is nothing equivalent to merge in a mux
+forest, and cut-based mapping cannot invent barrel-shifter stage
+signals: the five stage-select muxes per bit do not exist in the
+network, so no cover can find them.
+
+The shifter lane's recognizer (`RotateSpec` in
+`crates/helion-sv/src/v2/lower.rs`) rejected `shifted` at exactly one
+gate: `rotate_arm` required both concat parts to be slices of the
+same data bus, but a shift's zero-fill part is a constant, not a
+slice. Every other gate passed: 32 arms, a full select, consistent
+direction.
+
+### The fix (one gate, narrow)
+
+`RotateSpec` gained a `shift: bool` field. `rotate_arm` now returns
+`(sel, k, data, Option<bool> left, Option<bool> shift)` and accepts a
+two-part concat with one data slice and one all-zero constant fill:
+zeros below the data is a left shift by k, zeros above it a right
+shift by k, direction read off the layout. `rotate_mux` tracks shift
+agreement across arms and never mixes rotate and shift arms;
+`fused_rotate` requires shift agreement; `rotate_barrel` takes a
+shift flag and zero-fills out-of-range reads instead of wrapping.
+`bit()` passes shift through at both call sites. New `is_zero_const`
+helper built on `const_bit`. The k == 0 arm still carries no
+direction or shift opinion, as before.
+
+### Per-design table (packed / effective / lut_depth, cbf29bb4 to tip)
+
+| design | packed | effective | depth | muxfs | Vivado | ratio |
+|--------|--------|-----------|-------|-------|--------|-------|
+| h_rot_mm | 135 to 135 | 135 to 135 | 2 to 2 | 192 to 192 | 199* | 0.68x* |
+| carry_add_sub_cmp | 42 to 42 | 42 to 42 | 1 to 1 | 0 to 0 | 44* | 0.95x* |
+| zedboard_mmcm | 155 to 155 | 39 to 39 | 3 to 3 | 0 to 0 | 37 | 4.19x packed / 1.05x effective |
+| h_hamming | 88 to 88 | 88 to 88 | 8 to 8 | 0 to 0 | | |
+| h_iir_biquad | 174 to 174 | 174 to 174 | 1 to 1 | 0 to 0 | | |
+| dsp_wide_regs | 1110 to 1110 | 1110 to 1110 | 1 to 1 | 0 to 0 | | |
+| h_popcount | 65 to 65 | 65 to 65 | 8 to 8 | 0 to 0 | | |
+| serv_aligner | 98 to 98 | 67 to 67 | 1 to 1 | 0 to 0 | | |
+| dsp_comb | 82 to 82 | 70 to 70 | 2 to 2 | 0 to 0 | | |
+| h_mask_gen | 345 to 95 | 345 to 95 | 4 to 4 | 0 to 107 | 137* | 2.52x* to 0.69x* |
+| pico | 1394 to 1394 | 1364 to 1364 | 6 to 6 | 31 to 31 | 877 | 1.59x |
+| ibex | 5361 to 5361 | 5108 to 5108 | 17 to 17 | 487 to 487 | 3532 | 1.52x |
+
+\* Vivado 137 for h_mask_gen, 199 for h_rot_mm, and 44 for
+carry_add_sub_cmp are ABC-table figures, NOT in vivado.json; ratios
+against them are matches against those figures, not verified parity.
+mask_gen now sits BELOW the ABC-table figure (95 vs 137) with depth
+still 4 and 44 FFs unchanged. New flow log
+`~/workspace/maskgen-flow.log`: `zedbit muxf: 72 MUXF7 + 35 MUXF8,
+132 -> 95 packable LUTs`.
+
+Micro-test pins (in `crates/helion-sv/tests/v2_xilinx_mapping.rs`,
+all with helion-sim value checks): shl32 70 packable / 50 MUXF,
+shr32 74 / 54, shl8 14 / 0, fused bidirectional shift 160 total
+LUTs, 31-arm shift stays one-hot at 410. The FALSE fill folds
+differently from wraparound: FALSE-filled stage muxes are ANDs, not
+muxes, so fewer LUTs promote to MUXF (50 vs the rotate's 96) and the
+packable count lands above the rotate's 64. Trap note: these pins
+are on the canonical carry_arith-on path (the mapper keeps 24 cuts
+there vs 8 off); the raw `v2::synth` path without the flag measures
+differently (shl32 74, fused 214). The numbers are deterministic on
+the canonical path (two identical runs).
+
+### Guards
+
+Code commit 6702ad28 on fm/qor-size-4.5-maskgen (0 em dashes in the
+diff). Guards on the committed tree, all green: helion-sv 487/0
+(482 baseline plus 5 new), helion-vhdl 62/0, lib 20/0, ir 45/0;
+helion-xilinx7 lib 169/4, the same 4 environmental failures as the
+cbf29bb4 tip (3 missing prjxray `PSS2.sdf`, 1 `xc7a100t` not in the
+DB); muxf_flow 2/0 (the 12-design pin table plus idempotency),
+pico_acceptance 1/0, vhdl_carry_flow 3/0. Logs
+`~/workspace/maskgen-guard-sv.log`, `~/workspace/maskgen-guard-vhdl.log`,
+`~/workspace/maskgen-guard-lib.log`, `~/workspace/maskgen-guard-ir.log`,
+`~/workspace/maskgen-guard-x7.log`, `~/workspace/maskgen-guard-x7flow.log`,
+`~/workspace/maskgen-guard-x7int.log`. Probe logs
+`~/workspace/maskgen-probe.log`, `~/workspace/maskgen-probe2.log`
+(post-fix: cones 29/168/3/2, union 198), `~/workspace/maskgen-micro2.log`
+(measured pins), `~/workspace/maskgen-tests2.log`,
+`~/workspace/maskgen-tests3.log`. svcheck and x7v honestly blocked
+on this VM (no verilator 5.x, no prjxray DB); do not claim them.
+TEMP probes (`maskgen_probe.rs`, `maskgen_micro_probe.rs`) deleted
+before commit.
+
+### Residuals
+
+- The flow's resynth sweep still hits its 64-query budget with 0
+  merges on the new 132-LUT pre-MUXF network, and a second sweep call
+  on the swept network finds 8 more equivalences (202 to 194 total
+  cells, budget_hit=false). The first sweep burns its budget
+  refuting non-equivalent candidates before the provable ones are
+  reached. This is a resynth-lane budget/cap residual, already
+  recorded there (a second call finds 8 more on mmcm, not wired in),
+  not a maskgen cause; left untouched.
+- The shifter lane's shift-op rotates are still not fused
+  (`(d<<n)|(d>>(32-n))` still builds two shifters, 363 both
+  directions): that RTL is two separate `Op::Shl`/`Op::Lshr` nodes,
+  not one one-hot mux, so this recognizer does not see it.
+- Small SV muxes still do not promote to MUXF (area-flow cover
+  re-covers them globally).
+- The CPUs 1.2x targets are still NOT met (pico 1.59x, ibex 1.52x).
+  Largest remaining mechanism is still dual-output LUT6_2 packing,
+  BLOCKED on place/route O5 driver-net support, DeepSeek's
+  territory.
+- Next in recorded order: small unexamined probes (81 Ibex init-0
+  LUTs, then the Pico operand-mux cones).
 - Standing residuals from the tip, unchanged by this lane:
   `$countones` does not take the Wallace path; procedural-loop
   popcount still 0 cells; x-const subtractions still ripple;
