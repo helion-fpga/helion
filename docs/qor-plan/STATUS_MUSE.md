@@ -3368,10 +3368,15 @@ recorded as a residual below.
 
 ### Guards (docs-only commit, no code changed)
 
-- helion-sv full suite on the committed tree (to be filled with
-  the run totals and log name after the commit).
-- muxf_flow on the committed tree (to be filled with the run
-  totals and log name after the commit).
+- helion-sv full suite on the committed tree: 497/0
+  (`~/workspace/pico-decomp-guard-sv.log`, 22 "test result:
+  ok" lines), matching the `9741d6ee` baseline exactly.
+- muxf_flow on the committed tree: 2/0
+  (`~/workspace/pico-decomp-guard-flow.log`); all 12 FLOW
+  lines match the `9741d6ee` baselines exactly (rot_mm 135,
+  carry 42, mmcm 155/39, hamming 88, iir 174, dsp_wide_regs
+  1110, popcount 65, serv 98, dsp_comb 82, mask_gen 95, pico
+  1393, ibex 5334).
 - The code tree is `9741d6ee` plus this STATUS entry, so the
   `9741d6ee` guard totals stand: helion-sv 497/0, helion-vhdl
   62/0, helion-lib 20/0, helion-ir 45/0, helion-sim 50/0,
