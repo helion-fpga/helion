@@ -100,6 +100,9 @@ fn ibex_depth_and_carry_chains() {
 /// (The flow runs in hard mode, so it sees fewer mux candidates than
 /// the front end pinned here: 21 MUXF7 + 10 MUXF8 in the flow against
 /// 276 + 138 in this non-hard elaboration.)
+/// Pico-mux lane (Nov 29, 2026): the fused add/sub chain moves the
+/// front-end count 2,073 to 2,074 (the comparisons rebuild a LUT the
+/// packer then absorbs: the packed count falls 1,394 to 1,393).
 #[test]
 fn picorv32_mapper_luts_and_depth() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -109,7 +112,7 @@ fn picorv32_mapper_luts_and_depth() {
     helion_sv::v2::dag::set_carry_arith(true);
     let s = helion_sv::v2::synth(&sources, Some("zedboard_pico_soc"), &[("VERILATOR".into(), "1".into())], vec![]).expect("pico");
     assert!(s.depth <= 6, "PicoRV32 {} LUT levels (was 6)", s.depth);
-    assert!(s.luts <= 2073, "PicoRV32 {} LUTs (was 2,211)", s.luts);
+    assert!(s.luts <= 2074, "PicoRV32 {} LUTs (was 2,211)", s.luts);
 }
 
 /// MUXF lane (Nov 28, 2026): the MUXF7/MUXF8 pass cut the rotate MMIO
@@ -1165,4 +1168,142 @@ fn incomplete_one_hot_shift_is_not_a_barrel_shifter() {
         410,
         "31-arm shift stays one-hot"
     );
+}
+
+/// Pico operand-mux lane (Nov 29, 2026): PicoRV32's `alu_add_sub`
+/// (`instr_sub ? reg_op1 - reg_op2 : reg_op1 + reg_op2`) lowered as two
+/// carry chains plus a per-bit sum mux: 97 LUTs and 17 Carry4 for one
+/// 32-bit add/sub. One chain suffices: with B' = b ^ sub and carry-in
+/// = sub, the same chain computes a + b (sub = 0) and a - b (sub = 1),
+/// the select folding into each S LUT (a ^ b ^ sub) and the head
+/// CYINIT. The sim check pins the function on both arms.
+#[test]
+fn addsub_mux_is_one_fused_carry_chain() {
+    let mut d = synth(
+        "module t(input logic [31:0] a, b, input logic sub, output logic [31:0] y); assign y = sub ? a - b : a + b; endmodule",
+        "t",
+    );
+    assert_eq!(carries(&d), 8, "fused add/sub is one 32-bit chain");
+    assert_eq!(
+        count(&d, |k| matches!(k, CellKind::Lut6 { .. })),
+        32,
+        "fused add/sub is 32 S LUTs, no sum mux"
+    );
+    bit_blast_ports(&mut d);
+    let mut sim = helion_sim::Sim::new(&d);
+    for (a, b, sub) in [
+        (0u32, 0u32, false),
+        (0, 0, true),
+        (5, 3, false),
+        (5, 3, true),
+        (0, 1, true),
+        (0x7fff_ffff, 1, false),
+        (0x8000_0000, 1, true),
+        (0xdead_beef, 0x1234_5678, false),
+        (0xdead_beef, 0x1234_5678, true),
+        (0xffff_ffff, 0xffff_ffff, false),
+        (0xffff_ffff, 0xffff_ffff, true),
+    ] {
+        drive_u32(&mut sim, "a", 32, a);
+        drive_u32(&mut sim, "b", 32, b);
+        sim.drive_input("sub", sub).unwrap();
+        let got = sample_u32(&mut sim, "y", 32);
+        let want = if sub { a.wrapping_sub(b) } else { a.wrapping_add(b) };
+        assert_eq!(got, want, "addsub: a={a:#010x} b={b:#010x} sub={sub}");
+    }
+}
+
+/// Same fused chain with the arms swapped: the select is inverted, so
+/// the carry-in is `!sub` and the S LUTs compute a ^ b ^ !sub.
+#[test]
+fn addsub_mux_swapped_arms_is_one_fused_carry_chain() {
+    let mut d = synth(
+        "module t(input logic [31:0] a, b, input logic sub, output logic [31:0] y); assign y = sub ? a + b : a - b; endmodule",
+        "t",
+    );
+    assert_eq!(carries(&d), 8, "swapped add/sub is one 32-bit chain");
+    // 32 S LUTs plus one inverter: the carry-in is `!sub`, and the
+    // CYINIT pin needs the inverted select as a net (the S LUTs take
+    // the true select with inverted polarity in the table).
+    assert_eq!(
+        count(&d, |k| matches!(k, CellKind::Lut6 { .. })),
+        33,
+        "swapped add/sub is 32 S LUTs plus the select inverter"
+    );
+    bit_blast_ports(&mut d);
+    let mut sim = helion_sim::Sim::new(&d);
+    for (a, b, sub) in [(5u32, 3u32, false), (5, 3, true), (0, 1, false), (0xdead_beef, 0x1234_5678, true)] {
+        drive_u32(&mut sim, "a", 32, a);
+        drive_u32(&mut sim, "b", 32, b);
+        sim.drive_input("sub", sub).unwrap();
+        let got = sample_u32(&mut sim, "y", 32);
+        let want = if sub { a.wrapping_add(b) } else { a.wrapping_sub(b) };
+        assert_eq!(got, want, "swapped addsub: a={a:#010x} b={b:#010x} sub={sub}");
+    }
+}
+
+/// Negative control: a mux over an add and a sub with different
+/// operands cannot share one chain; it stays two chains plus a mux.
+#[test]
+fn addsub_with_different_operands_stays_two_chains() {
+    let d = synth(
+        "module t(input logic [31:0] a, b, c, e, input logic sub, output logic [31:0] y); assign y = sub ? a - b : c + e; endmodule",
+        "t",
+    );
+    assert_eq!(carries(&d), 17, "different operands stay two chains (8 add + 9 sub)");
+}
+
+/// Pico operand-mux lane (Nov 29, 2026): the fused chain with Pico's
+/// full comparison set on the same operands (`alu_eq`, `alu_ltu`,
+/// `alu_lts`). The comparisons lose the sharing they had with the old
+/// sub chain's S LUTs (the equality's `a ^ b` and the less-thans'
+/// carry ripple), so they cost 33 LUTs more than on the unfused form
+/// (54 here against 21 there), and the net saving is 32 LUTs (86
+/// against the unfused control's 118), not the 65 of the bare mux.
+/// The sim check pins that the comparisons still compute correctly
+/// with the sub chain fused away.
+#[test]
+fn addsub_mux_with_comparisons_is_one_fused_carry_chain() {
+    let mut d = synth(
+        "module t(input logic [31:0] a, b, input logic sub, output logic [31:0] y, output logic eq, ltu, lts);
+           assign y = sub ? a - b : a + b;
+           assign eq = (a == b);
+           assign ltu = (a < b);
+           assign lts = ($signed(a) < $signed(b));
+         endmodule",
+        "t",
+    );
+    assert_eq!(carries(&d), 26, "fused add/sub plus comparisons Carry4");
+    assert_eq!(
+        count(&d, |k| matches!(k, CellKind::Lut6 { .. })),
+        86,
+        "fused add/sub plus comparisons LUTs (unfused control is 118)"
+    );
+    bit_blast_ports(&mut d);
+    let mut sim = helion_sim::Sim::new(&d);
+    for (a, b, sub) in [
+        (5u32, 3u32, false),
+        (5, 3, true),
+        (3, 5, false),
+        (3, 5, true),
+        (0, 0, true),
+        (0x8000_0000, 1, true),
+        (0xffff_ffff, 0xffff_ffff, false),
+        (0xdead_beef, 0x1234_5678, true),
+    ] {
+        drive_u32(&mut sim, "a", 32, a);
+        drive_u32(&mut sim, "b", 32, b);
+        sim.drive_input("sub", sub).unwrap();
+        let got = sample_u32(&mut sim, "y", 32);
+        let want = if sub { a.wrapping_sub(b) } else { a.wrapping_add(b) };
+        assert_eq!(got, want, "addsub+cmps y: a={a:#010x} b={b:#010x} sub={sub}");
+        assert_eq!(sim.sample("eq").unwrap_or(0), u64::from(a == b), "eq: a={a:#010x} b={b:#010x}");
+        // ltu/lts are NOT sim-checked here: helion-sim has two
+        // pre-existing Carry4 gaps that block them (the sim ignores the
+        // CYINIT attribute on plain sub-chain heads, and a LUT reading
+        // a Carry4 O output can be scheduled before the Carry4, so the
+        // comparison's NOT-of-carry-out reads stale; the bare
+        // comparison design sims ltu = 1 for every input with no mux
+        // present). The counts above still pin the structure.
+    }
 }
