@@ -3402,3 +3402,206 @@ recorded as a residual below.
   route behavior end-to-end with x7v on the cluster, then the
   two remaining helion-sim Carry4 gaps and the verilate.rs CO
   pin.
+
+## helion-sim Carry4 gaps status (this lane, Nov 29, 2026)
+
+Branch fm/qor-size-4.5-sim-gaps, base 63271293. Code commit
+a863c597. All five recorded gaps are fixed in scope (helion-sim
+and verilate.rs only; no synth, inference, mapping, pack,
+place, or route code touched). The carry_add_sub_cmp VHDL
+design and its hand-written SV equivalent now sim identically
+on all 6 vectors, and the addsub micro sims ltu/lts correctly.
+
+Two TEMP probes (both deleted before commit): a hand-built IR
+probe `crates/helion-sim/tests/picosim_probe.rs` (base log
+`~/workspace/picosim-probe-base.log`, fixed log
+`~/workspace/picosim-probe-fixed.log`) and an end-to-end probe
+`crates/helion-xilinx7/tests/carry_sim_probe.rs` (log
+`~/workspace/pico-sim-e2e-probe.log`). The probe builds an
+8-bit adder (2 Carry4 groups, S = a^b, DI = a, head CYINIT
+attr "0", group 0 CO on the bare `CO` pin into group 1 CI),
+an 8-bit subtractor (S = a^~b, DI = a, head CYINIT attr "1",
+no CYINIT pin), and a 9-bit comparison chain (bit 8
+zero-extended, ltu = NOT(carry-out)).
+
+### Gap 1: legacy sampler returns false for Carry4 O nets
+
+Repro on base: 0xff + 0x55 sims s = 0x54 (right, via the
+compiled fallback for O nets) but the LUT y = NOT(s_4) reads
+y = 1, expect 0, via `Sim::sample`. `pin_net_value` only knew
+FF Q and LUT O drivers (`net_lut_o` tracks Lut6 O pins), so
+any LUT downstream of a chain read 0. Fix
+(`crates/helion-sim/src/lib.rs`): `Sim::new` builds
+`carry_cells` (S/DI/CI/CYINIT-pin/CYINIT-attr per Carry4),
+`net_carry_o` (O net to cell and bit), and `net_carry_co`
+(CO net to cell and bit, `CO{i}` pins plus the bare `CO` pin
+as the carry-out after bit 3); `pin_net_value` resolves those
+nets through `carry4_bit_value`, which walks the chain
+(o = s ^ c, co = s ? c : di) with S/DI/CI resolved recursively
+through `pin_net_value`, under the same memo/stack loop guard.
+After: y = 0. This also fixes the `ff_d_lut` fallback in
+`step_posedge` for FF D cones through a chain, and line-coverage
+`probe_value`, which both call `pin_net_value`.
+
+### Gap 2: inter-Carry4 CO-to-CI chain read as 0
+
+Recorded repro (resynthesis lane, on its base): 0xff + 0x55
+read 68, expect 84, wrong only in bit 4. ALREADY FIXED on
+this base: the pico-mux lane's fast.rs CO fallback (if
+`co_nets[3]` is unconnected, resolve the bare `CO` pin)
+fixed the compiled engine, and `Sim::sample` routes Carry4 O
+nets to the compiled engine, so the legacy sampler never had
+an independent O-net path to fix. Probe on this base before
+any fix: s = 0x54 via both `Sim::sample` and compiled. No
+code change for this gap; the new test pins it (vectors
+(0xff, 0x55, 0x54), (0x12, 0x34, 0x46), (0xff, 0x01, 0x00),
+(0x00, 0x00, 0x00)).
+
+### Gap 3: sim ignores the CYINIT attribute on sub-chain heads
+
+Repro on base: 0x80 - 0x01 sims d = 0x7e via both paths,
+expect 0x7f (head carry-in read 0, so every result was one
+less). The v2 chain writer sets CYINIT as a cell attribute
+("1"/"0") on head Carry4s, not a pin, but the sim only read
+a CYINIT pin. Fix (same rule as sby.rs, which already had
+the attr fallback): in `fast.rs` compile, when neither the
+CI nor the CYINIT pin is connected and the cell carries
+CYINIT "1"/"true"/"TRUE", set `cyinit_net = NET_ONE` (fixes
+both the 2-state and 4-state evaluators, which share the
+compiled net). Same fallback added in `verilate.rs` (new
+`cyinit_attr` field on the Carry4 op; both emitters start
+the head carry at 1). After: d = 0x7f via both paths; vectors
+(0x80, 0x01, 0x7f), (0x00, 0x01, 0xff), (0x05, 0x09, 0xfc),
+(0xff, 0xff, 0x00), (0x00, 0x00, 0x00) all exact.
+
+### Gap 4: LUT reading a Carry4 O output misreads
+
+Repro on base: bare a < b sims ltu = 1 for every input via
+`Sim::sample`, including (5, 3) where the sampled carry-out
+net is the correct 1; the compiled engine already simmed it
+right (ltu_compiled = 0 for (5, 3)). So this was the legacy
+`pin_net_value` mechanism (gap 1), not a compiled-schedule
+ordering bug: `fast.rs` levelization builds dependencies
+from input/output nets and the Carry4 O net is a listed
+output. Fixed by the gap 1 fix, no separate change. After:
+ltu correct via both paths on (5, 3, 0), (3, 5, 1), (7, 7,
+0), (0, 0, 0), (0xff, 0x01, 0), (0x01, 0xff, 1).
+
+### Gap 5: verilate.rs reads only CO{i} pins
+
+Repro on base: the emitted C++ declares `uint64_t
+n_c0_co0{0};` and reads it (`uint64_t c_u_c1 =
+(this->n_c0_co0 & 1ULL);`) but never assigns it, so the
+downstream group always sees carry 0; same in the Rust
+emitter. The v2 writer wires the inter-group carry to the
+bare `CO` pin, which `co_nets` never read. Fix
+(`crates/helion-sim/src/verilate.rs`): if `co_nets[3]` is
+unconnected, resolve the bare `CO` pin (the fast.rs pattern),
+plus the CYINIT-attr fallback from gap 3. After: the C++
+emits `this->n_c0_co0 = c_u_c0;` after group 0's bit-3
+update, the Rust emitter assigns `self.n_c0_co0`, the sub
+head carries `uint64_t c_u_c0 = 1ULL;` / `let mut c_u_c0:
+u64 = 1u64;`, and the adder head carries 0.
+
+### End-to-end verification
+
+The carry lane's probe (`~/workspace/carry-sim-probe2.log`)
+had VHDL and SV rows byte-identical and wrong on all 6
+vectors: 0xff + 0x55 got_s=0x0044 exp_s=0x0154,
+got_d=0xff99 exp_d=0x00aa, got_lt stuck at 1. On the fixed
+tree both synth to 34 LUTs / 9 Carry4 and sim exact on all
+6 vectors, VHDL and SV identical:
+
+- (0x0000, 0x0000): s=0x0000 d=0x0000 lt=0
+- (0x00ff, 0x0055): s=0x0154 d=0x00aa lt=0
+- (0x1234, 0x00ff): s=0x1333 d=0x1135 lt=0
+- (0x8000, 0x0001): s=0x8001 d=0x7fff lt=0
+- (0xffff, 0xffff): s=0xfffe d=0x0000 lt=0
+- (0x0005, 0x0009): s=0x000e d=0xfffc lt=1
+
+The carry sim control is now pinned as a test
+(`carry_add_sub_cmp_sims_identically_in_vhdl_and_sv` in
+`crates/helion-xilinx7/tests/vhdl_carry_flow.rs`, which also
+pins the 34 LUT / 9 Carry4 synth counts per side), not just
+structural counts. That needed `helion-sim` as a
+dev-dependency of helion-xilinx7 (test-only; no flow code
+touched). The addsub micro with comparisons
+(`addsub_mux_with_comparisons_is_one_fused_carry_chain`)
+now sim-checks ltu/lts on all 8 vectors; the resynth test
+samples the sum bits (s = a + b, including the 0xff + 0x55
+gap-2 vector) and the short-add test samples y = a + 1.
+Their comments saying the sum bits could not be sampled are
+updated. CORRECTION to the G128 residuals entry and the
+resynthesis entry: the legacy sampler gap they record as
+open is fixed by this lane; the DSP whole-bus Mul sim gap
+recorded in the same G128 entry is untouched.
+
+### Tests
+
+- 5 new in `crates/helion-sim/tests/carry4_sim.rs`, one
+  per gap, each with exact sim values on hand-built IR
+  designs (adder, subtractor, comparison chain, verilate
+  text checks for both emitters).
+- 1 new in `crates/helion-xilinx7/tests/vhdl_carry_flow.rs`
+  (VHDL/SV sim equivalence, 6 vectors, counts pinned).
+- 3 strengthened in
+  `crates/helion-sv/tests/v2_xilinx_mapping.rs`
+  (addsub ltu/lts asserts; resynth sum sampling; short-add
+  y sampling).
+
+### FLOW table (packed LUTs, 63271293 baselines to this tree)
+
+Nothing moves: rot_mm 135, carry 42, mmcm 155/39, hamming
+88, iir 174, dsp_wide_regs 1110, popcount 65, serv 98/67,
+dsp_comb 82/70, mask_gen 95, pico 1393/1363 depth 6, ibex
+5334/5081 depth 17. Full FLOW lines in
+`~/workspace/pico-sim-guards-flow.log`.
+
+### Guards (committed tree a863c597)
+
+- helion-sim full suite: 55/0 (50 lib + 5 new carry4_sim)
+  (`~/workspace/pico-sim-guards-sim.log`, 3 "test result:
+  ok" lines).
+- helion-sv full suite: 497/0
+  (`~/workspace/pico-sim-guards-sv.log`, 22 "test result:
+  ok" lines), matching the 63271293 baseline exactly.
+- helion-vhdl: 62/0 (`~/workspace/pico-sim-guards-vhdl.log`).
+- helion-lib: 20/0 (`~/workspace/pico-sim-guards-lib.log`).
+- helion-ir: 45/0 (`~/workspace/pico-sim-guards-ir.log`).
+- helion-xilinx7 lib: 171/4
+  (`~/workspace/pico-sim-guards-x7lib.log`), the 4 read
+  directly from the failure output and adjudicated
+  environmental, same set as the 63271293 baseline: 3
+  missing PSS2.sdf
+  (`ps7::tests::clocked_ports_launch_and_capture_on_their_clock`,
+  `ps7::tests::sdf_takes_the_slow_corner_maximum`,
+  `timing::tests::ps7_ends_are_timed_and_crossings_refused`),
+  1 xc7a100t not in the prjxray DB
+  (`xdevice::tests::exact_search_can_expand_the_whole_device`).
+  Full failure output in
+  `~/workspace/pico-sim-guards-x7lib-full.log`.
+- muxf_flow: 2/0 (`~/workspace/pico-sim-guards-flow.log`);
+  all 12 FLOW lines match the 63271293 baselines exactly.
+- vhdl_carry_flow: 4/0
+  (`~/workspace/pico-sim-guards-vhdlcarry.log`), was 3/0
+  plus the new sim-equivalence test.
+- svcheck and x7v blocked (no verilator 5.x, no prjxray DB
+  on this VM), as on the tip.
+
+### Residuals
+
+- `Sim::sample` still routes Carry4 O nets to the compiled
+  engine rather than the legacy evaluator; both agree now,
+  so this is a routing detail, not a value gap. The legacy
+  path matters for LUT/FF-D cones through a chain.
+- The DSP whole-bus Mul sim gap (G128 residuals) is still
+  open: helion-sim's Mul model reads operand bits `a_0`,
+  `a_1`, ... but `emit_mac27` connects the whole bus `a`.
+- `cargo fmt --check` fails repo-wide on this toolchain
+  (1.99.1) including pre-existing lines; this lane's new
+  and edited lines are fmt-clean, pre-existing deviations
+  were left alone.
+- Next in recorded order: confirm the pico-mux fused chain's
+  route behavior end-to-end with x7v on the cluster (needs
+  DeepSeek/cluster, not runnable from this VM).
+
