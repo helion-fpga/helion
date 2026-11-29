@@ -2203,3 +2203,155 @@ following the frontend2 pattern (`synth()` helper,
   post-fix rest is about 39 (199 - 160), the 4-LUT difference is the
   enable muxing around the new shifter outputs, not separately
   measured.
+
+## Carry lane: VHDL add/sub/compare must reach the v2 carry chains (Nov 28, 2026)
+
+Base fm/qor-size-4.5 at d08bf97d. Branch fm/qor-size-4.5-carry.
+Code commit a31bd637 (docs: this section). Scope: synth-only (one
+line in `crates/helion-xilinx7/src/xdc_flow.rs` plus three flow tests
+in `crates/helion-xilinx7/tests/vhdl_carry_flow.rs`); no timing,
+place, or route code; the frozen zb front end is NOT edited.
+
+### Cause (verified on the base tip before fixing)
+
+`tools/x7v/tests/micro_vhdl/carry_add_sub_cmp.vhd` is a 16-bit
+add/sub/compare: registers a, b (16-bit, shifted in from sw),
+s = a + b, d = a - b, lt = (a < b), led an xor-fold of s and d bytes
+or d high byte when lt. Measured on the base tip with TEMP probes
+(`crates/helion-xilinx7/tests/carry_probe.rs`, deleted; logs
+`~/workspace/carry-probe.log` and `~/workspace/carry-probe2.log`):
+
+- Full design through the v2 flow: 158 packed LUTs / 65 FFs /
+  0 Carry4 / 0 DSP / lut_depth 3.
+- The equivalent hand-written SV through the same flow: 42 packed
+  LUTs / 65 FFs / 9 Carry4 / lut_depth 1. Same registers, same
+  operations, 116 fewer LUTs. The gap is at the VHDL translation
+  boundary, not in the v2 chain lowering.
+- Per-op VHDL micros (same register shape): add-only 83 LUTs /
+  0 Carry4 / depth 3, sub-only 82 / 0 / 3. With the translator flag
+  set, add-only is 24 / 4 / 1 and sub-only 25 / 5 / 1, identical to
+  the SV per-op micros. The deltas (59 + 57 = 116) exactly equal the
+  full-design saving, so the whole gap is the add and the sub. The
+  compare rides the sub chain: the full SV design has 9 Carry4
+  (4 add + 5 sub), no separate compare chain.
+- The translated SV proves the mechanism in text. Flag off, the
+  translator emits 424 lines of per-bit gate soup (`hv_t31 =
+  hv_r0[0] ^ hv_r1[0]`, `hv_t32 = hv_r0[0] & hv_r1[0]`, ...): the
+  Kogge-Stone prefix adder expanded to 1-bit gates, with no
+  word-level `+` anywhere. Flag on, it emits 32 lines with
+  word-level ops (`hv_t29 = hv_r0 + hv_r1` and the 18-bit
+  concat-add for the sub).
+
+The mechanism is two independent carry flags. `synth_v2` set only
+the SV-side flag (`helion_sv::v2::dag::set_carry_arith`, line 75);
+the translator has its own (`CARRY_ARITH` in
+`crates/zb/helion-vhdl/src/v2/dag.rs`, thread-local, default
+false), and only `synth_zb` set it (line 53). With the flag off,
+`dag::add()` for width over 4 lowers to `prefix_add` and `sub()` to
+`prefix_add(a, ~b, 1)`, so v2 never sees a word-level op to chain.
+The fix is one line in `synth_v2`, mirroring `synth_zb` and
+honouring the same `HELION_NO_CARRY` escape hatch:
+`helion_zb_front::set_carry_arith(std::env::var("HELION_NO_CARRY").is_err())`.
+
+### Per-design table (base d08bf97d to tip a31bd637; packed / effective / lut_depth)
+
+| design | before | after | Carry4 | Vivado | ratio |
+| --- | --- | --- | --- | --- | --- |
+| h_rot_mm | 199 / 199 / 3 | 199 / 199 / 3 | 0 | 199* | 1.00x* |
+| carry_add_sub_cmp | 158 / 158 / 3 | 42 / 42 / 1 | 9 | 44* | 0.95x* |
+| zedboard_mmcm | 155 / 39 / 3 | 155 / 39 / 3 | 33 | 37 | 1.05x |
+| h_hamming | 88 / 88 / 8 | 88 / 88 / 8 | 0 | - | - |
+| h_iir_biquad | 174 / 174 / 1 | 174 / 174 / 1 | 28 | - | - |
+| dsp_wide_regs | 1110 / 1110 / 1 | 1110 / 1110 / 1 | 305 | - | - |
+| h_popcount | 65 / 65 / 8 | 65 / 65 / 8 | 0 | - | - |
+| serv_aligner | 98 / 67 / 1 | 98 / 67 / 1 | 8 | - | - |
+| dsp_comb | 82 / 70 / 2 | 82 / 70 / 2 | 15 | - | - |
+| h_mask_gen | 345 / 345 / 4 | 345 / 345 / 4 | 0 | - | - |
+| pico | 1405 / 1375 / 6 | 1405 / 1375 / 6 | 74 | 877 | 1.57x |
+| ibex | 5540 / 5287 / 17 | 5540 / 5287 / 17 | 107 | 3532 | 1.50x |
+
+* Vivado 44 for carry_add_sub_cmp and 199 for h_rot_mm are the
+ABC-table figures, not in vivado.json (designs: blinky, pico, ibex,
+bram_fill, dsp_fill_prims, mmcm), so the ratios are matches against
+those recorded figures, not verified Vivado parity claims. The
+structural case stands on its own: the VHDL design now lands on
+exactly the same counts as the hand-written SV equivalent (42
+packed, 9 Carry4, 65 FFs, depth 1), and 42 is the structural floor
+for this RTL through the v2 flow. Only carry_add_sub_cmp moves; the
+other 11 designs are byte-identical on packed, effective, lut_depth,
+FF, and Carry4. carry depth 3 to 1; no other depth moves. The tip
+FLOW lines are in `~/workspace/carry-flow-tip.log` (TEMP probe
+`crates/helion-xilinx7/tests/carry_flow.rs`, deleted).
+
+### Guards (on the committed tree a31bd637)
+
+- helion-sv: 481 passed / 0 failed across 22 targets (baseline,
+  unchanged; the new tests live in helion-xilinx7), log
+  `~/workspace/carry-sv-committed.log`.
+- helion-vhdl: 62 passed / 0 failed, log
+  `~/workspace/carry-vhdl-committed.log`.
+- helion-lib: 20 passed / 0 failed, log
+  `~/workspace/carry-lib-committed.log`.
+- helion-ir: 44 passed / 0 failed, log
+  `~/workspace/carry-ir-committed.log`.
+- helion-xilinx7 `vhdl_carry_flow`: 3 passed / 0 failed (the new
+  tests), log `~/workspace/carry-xilinx7-committed.log`.
+- svcheck and x7v honestly blocked on this VM (no verilator 5.x,
+  no prjxray DB); not claimed.
+- 0 em dashes in the diff.
+
+### Tests
+
+Three new tests in `crates/helion-xilinx7/tests/vhdl_carry_flow.rs`,
+each running `xdc_flow::synth` (v2) plus `pack::pack` and pinning
+packed LUTs, Carry4, lut_depth, and FFs:
+
+- `carry_add_sub_cmp_uses_carry4`: 42 / 9 / 1 / 65 (was 158 / 0 /
+  3 / 65).
+- `vhdl_add_only_uses_carry4`: 24 / 4 / 1 / 48 (was 83 / 0 / 3 /
+  48).
+- `vhdl_sub_only_uses_carry4`: 25 / 5 / 1 / 48 (was 82 / 0 / 3 /
+  48).
+
+### Sim value check: blocked by the pre-existing helion-sim Carry4 gaps
+
+A helion-sim value check was attempted on the combinational form
+(s, d, lt as outputs) of the flag-on translated design, against a
+Rust model over 6 vectors (TEMP probe
+`crates/helion-xilinx7/tests/carry_sim_probe.rs`, deleted; logs
+`~/workspace/carry-sim-probe.log` and
+`~/workspace/carry-sim-probe2.log`). It reads wrong in exactly the
+documented gap pattern: the carry-in / CO-to-CI chain reads as 0
+(0xff + 0x55 reads 0x0044, wrong in bits 4 and 8; 0x8000 - 0x0001
+reads 0x7ffe, bit 0 wrong from the CYINIT carry-in) and lt sticks
+at 1. The control is decisive: the hand-written SV equivalent,
+through the same v2 chain, synthesises to identical counts (9
+Carry4, 34 LUTs) and the sim misreads it BYTE-IDENTICALLY on all 6
+vectors. The failure is the pre-existing helion-sim gap (gaps 1
+and 2 from the frontend2 lane: `pin_net_value` false for Carry4
+O-driven nets; CO-to-CI chain reads as 0), not this lane's fix.
+No sim test is committed because it would fail on the sim gap, not
+on the netlist. The function is pinned structurally instead: the
+translated SV carries the word-level ops, and the VHDL design lands
+on exactly the SV equivalent's counts. Fixing the sim sampler is
+helion-sim scope, outside this lane.
+
+### Residuals
+
+- The compare (a < b) rides the sub chain; there is no separate
+  compare chain to pin. A VHDL compare-only micro collapses to
+  1 LUT in both flag states because its led mux has two constant-0
+  branches (s and d unassigned in the micro), so it measures
+  nothing; not committed as a test.
+- The zb translator's `CARRY_ARITH` flag still defaults false;
+  only the two flow entry points (`synth_zb`, `synth_v2`) set it.
+  Any future flow entry that calls `helion_zb_front::vhdl_to_sv`
+  directly must set it too.
+- The `helion-vhdl` crate (`map_vhdl`) has its own separate
+  translator implementation and is unaffected by this fix; it never
+  goes through the zb flag.
+- Standing residuals from the tip, unchanged by this lane:
+  `$countones` does not take the Wallace path; procedural-loop
+  popcount still 0 cells; x-const subtractions still ripple;
+  RegFileLatch still fails and drops to zb; single-cycle Ibex uses
+  3 DSPs vs Vivado 1; shift-op rotates not fused.
