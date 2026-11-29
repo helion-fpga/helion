@@ -1858,3 +1858,180 @@ chain tests (`constant_side_index_math_needs_no_chain`,
 - Dual-output LUT6_2 packing still blocked on place/route O5
   support (DeepSeek's territory); MUXF worth about 128 LUTs on
   Ibex (CPUs second pass).
+
+## Frontend2 lane: G127 popcount/hamming Wallace tree ported to v2 (Nov 28, 2026)
+
+Base fm/qor-size-4.5 at 459041b6. Branch fm/qor-size-4.5-frontend2.
+Code commit 8033a917 (docs: this section). Scope: synth/inference/
+mapping only (`crates/helion-sv/src/v2/lower.rs`, `Blaster`, plus two
+tests in `crates/helion-sv/tests/v2_xilinx_mapping.rs`); no timing,
+place, or route code.
+
+### Cause (verified on the base tip before fixing)
+
+The v2 front end had no popcount pass, so a manual sum bit-blasted
+into a serial carry chain. Measured on the base tip with a TEMP probe
+(`crates/helion-xilinx7/tests/v2pop.rs`, deleted; the 12-design flow
+probe `frontend2_flow.rs` is also deleted, logs kept):
+
+- Micro popcount32 (`a[0]+...+a[31]`, combinational): v2 163 LUTs /
+  54 Carry4 / AIG depth 28. The zb G127 tree is 62 LUTs / 0 Carry4.
+- Micro hamming32 (`(a[i]^b[i])` summed): v2 186 LUTs / 54 Carry4 /
+  depth 29. The zb G127 tree is 62 LUTs / 0 Carry4.
+- Micro `$countones(a)`: v2 already good, 58 LUTs / 2 Carry4 /
+  depth 5. `exec.rs` builds a balanced Add tree for it, and the
+  balanced adds lower well; it needs no help.
+- Full `ip/h_hamming` (v2 flow): 197 packed LUTs / 54 Carry4 /
+  lut_rt 130 / effective 67 / lut_depth 3.
+- Full `ip/h_popcount` (v2 flow): 170 packed LUTs / 54 Carry4 /
+  lut_rt 130 / effective 40 / lut_depth 2.
+
+The zb path for the same full designs (measured with
+`helion_sv::synth_sv`, micro confirmed 62/0 so the probe is sane):
+`h_popcount` 102 LUTs / 0 Carry4 (62 tree + about 40 load path),
+`h_hamming` 714 LUTs / 0 Carry4. The 714 is NOT the popcount tree:
+the tree is 62 `u_pc` LUTs and the other 612 are `u_wshare` LUTs, a
+zb-side sharing artifact, out of this lane's scope (v2 is already
+far better than zb on full `h_hamming`). The lane's target is the
+micro forms plus the popcount part of the ip designs, not zb's 714.
+
+Vivado numbers for these two designs are UNSOURCED in-repo:
+`tools/qor/vivado.json` has no `h_hamming` or `h_popcount` entry
+(designs: blinky, pico, ibex, bram_fill, dsp_fill_prims, mmcm), so
+the 63 (hamming) / 60 (popcount) figures in the STATUS ABC table
+are unsourced, same class of issue as the mmcm 46 that frontend1
+proved wrong (vivado.json says 37). No ratio is claimed for either
+design in this section.
+
+### Fix
+
+`Blaster::bit` in `crates/helion-sv/src/v2/lower.rs` now recognises
+a whole-RHS popcount sum and lowers it as a Wallace LUT compressor
+tree, mirroring `plan_popcount_tree` in `ug901.rs` (G127). Three
+pieces:
+
+- `popcount_leaves`: walks an `Add` tree and collects its leaves;
+  it accepts the node only when every leaf is a one-bit term and
+  there are at least three of them. `one_bit_term` is the
+  recognition: width one, or a wider node whose bits above bit 0
+  are all constant zero. Bitwise `And`/`Or`/`Xor` preserve the
+  property (their upper bits combine zero upper bits), as does a
+  `Mux` of two such terms; `Const`/`Slice`/`Concat` are decided by
+  `const_bit`, which folds them. `Not` does NOT preserve it
+  (`~000001` is `111110`), and `Add`/`Sub`/`Mul` can carry into the
+  upper bits, so neither is accepted. This is deliberately more
+  general than the zb matcher's syntactic set: the tree computes
+  the sum of the leaf values, and every leaf contributes exactly
+  its bit-0 value. The first version missed the hamming form
+  because `const_bit` only folds `Const`/`Slice`/`Concat`, not
+  bitwise ops; the hamming leaves are width-6 zero-extended XORs,
+  which `one_bit_term` now accepts by recursing through the `Xor`.
+- `popcount_wallace`: rounds over all columns, lowest weight
+  first, so a carry produced below is visible when the column
+  above is decided in the same round; triples to full adders,
+  pairs to half adders only when no carry can arrive from below
+  (the column below still holds 2 bits, or produced a carry this
+  round). The loop ends only when every column holds at most one
+  bit, so the result is just the first bit of each column; a carry
+  out of the top column is dropped (the caller only reads 0..w).
+  An earlier draft had a separate final half-adder that discarded
+  its carry; that was wrong and was replaced by the G127 round
+  structure before any commit.
+- The hook: on the first `bit()` call for an `Add` node, the tree
+  is built once and stored in `whole`, so both the wide Add arm
+  (which already consulted `whole`) and the narrow Add arm (which
+  now does too) take it. A `Sub` never matches, so the narrow arm
+  only fires for an accepted `Add`.
+
+### Results (flow probe, base 459041b6 to tip 8033a917)
+
+Packed / effective / lut_depth. The other ten designs are
+byte-identical on all three columns. Logs
+`~/workspace/frontend2-flow-calib.log` (base) and
+`~/workspace/frontend2-flow-fix.log` (tip); every FLOW line in
+both was checked against this table.
+
+| design | packed base to tip | effective base to tip | lut_depth base to tip |
+|---|---|---|---|
+| rot_mm | 1301 to 1301 | 1301 to 1301 | 4 to 4 |
+| carry_add_sub_cmp | 158 to 158 | 158 to 158 | 3 to 3 |
+| zedboard_mmcm | 155 to 155 | 39 to 39 | 3 to 3 |
+| h_hamming | 197 to 88 | 67 to 88 | 3 to 8 |
+| h_iir_biquad | 174 to 174 | 174 to 174 | 1 to 1 |
+| dsp_wide_regs | 1110 to 1110 | 1110 to 1110 | 1 to 1 |
+| h_popcount | 170 to 65 | 40 to 65 | 2 to 8 |
+| serv_aligner | 98 to 98 | 67 to 67 | 1 to 1 |
+| dsp_comb | 82 to 82 | 70 to 70 | 2 to 2 |
+| h_mask_gen | 345 to 345 | 345 to 345 | 4 to 4 |
+| pico | 1405 to 1405 | 1375 to 1375 | 6 to 6 |
+| ibex | 5540 to 5540 | 5287 to 5287 | 17 to 17 |
+
+Carry4 on both target designs: 54 to 0. AIG depth (`depth` in the
+FLOW lines): hamming 29 to 8, popcount 28 to 8. Micro counts:
+popcount32 163 to 58 LUTs / 0 Carry4, hamming32 186 to 77 / 0
+Carry4, `$countones`32 unchanged at 58 / 2 Carry4.
+
+### The metric tradeoff, stated plainly
+
+Two metrics move the other way on the two target designs, and the
+brief's depth guard as literally written is not met for them:
+
+- Effective LUTs rise: hamming 67 to 88, popcount 40 to 65.
+- `lut_depth` rises: hamming 3 to 8, popcount 2 to 8.
+
+Both metrics are blind to carry-chain cost, and that is exactly
+what this change removes. The chain hid 54 Carry4 slices behind
+130 route-through S LUTs: `lut_rt` subtracted the BUF S LUTs and
+`lut_depth` counted only LUT levels, so the chain looked shallow
+and cheap while its critical path ran through 54 Carry4s in series
+(AIG depth 28/29). The tree does the work in LUTs, so every one of
+its LUTs is real logic (`lut_rt` 0) and its LUT depth is the honest
+combinational depth (8), which is still far shallower than the
+chain's AIG depth. The tree wins on every physically counted
+measure: packed LUTs (197 to 88, 170 to 65), Carry4 (54 to 0),
+slices (about 54 to about 22), and AIG depth (28/29 to 8). It also
+meets the session's carry-count target for the popcount micro unit
+(0 Carry4, matching Vivado's tree; the chain's 54 did not). The
+change is shipped on this branch with the tradeoff recorded here;
+whether the line advances on it is the main agent's call, and the
+guard is flagged, not hidden.
+
+### Guards (on the committed code tree 8033a917; the docs commit is markdown-only)
+
+- helion-sv 475/0 across 22 `test result:` lines, log
+  `~/workspace/frontend2-sv.log` (exit 0, 0 FAILED lines). Lib
+  320/0; `v2_xilinx_mapping` 16/0 (14 base + 2 new). Both new
+  tests individually ok, as are all 4 G127 tests.
+- helion-vhdl 62/0, log `~/workspace/frontend2-vhdl.log`.
+- helion-lib 20/0, log `~/workspace/frontend2-lib.log`.
+- helion-ir 44/0, log `~/workspace/frontend2-ir.log`.
+- svcheck and x7v honestly blocked on this VM (no verilator 5.x,
+  no prjxray DB); do not claim them.
+
+### Tests
+
+- `manual_popcount32_is_a_lut_tree`: 58 LUTs / 0 Carry4, plus
+  helion-sim values over 8 patterns (0, 1, top bit, all ones,
+  alternating, 0x12345678, 0xdeadbeef) against `count_ones`. The
+  outputs are LUT outputs, so no Carry4 sampler gap applies.
+- `manual_hamming32_is_a_lut_tree`: 77 LUTs / 0 Carry4, plus
+  helion-sim values over 6 (a, b) pairs against `(a ^ b).count_ones()`.
+
+### Residuals
+
+- Hamming micro is 77 LUTs, not the zb G127 62: the v2 mapper
+  materializes about half the XOR leaves as separate LUTs instead
+  of absorbing them into the full-adder LUTs. Pinned as 77; closing
+  the 15-LUT gap is mapper cover work, not this lane.
+- `$countones` does not take the Wallace path: `exec.rs` wraps
+  each pair in a `zext` (`Concat`), so the walker meets a wide
+  `Concat` leaf whose upper bits are real values and rejects the
+  tree. It is already at the Wallace count (58 LUTs), so this is
+  only 2 Carry4s; unwrapping zero-extensions in the matcher is a
+  follow-up, not done here.
+- The zb full `h_hamming` 714 LUTs (612 `u_wshare`) is a zb-side
+  artifact, out of scope; v2 is already far better there.
+- The Vivado 63/60 figures for h_hamming/h_popcount in the STATUS
+  ABC table are unsourced (no vivado.json entry); no ratio is
+  claimed for either design until a sourced Vivado number exists.
+- Procedural-loop popcount still 0 cells (G127 residual, unchanged).
