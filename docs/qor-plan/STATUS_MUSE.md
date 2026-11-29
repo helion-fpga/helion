@@ -1685,3 +1685,176 @@ identical totals (sv 469/0 across 22, vhdl 62/0, lib 20/0, ir
 44/0). Flow probe (depth table above, all 12 designs, exit 0):
 log `~/workspace/cpus2-flow.log`. svcheck and x7v blocked on this
 VM, reported honestly (no verilator 5.x, no prjxray DB).
+
+## Frontend1 lane: S-LUT pass-through in the carry chain loop (Nov 28, 2026)
+
+Base fm/qor-size-4.5 at 675f0ee1. Branch fm/qor-size-4.5-frontend1.
+Code commit 8ecbd4a7 (docs: this section). Scope: synth/inference/
+mapping only (`crates/helion-sv/src/v2/lower.rs`, `chain()`); no
+timing, place, or route code.
+
+### Cause (probed on the base tip)
+
+`zedboard_mmcm` sat at 155 packed LUTs (synth 156) vs Vivado 46
+(parent brief) or 37 (`tools/qor/vivado.json` and `targets.json`;
+see the discrepancy note below). Probe (TEMP test
+`crates/helion-xilinx7/tests/frontend1_probe.rs`, deleted; logs
+`~/workspace/frontend1-mmcm.log`, `~/workspace/frontend1-mmcm2.log`;
+method: v2 synth + `pack::pack`, mirroring `xdc_flow::synth`):
+synth LUTs 156, Carry4 27, FF 260. S pins total 101, class BUF 97,
+NOT 4, zero real-logic S LUTs. Non-S LUTs 55 of 156, fully itemized:
+15 hold ripple (`u_por_a/b/c_hold_0..4_d_lut`, 5 each), 3 por rst
+(NOT hold_4), 3 `!s2` NOTs, 6 LFSR next-state, 20 for the 32-bit
+compare `got_b != expect_b`, 7 control, 1 const0 (dropped at pack,
+explaining 156 to 155). Packed: 155 LUTs, 260 FF, 27 carries,
+101 dual LUTs, `lut_rt` 97, effective 58. Carry chains: cnt_a (25 S),
+cnt_b (26), cnt_c (24), words_b (26). The 3 hold counters (3x 5-bit)
+are NOT carry chains; they ripple in the AIG.
+
+### S-LUT removal is NOT legitimate (do not force it)
+
+Proven from code, not inferred: (1) `pack.rs`
+`fracture_adder_luts` hard-errors on a non-LUT-driven adder S net
+and rewrites each S LUT into a dual LUT6_2 (O6 = propagate, O5 =
+generate); `prepare_prim_carries` inserts route-thru LUTs for
+non-adder carries whose S is not LUT-driven, and states S is fed
+only by its letter's LUT O6. (2) `vivado_export.rs:250,355-359`
+rewires adder Carry4 DI pins to the dual LUT's O5 output
+(`{s_lut}__o5`), so the S LUT genuinely provides both S and DI.
+(3) `emit.rs` CARRY4 section: FASM emitted for adder carries is
+only PRECYINIT + per-bit `{letter}CY0` + OUTMUX.XOR; there are NO
+FASM bits for S inputs, S is entirely defined by the LUT INIT bits,
+so a missing S LUT leaves S undefined in the bitstream. (4)
+`route.rs` ZB-04 comment: the placer co-places each bit S-LUT and
+FF in the group slice; S nets get sink endpoints while LUT outputs
+are the driver endpoints. (5) The CPUs first-pass exoneration
+stands. Removing the 97 BUF S LUTs from the packed netlist would
+produce a netlist place/route/bitgen cannot realize (no physical
+path Q to S); it would be a false QoR win. The honest comparison
+is the run.py effective count (packed minus `lut_rt`).
+
+### Fix 1: unit increments chain
+
+In `chain()` (`lower.rs`), a one-sided ADD wider than 4 bits now
+goes on a carry chain instead of AIG ripple, but ONLY when its
+constant side is exactly 1 (a unit increment, i.e. a counter). The
+3 hold counters are exactly this case: their 15 ripple LUTs become
+15 pass-through S LUTs on 6 new Carry4s. Measured: packed stays
+155, `lut_rt` 97 to 109, effective 58 to 46, Carry4 27 to 33,
+depth stays 3.
+
+The constant-equals-1 gate was forced by measurement, not chosen
+up front. The first version chained every one-sided 5-8 bit add
+and regressed three designs (12-design flow probe, logs
+`~/workspace/frontend1-flow-fix1.log` vs
+`~/workspace/frontend1-flow-base.log`): mask_gen 345 to 393 (+48,
+depth 4 to 5), pico 1405 to 1416 (+11), ibex 5539 to 5565 (+26).
+Instrumentation (TEMP `eprintln` in `chain()`, log
+`~/workspace/frontend1-flow-chains.log`) named the chained adds:
+mask_gen 1x `width + 32` (const 31, 6 bits), pico 4x `x + K`
+(const 9, 22, 27, 30), ibex 4x `x + K` (const 31 x3, 30); mmcm
+3x `hold + 1` (const 1). The mask_gen chain was probed directly
+(TEMP test, log `~/workspace/frontend1-maskgen.log`): it computes
+`width_r + 32` and only its carry-out (`ones_31`, the
+`width_r >= 6'd32` comparison) is used, feeding 47 LUTs; the sum
+bits n0..n5 are dead. A synth-LUT dump diff (logs
+`~/workspace/frontend1-maskgen-dump-base.log` and
+`-fix1.log`) shows the mechanism: in the base the 47 consumers read
+`n0` (a LUT whose function the mapper can absorb/share); chained,
+they read `ones_31` (an opaque chain-O leaf) and the mux trees
+re-map wider (+42 LUTs of the +48). Rule: chain a one-sided add
+only when the constant is exactly 1 (counters, whose sums are
+register next-values); larger constants are offsets/comparisons
+whose sums feed combinational logic. Subtractions (`cin` set) and
+the `x + 0` identity stay in LUT logic, as before (the `31 - i`
+test still passes).
+
+### Fix 2: +1 low bit folds into CYINIT
+
+At a chain's first bit, with carry-in 0, a `+1` low bit makes the
+propagate `~x` (a NOT S LUT). Rewriting the constant to 0 and the
+carry-in to 1 keeps the sum (`~x` either way) and the carry-out
+(`x` either way) and makes the propagate `x` (a BUF S LUT, with
+CYINIT=1 on the chain head). Only the chain's copy is patched;
+the ripple path already returned, so it is untouched. Measured on
+mmcm: S pins 116, class all BUF (was 109 BUF + 7 NOT after fix 1);
+`lut_rt` 109 to 116, effective 46 to 39. Log
+`~/workspace/frontend1-mmcm-fix2.log`.
+
+### Per-design table (12-design flow probe, final tree)
+
+Flow: `xdc_flow::synth` v2 (set_hard, srl off, carry_arith) plus
+`pack::pack`; probe TEMP, deleted. Log
+`~/workspace/frontend1-flow-fix2.log` (exit 0). Packed LUTs are
+the raw count; effective is packed minus `lut_rt` (the run.py
+number). Depth is the emitted LUT depth (resynthesis
+`depth_after`; `st.depth` is the AIG/mapper depth and is NOT
+comparable, e.g. hamming 29 / popcount 28 there).
+
+| design | packed (base -> after) | effective (base -> after) | depth (base -> after) | FF | Carry4 | DSP |
+|--------|-----------------------:|--------------------------:|----------------------:|---:|-------:|----:|
+| h_rot_mm | 1301 -> 1301 | 1301 -> 1301 | 4 -> 4 | 103 | 0 | 0 |
+| carry_add_sub_cmp | 158 -> 158 | 158 -> 158 | 3 -> 3 | 65 | 0 | 0 |
+| zedboard_mmcm | 155 -> 155 | 58 -> 39 | 3 -> 3 | 260 | 27 -> 33 | 0 |
+| h_hamming | 197 -> 197 | 67 -> 67 | 3 -> 3 | 71 | 54 | 0 |
+| h_iir_biquad | 174 -> 174 | 174 -> 174 | 1 -> 1 | 105 | 28 | 5 |
+| dsp_wide_regs | 1110 -> 1110 | 1110 -> 1110 | 1 -> 1 | 256 | 305 | 26 |
+| h_popcount | 170 -> 170 | 40 -> 40 | 2 -> 2 | 39 | 54 | 0 |
+| serv_aligner | 98 -> 98 | 67 -> 67 | 1 -> 1 | 17 | 8 | 0 |
+| dsp_comb | 82 -> 82 | 70 -> 70 | 2 -> 2 | 0 | 15 | 10 |
+| h_mask_gen | 345 -> 345 | 345 -> 345 | 4 -> 4 | 44 | 0 | 0 |
+| pico | 1405 -> 1405 | 1375 -> 1375 | 6 -> 6 | 516 | 74 | 0 |
+| ibex | 5539 -> 5540 (+1) | 5289 -> 5287 (-2) | 17 -> 17 | 2246 | 107 | 1 |
+
+mmcm vs Vivado: effective 39 is 1.05x vs the run.py reference 37
+and 0.85x vs the parent brief's 46 (packed 155 is unchanged, see
+the S-removal proof above). No depth regression anywhere.
+
+### Tests
+
+Two new tests in `crates/helion-sv/tests/v2_xilinx_mapping.rs`,
+both with helion-sim S-net value checks (the sum bits are Carry4
+O outputs, which helion-sim reads wrong today per the known gap,
+so S nets are asserted, as the resynthesis test does):
+`short_one_sided_add_uses_a_carry_chain` (5-bit `a + 1` chains,
+2 Carry4, 5 S LUTs, S nets sample `a_k` for k >= 1) and
+`plus_one_chain_folds_low_bit_into_cyinit` (head Carry4 carries
+CYINIT=1, every S net samples `a_k`). Both pass; the existing
+chain tests (`constant_side_index_math_needs_no_chain`,
+`wide_add_is_one_carry_chain`, `ibex_depth_and_carry_chains`,
+`constant_high_bits_stop_the_chain`) still pass.
+
+### Guards (final committed tree 8ecbd4a7)
+
+- helion-sv 473/0 across 22 targets (lib 320/0; 471 baseline plus
+  the 2 new tests), log `~/workspace/frontend1-sv.log` (exit 0,
+  22 `test result:` lines, 0 FAILED lines).
+- helion-vhdl 62/0, log `~/workspace/frontend1-vhdl.log`.
+- helion-lib 20/0, log `~/workspace/frontend1-lib.log`.
+- helion-ir 44/0, log `~/workspace/frontend1-ir.log`.
+- svcheck and x7v honestly blocked on this VM (no verilator 5.x,
+  no prjxray DB); do not claim them.
+
+### Residuals
+
+- Vivado reference discrepancy (unresolved, flag): `vivado.json`
+  and `targets.json` say mmcm Vivado LUTs 37; the STATUS tables
+  and the parent brief say 46. Ratios above are given against
+  both. The 37 vs 46 gap is a data question, not a code question.
+- ibex packed +1 (5539 to 5540) from fix 2, effective -2. Packed
+  LUT dump diff (logs `~/workspace/frontend1-ibex-dump-fix1.log`
+  and `-fix2.log`): the fold turned 3 NOT S LUTs into BUFs and
+  the packer emitted one extra const LUT (init
+  0xffffffffffffffff) for a folded chain's const-0 DI. Depth
+  unchanged, effective improved; kept as a packer const-LUT
+  artifact, not a semantic regression.
+- x-const subtractions still ripple (kept conservative in this
+  lane); a `x - const` chain is a follow-up.
+- The 4 big-counter bit-0 NOTs are gone via the CYINIT fold, so
+  all 116 mmcm S LUTs are BUF pass-throughs. The remaining
+  effective 39 LUTs are the non-S LUTs (20 compare, 6 LFSR,
+  7 control, 3 por rst, 3 `!s2` NOTs). Vivado's mmcm carry count
+  is unrecorded.
+- Dual-output LUT6_2 packing still blocked on place/route O5
+  support (DeepSeek's territory); MUXF worth about 128 LUTs on
+  Ibex (CPUs second pass).
