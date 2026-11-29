@@ -36,6 +36,7 @@ on master); the gap record lives here.
 | G128 | Rest of the LUT tail, one cause at a time. | Open |
 | Resynthesis | Wire the existing `rewrite_aig_4cut` / `fraig_sat_sweep` passes into the v2 flow (RESEARCH rank 1 follow-up; the remaining CPU gap is in the AIG structure itself). | Landed (this lane, hashes in the report) |
 | CPUs | PicoRV32 and Ibex at most 1.2x Vivado LUTs. | Open; first pass measured Nov 28, 2026 (no code change; two apparent causes exonerated, next causes named in the CPUs status section) |
+| MUXF | MUXF7/MUXF8 mapping: the existing `pack_muxf7_muxf8_trees` pass had no callers and the packer never consumed its output. | Landed (this lane, hashes in the report) |
 
 ## G126 status
 
@@ -2350,6 +2351,208 @@ helion-sim scope, outside this lane.
 - The `helion-vhdl` crate (`map_vhdl`) has its own separate
   translator implementation and is unaffected by this fix; it never
   goes through the zb flag.
+- Standing residuals from the tip, unchanged by this lane:
+  `$countones` does not take the Wallace path; procedural-loop
+  popcount still 0 cells; x-const subtractions still ripple;
+  RegFileLatch still fails and drops to zb; single-cycle Ibex uses
+  3 DSPs vs Vivado 1; shift-op rotates not fused.
+
+## MUXF mapping status (this lane, Nov 28, 2026)
+
+### The cause, proven by measurement (not assumed)
+
+The CPUs lane estimated MUXF mapping at about 128 LUTs on Ibex
+(about 2 percent), about 2 LUTs per bit-port on the regfile read-mux
+cloud. The prove-first probe (TEMP
+`crates/helion-xilinx7/tests/muxf_flow.rs`, later committed as the
+FLOW pin test; logs `~/workspace/muxf-probe.log` and
+`~/workspace/muxf-flow-base.log`) found the pass already exists:
+`pack_muxf7_muxf8_trees` in `crates/helion-ir/src/datapath_extract.rs`
+(added in commit bc17e5de, unit-tested in
+`crates/helion-ir/tests/datapath_carry_mux_alu.rs`) has NO callers in
+any flow. A second MUXF mechanism,
+`Design::decompose_wide_cone_muxf` in `crates/helion-ir/src/opt.rs`,
+is likewise only called from its unit test.
+
+Applying the existing pass to each design's post-synth network found
+candidates on 3 of the 12 designs only: rot_mm 64 pass-1 sites, pico
+10 sites plus 1 pass-2 promotion, ibex 154 sites plus 25 pass-2
+promotions. The other 9 designs have zero mux candidates at all.
+
+Wiring the pass in as-is would REGRESS. `pack()` in
+`crates/helion-xilinx7/src/pack.rs` dispatches on `cell.kind`, and a
+`CellKind::Lut6` cell is always packed as a PackedLut regardless of
+its PRIM attr. The MUXF7/MUXF8 arms in `pack_blackbox_primitive`
+only fire for `CellKind::BlackBox { module: "MUXF7"/"MUXF8" }`, which
+nothing creates. The probe proved it: rot_mm +128, pico +20, ibex
++308 packed LUTs, rot_mm depth 3 to 4, `muxfs_packed=0` everywhere.
+A second disconnect: pin convention. `pack_muxf` reads I0/I1/S/O, but
+the IR pass connects the select to I2 (I0/I1/I2/O, Lut6-style pins).
+
+The downstream stack already supports MUXF once the cells reach it:
+pack packs PRIM MUXF7/8 into `out.muxfs` (separate from `out.luts`);
+place co-locates MUXF8 trees (`place_muxf_trees`,
+`place_f7_inputs`); emit emits F7AMUX/F7BMUX/F8MUX FASM;
+vivado_export handles `packed.muxfs`.
+
+### The fix (three points, narrow)
+
+1. `crates/helion-xilinx7/src/pack.rs`, Lut6 arm of `pack()`: if
+   `cell.is_muxf()`, build a PackedMuxf from I0/I1/I2-as-select/O
+   into `out.muxfs` instead of `out.luts`. The `continue` skips
+   nothing else: the match is the loop body's last statement.
+2. `crates/helion-ir/src/opt.rs`, `compute_lut_depths`: a MUXF cell
+   is a dedicated slice multiplexer, not a LUT, so it adds no LUT
+   level. In dfs_arr a MUXF cell's arrival is its max fanin arrival
+   with no +1; in dfs_rev the +1 per fanout hop applies only for
+   non-MUXF fanouts. `compute_lut_depths` feeds `max_lut_depth` and
+   `phys_opt_retime`; retiming is not called in the v2 flow (only its
+   own unit tests call it), and no existing design has MUXF cells, so
+   baselines do not move.
+3. `crates/helion-sv/src/v2/mod.rs`, `run()`: after
+   `resynth::apply`, call `helion_ir::pack_muxf7_muxf8_trees`. New
+   `Synth.muxf` field (`MuxPackStats`); `st.luts` is recomputed to
+   count only non-MUXF Lut6 cells. `crates/helion-xilinx7/src/xdc_flow.rs`
+   logs a `zedbit muxf:` line mirroring the resynth line.
+
+The pass is idempotent: a second application finds 0 MUXF7 / 0 MUXF8
+on all 12 designs with identical packed counts and depth (test
+`muxf_probe`).
+
+### Per-design table (packed / effective / lut_depth, 8fe619c0 to tip)
+
+| design | packed | effective | depth | muxfs | Vivado | ratio |
+|--------|--------|-----------|-------|-------|--------|-------|
+| h_rot_mm | 199 to 135 | 199 to 135 | 3 to 2 | 0 to 192 | 199* | 1.00x* to 0.68x* |
+| carry_add_sub_cmp | 42 to 42 | 42 to 42 | 1 to 1 | 0 to 0 | 44* | 0.95x* |
+| zedboard_mmcm | 155 to 155 | 39 to 39 | 3 to 3 | 0 to 0 | 37 | 4.19x packed / 1.05x effective |
+| h_hamming | 88 to 88 | 88 to 88 | 8 to 8 | 0 to 0 | | |
+| h_iir_biquad | 174 to 174 | 174 to 174 | 1 to 1 | 0 to 0 | | |
+| dsp_wide_regs | 1110 to 1110 | 1110 to 1110 | 1 to 1 | 0 to 0 | | |
+| h_popcount | 65 to 65 | 65 to 65 | 8 to 8 | 0 to 0 | | |
+| serv_aligner | 98 to 98 | 67 to 67 | 1 to 1 | 0 to 0 | | |
+| dsp_comb | 82 to 82 | 70 to 70 | 2 to 2 | 0 to 0 | | |
+| h_mask_gen | 345 to 345 | 345 to 345 | 4 to 4 | 0 to 0 | | |
+| pico | 1405 to 1394 | 1375 to 1364 | 6 to 6 | 0 to 31 | 877 | 1.60x to 1.59x |
+| ibex | 5540 to 5361 | 5287 to 5108 | 17 to 17 | 0 to 487 | 3532 | 1.57x to 1.52x |
+
+\* Vivado 199 for h_rot_mm and 44 for carry_add_sub_cmp are ABC-table
+figures, NOT in vivado.json; ratios against them are matches against
+recorded figures, not verified parity. MUXF counts are reported
+alongside packed LUTs because Vivado's LUT counts already reflect its
+own MUXF usage, which is unknown for the ABC-table figures.
+
+Site counts behind the moved designs (from the probe): rot_mm 64
+pass-1 sites, 0 pass-2; pico 10 pass-1 sites, 1 pass-2 level-0
+promotion; ibex 154 pass-1 sites, 25 pass-2 level-0 promotions. The
+S-driver hazard did not materialize: no pack error on any design
+(a MUXF output feeding a Carry4 S net would break
+`fracture_adder_luts`).
+
+### Front-end pins that moved (v2_xilinx_mapping.rs, non-hard elaboration)
+
+- ibex 6,255 to 6,074; pico 2,211 to 2,073; rot_mm 1,301 to 135.
+- rol32/ror32: total Lut6-kind 96 to 160 (32 pass-1 sites add 2 cells
+  each); packable 64, MUXF 96 (64 F7 + 32 F8). wide_case: total 705
+  to 961, packable 577, MUXF 384 (256 F7 + 128 F8).
+- Hard mode vs non-hard: the flow runs `set_hard(true)`; pico sees
+  21 MUXF7 + 10 MUXF8 in the flow against 276 + 138 in the non-hard
+  elaboration pinned by the mapping tests. The QoR table uses the
+  flow (hard) numbers.
+- Fused bidirectional rotate unchanged at 160 total LUTs: no clean
+  mux roots there, the direction select is fused into the LUTs.
+
+### Why small SV muxes do not promote (mapper cover)
+
+The area-flow cover re-covers small mux cones globally, so no small
+SV mux survives as a clean mux LUT for the pass to promote. Measured
+by dumping the netlist (TEMP probes, deleted):
+a 4:1 mux with 2-input arms folds to one LUT per bit; with 4-input
+arms it still folds (4 data + 2 select = 6 inputs); with 5-input
+arms the cover inverts one arm and compensates in the root, so the
+root is not a pure 4:1 mux and the pass correctly leaves it alone.
+A 2:1 mux with 6-input arms is likewise re-covered as 3 LUTs in a
+non-mux decomposition. The pass only fires where the mux structure
+survives the mapper (wide, shared muxes in real designs). This is a
+property of the pass's exact functional classifiers, not a bug: the
+classifiers accept a mux only when a cofactor equals exactly one data
+pin, never its complement.
+
+### Sim value check
+
+The sim path through promoted cells is pinned, not the full moved
+designs. helion-sim evaluates a promoted MUXF cell as a Lut6 with
+MUX2_INIT (select on I2); test
+`two_to_one_mux_with_lut_arms_promotes_to_muxf`
+(`crates/helion-sv/tests/v2_xilinx_mapping.rs`) builds the 2:1 mux
+network directly in IR (8 bits, 6-input AND/OR arms), promotes all
+8 roots to MUXF7, and sim-checks 4 vectors times both select values.
+Note the MUX2_INIT convention, sel ? I1 : I0: the sel=0 arm goes on
+I0 and the sel=1 arm on I1 (an early version of this test wired them
+backwards and the sim correctly returned the swapped function).
+helion-sim also has a separate MUXF model (`classify_muxf_cell` in
+`crates/helion-sim/src/fast.rs`: BlackBox MUXF7/8 or
+primitive/type/bel_type attrs, select on S) that the pass's Lut6-kind
+cells do NOT use; they take the plain-LUT path. Do not confuse the
+two. The IR unit test pins truth tables over all 16 input combos for
+both the 2:1 cascade and the 4:1 forms, and the rol32/ror32/wide_case
+sim checks in the mapping tests now run on designs whose muxes
+promoted (96 / 96 / 384 MUXF cells) and pass. No per-design sim run
+was done on rot_mm, pico, or ibex: rot_mm needs its MMIO bus protocol
+driven, and pico/ibex hit the pre-existing helion-sim Carry4 gaps 1
+and 2 for chained designs (same gap the carry lane's control proved).
+The pass is function-preserving by construction (it rewrites only
+cells whose truth table is exactly a mux, into the same mux function
+in dedicated hardware), and the FLOW counts are pinned.
+
+### Guards
+
+- helion-sv 482/0 (481 baseline + 1 new sim test), log
+  `~/workspace/muxf-guard-sv3.log`. The first full run showed 3
+  failures, all count pins the pass legitimately moves (rol32,
+  ror32, wide_case); all three were re-pinned with the cause, and
+  the re-run is green. Note: that first run executed only 19 of 21
+  test binaries (wide_cone_secded and wire_copy_assign compiled but
+  did not run, 9 tests); both pass standalone (5/0 and 4/0) and the
+  green re-run executed all 21.
+- helion-vhdl 62/0, log `~/workspace/muxf-guard-vhdl.log`.
+- helion-lib 20/0, log `~/workspace/muxf-guard-lib.log`.
+- helion-ir 45/0 (44 baseline + 1 new depth test), log
+  `~/workspace/muxf-guard-ir2.log`. The 4 lib warnings in the log
+  are pre-existing (power_opt unused import, cell_index never used,
+  out_net never read, promoted_Chains snake case), none from this
+  lane.
+- helion-xilinx7 lib unittests 169 passed / 4 failed, all 4
+  environmental, not this lane: 3 fail on the missing prjxray DB file
+  (`/home/hatch/workspace/xilinx-dbsrc/zynq7/timings/PSS2.sdf: No
+  such file or directory`; the `timings/` directory does not exist on
+  this VM) and 1 on the DB holding only 2 parts (`unknown part
+  xc7a100tcsg324-1`). Log `~/workspace/muxf-guard-x7.log`. Flow
+  tests: muxf_flow 2/0 (the 12-design pin table plus idempotency),
+  pico_acceptance 1/0, vhdl_carry_flow 3/0, z020_flow_smoke 1/0,
+  e2e_smoke 1/0; logs `~/workspace/muxf-guard-x7flow.log`,
+  `~/workspace/muxf-guard-x7int.log`,
+  `~/workspace/muxf-guard-x7smoke.log`. The full `-p helion-xilinx7`
+  run executes only the lib binary (cargo stops scheduling further
+  targets after the lib failures), so the integration files were run
+  explicitly by name.
+- lut_depth: no regressions (rot_mm 3 to 2 improved; all others
+  unchanged).
+- svcheck and x7v honestly blocked on this VM (no verilator 5.x, no
+  prjxray DB); do not claim them.
+
+### Residuals
+
+- The pass fires only where the mapper preserves mux structure.
+  Teaching it to recognize inverted-arm muxes (a cofactor equal to
+  the complement of a data pin) would need inversion handling in the
+  MUXF emission and is out of scope for this lane.
+- The CPUs 1.2x targets are still NOT met (pico 1.59x, ibex 1.52x).
+  Largest remaining mechanism is still dual-output LUT6_2 packing,
+  BLOCKED on place/route O5 driver-net support, DeepSeek's
+  territory.
+- Next in recorded order: h_mask_gen probe, then small unexamined
+  probes (81 Ibex init-0 LUTs, Pico operand-mux cones).
 - Standing residuals from the tip, unchanged by this lane:
   `$countones` does not take the Wallace path; procedural-loop
   popcount still 0 cells; x-const subtractions still ripple;
