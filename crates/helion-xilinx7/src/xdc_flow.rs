@@ -112,6 +112,11 @@ fn synth_v2(paths: &[&str], top: Option<&str>, log: &mut dyn FnMut(&str)) -> Res
             helion_sv::v2::resynth::SWEEP_MAX_LUTS
         ),
     }
+    say!(
+        log,
+        "zedbit muxf: {} MUXF7 + {} MUXF8, {} -> {} packable LUTs",
+        s.muxf.muxf7_packed, s.muxf.muxf8_packed, s.resynth.luts_after, s.luts
+    );
     Ok((s.design, renames, Some(s.rtl)))
 }
 

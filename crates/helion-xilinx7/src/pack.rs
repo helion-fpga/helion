@@ -699,6 +699,35 @@ pub fn pack(netlist: &Design) -> Result<Packed7, String> {
         let cell_name = resolve(cell.name);
         match &cell.kind {
             CellKind::Lut6 { init } => {
+                // A dedicated MUXF7/MUXF8 cell (Lut6 kind, PRIM attr set by
+                // `helion_ir::pack_muxf7_muxf8_trees` or
+                // `Design::decompose_wide_cone_muxf`) packs as a slice
+                // multiplexer, not a LUT: its select lives on pin I2 (the
+                // LUT-style pinout), where `pack_muxf` for BlackBox MUXF
+                // cells expects S. Route it here so the pass's cells reach
+                // `out.muxfs` instead of inflating the LUT count.
+                if let Some(ir_kind) = cell.muxf_kind() {
+                    let kind = match ir_kind {
+                        helion_ir::MuxfKind::Muxf7 => MuxfKind::Muxf7,
+                        helion_ir::MuxfKind::Muxf8 => MuxfKind::Muxf8,
+                    };
+                    let need = |pin: &str| {
+                        pins.net_on(cell_name, pin)
+                            .map(|s| resolve(s).to_string())
+                            .ok_or_else(|| {
+                                format!("pack: MUXF {cell_name} has no {pin} net")
+                            })
+                    };
+                    out.muxfs.push(PackedMuxf {
+                        name: cell_name.to_string(),
+                        kind,
+                        i0_net: need("I0")?,
+                        i1_net: need("I1")?,
+                        s_net: need("I2")?,
+                        o_net: need("O")?,
+                    });
+                    continue;
+                }
                 let mut input_nets: [Option<String>; 6] = Default::default();
                 for (i, slot) in input_nets.iter_mut().enumerate() {
                     let pin = format!("I{i}");
