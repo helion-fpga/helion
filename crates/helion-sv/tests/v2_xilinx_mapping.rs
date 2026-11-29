@@ -1307,3 +1307,281 @@ fn addsub_mux_with_comparisons_is_one_fused_carry_chain() {
         // present). The counts above still pin the structure.
     }
 }
+
+/// Ibex B-negation lane (Nov 29, 2026): Ibex's ALU is a 33-bit
+/// `operand_b_neg` mux plus one adder, not a Mux(Add, Sub), so the
+/// pico-mux fusion did not move it. The mux folds into the adder
+/// chain instead: with B' = b ^ neg and carry-in 0, the S LUTs
+/// compute `a ^ (b ^ neg)` and the 33 B-mux LUTs vanish (58 to 34
+/// LUTs on the micro, 9 Carry4). Bit 0 is used (Ibex's
+/// `res_adder_l`), so the pico CYINIT form would be wrong here;
+/// the select feeds only the S LUTs. The sim check pins the
+/// function on both arms, including the top (carry-out) bit.
+#[test]
+fn bneg_mux_is_one_fused_carry_chain() {
+    let mut d = synth(
+        "module t(input logic [31:0] a, b, input logic neg, output logic [32:0] y);
+           logic [32:0] b_neg, b_in, a_in;
+           assign b_neg = {b,1'b0} ^ {33{1'b1}};
+           assign b_in = neg ? b_neg : {b,1'b0};
+           assign a_in = {a,1'b1};
+           assign y = a_in + b_in;
+         endmodule",
+        "t",
+    );
+    assert_eq!(carries(&d), 9, "fused B-negation is one 33-bit chain");
+    assert_eq!(
+        count(&d, |k| matches!(k, CellKind::Lut6 { .. })),
+        34,
+        "fused B-negation is 33 S LUTs plus one const (unfused is 58)"
+    );
+    bit_blast_ports(&mut d);
+    let mut sim = helion_sim::Sim::new(&d);
+    for (a, b, neg) in [
+        (0u32, 0u32, false),
+        (0, 0, true),
+        (5, 3, false),
+        (5, 3, true),
+        (0, 1, true),
+        (0x7fff_ffff, 1, false),
+        (0x8000_0000, 1, true),
+        (0xdead_beef, 0x1234_5678, false),
+        (0xdead_beef, 0x1234_5678, true),
+        (0xffff_ffff, 0xffff_ffff, false),
+        (0xffff_ffff, 0xffff_ffff, true),
+    ] {
+        drive_u32(&mut sim, "a", 32, a);
+        drive_u32(&mut sim, "b", 32, b);
+        sim.drive_input("neg", neg).unwrap();
+        let got = sample_u32(&mut sim, "y", 32) as u64
+            | ((sim.sample("y_32").unwrap_or(0) & 1) << 32);
+        let a_ext = ((a as u64) << 1) | 1;
+        let b0 = (b as u64) << 1;
+        let b_in = if neg { (!b0) & 0x1_ffff_ffff } else { b0 };
+        let want = (a_ext + b_in) & 0x1_ffff_ffff;
+        assert_eq!(got, want, "bneg: a={a:#010x} b={b:#010x} neg={neg}");
+    }
+}
+
+/// Same fusion with the multdiv arm: a nested ternary
+/// `mdsel ? md_b : (neg ? b_neg : {b, 0})` fuses into the same S
+/// LUTs (5 inputs: a, b, neg, mdsel, md_b), so the 32 B-mux LUTs
+/// vanish here too (124 to 98 LUTs; the 33 A-mux LUTs stay, the A
+/// side is not fused). The sim check drives the multdiv arm with
+/// bit 32 set to exercise the top-bit path.
+#[test]
+fn bneg_mux_nested_ternary_is_one_fused_carry_chain() {
+    let mut d = synth(
+        "module t(input logic [31:0] a, b, input logic neg, mdsel, input logic [32:0] md_a, md_b, output logic [32:0] y);
+           logic [32:0] b_neg, b_in, a_in;
+           assign b_neg = {b,1'b0} ^ {33{1'b1}};
+           assign b_in = mdsel ? md_b : (neg ? b_neg : {b,1'b0});
+           assign a_in = mdsel ? md_a : {a,1'b1};
+           assign y = a_in + b_in;
+         endmodule",
+        "t",
+    );
+    assert_eq!(carries(&d), 9, "nested B-negation is one 33-bit chain");
+    assert_eq!(
+        count(&d, |k| matches!(k, CellKind::Lut6 { .. })),
+        98,
+        "nested B-negation is 33 S LUTs plus the A-mux LUTs (unfused is 124); the remaining 32 are the re-covered A-mux duplicates the mapper/resynth already emits on the baseline"
+    );
+    bit_blast_ports(&mut d);
+    let mut sim = helion_sim::Sim::new(&d);
+    for (a, b, neg, mdsel, md_a32, md_b32) in [
+        (5u32, 3u32, false, false, false, false),
+        (5, 3, true, false, false, false),
+        (5, 3, false, true, false, false),
+        (5, 3, true, true, false, false),
+        (0xdead_beef, 0x1234_5678, true, false, false, false),
+        (0xdead_beef, 0x1234_5678, false, true, true, true),
+        (0xffff_ffff, 0xffff_ffff, true, true, true, true),
+        (0, 1, false, true, false, true),
+    ] {
+        drive_u32(&mut sim, "a", 32, a);
+        drive_u32(&mut sim, "b", 32, b);
+        sim.drive_input("neg", neg).unwrap();
+        sim.drive_input("mdsel", mdsel).unwrap();
+        drive_u32(&mut sim, "md_a", 32, 0x1111_1111);
+        drive_u32(&mut sim, "md_b", 32, 0x2222_2222);
+        sim.drive_input("md_a_32", md_a32).unwrap();
+        sim.drive_input("md_b_32", md_b32).unwrap();
+        let got = sample_u32(&mut sim, "y", 32) as u64
+            | ((sim.sample("y_32").unwrap_or(0) & 1) << 32);
+        let a_ext = if mdsel {
+            0x1111_1111u64 | ((md_a32 as u64) << 32)
+        } else {
+            ((a as u64) << 1) | 1
+        };
+        let b0 = (b as u64) << 1;
+        let b_in = if mdsel {
+            0x2222_2222u64 | ((md_b32 as u64) << 32)
+        } else if neg {
+            (!b0) & 0x1_ffff_ffff
+        } else {
+            b0
+        };
+        let want = (a_ext + b_in) & 0x1_ffff_ffff;
+        assert_eq!(
+            got, want,
+            "bneg nested: a={a:#010x} b={b:#010x} neg={neg} mdsel={mdsel}"
+        );
+    }
+}
+
+/// Same fusion in the case-tree spelling Ibex's `adder_in_b`
+/// actually takes: `Mux(Or(mdsel, neg), Mux(mdsel, md_b, b_neg),
+/// {b, 0})`. The outer select is the OR of the two arm selects.
+/// 34 LUTs, 9 Carry4, same as the simple form (the A side here is
+/// the plain `{a, 1}` concat, no A mux).
+#[test]
+fn bneg_mux_casetree_is_one_fused_carry_chain() {
+    let mut d = synth(
+        "module t(input logic [31:0] a, b, input logic neg, mdsel, input logic [32:0] md_b, output logic [32:0] y);
+           logic [32:0] b_neg, b_in, a_in;
+           assign b_neg = {b,1'b0} ^ {33{1'b1}};
+           assign b_in = (mdsel | neg) ? (mdsel ? md_b : b_neg) : {b,1'b0};
+           assign a_in = {a,1'b1};
+           assign y = a_in + b_in;
+         endmodule",
+        "t",
+    );
+    assert_eq!(carries(&d), 9, "case-tree B-negation is one 33-bit chain");
+    assert_eq!(
+        count(&d, |k| matches!(k, CellKind::Lut6 { .. })),
+        34,
+        "case-tree B-negation is 33 S LUTs plus one const"
+    );
+    bit_blast_ports(&mut d);
+    let mut sim = helion_sim::Sim::new(&d);
+    for (a, b, neg, mdsel, md_b32) in [
+        (5u32, 3u32, false, false, false),
+        (5, 3, true, false, false),
+        (5, 3, false, true, false),
+        (5, 3, true, true, true),
+        (0xdead_beef, 0x1234_5678, false, true, true),
+        (0xffff_ffff, 0xffff_ffff, true, false, false),
+    ] {
+        drive_u32(&mut sim, "a", 32, a);
+        drive_u32(&mut sim, "b", 32, b);
+        sim.drive_input("neg", neg).unwrap();
+        sim.drive_input("mdsel", mdsel).unwrap();
+        drive_u32(&mut sim, "md_b", 32, 0x2222_2222);
+        sim.drive_input("md_b_32", md_b32).unwrap();
+        let got = sample_u32(&mut sim, "y", 32) as u64
+            | ((sim.sample("y_32").unwrap_or(0) & 1) << 32);
+        let a_ext = ((a as u64) << 1) | 1;
+        let b0 = (b as u64) << 1;
+        let b_in = if mdsel {
+            0x2222_2222u64 | ((md_b32 as u64) << 32)
+        } else if neg {
+            (!b0) & 0x1_ffff_ffff
+        } else {
+            b0
+        };
+        let want = (a_ext + b_in) & 0x1_ffff_ffff;
+        assert_eq!(
+            got, want,
+            "bneg casetree: a={a:#010x} b={b:#010x} neg={neg} mdsel={mdsel}"
+        );
+    }
+}
+
+/// The bwlogic path's separate use of `~b` (RV32BFull): the adder
+/// fuses, but `operand_b_neg` stays a live node for the `z` mux, so
+/// the fusion must not delete or rewrite it. 66 LUTs: 33 S plus 32
+/// `z` mux LUTs plus one const. The sim check pins both outputs.
+#[test]
+fn bneg_mux_with_bwlogic_use_stays_correct() {
+    let mut d = synth(
+        "module t(input logic [31:0] a, b, input logic neg, sel2, output logic [32:0] y, output logic [31:0] z);
+           logic [32:0] b_neg, b_in, a_in;
+           assign b_neg = {b,1'b0} ^ {33{1'b1}};
+           assign b_in = neg ? b_neg : {b,1'b0};
+           assign a_in = {a,1'b1};
+           assign y = a_in + b_in;
+           assign z = sel2 ? b_neg[32:1] : b;
+         endmodule",
+        "t",
+    );
+    assert_eq!(carries(&d), 9, "B-negation with bwlogic is one 33-bit chain");
+    assert_eq!(
+        count(&d, |k| matches!(k, CellKind::Lut6 { .. })),
+        66,
+        "33 S LUTs plus 32 bwlogic mux LUTs plus one const (unfused is 90)"
+    );
+    bit_blast_ports(&mut d);
+    let mut sim = helion_sim::Sim::new(&d);
+    for (a, b, neg, sel2) in [
+        (5u32, 3u32, false, false),
+        (5, 3, true, false),
+        (5, 3, false, true),
+        (5, 3, true, true),
+        (0xdead_beef, 0x1234_5678, true, true),
+        (0xffff_ffff, 0xffff_ffff, false, true),
+    ] {
+        drive_u32(&mut sim, "a", 32, a);
+        drive_u32(&mut sim, "b", 32, b);
+        sim.drive_input("neg", neg).unwrap();
+        sim.drive_input("sel2", sel2).unwrap();
+        let got_y = sample_u32(&mut sim, "y", 32) as u64
+            | ((sim.sample("y_32").unwrap_or(0) & 1) << 32);
+        let got_z = sample_u32(&mut sim, "z", 32);
+        let a_ext = ((a as u64) << 1) | 1;
+        let b0 = (b as u64) << 1;
+        let b_in = if neg { (!b0) & 0x1_ffff_ffff } else { b0 };
+        let want_y = (a_ext + b_in) & 0x1_ffff_ffff;
+        let want_z = if sel2 { !b } else { b };
+        assert_eq!(got_y, want_y, "bneg+bw y: a={a:#010x} b={b:#010x} neg={neg}");
+        assert_eq!(got_z, want_z, "bneg+bw z: b={b:#010x} sel2={sel2}");
+    }
+}
+
+/// Negative control: a mux between a value and an unrelated value
+/// (not its complement) must not fuse; it stays a plain chain plus
+/// a mux (57 LUTs, 8 Carry4 with the bit-0 const fold).
+#[test]
+fn bneg_mux_noncomplement_stays_mux_and_chain() {
+    let d = synth(
+        "module t(input logic [31:0] a, b, c, input logic neg, output logic [32:0] y);
+           logic [32:0] b_in, a_in;
+           assign b_in = neg ? {c,1'b0} : {b,1'b0};
+           assign a_in = {a,1'b1};
+           assign y = a_in + b_in;
+         endmodule",
+        "t",
+    );
+    assert_eq!(carries(&d), 8, "non-complement mux stays a plain folded chain");
+    assert_eq!(
+        count(&d, |k| matches!(k, CellKind::Lut6 { .. })),
+        57,
+        "non-complement mux stays a mux plus a chain (the fused form would be 34)"
+    );
+}
+
+/// The real `ibex_alu` in isolation: the case-tree `adder_in_b`
+/// fuses (665 to 642 LUTs, 9 Carry4, depth 9). This pins the shape
+/// the micros approximate, including the A-side 4-way case mux
+/// that the fusion leaves alone.
+#[test]
+fn ibex_alu_bneg_fusion() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let src = std::fs::read_to_string(root.join("examples/ysyx_ibex.sv")).expect("ibex");
+    helion_sv::v2::dag::set_carry_arith(true);
+    let s = helion_sv::v2::synth(
+        &[("ysyx_ibex.sv".to_string(), src)],
+        Some("ibex_alu"),
+        &[("VERILATOR".into(), "1".into())],
+        vec![],
+    )
+    .expect("alu");
+    let d = &s.design;
+    assert_eq!(carries(d), 9, "ibex_alu keeps its 9 Carry4 adder chain");
+    assert_eq!(
+        count(d, |k| matches!(k, CellKind::Lut6 { .. })),
+        642,
+        "ibex_alu B-negation fusion (unfused is 665)"
+    );
+    assert_eq!(s.depth, 9, "ibex_alu depth stays 9");
+}
