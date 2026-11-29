@@ -316,6 +316,13 @@ impl Sim {
             carry_cells.insert(cname, desc);
         }
         let compiled = CompiledSim::new(d);
+        // The compiled engine synthesizes per-bit input ports for
+        // whole-bus DSP operands (see LevelizedSchedule::compile);
+        // register them here too, so drive_input("a_3", ...) passes the
+        // port check and the legacy sampler can read them back.
+        for name in compiled.schedule.input_ports.keys() {
+            ports.entry(name.clone()).or_insert(PortDir::In);
+        }
         let coverage = CoverageCollector::from_design(d, &compiled);
         let line_cov = std::cell::RefCell::new(LineCoverageCollector::from_design(d));
         let vpi = VpiRegistry::new(d);
@@ -520,6 +527,17 @@ impl Sim {
             Some(PortDir::In) | Some(PortDir::Inout) => {
                 self.lines_dirty();
                 self.input_values.insert(port.to_string(), value);
+                // A whole-bus drive also sets its bit 0 (see
+                // CompiledSim::drive_input_4state), so the legacy sampler
+                // reads the same value back for `{port}_0`.
+                if self
+                    .compiled
+                    .schedule
+                    .input_ports
+                    .contains_key(&format!("{port}_0"))
+                {
+                    self.input_values.insert(format!("{port}_0"), value);
+                }
                 let _ = self.compiled.drive_input(port, value);
                 self.compiled.eval_comb_2state();
                 Ok(())
@@ -838,8 +856,17 @@ impl Sim {
             Some(PortDir::In) | Some(PortDir::Inout) => {
                 if let Some(b) = value.as_bool() {
                     self.input_values.insert(port.to_string(), b);
+                    if self
+                        .compiled
+                        .schedule
+                        .input_ports
+                        .contains_key(&format!("{port}_0"))
+                    {
+                        self.input_values.insert(format!("{port}_0"), b);
+                    }
                 } else {
                     self.input_values.remove(port);
+                    self.input_values.remove(&format!("{port}_0"));
                 }
                 self.compiled.drive_input_4state(port, value)?;
                 self.compiled.eval_comb_4state();
