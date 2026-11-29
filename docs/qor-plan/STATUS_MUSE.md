@@ -3594,9 +3594,10 @@ dsp_comb 82/70, mask_gen 95, pico 1393/1363 depth 6, ibex
   engine rather than the legacy evaluator; both agree now,
   so this is a routing detail, not a value gap. The legacy
   path matters for LUT/FF-D cones through a chain.
-- The DSP whole-bus Mul sim gap (G128 residuals) is still
-  open: helion-sim's Mul model reads operand bits `a_0`,
-  `a_1`, ... but `emit_mac27` connects the whole bus `a`.
+- CORRECTION (verilate-mul lane, Nov 29, 2026): the DSP
+  whole-bus Mul sim gap recorded here as still open is
+  closed by the dsp-sim lane at 8524229f (see its section
+  below); this line was stale.
 - `cargo fmt --check` fails repo-wide on this toolchain
   (1.99.1) including pre-existing lines; this lane's new
   and edited lines are fmt-clean, pre-existing deviations
@@ -3757,12 +3758,11 @@ muxf 16G).
 
 ### Residuals
 
-- verilate.rs has no Mul op at all: the emitted C++ and Rust
-  cycle models never assign the DSP product bits (probe:
-  neither emitter contains an `n_p_0 =` assign or any mention
-  of `u_mac0` for a DSP multiply), so P reads 0 in an emitted
-  model. That is a missing model, not the wrong-bits bug fixed
-  here; it needs its own lane.
+- CORRECTION (verilate-mul lane, Nov 29, 2026): the
+  verilate.rs Mul gap recorded here as needing its own lane
+  is closed by that lane at 0b520926 (see its section below);
+  the emitted models now assign the DSP product bits. This
+  line was stale.
 - Signed operands: the emitted netlist has no sign extension
   (emit_mac27 connects the bare bus), so a signed multiply
   sims the zero-extended product: a=-1, b=2 gives 0x1fffe,
@@ -3777,6 +3777,165 @@ muxf 16G).
 - The G128 enable-wrapped 8x8 MAC maps to LUTs (80 LUTs, 0
   DSP), so it does not sim through a DSP; the 16-bit
   registered MAC is the DSP MAC shape tested here.
+- `cargo fmt --check` fails repo-wide on this toolchain
+  (1.99.1) including pre-existing lines; this lane's new
+  and edited lines are fmt-clean, pre-existing deviations
+  were left alone.
+- Next in recorded order: confirm the pico-mux fused chain's
+  route behavior end-to-end with x7v on the cluster (needs
+  DeepSeek/cluster, not runnable from this VM).
+
+## verilate.rs Mul model status (this lane, Nov 29, 2026)
+
+Branch fm/qor-size-4.5-verilate-mul, base ccb84faa. Code commit
+0b520926. Scope helion-sim (verilate.rs) only; no synth,
+inference, mapping, pack, place, or route code touched.
+CORRECTION to the dsp-sim entry above: the verilate.rs Mul
+gap it records as needing its own lane is closed by this
+lane. The sim-gaps stale line about the DSP whole-bus Mul
+sim gap is corrected in this same docs commit; that gap was
+already closed by the dsp-sim lane at 8524229f.
+
+### The gap, proven first
+
+A TEMP probe `crates/helion-sim/tests/vermul_probe.rs`
+(deleted before commit; base log
+`~/workspace/vermul-probe-base.log`, fixed log
+`~/workspace/vermul-fixed.log`) emits the C++ and Rust
+cycle models for `assign p = a * b` (16x16), one Dsp48e1
+`u_mac0`, opmode 5, sim_mul comb, 32 IobOuts on `p_i`. On
+the base:
+
+- Neither emitter mentions `u_mac0`; no `n_p_0 =` assign;
+  no `n_a_0` declaration.
+- The only `n_p_` assignments are the 32 IobOut Assign ops
+  reading the never-driven `p_i` nets, so P reads 0.
+- All 5 new regression tests fail on the base (0 passed;
+  base log `~/workspace/vermul-probe-base.log`): the string
+  test fails, and the compile-run tests fail at g++/rustc
+  compile time because the generated mains reference
+  `n_a_0`, which the base model never declares.
+
+### The fix
+
+`crates/helion-sim/src/verilate.rs`, plus new tests
+`crates/helion-sim/tests/verilate_mul.rs` (5 tests):
+
+- New `VerilateCombOp::Mul { cell_name, a_nets, b_nets,
+  c_nets, p_nets, registered }`, P = A * B + C wrapping at
+  the P width, for Mac27/Dsp48e1 cells marked sim_mul.
+- Bus closure mirrors fast.rs exactly (dsp-sim lane):
+  existing `{base}_{i}` nets are used as-is; a bus with no
+  bit nets gets its architectural bits synthesized (A 25,
+  B 18, C 48, P 48, UG479) unless the bare net is a 1-bit
+  signal driven by a LUT/FF/IOB/Carry4/MUXF output;
+  synthesized nets are declared as model members. sim_mul
+  preg registers the product via one FF per P bit onto
+  internal `$p{i}` nets (CE 1, RST 0, SRVAL 0, same shape as
+  fast.rs).
+- C++ computes the product in `unsigned __int128` (GCC/Clang
+  extension, accepted under `-std=c++20 -Wall -Wextra
+  -Werror` on both toolchains; the repo's model tests
+  already compile with clang++ where available, g++ here);
+  Rust uses `u128`. Bus values are built in 128-bit
+  arithmetic so buses wider than 64 bits match fast.rs
+  (which reads up to 128 bits).
+- Zero-extended product only: the netlist carries no sign
+  extension, so no sign handling is invented (the dsp-sim
+  lane's open front-end question, still out of scope).
+- VPI: no change needed; `VpiRegistry` exposes design
+  ports/nets, and the real P bits are design nets.
+  Synthesized operand bits are internal to the model, same
+  as fast.rs's internal `$p{i}` nets.
+- Two test-harness bugs found while proving the fix, both in
+  the new tests only, not the model: the generated C++
+  mains redeclared `uint64_t got` per vector (compile
+  error), and the preg test expected 0 before the tick for
+  the second vector when the registers still hold the first
+  product (now expects the previous product).
+
+### Before/after emitted-model values
+
+Design: `assign p = a * b`, 16x16, one Dsp48e1, sim_mul
+comb (MAC row connects C at the cell level; preg rows use
+sim_mul preg). Compiled C++ model (g++ 13.3) and compiled
+Rust model (rustc 1.85.0). Before values are from the base
+probe dump: the product bits are never assigned and the
+members default to 0, so P reads 0 (the base compile-run
+tests could not even compile, because the generated mains
+reference `n_a_0`, which the base model never declares).
+
+| a, b | C | Before (base) | After (0b520926) | Expect |
+|------|---|---------------|------------------|--------|
+| 0x1234, 0x5678 | - | 0 | 0x6260060 | 0x6260060 |
+| 0xffff, 0xffff | - | 0 | 0xfffe0001 | 0xfffe0001 |
+| 0, 0 | - | 0 | 0x0 | 0x0 |
+| 0x0001, 0x0001 | - | 0 | 0x1 | 0x1 |
+| 0x8000, 0x0002 | - | 0 | 0x10000 | 0x10000 |
+| 0xff, 0x55 | 0x1000 (MAC) | 0 | 0x64ab | 0x64ab |
+| 0x1234, 0x5678 preg | - | 0 | 0 before tick, 0x6260060 after | same |
+| 0xff, 0x55 preg | - | 0 | 0x6260060 before tick (previous product), 0x54ab after | same |
+
+### FLOW table (nothing moved)
+
+muxf_flow 2/0 pins all 12 (packed/effective): rot_mm
+135/135, carry 42/42, mmcm 155/39, hamming 88/88, iir
+174/174, dsp_wide_regs 1110/1110, popcount 65/65, serv
+98/67, dsp_comb 82/70, mask_gen 95/95, pico 1393/1363,
+ibex 5334/5081. Vivado: pico 877, ibex 3532; h_rot_mm 199
+and carry_add_sub_cmp 44 are ABC-table figures, not in
+vivado.json.
+
+### Guards (on the committed tree)
+
+- helion-sim: 66/0 (50 lib + 5 carry4_sim + 6 dsp_mul_sim
+  + 5 new verilate_mul; base was 61/0)
+  (`~/workspace/pico-vermul-sim.log`).
+- helion-sv: 500/0 (`~/workspace/pico-vermul-sv.log`).
+- helion-vhdl: 62/0 (`~/workspace/pico-vermul-vhdl.log`).
+- helion-lib: 20/0 (`~/workspace/pico-vermul-lib.log`).
+- helion-ir: 45/0 (`~/workspace/pico-vermul-ir.log`).
+- helion-xilinx7 lib: 171/4, the 4 being the known
+  environmental failures, adjudicated from the log: 3
+  missing PSS2.sdf (ps7 clocked_ports, ps7
+  sdf_takes_the_slow_corner_maximum, timing
+  ps7_ends_are_timed), 1 xc7a100t not in the prjxray DB
+  (xdevice exact_search_can_expand_the_whole_device)
+  (`~/workspace/pico-vermul-x7.log`).
+- muxf_flow: 2/0 (`~/workspace/pico-vermul-muxf.log`).
+- vhdl_carry_flow: 4/0
+  (`~/workspace/pico-vermul-vhdlcarry.log`).
+- svcheck and x7v blocked (no verilator 5.x, no prjxray DB
+  on this VM), as on the tip.
+
+Guard process note: the helion-xilinx7 lib run was
+interrupted by a VM/service restart mid-run (log ended at
+"running 177 tests", no test result lines, no cargo
+process left); re-ran cleanly at 171/4. A fmt check found
+deviations in this lane's new lines (long-line wraps in
+the test file, one if-chain in verilate.rs); they were
+fixed and folded into the code commit before push, so the
+committed lines are fmt-clean and the only remaining
+`rustfmt --check` diffs in verilate.rs are the three
+pre-existing ones (LUT idx line, two VPI lines).
+
+### Residuals
+
+- Constant-operand quirk, shared with fast.rs (mirrored
+  exactly, not introduced here): a constant "1" operand bus
+  synthesizes undriven zero bits, so both models read it as
+  0. fast.rs and verilate.rs agree; whether a constant
+  operand should read its value is a front-end/sim
+  decision, out of scope here.
+- Signed operands: still the zero-extended product (dsp-sim
+  lane's open front-end question, out of scope).
+- The assign-side MAC `p = a * b + c` still hits the front
+  end's flatten cap and synths to zero cells (dsp-sim lane
+  residual, unchanged); the MAC shape tested here connects
+  C at the cell level.
+- `unsigned __int128` in the emitted C++ is a GCC/Clang
+  extension, not standard C++20; MSVC does not support it.
+  The repo's model tests compile with clang++/g++.
 - `cargo fmt --check` fails repo-wide on this toolchain
   (1.99.1) including pre-existing lines; this lane's new
   and edited lines are fmt-clean, pre-existing deviations
