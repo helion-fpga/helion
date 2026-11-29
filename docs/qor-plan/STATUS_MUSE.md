@@ -2761,3 +2761,196 @@ the baseline. Probe logs: `~/workspace/ibexinit0-probe.log`,
 ### Residuals
 
 - Next in recorded order: the Pico operand-mux cones.
+
+## Pico operand-mux cones probe status (this lane, Nov 29, 2026)
+
+### The cause, proven by measurement
+
+The CPUs lane's top-3-sinks accounting for PicoRV32 (packed 1394
+LUTs, 1.59x Vivado's 877) named reg_op1 184, reg_out 137, reg_op2
+118, alu_out_q 94 LUTs. Per-bit cone dumps on the f42855d0 tip
+(TEMP probes, logs `~/workspace/picomux-probe.log`,
+`~/workspace/picomux-detail.log`) exonerate three of the four at
+the structural floor:
+
+- reg_op1 (216 LUTs / 8 Carry4, per-bit 28-34): the D mux selects
+  five genuine sources (regfile read, reg_pc/0 for lui/auipc,
+  adder sum for ldmem/stmem, shifted reg_op1 for the shift state,
+  hold via CE). Decomposition is about 32 read-mux + 32 lui/pc +
+  32 shift + 32 adder S + 32 D LUTs + about 50 shared decode,
+  about 210 against 216 measured. At floor.
+- The load/store address adder (`reg_op1 <= reg_op1 +
+  decoded_imm`, cpu_state_stmem/ldmem) is UNCONDITIONAL and is the
+  SOLE effective-address computation, not a duplicate of alu_add_sub.
+- reg_op2 (118, per-bit exactly 25): about 20 shared decode +
+  32x3, about 116 against 118 measured. At floor.
+- reg_out (169): a wide mux over about 8 sources, presumed at
+  floor (not decomposed in detail).
+- alu_out_q (155 / 18 Carry4): REAL MECHANISM. The cone contains
+  TWO adder chains for the single `alu_add_sub` expression
+  (`instr_sub ? reg_op1 - reg_op2 : reg_op1 + reg_op2`,
+  picorv32.v lines 1231/1240): an add chain (S = XOR) and a sub
+  chain (S = XNOR), plus a per-bit sum mux.
+
+Micro-benchmark (TEMP `crates/helion-sv/tests/picomux_micro.rs`,
+log `~/workspace/picomux-micro.log`, front-end post-mapper Lut6
+counts, carry_arith on): add 32 LUTs / 8 Carry4; sub 33 / 9;
+addsub (`sub ? a-b : a+b`) 97 / 17 (= 32 + 33 chains + 32 sum
+mux); addsub_eq 116 / 17; fused-manual (b2 = sub ? ~b : b; y = a
++ b2 + {31'b0, sub}) 88 / 16 (naive manual fusion does NOT work;
+the front end builds two chains for the +sub). Eq alone 19 / 0.
+
+### The fix (one chain, narrow)
+
+`Mux(s, Add(x, y), Sub(x, y))` with the same operand pair, either
+arm order, lowers to ONE carry chain: B' = y ^ s and carry-in = s,
+so the chain computes a + b when s = 0 and a - b when s = 1. Each
+S LUT computes a ^ b ^ s (3 inputs), DI is the a net (correct
+because when S = 0, a == b ^ s, so the generate is a), and the
+head Carry4 takes its carry-in from the s net on the CYINIT pin
+instead of a constant. Points:
+
+- `crates/helion-sv/src/v2/lower.rs`: `Chain` gains
+  `sel: Option<Lit>`; new `chain_sel` (full width, no constant
+  folds, which assume a constant carry-in) and `fused_addsub`
+  matcher (hooked into `bit()`'s Mux pre-step beside
+  `fused_rotate`); the writer emits the 3-input S LUT, DI = x,
+  and the CYINIT pin on the head. The matcher also unwraps the
+  DAG's wide-subtraction rewrite: `Dag::sub` turns `a - b` into
+  `a + ~b + 1` via `carry_add_plus_one`, so the Sub arm is
+  `Slice(Add(Concat([0, x, 1]), Concat([0, Not(y), 1])), 1)`;
+  ambiguous shapes (both sides negated, negated minuend) fall
+  back to two chains.
+- The AIG `balance` remap (`lower.rs`) remaps chain xs/ys/sums
+  but never knew about `sel`: the fused select kept a stale
+  literal from the old AIG and the S LUTs computed garbage
+  (CYINIT read `b_21`, S read `b_21 ^ a_0 ^ b_0`). Fixed by
+  adding `sel` to the balance roots, the chain remap, the
+  `arrive` map, and the area-recovery roots.
+- `crates/helion-xilinx7/src/pack.rs`: `prim_carries` excludes
+  adder carries. Without it a fused chain (head CYINIT from a
+  net) is misclassified as a directly instantiated primitive,
+  and route rejects it (DI0 and CYINIT both needing AX) and emit
+  takes the primitive branch. No behavior change for existing
+  designs: no current adder carry has a CYINIT net.
+- `crates/helion-xilinx7/src/emit.rs`: the adder-carry branch
+  selects AX when `cyinit_net` is a fabric net (else C0/C1/CIN
+  as before). Without it the bitstream would select CIN with CI
+  unconnected and the sub case would compute a - b - 1. Route
+  already delivers a CYINIT net to AX for adder carries; place
+  is unaffected (the chain is in `adder_carries`, so `column`
+  is true either way).
+- `crates/helion-sim/src/fast.rs`: the sim read a chain's
+  carry-out only from the `CO3` pin, but the v2 writer wires it
+  to the `CO` pin (pack reads it as CO3). Without the fallback
+  every multi-group chain sims wrong past bit 3. This was a
+  pre-existing gap (one of the recorded helion-sim Carry4 gaps);
+  the fused chain's sim check is what exposed it.
+
+### Per-design table (packed / effective / lut_depth, f42855d0 to tip)
+
+| design | packed | effective | depth | Vivado |
+|---|---:|---:|---:|---:|
+| rot_mm | 135 | 135 | 2 | 199* |
+| carry | 42 | 42 | 1 | 44* |
+| mmcm | 155 | 39 | 3 | 37 |
+| hamming | 88 | 88 | 8 | - |
+| iir | 174 | 174 | 1 | - |
+| dsp_wide_regs | 1110 | 1110 | 1 | - |
+| popcount | 65 | 65 | 8 | - |
+| serv | 98 | 67 | 1 | - |
+| dsp_comb | 82 | 70 | 2 | - |
+| mask_gen | 95 | 95 | 4 | 137* |
+| pico | 1393 | 1363 | 6 | 877 |
+| ibex | 5361 | 5108 | 17 | 3532 |
+
+PicoRV32 1394 to 1393 (-1), Ibex unchanged at 5361, the other
+ten byte-identical. Pico 1.59x Vivado (1393/877), Ibex 1.52x
+(5361/3532); the 1.2x CPU targets are NOT met. Front-end pins
+that moved (`v2_xilinx_mapping.rs`, non-hard elaboration):
+PicoRV32 2073 to 2074 (the comparisons rebuild a LUT the packer
+then absorbs; the packed count falls).
+
+Why Pico nets only -1 when the micro saves 65: the ALU's
+comparisons (`alu_eq = reg_op1 == reg_op2`, `alu_ltu`,
+`alu_lts`) shared the old sub chain's S LUTs (the equality's
+`a ^ b` and the less-thans' carry ripple). Fusing removes that
+shared resource and they rebuild it. Micro with Pico's exact
+comparison set: fused 86 LUTs / 26 Carry4 against the unfused
+control's 118 / 26, a net -32 (the comparisons cost 33 more
+when fused). The full Pico nets -1; the remaining about 31 is
+in the mapper/resynthesis global cover choices on the full
+design (the alu_out_q cone alone is -29, matching the micro;
+the other three cones are unchanged, so about 28 LUTs grow
+outside the four measured cones), not yet decomposed. Ibex is
+unchanged because its ALU is a different shape: a 33-bit
+operand_b_neg mux (`operand_b_neg = {operand_b_i, 1'b0} ^
+{33{1'b1}}`, feeding both the adder and the bwlogic path) plus
+one adder, not a Mux(Add, Sub); there is no dual chain to fuse.
+
+### Guards (on the committed tree)
+
+- helion-sv 491/0 (`~/workspace/picomux-guard-sv.log`, 22
+  "test result:" lines; 487 baseline + 4 new addsub tests).
+- helion-vhdl 62/0 (`~/workspace/picomux-guard-vhdl.log`).
+- helion-lib 20/0 (`~/workspace/picomux-guard-lib.log`).
+- helion-ir 45/0 (`~/workspace/picomux-guard-ir.log`).
+- helion-sim 50/0 (`~/workspace/picomux-guard-sim.log`).
+- helion-xilinx7 lib 170/4 (`~/workspace/picomux-guard-x7.log`;
+  the 4 are the known environmental failures: 3 missing
+  PSS2.sdf, 1 xc7a100t not in the prjxray DB).
+- 12-design FLOW table (`~/workspace/picomux-flow.log`): all
+  rows pass; pico re-pinned 1394 to 1393 (1363 effective).
+- vhdl_carry_flow 3/0
+  (`~/workspace/picomux-guard-carryflow.log`).
+- svcheck and x7v blocked (no verilator 5.x, no prjxray DB on
+  this VM), as on the tip.
+
+### Tests (new, all in `crates/helion-sv/tests/v2_xilinx_mapping.rs`)
+
+- `addsub_mux_is_one_fused_carry_chain`: 8 Carry4, 32 LUTs,
+  sim-checked on 11 vectors (both arms, overflow, all-ones).
+- `addsub_mux_swapped_arms_is_one_fused_carry_chain`: 8
+  Carry4, 33 LUTs (32 S + 1 inverter for the `!sub` CYINIT
+  net), sim-checked.
+- `addsub_with_different_operands_stays_two_chains`: 17
+  Carry4, negative control.
+- `addsub_mux_with_comparisons_is_one_fused_carry_chain`: 26
+  Carry4, 86 LUTs, sim-checks y and eq (see below for ltu/lts).
+- `emit_adder_head_with_cyinit_net_selects_ax` (in
+  `crates/helion-xilinx7/src/emit.rs`): a fabric CYINIT net on
+  an adder head emits PRECYINIT.AX, not CIN.
+
+### Sim value check
+
+The fused chain's y and eq sim-check correctly (the CO fix in
+helion-sim unblocked multi-group chain sim). ltu/lts are NOT
+sim-checked: helion-sim has two further pre-existing Carry4
+gaps that block them, proven on a bare comparison design with
+no mux present (so the fusion cannot be involved): the sim
+ignores the CYINIT attribute on plain sub-chain heads (head
+carry-in reads 0), and a LUT reading a Carry4 O output can be
+scheduled before the Carry4, so the comparison's NOT-of-carry-
+out reads stale (bare `a < b` sims ltu = 1 for every input,
+including (5, 3) where the sampled carry-out net n32 is the
+correct 1). The verilate.rs Carry4 path has the same CO-pin
+gap as fast.rs had (reads `CO{i}` only); it is not fixed here
+because no test exercises it on this VM.
+
+### Residuals
+
+- Next lane candidates, in order: (1) comparison carry-out
+  sharing: expose the fused chain's top carry-out to `carry()`
+  so `alu_ltu`/`alu_lts` use it instead of rebuilding the
+  ripple (the eq's `a ^ b` has no sharing with the fused S
+  LUTs and stays rebuilt); (2) Ibex B-negation fusion: fold
+  the 33-bit `operand_b_neg` mux into the adder chain
+  (B' = b ^ negate, carry-in = negate), accounting for the
+  bwlogic path's separate use of `~b`; (3) decompose the
+  remaining about 31 LUTs of mapper/resynthesis global effects
+  on the full Pico (the micro says -32, the flow says -1);
+  (4) the fused chain's route behavior (CYINIT net to AX, no
+  DI0 conflict) is argued from the shared code path only;
+  confirm end-to-end with x7v on the cluster; (5) the two
+  remaining helion-sim Carry4 gaps above (CYINIT attribute,
+  LUT-before-Carry4 scheduling) and the verilate.rs CO pin.
