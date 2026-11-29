@@ -320,6 +320,118 @@ fn resynth_wired_path_keeps_values_and_s_luts() {
 /// bits, so the case form matches the tree form. The sim check pins
 /// the function: every select value must pick its own input on both
 /// ports (input i carries the value i, so the output equals the select).
+/// Frontend1 lane (Nov 28, 2026): a 5-bit unit increment (`hold + 1`,
+/// the mmcm `por` hold counter) belongs on a carry chain, not in AIG
+/// ripple LUTs: the chain's S inputs are pass-throughs (route-thrus,
+/// subtracted by run.py as `lut_rt`). Before this fix the 5-bit add
+/// rippled (0 Carry4, 5 ripple LUTs); the packed count is the same
+/// either way, but the effective count drops by 5 per counter.
+/// Values: the S nets are the propagate (`a_k` for k >= 1); bit 0 is
+/// covered by `plus_one_chain_folds_low_bit_into_cyinit` below. The
+/// sum bits themselves are Carry4 O outputs, which helion-sim reads
+/// wrong today (pre-existing gap, see the resynth test above).
+#[test]
+fn short_one_sided_add_uses_a_carry_chain() {
+    let d = synth(
+        "module t(input logic [4:0] a, output logic [4:0] y); assign y = a + 5'd1; endmodule",
+        "t",
+    );
+    assert_eq!(carries(&d), 2, "5-bit add = 2 CARRY4");
+    assert_eq!(
+        count(&d, |k| matches!(k, CellKind::Lut6 { .. })),
+        5,
+        "5 S LUTs, no ripple LUTs"
+    );
+    let mut d = d.clone();
+    bit_blast_ports(&mut d);
+    let pins = d.pin_index();
+    let mut s_nets: Vec<String> = Vec::new();
+    let mut carry_cells: Vec<&helion_ir::Cell> = d
+        .cells
+        .iter()
+        .filter(|c| matches!(c.kind, CellKind::Carry4))
+        .collect();
+    carry_cells.sort_by_key(|c| resolve(c.name).to_string());
+    for c in &carry_cells {
+        let name = resolve(c.name);
+        for j in 0..4 {
+            if let Some(net) = pins.net_on(name, &format!("S{j}")).map(resolve) {
+                s_nets.push(net.to_string());
+            }
+        }
+    }
+    assert_eq!(s_nets.len(), 5, "the 5-bit adder needs 5 S nets");
+    let mut sim = helion_sim::Sim::new(&d);
+    for a in [0u64, 1, 2, 5, 17, 31] {
+        for i in 0..5 {
+            sim.drive_input(&format!("a_{i}"), (a >> i) & 1 == 1).unwrap();
+        }
+        for (i, net) in s_nets.iter().enumerate() {
+            if i == 0 {
+                continue;
+            }
+            let got = sim.sample(net).unwrap_or(0) & 1;
+            let expect = (a >> i) & 1;
+            assert_eq!(got, expect, "a={a} S net {net} (bit {i}) must be a");
+        }
+    }
+}
+
+/// Frontend1 lane (Nov 28, 2026): the `+1` low bit of a chained
+/// increment folds into the carry-in (CYINIT=1 on the chain head),
+/// so the bit-0 S LUT is a pass-through BUF (`a_0`) instead of a NOT
+/// (`~a_0`). Pinned here: the head Carry4 carries CYINIT=1 and every
+/// S net samples the input bit itself.
+#[test]
+fn plus_one_chain_folds_low_bit_into_cyinit() {
+    let d = synth(
+        "module t(input logic [4:0] a, output logic [4:0] y); assign y = a + 5'd1; endmodule",
+        "t",
+    );
+    assert_eq!(carries(&d), 2, "5-bit add = 2 CARRY4");
+    // The head Carry4 (first in name order) carries CYINIT=1.
+    let pins = d.pin_index();
+    let mut carry_cells: Vec<&helion_ir::Cell> = d
+        .cells
+        .iter()
+        .filter(|c| matches!(c.kind, CellKind::Carry4))
+        .collect();
+    carry_cells.sort_by_key(|c| resolve(c.name).to_string());
+    let head = carry_cells.first().expect("a Carry4");
+    let cyinit = head.attrs.get("CYINIT");
+    assert_eq!(cyinit, Some("1"), "head Carry4 must carry CYINIT=1");
+    let mut d = d.clone();
+    bit_blast_ports(&mut d);
+    let pins = d.pin_index();
+    let mut s_nets: Vec<String> = Vec::new();
+    let mut carry_cells: Vec<&helion_ir::Cell> = d
+        .cells
+        .iter()
+        .filter(|c| matches!(c.kind, CellKind::Carry4))
+        .collect();
+    carry_cells.sort_by_key(|c| resolve(c.name).to_string());
+    for c in &carry_cells {
+        let name = resolve(c.name);
+        for j in 0..4 {
+            if let Some(net) = pins.net_on(name, &format!("S{j}")).map(resolve) {
+                s_nets.push(net.to_string());
+            }
+        }
+    }
+    assert_eq!(s_nets.len(), 5, "the 5-bit adder needs 5 S nets");
+    let mut sim = helion_sim::Sim::new(&d);
+    for a in [0u64, 1, 2, 5, 17, 31] {
+        for i in 0..5 {
+            sim.drive_input(&format!("a_{i}"), (a >> i) & 1 == 1).unwrap();
+        }
+        for (i, net) in s_nets.iter().enumerate() {
+            let got = sim.sample(net).unwrap_or(0) & 1;
+            let expect = (a >> i) & 1;
+            assert_eq!(got, expect, "a={a} S net {net} (bit {i}) must be a (CYINIT fold)");
+        }
+    }
+}
+
 #[test]
 fn wide_case_maps_as_a_bit_tree() {
     let mut src = String::from(
