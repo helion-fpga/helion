@@ -95,6 +95,19 @@ enum NetDriver {
     Undriven,
 }
 
+/// Carry4 cell pins, for the legacy sampler (the compiled engine already
+/// evaluates these; sim-gaps lane, Nov 29, 2026). A net driven by a
+/// Carry4 O/CO pin used to read as 0 in [`Sim::pin_net_value`], so any
+/// LUT downstream of a chain (or a FF D cone through one) misread.
+#[derive(Clone, Debug, Default)]
+struct Carry4Desc {
+    s: [Option<String>; 4],
+    di: [Option<String>; 4],
+    ci: Option<String>,
+    cyinit_pin: Option<String>,
+    cyinit_attr: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct Sim {
     pub time: u64,
@@ -115,6 +128,14 @@ pub struct Sim {
     net_ff: HashMap<String, String>,
     /// Net → LUT whose O drives it (multi-level LUT chains evaluate exactly).
     net_lut_o: HashMap<String, String>,
+    /// Carry4 cell name → its S/DI/CI/CYINIT pins (legacy sampler).
+    carry_cells: HashMap<String, Carry4Desc>,
+    /// Net → (Carry4 cell, bit) whose O pin drives it (legacy sampler).
+    net_carry_o: HashMap<String, (String, u8)>,
+    /// Net → (Carry4 cell, bit) whose CO pin drives it: the carry-out
+    /// after that bit (`CO{i}` pins, plus the bare `CO` pin as the
+    /// carry-out after bit 3; legacy sampler).
+    net_carry_co: HashMap<String, (String, u8)>,
     /// Testbench stimulus: top-level input port name (= its net) → driven bit.
     input_values: HashMap<String, bool>,
     /// SVA stimulus: input port name → driven bit (set via [`Sim::drive`]).
@@ -252,6 +273,48 @@ impl Sim {
                 lut_input_nets.insert(resolve(c.name).to_string(), pins);
             }
         }
+        // Carry4 maps for the legacy sampler: O nets and CO nets resolve
+        // through the chain (S/DI/CI/CYINIT), with the CYINIT attribute
+        // honored on chain heads (same rule as sby.rs).
+        let mut carry_cells: HashMap<String, Carry4Desc> = HashMap::new();
+        let mut net_carry_o: HashMap<String, (String, u8)> = HashMap::new();
+        let mut net_carry_co: HashMap<String, (String, u8)> = HashMap::new();
+        for c in &d.cells {
+            if !matches!(c.kind, CellKind::Carry4) {
+                continue;
+            }
+            let cname = resolve(c.name).to_string();
+            let mut desc = Carry4Desc {
+                ci: pin_ix
+                    .net_on(resolve(c.name), "CI")
+                    .map(|s| resolve(s).to_string()),
+                cyinit_pin: pin_ix
+                    .net_on(resolve(c.name), "CYINIT")
+                    .map(|s| resolve(s).to_string()),
+                cyinit_attr: matches!(c.attrs.get("CYINIT"), Some("1" | "true" | "TRUE")),
+                ..Default::default()
+            };
+            for i in 0..4 {
+                desc.s[i] = pin_ix
+                    .net_on(resolve(c.name), &format!("S{i}"))
+                    .map(|s| resolve(s).to_string());
+                desc.di[i] = pin_ix
+                    .net_on(resolve(c.name), &format!("DI{i}"))
+                    .map(|s| resolve(s).to_string());
+                if let Some(net) = pin_ix.net_on(resolve(c.name), &format!("O{i}")) {
+                    net_carry_o.insert(resolve(net).to_string(), (cname.clone(), i as u8));
+                }
+                if let Some(net) = pin_ix.net_on(resolve(c.name), &format!("CO{i}")) {
+                    net_carry_co.insert(resolve(net).to_string(), (cname.clone(), i as u8));
+                }
+            }
+            // The v2 front end wires a chain's carry-out to the bare `CO`
+            // pin (the carry-out after bit 3).
+            if let Some(net) = pin_ix.net_on(resolve(c.name), "CO") {
+                net_carry_co.insert(resolve(net).to_string(), (cname.clone(), 3));
+            }
+            carry_cells.insert(cname, desc);
+        }
         let compiled = CompiledSim::new(d);
         let coverage = CoverageCollector::from_design(d, &compiled);
         let line_cov = std::cell::RefCell::new(LineCoverageCollector::from_design(d));
@@ -268,6 +331,9 @@ impl Sim {
             lut_pin_nets,
             net_ff,
             net_lut_o,
+            carry_cells,
+            net_carry_o,
+            net_carry_co,
             input_values: HashMap::new(),
             stim: HashMap::new(),
             sva: SvaEngine::new(),
@@ -314,6 +380,24 @@ impl Sim {
             memo.insert(net.to_string(), v);
             return v;
         }
+        // A Carry4 O pin drives this net: evaluate that sum bit through
+        // the chain (S/DI/CI/CYINIT resolved recursively, so the
+        // inter-group CO-to-CI link and the CYINIT attribute both work).
+        if let Some((cell, bit)) = self.net_carry_o.get(net).cloned() {
+            stack.push(net.to_string());
+            let v = self.carry4_bit_value(&cell, bit, true, memo, stack);
+            stack.pop();
+            memo.insert(net.to_string(), v);
+            return v;
+        }
+        // A Carry4 CO pin drives this net: the carry-out after that bit.
+        if let Some((cell, bit)) = self.net_carry_co.get(net).cloned() {
+            stack.push(net.to_string());
+            let v = self.carry4_bit_value(&cell, bit, false, memo, stack);
+            stack.pop();
+            memo.insert(net.to_string(), v);
+            return v;
+        }
         // An output port's PAD net carries the value on its IOB's I pin
         // (logic that reads back an output, e.g. a line-coverage probe).
         if let Some(i) = self.iob_pad_to_i.get(net).cloned() {
@@ -326,6 +410,49 @@ impl Sim {
             }
         }
         memo.insert(net.to_string(), false);
+        false
+    }
+
+    /// One Carry4 bit, evaluated the way the hardware does: carry `c`
+    /// starts at CI, else the CYINIT pin, else the CYINIT attribute, then
+    /// per bit `o = s ^ c`, `co = s ? c : di`. `is_sum` selects the sum
+    /// bit (`o`) or the carry-out after that bit (`co`); the caller
+    /// resolves S/DI/CI nets through [`Sim::pin_net_value`], so a chain
+    /// head's CI can itself be the previous group's CO net.
+    fn carry4_bit_value(
+        &self,
+        cell: &str,
+        bit: u8,
+        is_sum: bool,
+        memo: &mut HashMap<String, bool>,
+        stack: &mut Vec<String>,
+    ) -> bool {
+        let Some(desc) = self.carry_cells.get(cell) else {
+            return false;
+        };
+        let mut c = match &desc.ci {
+            Some(net) => self.pin_net_value(net, memo, stack),
+            None => match &desc.cyinit_pin {
+                Some(net) => self.pin_net_value(net, memo, stack),
+                None => desc.cyinit_attr,
+            },
+        };
+        for i in 0..=bit {
+            let s = desc.s[i as usize]
+                .as_ref()
+                .map_or(false, |n| self.pin_net_value(n, memo, stack));
+            let di = desc.di[i as usize]
+                .as_ref()
+                .map_or(false, |n| self.pin_net_value(n, memo, stack));
+            if is_sum && i == bit {
+                return s ^ c;
+            }
+            let co = if s { c } else { di };
+            if !is_sum && i == bit {
+                return co;
+            }
+            c = co;
+        }
         false
     }
 

@@ -30,6 +30,10 @@ enum VerilateCombOp {
         cell_name: String,
         ci_net: Option<String>,
         cyinit_net: Option<String>,
+        /// CYINIT cell attribute ("1"/"true"/"TRUE"): the head carry-in
+        /// when no CI/CYINIT pin is connected (v2/lower.rs writes it as
+        /// an attribute, not a pin; sim-gaps lane, Nov 29, 2026).
+        cyinit_attr: bool,
         di_nets: [Option<String>; 4],
         s_nets: [Option<String>; 4],
         o_nets: [Option<String>; 4],
@@ -237,10 +241,18 @@ fn build_verilate_schedule(design: &Design) -> VerilateSchedule {
                         .net_on(cname, &format!("CO{i}"))
                         .map(|s| resolve(s).to_string());
                 }
+                // The v2 front end wires a chain's carry-out to the bare
+                // `CO` pin (fast.rs reads it as the CO3 fallback); without
+                // this the carry never reaches the next group in emitted
+                // models (sim-gaps lane, Nov 29, 2026).
+                if co_nets[3].is_none() {
+                    co_nets[3] = pin_ix.net_on(cname, "CO").map(|s| resolve(s).to_string());
+                }
                 raw_ops.push(VerilateCombOp::Carry4 {
                     cell_name: cname.to_string(),
                     ci_net,
                     cyinit_net,
+                    cyinit_attr: matches!(cell.attrs.get("CYINIT"), Some("1" | "true" | "TRUE")),
                     di_nets,
                     s_nets,
                     o_nets,
@@ -520,6 +532,7 @@ pub fn emit_cpp_cycle_model(design: &Design) -> String {
                 cell_name,
                 ci_net,
                 cyinit_net,
+                cyinit_attr,
                 di_nets,
                 s_nets,
                 o_nets,
@@ -528,8 +541,12 @@ pub fn emit_cpp_cycle_model(design: &Design) -> String {
                 let cid = sanitize_ident(cell_name);
                 let c0 = if ci_net.is_some() {
                     net_expr_cpp(ci_net.as_deref())
-                } else {
+                } else if cyinit_net.is_some() {
                     net_expr_cpp(cyinit_net.as_deref())
+                } else if *cyinit_attr {
+                    "1ULL".to_string()
+                } else {
+                    net_expr_cpp(None)
                 };
                 out.push_str(&format!("        uint64_t c_{cid} = {c0};\n"));
                 for i in 0..4 {
@@ -770,6 +787,7 @@ pub fn emit_rust_cycle_model(design: &Design) -> String {
                 cell_name,
                 ci_net,
                 cyinit_net,
+                cyinit_attr,
                 di_nets,
                 s_nets,
                 o_nets,
@@ -778,8 +796,12 @@ pub fn emit_rust_cycle_model(design: &Design) -> String {
                 let cid = sanitize_ident(cell_name);
                 let c0 = if ci_net.is_some() {
                     net_expr_rust(ci_net.as_deref())
-                } else {
+                } else if cyinit_net.is_some() {
                     net_expr_rust(cyinit_net.as_deref())
+                } else if *cyinit_attr {
+                    "1u64".to_string()
+                } else {
+                    net_expr_rust(None)
                 };
                 out.push_str(&format!("        let mut c_{cid}: u64 = {c0};\n"));
                 for i in 0..4 {

@@ -528,10 +528,20 @@ impl LevelizedSchedule {
                         Some(s) => intern_net(resolve(s), &mut net_names, &mut net_ids),
                         None => NET_UNCONNECTED,
                     };
-                    let cyinit_net = match pin_ix.net_on(cname, "CYINIT") {
+                    let mut cyinit_net = match pin_ix.net_on(cname, "CYINIT") {
                         Some(s) => intern_net(resolve(s), &mut net_names, &mut net_ids),
                         None => NET_UNCONNECTED,
                     };
+                    // Chain heads carry CYINIT as a cell attribute, not a
+                    // pin (v2/lower.rs); honor it when no CI/CYINIT pin is
+                    // connected so a subtractor does not sim with cin=0
+                    // (sim-gaps lane, Nov 29, 2026; same rule as sby.rs).
+                    if ci_net == NET_UNCONNECTED
+                        && cyinit_net == NET_UNCONNECTED
+                        && matches!(c.attrs.get("CYINIT"), Some("1" | "true" | "TRUE"))
+                    {
+                        cyinit_net = NET_ONE;
+                    }
                     let mut di_nets = [NET_ZERO; 4];
                     let mut s_nets = [NET_ZERO; 4];
                     let mut o_nets = [NET_UNCONNECTED; 4];

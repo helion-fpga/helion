@@ -335,12 +335,11 @@ fn resynth_wired_path_keeps_values_and_s_luts() {
     // Values: y is always 0 (u ^ u), z = u ^ (b & c). The carry chain's
     // inputs are checked too: each Carry4 S net is a LUT output holding
     // a_i ^ b_i (the adder propagate), sampled here. The sum bits
-    // themselves (s = a + b) are NOT sampled: they are Carry4 O outputs,
-    // and helion-sim reads those wrong today (pre-existing gap, NOT a
-    // resynthesis bug: with resynthesis disabled the same design reads
-    // 68 for 0xff + 0x55 = 84, wrong only in bit 4, the first bit of the
-    // second Carry4, i.e. the inter-Carry4 CO to CI chain is read as 0;
-    // fixing that sampler is helion-sim scope, outside this lane).
+    // themselves (s = a + b) are Carry4 O outputs; they are sampled now
+    // (sim-gaps lane, Nov 29, 2026, fixed the legacy sampler that used
+    // to read the inter-Carry4 CO-to-CI chain as 0: with resynthesis
+    // disabled the same design read 68 for 0xff + 0x55 = 84, wrong only
+    // in bit 4, the first bit of the second Carry4).
     let mut d = s.design.clone();
     bit_blast_ports(&mut d);
     // Carry4 S nets in cell order (u_cc0_c0 covers bits 0..3, c1 bits 4..7).
@@ -382,6 +381,17 @@ fn resynth_wired_path_keeps_values_and_s_luts() {
         }
         assert_eq!(got_y, 0, "resynth: a={a:#x} b={b:#x} c={c:#x} y must be 0 (u ^ u)");
         assert_eq!(got_z, expect_z, "resynth: a={a:#x} b={b:#x} c={c:#x} z");
+        let mut got_s = 0u64;
+        for i in 0..8 {
+            if sim.sample(&format!("s_{i}")).unwrap_or(0) & 1 == 1 {
+                got_s |= 1 << i;
+            }
+        }
+        assert_eq!(
+            got_s,
+            (a + b) & 0xff,
+            "resynth: a={a:#x} b={b:#x} s must be a+b"
+        );
         for (i, net) in s_nets.iter().enumerate() {
             let got = sim.sample(net).unwrap_or(0) & 1;
             let expect = ((a ^ b) >> i) & 1;
@@ -406,8 +416,9 @@ fn resynth_wired_path_keeps_values_and_s_luts() {
 /// either way, but the effective count drops by 5 per counter.
 /// Values: the S nets are the propagate (`a_k` for k >= 1); bit 0 is
 /// covered by `plus_one_chain_folds_low_bit_into_cyinit` below. The
-/// sum bits themselves are Carry4 O outputs, which helion-sim reads
-/// wrong today (pre-existing gap, see the resynth test above).
+/// sum bits themselves are Carry4 O outputs; they are sampled now (the
+/// sim-gaps lane, Nov 29, 2026, fixed the legacy sampler that read
+/// them as 0, see the resynth test above).
 #[test]
 fn short_one_sided_add_uses_a_carry_chain() {
     let d = synth(
@@ -452,6 +463,13 @@ fn short_one_sided_add_uses_a_carry_chain() {
             let expect = (a >> i) & 1;
             assert_eq!(got, expect, "a={a} S net {net} (bit {i}) must be a");
         }
+        let mut got_y = 0u64;
+        for i in 0..5 {
+            if sim.sample(&format!("y_{i}")).unwrap_or(0) & 1 == 1 {
+                got_y |= 1 << i;
+            }
+        }
+        assert_eq!(got_y, (a + 1) & 0x1f, "a={a} y must be a+1");
     }
 }
 
@@ -1298,13 +1316,20 @@ fn addsub_mux_with_comparisons_is_one_fused_carry_chain() {
         let want = if sub { a.wrapping_sub(b) } else { a.wrapping_add(b) };
         assert_eq!(got, want, "addsub+cmps y: a={a:#010x} b={b:#010x} sub={sub}");
         assert_eq!(sim.sample("eq").unwrap_or(0), u64::from(a == b), "eq: a={a:#010x} b={b:#010x}");
-        // ltu/lts are NOT sim-checked here: helion-sim has two
-        // pre-existing Carry4 gaps that block them (the sim ignores the
-        // CYINIT attribute on plain sub-chain heads, and a LUT reading
-        // a Carry4 O output can be scheduled before the Carry4, so the
-        // comparison's NOT-of-carry-out reads stale; the bare
-        // comparison design sims ltu = 1 for every input with no mux
-        // present). The counts above still pin the structure.
+        // Sim-gaps lane (Nov 29, 2026): the two Carry4 gaps that blocked
+        // these checks are fixed (the sim honors the CYINIT attribute
+        // on plain sub-chain heads, and the legacy sampler evaluates
+        // Carry4 O nets), so ltu/lts are sim-checked now.
+        assert_eq!(
+            sim.sample("ltu").unwrap_or(0),
+            u64::from(a < b),
+            "ltu: a={a:#010x} b={b:#010x}"
+        );
+        assert_eq!(
+            sim.sample("lts").unwrap_or(0),
+            u64::from((a as i32) < (b as i32)),
+            "lts: a={a:#010x} b={b:#010x}"
+        );
     }
 }
 
