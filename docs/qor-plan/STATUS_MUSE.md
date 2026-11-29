@@ -2035,3 +2035,171 @@ guard is flagged, not hidden.
   ABC table are unsourced (no vivado.json entry); no ratio is
   claimed for either design until a sourced Vivado number exists.
 - Procedural-loop popcount still 0 cells (G127 residual, unchanged).
+
+## Shifter lane: one-hot rotate muxes as barrel shifters (Nov 28, 2026)
+
+Base fm/qor-size-4.5 at 2fdc7c46. Branch fm/qor-size-4.5-shifter.
+Code commit 78bd3b83 (docs: this section). Scope: synth/inference/
+mapping only (`crates/helion-sv/src/v2/lower.rs`, `Blaster`, plus six
+tests in `crates/helion-sv/tests/v2_xilinx_mapping.rs`); no timing,
+place, or route code.
+
+### Cause (verified on the base tip before fixing)
+
+`ip/h_rot_mm/h_rot_mm.v` is a 32-bit rotate by a 5-bit amount written
+as a 32-way one-hot mux per bit, twice: `rol` (32 arms
+`{32{n==k}} & rotated d`) and `ror` (same, right), selected by
+`rot_w = dir_r ? ror : rol`, registered into `result` on a go pulse,
+with MMIO regs (data_r, amt_r, dir_r, do_rot, result, mm_rdata).
+Measured on the base tip with a TEMP probe
+(`crates/helion-xilinx7/tests/shifter_flow.rs`, deleted; logs
+`~/workspace/shifter-flow-base.log` and `~/workspace/shifter-micros.log`):
+
+- Full `h_rot_mm` (v2 flow): 1301 packed LUTs / 103 FFs / 0 Carry4 /
+  0 DSP / lut_depth 4. Resynthesis finds 0 cones there and its sweep
+  skips over 512 LUTs. The mapper had already taken it 1489 to 1301.
+- Combinational micro, both directions one-hot: 1266 LUTs.
+  Rol-only one-hot: 696. Ror-only one-hot: 696. The 32 equality
+  compares alone are 32 LUTs; the rest is the 32-way mux per bit.
+- A plain barrel shifter is 5 stages x 32 bits = 160 LUTs, and a
+  single-direction shift-op form measures 169. The CPU lane's
+  barrel-shifter micro measured 160, exactly ideal, so the v2 front
+  end lowers shift operators fine: the gap is the one-hot form, not
+  shift recognition. The ABC experiment called it a structure gap
+  (32-way mux, not a barrel shifter; ABC 1346, Yosys 1258, neither
+  recovers it).
+- The DAG shape, dumped from `Blaster::bit` (TEMP debug, removed):
+  a left-deep Or tree of 32 `And(perm, mask)` arms, where the mask
+  is `Concat([Eq(sel, k); 32])` and the perm is `data` itself (k=0)
+  or a two-part concat of slices of one bus. That shape is what the
+  matcher below is written against, not the source text.
+- Vivado 199 for h_rot_mm is as recorded in the ABC table; it is NOT
+  in `tools/qor/vivado.json` (designs: blinky, pico, ibex,
+  bram_fill, dsp_fill_prims, mmcm), so no ratio is claimed as
+  verified. The structural argument stands on its own: one fused
+  bidirectional shifter is 160 LUTs and the MMIO around it is about
+  39, so 199 is the structural floor for this RTL.
+
+### What moved and why
+
+`Blaster::bit` in `v2/lower.rs` now recognises a whole-RHS one-hot
+rotate mux, mirroring the frontend2 popcount pre-step: an `Or` tree
+of `replicate(sel == k) & rotate(data, k)` arms, one arm per `k` in
+`0..w`, all over the same `(data, sel)` and the same direction, with
+the selector exactly `log2(w)` bits wide, lowered as a barrel
+shifter (`rotate_barrel`, one LUT6 per bit per stage). A
+`Mux(dir, ror, rol)` over the same `(data, sel)` with opposite
+directions shares one fused bidirectional shifter: each stage bit is
+one 5-input function of the stage select, `dir`, the bit, and its
+two rotated sources, so the mapper covers it as one LUT6. The
+`whole` map is read by the `Op::Or` and `Op::Mux` arms, the same
+pattern as the Add arms. Two matcher subtleties, both found by
+measurement on the micro forms, not by reasoning:
+
+- The k=16 arm (and k=0) is direction-neutral: a left rotate by 16
+  and a right rotate by 16 are the same function, so the perm matches
+  the left check and the arm must not break direction agreement.
+  Before this fix ror-only stayed at 696 while rol-only went to 96.
+- The `And` operand order varies by construction (mask first in one
+  tree, perm first in the other), so the arm matcher must try both
+  orders without bailing on the first: a `?` inside the order loop
+  returned None for the whole arm when the mask was second. Before
+  this fix the fused form measured 792 (one barrel plus one one-hot)
+  instead of 160.
+
+Micro counts after the fix (combinational, v2 front end): rol-only
+696 to 96, ror-only 696 to 96, both directions one-hot 1266 to 160.
+The single-direction 96 (not 160) is the mapper pair-merging two
+stages into one 4:1 mux LUT6 per bit; the fused 160 cannot
+pair-merge (two fused stages need 7 inputs). The shift-op forms are
+unchanged (both directions 363, rol-only 169): they build two
+separate shifters plus a direction mux, and this lane does not fuse
+shift operators, only the one-hot form.
+
+### Per-design table (base 2fdc7c46 to tip 78bd3b83; packed / effective / lut_depth)
+
+| design | before | after | Carry4 | Vivado | ratio |
+| --- | --- | --- | --- | --- | --- |
+| h_rot_mm | 1301 / 1301 / 4 | 199 / 199 / 3 | 0 | 199* | 1.00x* |
+| carry_add_sub_cmp | 158 / 158 / 3 | 158 / 158 / 3 | 0 | - | - |
+| zedboard_mmcm | 155 / 39 / 3 | 155 / 39 / 3 | 33 | 37 | 1.05x |
+| h_hamming | 88 / 88 / 8 | 88 / 88 / 8 | 0 | - | - |
+| h_iir_biquad | 174 / 174 / 1 | 174 / 174 / 1 | 28 | - | - |
+| dsp_wide_regs | 1110 / 1110 / 1 | 1110 / 1110 / 1 | 305 | - | - |
+| h_popcount | 65 / 65 / 8 | 65 / 65 / 8 | 0 | - | - |
+| serv_aligner | 98 / 67 / 1 | 98 / 67 / 1 | 8 | - | - |
+| dsp_comb | 82 / 70 / 2 | 82 / 70 / 2 | 15 | - | - |
+| h_mask_gen | 345 / 345 / 4 | 345 / 345 / 4 | 0 | - | - |
+| pico | 1405 / 1375 / 6 | 1405 / 1375 / 6 | 74 | 877 | 1.57x |
+| ibex | 5540 / 5287 / 17 | 5540 / 5287 / 17 | 107 | 3532 | 1.50x |
+
+* Vivado 199 for h_rot_mm is the ABC-table figure, not in
+vivado.json; the 1.00x is a match against that recorded figure, not
+a verified Vivado parity claim. Only h_rot_mm moves; the other 11
+designs are byte-identical on packed, effective, lut_depth, FF, and
+Carry4. h_rot_mm depth 4 to 3 (the barrel shifter is shallower than
+the 32-way mux tree); no other depth moves. The tip FLOW lines in
+`~/workspace/shifter-flow-tip.log` (committed tree) are
+byte-identical to the pre-commit fix run
+`~/workspace/shifter-flow-fix2.log`.
+
+### Guards (on the committed tree 78bd3b83)
+
+- helion-sv: 481 passed / 0 failed across 22 targets
+  (baseline 475 plus 6 new tests), log
+  `~/workspace/shifter-sv-committed.log`. All 6 new tests
+  individually ok (4 value-checked, 2 negative gates).
+- helion-vhdl: 62 passed / 0 failed, log
+  `~/workspace/shifter-vhdl-committed.log`.
+- helion-lib: 20 passed / 0 failed, log
+  `~/workspace/shifter-lib-committed.log`.
+- helion-ir: 44 passed / 0 failed, log
+  `~/workspace/shifter-ir-committed.log`.
+- svcheck and x7v honestly blocked on this VM (no verilator 5.x,
+  no prjxray DB); not claimed.
+- 0 em dashes in the diff.
+
+### Tests
+
+Six new tests in `crates/helion-sv/tests/v2_xilinx_mapping.rs`,
+following the frontend2 pattern (`synth()` helper,
+`bit_blast_ports`, `helion_sim::Sim` value checks):
+
+- `one_hot_rol32_is_a_barrel_shifter`: 96 LUTs / 0 Carry4, values
+  exact over 8 `(d, n)` pairs including the k=16 half turn.
+- `one_hot_ror32_is_a_barrel_shifter`: 96 LUTs / 0 Carry4, values
+  exact over 8 pairs.
+- `one_hot_bidirectional_rotate_is_one_fused_shifter`: 160 LUTs /
+  0 Carry4, values exact over 12 `(d, n, dir)` pairs, both
+  directions.
+- `one_hot_rol8_is_a_barrel_shifter`: 16 LUTs / 0 Carry4, values
+  exact over 7 pairs (pins the width generality).
+- `incomplete_one_hot_rotate_is_not_a_barrel_shifter`: 633 LUTs
+  (a 31-arm mux stays one-hot; pins the arm-count gate).
+- `wide_selector_one_hot_rotate_is_not_a_barrel_shifter`: 640 LUTs
+  (a 32-bit rotate driven by a 6-bit selector stays one-hot; pins
+  the selector-width gate).
+
+### Residuals
+
+- The fused shifter is 160 LUTs while two single-direction
+  shifters would be 96 + 96 = 192 plus a 32-LUT direction mux =
+  224: the fused form wins, but a single-direction rotate is 96,
+  not 160, because the mapper pair-merges its stages. No further
+  gain is available from stage merging in the fused form (two fused
+  stages need 7 inputs).
+- Shift operators are not fused: `(d << n) | (d >> (32 - n))`
+  still builds two shifters (363 for both directions). Fusing
+  shift-op rotates is a separate matcher, not done here.
+- The Vivado 199 figure for h_rot_mm remains unverified (not in
+  vivado.json); the 199-to-199 equality is a match against the
+  recorded ABC-table figure, not a verified Vivado parity claim.
+- The `enable()` walk visits the rol/ror arms before `bit()` on the
+  fused mux, so single-direction barrel shifters are built for both
+  arms and then discarded when the fused shifter is used; they are
+  dead AIG nodes and the mapper drops them (the 199 total proves it:
+  160 fused + about 39 MMIO, with no single-shifter LUTs in the
+  netlist). The pre-fix MMIO delta was 35 (1301 - 1266); the
+  post-fix rest is about 39 (199 - 160), the 4-LUT difference is the
+  enable muxing around the new shifter outputs, not separately
+  measured.
