@@ -3949,3 +3949,143 @@ pre-existing ones (LUT idx line, two VPI lines).
   route behavior end-to-end with x7v on the cluster (needs
   DeepSeek/cluster, not runnable from this VM).
 
+
+## Area-recovery round 2 status (this lane, Nov 29, 2026)
+
+Branch fm/qor-size-4.5-area-recov, base 5a4277aa (code identical
+to b8c3d517). Code commit 986be4a7. Scope: v2 mapper only
+(`crates/helion-sv/src/v2/lower.rs`) plus test pins in
+helion-sv and helion-xilinx7. No timing, place, route, or
+packer code touched. RESEARCH rank 8 remainder (sections
+1.1, 1.6.1, 1.9): the mapper lane already implemented
+area-flow cut-cover selection plus ONE exact local-area
+recovery pass; this lane iterates the recovery a second
+time. Depth is pinned alongside LUT counts on every design.
+
+### The change
+
+`Mapper::recover` in `crates/helion-sv/src/v2/lower.rs` now
+runs two rounds and keeps the better one:
+
+- Round 1 is the existing behavior: the area-flow cover
+  plus one exact recovery (`recover_once`, renamed from the
+  old `recover` body).
+- Round 2 recomputes area flows from the round-1 cover
+  (new `reflow`: each cut's flow is 1 plus the sum of its
+  leaves' flows under the cover; each node's flow is its
+  chosen cut's flow shared over AIG fanouts, bottom-up),
+  re-selects the flow cover from those flows (new
+  `reselect_flow_cover`, same level cap via `select_cut`
+  on worst-case levels from `level0`), then runs exact
+  recovery again (`recover_once`).
+- Keep-best by exact LUTs then depth (`cover_stats`).
+  Each round alone never leaves the cover worse than the
+  depth-optimal baseline cover (the mapper lane's revert
+  rule is preserved inside `recover_once`), so round 2
+  can only help or tie.
+
+Diff: 1 file, +98/-18 in lower.rs (plus pin updates).
+
+### FLOW table (packed/effective, depth)
+
+Baseline is 5a4277aa (`~/workspace/area-recov-baseline-muxf.log`,
+2 passed, 207.71s); after is 986be4a7
+(`~/workspace/area-recov-muxf.log`, 2 passed, 147.26s).
+Vivado: pico 877, ibex 3532; h_rot_mm 199 and
+carry_add_sub_cmp 44 are ABC-table figures, not in
+vivado.json.
+
+| Design | Before packed/eff/depth | After packed/eff/depth | Delta |
+|--------|-------------------------|------------------------|-------|
+| h_rot_mm | 135/135/2 | 135/135/2 | 0 |
+| carry_add_sub_cmp | 42/42/1 | 42/42/1 | 0 |
+| zedboard_mmcm | 155/39/3 | 155/39/3 | 0 |
+| h_hamming | 88/88/8 | 84/84/8 | -4 |
+| iir_fir_filter | 174/174/1 | 174/174/1 | 0 |
+| dsp_wide_regs | 1110/1110/1 | 1110/1110/1 | 0 |
+| h_popcount | 65/65/8 | 63/63/8 | -2 |
+| serv | 98/67/1 | 98/67/1 | 0 |
+| dsp_comb | 82/70/2 | 82/70/2 | 0 |
+| h_mask_gen | 95/95/4 | 95/95/4 | 0 |
+| picorv32 | 1393/1363/6 | 1371/1341/6 | -22 |
+| ibex | 5334/5081/17 | 5334/5081/17 | 0 |
+
+Total packed delta -28. No depth regression on any design.
+Pico 1371/877 = 1.56x (was 1.59x); Ibex 5334/3532 = 1.51x
+(unchanged). The 1.2x CPU targets are still NOT met.
+
+The gains come from the second round's reflowed cover
+finding cheaper cuts that the first round's area flows
+priced too high: the hamming/popcount Wallace trees drop
+4 and 2 LUTs, and Pico drops 22 (MUXF 31, Carry4 74, FF
+516 all unchanged; the drop is plain LUTs). Ibex gains
+nothing: its cover is already at the flow/recovery fixed
+point for this cut set, so round 2 ties round 1 and the
+keep-best keeps round 1.
+
+Micro pins moved the same way (all improvements, in
+`crates/helion-sv/tests/v2_xilinx_mapping.rs`): popcount32
+58 to 56, hamming32 77 to 73, ibex_alu B-negation fusion
+642 to 641 (unfused 665, carries still 9, depth still 9).
+
+### Guards (on the committed tree)
+
+- helion-sv: 500/0 across 23 result lines
+  (`~/workspace/area-recov-guards-sv2.log`; the earlier
+  pre-pin run `~/workspace/area-recov-guards-sv.log` was
+  488 passed / 3 failed, all three the improved pins
+  above, confirmed by re-running the
+  `v2_xilinx_mapping` target at 38/0 including the sim
+  value checks, `~/workspace/area-recov-guards-sv-mapping.log`).
+- helion-sim: 66/0
+  (`~/workspace/area-recov-guards-sim.log`).
+- helion-vhdl: 62/0
+  (`~/workspace/area-recov-guards-vhdl.log`).
+- helion-lib: 20/0
+  (`~/workspace/area-recov-guards-lib.log`).
+- helion-ir: 45/0
+  (`~/workspace/area-recov-guards-ir.log`).
+- helion-xilinx7 lib: 171/4, the 4 being the known
+  environmental failures, adjudicated from the log: 3
+  missing PSS2.sdf (ps7 clocked_ports, ps7
+  sdf_takes_the_slow_corner_maximum, timing
+  ps7_ends_are_timed), 1 xc7a100t not in the prjxray DB
+  (xdevice exact_search_can_expand_the_whole_device)
+  (`~/workspace/area-recov-guards-x7lib.log`).
+- muxf_flow: 2/0, all 12 FLOW lines verified
+  (`~/workspace/area-recov-muxf.log`).
+- vhdl_carry_flow: 4/0
+  (`~/workspace/area-recov-guards-vhdlcarry.log`).
+- svcheck and x7v blocked (no verilator 5.x, no prjxray DB
+  on this VM), as on the tip.
+
+Guard process notes: one fixed FLOW run
+(`~/workspace/area-recov-fixed-muxf.log`) was killed by a
+VM/service restart mid-muxf_probe with only 4 FLOW lines
+flushed; a probe run with the assert temporarily neutered
+(`~/workspace/area-recov-fixed-muxf3.log`) produced the
+full table, and the pinned re-run after the pin update
+(`~/workspace/area-recov-muxf.log`) confirms it. A
+`cargo fmt --check` pass found one deviation in this
+lane's new lines (the `cut.flow` expression in `reflow`);
+fixed and folded into the code commit, so the committed
+new lines are fmt-clean and the remaining `rustfmt
+--check` diffs in lower.rs are pre-existing (repo-wide
+on this toolchain, as recorded by the verilate-mul lane).
+
+### Residuals
+
+- Round 2 buys nothing on Ibex and on 8 of the 12 designs:
+  the recovery is at a fixed point for the current 32-cut
+  set on those designs. A third round would reflow from
+  the same cover and re-select the same cuts, so it is
+  not expected to move anything further; not run.
+- The 1.2x CPU targets are still not met (Pico 1.56x,
+  Ibex 1.51x). The largest remaining CPU mechanism is
+  still dual-output LUT6_2 packing (greedy Pico minus
+  221, Ibex minus 713), BLOCKED on place/route O5
+  driver-net support, DeepSeek's territory.
+- Next in recorded order: confirm the pico-mux fused
+  chain's route behavior end-to-end with x7v on the
+  cluster (needs DeepSeek/cluster, not runnable from
+  this VM).
