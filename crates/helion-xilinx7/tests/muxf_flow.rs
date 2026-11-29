@@ -147,7 +147,9 @@ fn muxf_flow() {
     unsafe { std::env::set_var("HELION_DEFINES", "VERILATOR") };
     // (packed, effective, lut_depth, muxfs_packed). Base 8fe619c0:
     // rot_mm 199/199/3/0, pico 1405/1375/6/0, ibex 5540/5287/17/0, the
-    // other nine designs unchanged. Vivado LUTs for the moved designs:
+    // other nine designs unchanged. Maskgen lane (Nov 29, 2026): the
+    // one-hot shift recognizer moved mask_gen 345 to 95 packed (107
+    // MUXF cells), depth still 4. Vivado LUTs for the moved designs:
     // h_rot_mm 199 (ABC-table figure, not in vivado.json), pico 877,
     // ibex 3532.
     let cases: &[(&str, &str, &str, (usize, usize, usize, usize))] = &[
@@ -160,7 +162,7 @@ fn muxf_flow() {
         ("popcount", "ip/h_popcount/h_popcount.v", "h_popcount", (65, 65, 8, 0)),
         ("serv", "examples/serv/serv_aligner.v", "serv_aligner", (98, 67, 1, 0)),
         ("dsp_comb", "tools/svcheck/tests_hard/dsp_comb.sv", "dsp_comb", (82, 70, 2, 0)),
-        ("mask_gen", "ip/h_mask_gen/h_mask_gen.v", "h_mask_gen", (345, 345, 4, 0)),
+        ("mask_gen", "ip/h_mask_gen/h_mask_gen.v", "h_mask_gen", (95, 95, 4, 107)),
         ("pico", "examples/zedboard_pico_soc.sv,third_party/picorv32/picorv32.v", "zedboard_pico_soc", (1394, 1364, 6, 31)),
         ("ibex", "examples/ysyx_ibex.sv,examples/ibex_obs_wrap.sv", "ibex_obs_wrap", (5361, 5108, 17, 487)),
     ];
