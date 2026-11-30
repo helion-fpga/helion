@@ -1,0 +1,254 @@
+//! MUXF lane (Nov 28, 2026): 12-design FLOW table pinning the packed
+//! LUT counts after the MUXF7/MUXF8 pass, plus the idempotency check that
+//! a second application of the pass finds nothing new. Mirrors the
+//! carry-lane probe. Baseline is the carry tip 8fe619c0; only rot_mm,
+//! pico, and ibex move, and only rot_mm changes depth (3 to 2, because
+//! the promoted mux roots no longer count as LUT levels).
+
+use helion_ir::CellKind;
+use helion_xilinx7::pack::{self, Packed7};
+use helion_xilinx7::xdc_flow;
+
+fn repo_root() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+/// Copy of xdc_flow::carry_route_throughs (private there): LUTs that are
+/// single-live-input identity drivers of a Carry4 S net, counted by run.py
+/// as `lut_rt` and subtracted from packed LUTs to get `effective`.
+fn carry_route_throughs(p: &Packed7) -> usize {
+    let tie = |n: &str| match n {
+        "0" | "gnd" | "GND" | "$false" | "const0" => Some(0u64),
+        "1" | "vcc" | "VCC" | "$true" | "const1" => Some(1),
+        _ => None,
+    };
+    let mut readers: std::collections::HashMap<&str, (usize, usize)> =
+        std::collections::HashMap::new();
+    for c in &p.carries {
+        for n in c.s_nets.iter().flatten() {
+            readers.entry(n.as_str()).or_default().0 += 1;
+        }
+    }
+    let others = p
+        .luts
+        .iter()
+        .flat_map(|l| l.input_nets.iter().flatten())
+        .chain(p.ffs.iter().flat_map(|f| {
+            [Some(&f.d_net), f.ce_net.as_ref(), f.sr_net.as_ref()]
+                .into_iter()
+                .flatten()
+        }))
+        .chain(p.iobs.iter().map(|i| &i.net));
+    for n in others {
+        readers.entry(n.as_str()).or_default().1 += 1;
+    }
+    p.luts
+        .iter()
+        .filter(|l| {
+            let live: Vec<usize> = (0..6)
+                .filter(|&k| {
+                    l.input_nets[k]
+                        .as_deref()
+                        .is_some_and(|n| tie(n).is_none())
+                })
+                .collect();
+            let [k] = live[..] else { return false };
+            let dual = p.dual_luts.contains(&l.name);
+            let identity = (0..64u64).all(|a| {
+                let held = (0..6).all(|j| {
+                    l.input_nets[j]
+                        .as_deref()
+                        .and_then(tie)
+                        .is_none_or(|v| (a >> j) & 1 == v)
+                });
+                !held || (dual && a & 32 == 0) || (l.init >> a) & 1 == (a >> k) & 1
+            });
+            if !identity {
+                return false;
+            }
+            let s_reads = readers.get(l.output_net.as_str()).map_or(0, |r| r.0);
+            let other_reads = readers.get(l.output_net.as_str()).map_or(0, |r| r.1);
+            s_reads > 0 && other_reads == 0
+        })
+        .count()
+}
+
+fn flow_one(name: &str, paths: &str, top: &str) -> (usize, usize, usize, usize) {
+    let root = repo_root();
+    let full = paths
+        .split(',')
+        .map(|p| root.join(p).to_str().unwrap().to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    let mut logs: Vec<String> = Vec::new();
+    let (design, _renames, _rtl) =
+        xdc_flow::synth(&full, Some(top), "v2", &mut |m| logs.push(m.to_string()))
+            .expect("synth");
+    let synth_luts = design
+        .cells
+        .iter()
+        .filter(|c| matches!(c.kind, CellKind::Lut6 { .. }) && !c.is_muxf())
+        .count();
+    let muxf_cells = design
+        .cells
+        .iter()
+        .filter(|c| c.is_muxf())
+        .count();
+    let synth_ff = design
+        .cells
+        .iter()
+        .filter(|c| matches!(c.kind, CellKind::Hff))
+        .count();
+    let synth_carry = design
+        .cells
+        .iter()
+        .filter(|c| matches!(c.kind, CellKind::Carry4))
+        .count();
+    let synth_dsp = design
+        .cells
+        .iter()
+        .filter(|c| matches!(c.kind, CellKind::Mac27 | CellKind::Dsp48e1 { .. }))
+        .count();
+    let depth = design.max_lut_depth();
+    let packed = pack::pack(&design).expect("pack");
+    let lut_rt = carry_route_throughs(&packed);
+    let muxf_log = logs
+        .iter()
+        .find(|l| l.contains("zedbit muxf:"))
+        .cloned()
+        .unwrap_or_default();
+    println!(
+        "FLOW {}: synth_luts={} synth_ff={} synth_carry={} synth_dsp={} lut_depth={} packed={} packed_ff={} packed_carry={} lut_rt={} effective={} muxf_cells={} muxfs_packed={} :: {}",
+        name,
+        synth_luts,
+        synth_ff,
+        synth_carry,
+        synth_dsp,
+        depth,
+        packed.luts.len(),
+        packed.ffs.len(),
+        packed.carries.len(),
+        lut_rt,
+        packed.luts.len() - lut_rt,
+        muxf_cells,
+        packed.muxfs.len(),
+        muxf_log
+    );
+    (
+        packed.luts.len(),
+        packed.luts.len() - lut_rt,
+        depth,
+        packed.muxfs.len(),
+    )
+}
+
+#[test]
+fn muxf_flow() {
+    unsafe { std::env::set_var("HELION_DEFINES", "VERILATOR") };
+    // (packed, effective, lut_depth, muxfs_packed). Base 8fe619c0:
+    // rot_mm 199/199/3/0, pico 1405/1375/6/0, ibex 5540/5287/17/0, the
+    // other nine designs unchanged. Maskgen lane (Nov 29, 2026): the
+    // one-hot shift recognizer moved mask_gen 345 to 95 packed (107
+    // MUXF cells), depth still 4. Ibex B-negation lane (Nov 29, 2026):
+    // the `operand_b_neg` mux fused into the adder chain, ibex 5361
+    // to 5334 packed (5108 to 5081 effective), depth still 17, MUXF
+    // cells 487 to 447 (the fused-away B-mux LUTs no longer promote).
+    // Area-recovery round 2 lane (Nov 29, 2026): the mapper now
+    // recomputes area flows from the round-1 cover, re-selects the
+    // flow cover, and recovers exactly again, keeping the better
+    // round. hamming 88 to 84, h_popcount 65 to 63, pico 1393 to
+    // 1371 packed (1363 to 1341 effective), depth unchanged
+    // everywhere; ibex and the other eight designs do not move.
+    // Vivado LUTs for the moved designs: h_rot_mm 199 (ABC-table
+    // figure, not in vivado.json), pico 877, ibex 3532.
+    let cases: &[(&str, &str, &str, (usize, usize, usize, usize))] = &[
+        ("rot_mm", "ip/h_rot_mm/h_rot_mm.v", "h_rot_mm", (135, 135, 2, 192)),
+        ("carry", "tools/x7v/tests/micro_vhdl/carry_add_sub_cmp.vhd", "top", (42, 42, 1, 0)),
+        ("mmcm", "examples/zedboard_mmcm.sv", "zedboard_mmcm", (155, 39, 3, 0)),
+        ("hamming", "ip/h_hamming/h_hamming.v", "h_hamming", (84, 84, 8, 0)),
+        ("iir", "ip/h_iir_biquad/h_iir_biquad.v", "h_iir_biquad", (174, 174, 1, 0)),
+        ("dsp_wide_regs", "tools/svcheck/tests_hard/dsp_wide_regs.sv", "dsp_wide_regs", (1110, 1110, 1, 0)),
+        ("popcount", "ip/h_popcount/h_popcount.v", "h_popcount", (63, 63, 8, 0)),
+        ("serv", "examples/serv/serv_aligner.v", "serv_aligner", (98, 67, 1, 0)),
+        ("dsp_comb", "tools/svcheck/tests_hard/dsp_comb.sv", "dsp_comb", (82, 70, 2, 0)),
+        ("mask_gen", "ip/h_mask_gen/h_mask_gen.v", "h_mask_gen", (95, 95, 4, 107)),
+        ("pico", "examples/zedboard_pico_soc.sv,third_party/picorv32/picorv32.v", "zedboard_pico_soc", (1371, 1341, 6, 31)),
+        ("ibex", "examples/ysyx_ibex.sv,examples/ibex_obs_wrap.sv", "ibex_obs_wrap", (5334, 5081, 17, 447)),
+    ];
+    for (name, paths, top, expect) in cases {
+        let got = flow_one(name, paths, top);
+        assert_eq!(got, *expect, "{name} FLOW table");
+    }
+}
+
+/// Idempotency check: the flow already applies the pass, so a second
+/// application must find nothing new and pack identically.
+fn probe_one(name: &str, paths: &str, top: &str) {
+    let root = repo_root();
+    let full = paths
+        .split(',')
+        .map(|p| root.join(p).to_str().unwrap().to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    let (design, _renames, _rtl) =
+        xdc_flow::synth(&full, Some(top), "v2", &mut |_| {}).expect("synth");
+    let packed_before = pack::pack(&design).expect("pack");
+    let depth_before = design.max_lut_depth();
+    let mut after = design.clone();
+    let st = helion_ir::pack_muxf7_muxf8_trees(&mut after);
+    let depth_after = after.max_lut_depth();
+    let packed_after = pack::pack(&after).expect("pack after muxf");
+    println!(
+        "MUXF {}: packed {} -> {} (delta {:+}) depth {} -> {} muxf7={} muxf8={} muxfs_packed={}",
+        name,
+        packed_before.luts.len(),
+        packed_after.luts.len(),
+        packed_after.luts.len() as i64 - packed_before.luts.len() as i64,
+        depth_before,
+        depth_after,
+        st.muxf7_packed,
+        st.muxf8_packed,
+        packed_after.muxfs.len()
+    );
+    assert_eq!(st.muxf7_packed, 0, "{name}: second pass must find no MUXF7");
+    assert_eq!(st.muxf8_packed, 0, "{name}: second pass must find no MUXF8");
+    assert_eq!(
+        packed_after.luts.len(),
+        packed_before.luts.len(),
+        "{name}: second pass must not move packed LUTs"
+    );
+    assert_eq!(depth_after, depth_before, "{name}: second pass must not move depth");
+}
+
+#[test]
+fn muxf_probe() {
+    unsafe { std::env::set_var("HELION_DEFINES", "VERILATOR") };
+    probe_one("rot_mm", "ip/h_rot_mm/h_rot_mm.v", "h_rot_mm");
+    probe_one(
+        "carry",
+        "tools/x7v/tests/micro_vhdl/carry_add_sub_cmp.vhd",
+        "top",
+    );
+    probe_one("mmcm", "examples/zedboard_mmcm.sv", "zedboard_mmcm");
+    probe_one("hamming", "ip/h_hamming/h_hamming.v", "h_hamming");
+    probe_one("iir", "ip/h_iir_biquad/h_iir_biquad.v", "h_iir_biquad");
+    probe_one(
+        "dsp_wide_regs",
+        "tools/svcheck/tests_hard/dsp_wide_regs.sv",
+        "dsp_wide_regs",
+    );
+    probe_one("popcount", "ip/h_popcount/h_popcount.v", "h_popcount");
+    probe_one("serv", "examples/serv/serv_aligner.v", "serv_aligner");
+    probe_one("dsp_comb", "tools/svcheck/tests_hard/dsp_comb.sv", "dsp_comb");
+    probe_one("mask_gen", "ip/h_mask_gen/h_mask_gen.v", "h_mask_gen");
+    probe_one(
+        "pico",
+        "examples/zedboard_pico_soc.sv,third_party/picorv32/picorv32.v",
+        "zedboard_pico_soc",
+    );
+    probe_one(
+        "ibex",
+        "examples/ysyx_ibex.sv,examples/ibex_obs_wrap.sv",
+        "ibex_obs_wrap",
+    );
+}

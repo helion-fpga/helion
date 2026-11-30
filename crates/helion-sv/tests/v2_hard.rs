@@ -236,3 +236,153 @@ fn registered_primitive_passes_through() {
     let bad = helion_sv::synth_sv_v2("module y; ZPRIM u (.NOPE(1'b0)); endmodule", "t.sv", None).err().unwrap_or_default();
     assert!(bad.contains("has no port 'NOPE'"), "{bad}");
 }
+
+// G130: a hard cell clocked by a gated clock. The Ibex FPGA register file
+// puts its LUT RAM on the core clock behind prim_generic_clock_gating
+// (latch transparent while clk is low, gated clock = latch & clk). Before
+// the fix the lowerer built hard-cell inputs as data roots, followed the
+// AND into the latch Read, and failed with "a latch is only supported as a
+// clock gate". The fix resolves a hard cell's clock pin through clock_shape
+// to the root clock and folds the gate enable into the cell's enable pins
+// (LUT RAM WE, BRAM EN), so the cell acts only on edges the RTL gates on.
+// The fold reads the latch DATA (the enable level), not the latch output:
+// it is exact for a synchronous enable (stable while clk is high, as in
+// Ibex) and does not capture an enable that toggles while clk is high.
+
+fn g130_lut_and_inputs(d: &Design, driver: &str) -> (u64, Vec<String>) {
+    // The Lut6 driving `driver`, with its INIT and its input nets.
+    let mut found = None;
+    for n in &d.nets {
+        if resolve(n.name) != driver {
+            continue;
+        }
+        for e in &n.endpoints {
+            if e.pin != helion_ir::intern("O") {
+                continue;
+            }
+            let cell = d.cells.iter().find(|c| c.name == e.cell).unwrap();
+            let CellKind::Lut6 { init } = cell.kind else { continue };
+            let mut ins = Vec::new();
+            for n2 in &d.nets {
+                for e2 in &n2.endpoints {
+                    if e2.cell == e.cell && resolve(e2.pin).starts_with('I') {
+                        ins.push(resolve(n2.name).to_string());
+                    }
+                }
+            }
+            found = Some((init, ins));
+        }
+    }
+    found.unwrap_or_else(|| panic!("no Lut6 drives {driver}"))
+}
+
+#[test]
+fn g130_gated_clock_lutram_we_is_folded() {
+    let (d, _) = synth(
+        "module gated_lutram (input clk, input en, input we, input [4:0] wa, input [7:0] wd, input [4:0] ra, output [7:0] rd);
+           logic en_q;
+           logic gclk;
+           always_latch if (!clk) en_q <= en;
+           assign gclk = en_q & clk;
+           logic [7:0] rf [0:31];
+           always_ff @(posedge gclk) if (we) rf[wa] <= wd;
+           assign rd = rf[ra];
+         endmodule",
+    );
+    let rams = boxes(&d).into_iter().filter(|(_, m)| m == "RAM32M").collect::<Vec<_>>();
+    assert_eq!(rams.len(), 2, "32x8 register file is two RAM32M cells, got {rams:?}");
+    for (cell, _) in &rams {
+        assert_eq!(net(&d, cell, "WCLK").as_deref(), Some("clk"), "LUT RAM clock is the root clock, not the gated net");
+        let we = net(&d, cell, "WE").expect("LUT RAM has a WE pin");
+        assert_ne!(we, "we", "WE must be the folded enable, not the plain write enable");
+        let (init, mut ins) = g130_lut_and_inputs(&d, &we);
+        // 0x8888... is the AND of I0 and I1, independent of I2..I5.
+        assert_eq!(init, 0x8888_8888_8888_8888, "WE is we AND the gate enable, got init {init:#x}");
+        ins.sort();
+        assert_eq!(ins, vec!["en".to_string(), "we".to_string()], "WE folds we with the gate data, got {ins:?}");
+    }
+    assert!(
+        !d.nets.iter().any(|n| resolve(n.name).contains("en_q")),
+        "the latch output must not survive as a data net"
+    );
+}
+
+#[test]
+fn g130_gated_clock_bram_en_is_folded() {
+    let (d, _) = synth(
+        "module gated_bram (input clk, input en, input we, input [9:0] a, input [7:0] di, output reg [7:0] q);
+           logic en_q;
+           logic gclk;
+           always_latch if (!clk) en_q <= en;
+           assign gclk = en_q & clk;
+           reg [7:0] mem [0:1023];
+           always @(posedge gclk) begin if (we) mem[a] <= di; q <= mem[a]; end
+         endmodule",
+    );
+    assert_eq!(boxes(&d), vec![("mem_bram0".to_string(), "RAMB18E1".to_string())]);
+    assert_eq!(net(&d, "mem_bram0", "CLKARDCLK").as_deref(), Some("clk"), "BRAM clock is the root clock");
+    // ENARDEN is the port master enable: folding the gate into it gates
+    // both the read and the write on edges the RTL gates off, so WEA stays
+    // the plain write enable.
+    assert_eq!(net(&d, "mem_bram0", "ENARDEN").as_deref(), Some("en"), "BRAM port enable is the gate enable");
+    assert_eq!(net(&d, "mem_bram0", "WEA0").as_deref(), Some("we"), "WEA is gated by ENARDEN, not folded");
+}
+
+// G130: a whole-memory write must not panic the memory inference. The
+// RV32B ALU writes its bit-count partial array whole in always_comb
+// (`bitcnt_partial = '{default: '0};` in ibex_alu); the lvalue has no
+// element step, and mem_write indexed lv.steps[0] on the empty list.
+// The memory is declined (built from flops/LUTs) and the logic keeps its
+// values, checked here with helion-sim.
+
+fn g130_bit_blast_ports(d: &mut Design) {
+    use helion_ir::{intern, Port};
+    let nets: std::collections::HashSet<String> = d.nets.iter().map(|n| resolve(n.name).to_string()).collect();
+    let mut out = Vec::new();
+    for p in &d.ports {
+        let name = resolve(p.name).to_string();
+        let mut any_bit = false;
+        for i in 0..64 {
+            if nets.contains(&format!("{name}_{i}")) {
+                any_bit = true;
+                out.push(Port { name: intern(&format!("{name}_{i}")), dir: p.dir, attrs: p.attrs.clone() });
+            }
+        }
+        if !any_bit {
+            out.push(p.clone());
+        }
+    }
+    d.ports = out;
+}
+
+#[test]
+fn g130_whole_memory_write_falls_back_to_flops() {
+    let (mut d, _) = synth(
+        "module whole_mem (input [5:0] din, output [5:0] dout);
+           logic [5:0] partial [32];
+           logic [5:0] acc;
+           always_comb begin
+             partial = '{default: '0};
+             partial[0] = din;
+             partial[1] = partial[0] + 6'd1;
+             acc = partial[1];
+           end
+           assign dout = acc;
+         endmodule",
+    );
+    assert_eq!(boxes(&d).len(), 0, "a whole-memory write is not a RAM, no BlackBox cell");
+    g130_bit_blast_ports(&mut d);
+    let mut sim = helion_sim::Sim::new(&d);
+    for din in [0u64, 1, 5, 62, 63] {
+        for i in 0..6 {
+            sim.drive_input(&format!("din_{i}"), (din >> i) & 1 == 1).unwrap();
+        }
+        let mut got = 0u64;
+        for i in 0..6 {
+            if sim.sample(&format!("dout_{i}")).unwrap_or(0) & 1 == 1 {
+                got |= 1 << i;
+            }
+        }
+        assert_eq!(got, (din + 1) & 63, "whole-memory write: din={din} must give dout={}", (din + 1) & 63);
+    }
+}

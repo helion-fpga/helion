@@ -73,6 +73,12 @@ fn synth_v2(paths: &[&str], top: Option<&str>, log: &mut dyn FnMut(&str)) -> Res
     helion_sv::v2::srl::set_off(true);
     let mut renames = Vec::new();
     helion_sv::v2::dag::set_carry_arith(std::env::var("HELION_NO_CARRY").is_err());
+    // The VHDL translator has its own carry flag (zb dag.rs CARRY_ARITH,
+    // default false); without it wide VHDL +,-,< are pre-lowered to
+    // prefix-adder gates and v2 never sees a word-level op to chain, so a
+    // 16-bit add/sub/compare costs 158 LUTs with 0 Carry4 instead of 42
+    // with 9. synth_zb sets the zb flag (line 53); synth_v2 must too.
+    helion_zb_front::set_carry_arith(std::env::var("HELION_NO_CARRY").is_err());
     let s = if is_vhdl(paths[0]) {
         let mut src = String::new();
         for p in paths {
@@ -91,6 +97,26 @@ fn synth_v2(paths: &[&str], top: Option<&str>, log: &mut dyn FnMut(&str)) -> Res
     }
     LUT_LEVELS.store(s.depth as usize, std::sync::atomic::Ordering::Relaxed);
     say!(log, "zedbit synth: v2 front end, {} LUTs, {} flops, {} LUT levels", s.luts, s.ffs, s.depth);
+    let rw = &s.resynth.rewrite;
+    match &s.resynth.sweep {
+        Some(sw) => say!(
+            log,
+            "zedbit resynth: rewrite {} -> {} LUTs ({} cones, depth {} -> {}), sweep merged {} (budget_hit={})",
+            rw.luts_before, rw.luts_after, rw.cones_rewritten, rw.depth_before, rw.depth_after,
+            sw.total_merged(), sw.budget_hit
+        ),
+        None => say!(
+            log,
+            "zedbit resynth: rewrite {} -> {} LUTs ({} cones, depth {} -> {}), sweep skipped (over {} LUTs)",
+            rw.luts_before, rw.luts_after, rw.cones_rewritten, rw.depth_before, rw.depth_after,
+            helion_sv::v2::resynth::SWEEP_MAX_LUTS
+        ),
+    }
+    say!(
+        log,
+        "zedbit muxf: {} MUXF7 + {} MUXF8, {} -> {} packable LUTs",
+        s.muxf.muxf7_packed, s.muxf.muxf8_packed, s.resynth.luts_after, s.luts
+    );
     Ok((s.design, renames, Some(s.rtl)))
 }
 

@@ -1347,7 +1347,9 @@ impl Design {
                     }
                 }
             }
-            let lvl = 1 + max_in;
+            // A MUXF7/MUXF8 is a dedicated slice multiplexer, not a LUT:
+            // it adds no LUT level, so its arrival is its fanin level.
+            let lvl = if cells[ci].is_muxf() { max_in } else { 1 + max_in };
             arrival[ci] = lvl;
             state[ci] = 2;
             lvl
@@ -1387,6 +1389,7 @@ impl Design {
         let mut rev_state = vec![0u8; n];
         fn dfs_rev(
             ci: usize,
+            cells: &[Cell],
             lut_fanouts: &[Vec<usize>],
             rev: &mut [usize],
             state: &mut [u8],
@@ -1400,7 +1403,9 @@ impl Design {
             state[ci] = 1;
             let mut max_out = 0usize;
             for &fo_ci in &lut_fanouts[ci] {
-                let d = 1 + dfs_rev(fo_ci, lut_fanouts, rev, state);
+                // A MUXF fanout adds no LUT level; a LUT fanout adds one.
+                let d = dfs_rev(fo_ci, cells, lut_fanouts, rev, state)
+                    + if cells[fo_ci].is_muxf() { 0 } else { 1 };
                 if d > max_out {
                     max_out = d;
                 }
@@ -1413,7 +1418,7 @@ impl Design {
         for ci in 0..n {
             if matches!(self.cells[ci].kind, CellKind::Lut6 { .. }) && rev_state[ci] == 0 {
                 let _ = o_pin;
-                dfs_rev(ci, &lut_fanouts, &mut rev, &mut rev_state);
+                dfs_rev(ci, &self.cells, &lut_fanouts, &mut rev, &mut rev_state);
             }
         }
 

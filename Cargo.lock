@@ -1925,6 +1925,7 @@ dependencies = [
  "helion-pack",
  "helion-place",
  "helion-route",
+ "helion-sim",
  "rayon",
  "sv-parser",
  "varisat",
@@ -2015,6 +2016,7 @@ dependencies = [
  "helion-pack",
  "helion-place",
  "helion-route",
+ "helion-sim",
  "helion-sv",
 ]
 
@@ -2032,6 +2034,7 @@ version = "4.5.0"
 dependencies = [
  "helion-backend",
  "helion-ir",
+ "helion-sim",
  "helion-sv",
  "helion-vhdl",
  "helion-zb-front",

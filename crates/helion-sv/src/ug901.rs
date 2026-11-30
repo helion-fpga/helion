@@ -13,9 +13,11 @@ use bumpalo::Bump;
 use helion_ir::{resolve, CellKind, Design};
 
 use crate::{
-    addr_match_expr, bit_name, care_mask, clog2_u, emit_small_lut, normalize_mul_operands,
-    sig_depth, sig_width, simple_word_enable, str_param_hash, unpacked_word_q, word_ce_mux, Aig,
-    Expr, RExpr, Rtl, Signal, Tok,
+    addr_match_expr, bit_name, care_mask, clog2_u, emit_carry4_add_buses,
+    emit_carry4_sub_buses, emit_small_lut, extract_arith_operand_nets,
+    lut6_from_i012, normalize_mul_operands, rexpr_post_order, sig_depth, sig_width,
+    simple_word_enable, str_param_hash, unpacked_word_q, word_ce_mux, Aig, Expr, RExpr,
+    RIPPLE_ADD_MAX, Rtl, Signal, Tok,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1381,6 +1383,1524 @@ fn extract_add_sub_operands<'a>(e: &RExpr<'a>) -> Option<(&'a str, &'a str, Opti
     }
 }
 
+/// G126: Vivado DSP inference threshold (UG902 v2020.1 Table 15, p.170).
+/// "Multiplications which are >= 10 bits are implemented on a DSP48 macro
+/// cell. Multiplication lower than this limit are implemented using LUTs."
+/// A multiply is at least 10 bits when its wider operand is at least 10
+/// bits, so DSP iff max(wa, wb) >= 10 and both operands below 10 go to LUTs.
+const VIVADO_DSP_MIN_BITS: usize = 10;
+
+/// Coverage: the single DSP-or-LUT decision (UG902 v2020.1 Table 15, p.170).
+/// "Multiplications which are >= 10 bits are implemented on a DSP48 macro
+/// cell. Multiplication lower than this limit are implemented using LUTs."
+/// A multiply is at least 10 bits when its wider ELABORATED operand is at
+/// least 10 bits, so DSP iff max(wa, wb) >= 10 and both operands below 10
+/// go to LUTs. Every lowering site consults this one function: the
+/// whole-RHS matcher below, the embedded-multiply splice, and the
+/// flatten-cap exemption in lib.rs (through `whole_mul_form_eligible`).
+/// The widths are elaborated widths, not source widths: a slice a[7:0] of
+/// a 16-bit signal is 8 bits, a constant is its declared width, a concat
+/// is the sum of its part widths.
+fn mul_uses_dsp(wa: usize, wb: usize) -> bool {
+    wa.max(wb) >= VIVADO_DSP_MIN_BITS
+}
+
+/// Elaborated width of a multiply operand: the width Vivado decides on.
+/// Ident is the signal width; Range is the span; Bit is 1; Const is the
+/// declared width; Concat is the sum of the part widths. None when a width
+/// cannot be determined (unknown signal, out-of-range select).
+fn mul_operand_width(e: &RExpr<'_>, wmap: &HashMap<&str, usize>) -> Option<usize> {
+    match e {
+        RExpr::Ident(s) => wmap.get(s).copied().filter(|w| *w > 0),
+        RExpr::Range(s, lo, hi) => {
+            let sw = wmap.get(s).copied()?;
+            if *hi < *lo || *hi >= sw {
+                return None;
+            }
+            Some(hi - lo + 1)
+        }
+        RExpr::Bit(s, i) => {
+            let sw = wmap.get(s).copied()?;
+            if *i >= sw {
+                return None;
+            }
+            Some(1)
+        }
+        RExpr::Const { width, .. } => Some((*width).max(1)),
+        RExpr::Concat(parts) => {
+            let mut total = 0usize;
+            for p in parts {
+                total = total.checked_add(mul_operand_width(p, wmap)?)?;
+            }
+            if total == 0 || total > 32 {
+                return None;
+            }
+            Some(total)
+        }
+        _ => None,
+    }
+}
+
+/// True when every signal leaf of a multiply operand is a flat (depth 0)
+/// signal, so `mul_operand_bits` cannot fail after the matcher accepted
+/// the form. A depth>0 leaf is an unpacked-array word, which the LUT
+/// lowering cannot wire by bit name.
+fn mul_operand_flat(e: &RExpr<'_>, rtl: &Rtl) -> bool {
+    match e {
+        RExpr::Ident(s) | RExpr::Range(s, _, _) | RExpr::Bit(s, _) => {
+            sig_depth(rtl, s) == 0
+        }
+        RExpr::Const { .. } => true,
+        RExpr::Concat(parts) => parts.iter().all(|p| mul_operand_flat(p, rtl)),
+        _ => false,
+    }
+}
+
+/// The bit nets of a multiply operand, LSB first, materializing constant
+/// operands as Lut6 const cells (one per bit). Concat parts are resolved
+/// one by one and concatenated LSB-first (parts are MSB first, so the
+/// last part holds bit 0). None when the operand cannot be resolved to
+/// bit nets; the matcher guarantees this cannot happen for an accepted
+/// form, so a None here is a hard stop, not a silent fallback.
+fn mul_operand_bits(
+    d: &mut Design,
+    rtl: &Rtl,
+    e: &RExpr<'_>,
+    wmap: &HashMap<&str, usize>,
+    prefix: &str,
+) -> Option<Vec<String>> {
+    match e {
+        RExpr::Concat(parts) => {
+            let mut bits: Vec<String> = Vec::new();
+            for (k, p) in parts.iter().enumerate().rev() {
+                let pw = mul_operand_width(p, wmap)?;
+                let part_prefix = format!("{prefix}_p{k}");
+                let part_bits = mul_operand_bits(d, rtl, p, wmap, &part_prefix)?;
+                if part_bits.len() != pw {
+                    return None;
+                }
+                bits.extend(part_bits);
+            }
+            Some(bits)
+        }
+        _ => {
+            let w = mul_operand_width(e, wmap)?;
+            extract_arith_operand_nets(d, rtl, prefix, e, w)
+        }
+    }
+}
+
+/// Signal-name bit nets, LSB first, for a whole-vector signal.
+fn sig_bits(name: &str, width: usize) -> Vec<String> {
+    let w = width.max(1);
+    (0..w).map(|i| bit_name(name, w, i)).collect()
+}
+
+/// A whole-RHS multiply form the DSP machinery can lower exactly: bare
+/// `a*b`, `a*b+c`, `a*b-c`, or `a0*b0+a1*b1`. The multiply operands are
+/// arbitrary expressions (slice, bit, constant, concat); the addend `c`
+/// of a MAC or sub must be a plain signal (or a slice starting at bit 0)
+/// so the Carry4 add/sub emitters can wire it by name. Other `c` forms
+/// fall back to the splice (the multiply itself still lowers) or the DSP
+/// path. The width checks keep the LUT lowering exact without signedness
+/// info: the low out_w bits of a product need only the low out_w bits of
+/// the operands, and the LUT path computes the same unsigned product the
+/// DSP sim model computes, so signedness is irrelevant here.
+enum WholeMulForm<'a> {
+    Bare {
+        a: &'a RExpr<'a>,
+        b: &'a RExpr<'a>,
+        wa: usize,
+        wb: usize,
+    },
+    Mac {
+        a: &'a RExpr<'a>,
+        b: &'a RExpr<'a>,
+        wa: usize,
+        wb: usize,
+        c: &'a str,
+        wc: usize,
+    },
+    Sub {
+        a: &'a RExpr<'a>,
+        b: &'a RExpr<'a>,
+        wa: usize,
+        wb: usize,
+        c: &'a str,
+        wc: usize,
+    },
+    SumProd {
+        a0: &'a RExpr<'a>,
+        b0: &'a RExpr<'a>,
+        wa0: usize,
+        wb0: usize,
+        a1: &'a RExpr<'a>,
+        b1: &'a RExpr<'a>,
+        wa1: usize,
+        wb1: usize,
+    },
+}
+
+impl<'a> WholeMulForm<'a> {
+    /// True when any product in the form belongs on a DSP.
+    fn uses_dsp(&self) -> bool {
+        match *self {
+            WholeMulForm::Bare { wa, wb, .. } => mul_uses_dsp(wa, wb),
+            WholeMulForm::Mac { wa, wb, .. } | WholeMulForm::Sub { wa, wb, .. } => {
+                mul_uses_dsp(wa, wb)
+            }
+            WholeMulForm::SumProd {
+                wa0, wb0, wa1, wb1, ..
+            } => mul_uses_dsp(wa0, wb0) || mul_uses_dsp(wa1, wb1),
+        }
+    }
+}
+
+/// Match a whole-RHS multiply form. No size decision here: the caller
+/// applies `mul_uses_dsp` (step 1 absorbs only when it is false for every
+/// product; the flatten-cap exemption accepts any size, since a wide form
+/// still lowers exactly through the DSP steps). Returns None for anything
+/// else: mux-wrapped multiplies (handled by the splice), a `c` the
+/// add/sub emitters cannot wire by name, an output wider than the product
+/// (or `c`), and operands wider than the 16-bit array-multiplier limit.
+fn match_whole_mul_form<'a>(
+    rhs: &'a RExpr<'a>,
+    rtl: &Rtl<'a>,
+    wmap: &HashMap<&'a str, usize>,
+    out_w: usize,
+) -> Option<WholeMulForm<'a>> {
+    fn c_signal<'a>(
+        e: &'a RExpr<'a>,
+        wmap: &HashMap<&'a str, usize>,
+    ) -> Option<(&'a str, usize)> {
+        match e {
+            RExpr::Ident(s) => {
+                let w = wmap.get(s).copied()?;
+                if w > 0 {
+                    Some((*s, w))
+                } else {
+                    None
+                }
+            }
+            RExpr::Range(s, lo, hi) => {
+                if *lo != 0 {
+                    return None;
+                }
+                let sw = wmap.get(s).copied()?;
+                if *hi >= sw {
+                    return None;
+                }
+                Some((*s, hi - lo + 1))
+            }
+            _ => None,
+        }
+    }
+    fn mul_widths<'a>(
+        e: &'a RExpr<'a>,
+        rtl: &Rtl<'a>,
+        wmap: &HashMap<&'a str, usize>,
+    ) -> Option<(&'a RExpr<'a>, &'a RExpr<'a>, usize, usize)> {
+        if let RExpr::Mul(x, y) = e {
+            if !mul_operand_flat(x, rtl) || !mul_operand_flat(y, rtl) {
+                return None;
+            }
+            let wa = mul_operand_width(x, wmap)?;
+            let wb = mul_operand_width(y, wmap)?;
+            if wa == 0 || wb == 0 || wa > 16 || wb > 16 {
+                return None;
+            }
+            Some((x, y, wa, wb))
+        } else {
+            None
+        }
+    }
+    if out_w == 0 {
+        return None;
+    }
+    match rhs {
+        RExpr::Mul(..) => {
+            let (a, b, wa, wb) = mul_widths(rhs, rtl, wmap)?;
+            if out_w > wa + wb {
+                return None;
+            }
+            Some(WholeMulForm::Bare { a, b, wa, wb })
+        }
+        RExpr::Add(l, r) => {
+            if let (Some((a0, b0, wa0, wb0)), Some((a1, b1, wa1, wb1))) = (
+                mul_widths(l, rtl, wmap),
+                mul_widths(r, rtl, wmap),
+            ) {
+                if out_w > wa0 + wb0 || out_w > wa1 + wb1 {
+                    return None;
+                }
+                return Some(WholeMulForm::SumProd {
+                    a0, b0, wa0, wb0, a1, b1, wa1, wb1,
+                });
+            }
+            let (m, c_e) = if matches!(*l, RExpr::Mul(..)) {
+                (l, r)
+            } else if matches!(*r, RExpr::Mul(..)) {
+                (r, l)
+            } else {
+                return None;
+            };
+            let (a, b, wa, wb) = mul_widths(m, rtl, wmap)?;
+            let (c, wc) = c_signal(c_e, wmap)?;
+            if out_w > wa + wb || out_w > wc {
+                return None;
+            }
+            Some(WholeMulForm::Mac { a, b, wa, wb, c, wc })
+        }
+        RExpr::Sub(l, r) => {
+            let (a, b, wa, wb) = mul_widths(l, rtl, wmap)?;
+            let (c, wc) = c_signal(r, wmap)?;
+            if out_w > wa + wb || out_w > wc {
+                return None;
+            }
+            Some(WholeMulForm::Sub { a, b, wa, wb, c, wc })
+        }
+        _ => None,
+    }
+}
+
+/// Emit a matched whole-RHS form as LUTs. `tag` is a unique prefix for
+/// constant-operand cells (one prefix per lowered form). The matcher
+/// guarantees every operand resolves to bit nets, so the false arms are
+/// unreachable defense in depth; a false return leaves the assignment on
+/// the DSP path.
+fn emit_whole_mul_form(
+    d: &mut Design,
+    rtl: &Rtl,
+    form: &WholeMulForm,
+    wmap: &HashMap<&str, usize>,
+    lhs: &str,
+    out_w: usize,
+    clk_opt: Option<&str>,
+    tag: &str,
+) -> bool {
+    match form {
+        WholeMulForm::Bare { a, b, .. } => {
+            let Some(a_bits) = mul_operand_bits(d, rtl, a, wmap, &format!("{tag}_0"))
+            else {
+                return false;
+            };
+            let Some(b_bits) = mul_operand_bits(d, rtl, b, wmap, &format!("{tag}_1"))
+            else {
+                return false;
+            };
+            emit_carry4_array_multiplier(d, &a_bits, &b_bits, lhs, out_w, clk_opt);
+            true
+        }
+        WholeMulForm::Mac { a, b, c, wc, .. } => {
+            let Some(a_bits) = mul_operand_bits(d, rtl, a, wmap, &format!("{tag}_0"))
+            else {
+                return false;
+            };
+            let Some(b_bits) = mul_operand_bits(d, rtl, b, wmap, &format!("{tag}_1"))
+            else {
+                return false;
+            };
+            emit_small_mul_lut(d, &a_bits, &b_bits, Some((c, *wc)), lhs, out_w, clk_opt)
+        }
+        WholeMulForm::Sub { a, b, c, wc, .. } => {
+            let Some(a_bits) = mul_operand_bits(d, rtl, a, wmap, &format!("{tag}_0"))
+            else {
+                return false;
+            };
+            let Some(b_bits) = mul_operand_bits(d, rtl, b, wmap, &format!("{tag}_1"))
+            else {
+                return false;
+            };
+            emit_small_sub_lut(d, &a_bits, &b_bits, c, *wc, lhs, out_w, clk_opt)
+        }
+        WholeMulForm::SumProd {
+            a0, b0, a1, b1, ..
+        } => {
+            let Some(a0_bits) = mul_operand_bits(d, rtl, a0, wmap, &format!("{tag}_00"))
+            else {
+                return false;
+            };
+            let Some(b0_bits) = mul_operand_bits(d, rtl, b0, wmap, &format!("{tag}_01"))
+            else {
+                return false;
+            };
+            let Some(a1_bits) = mul_operand_bits(d, rtl, a1, wmap, &format!("{tag}_10"))
+            else {
+                return false;
+            };
+            let Some(b1_bits) = mul_operand_bits(d, rtl, b1, wmap, &format!("{tag}_11"))
+            else {
+                return false;
+            };
+            // Second product into temp nets, then the first product as a
+            // MAC over the temp, using the same Carry4 machinery. A
+            // clocked sum registers the sum once, like the DSP PREG.
+            let tmp = format!("u_sop_{lhs}");
+            emit_carry4_array_multiplier(d, &a1_bits, &b1_bits, &tmp, out_w, None);
+            emit_small_mul_lut(
+                d,
+                &a0_bits,
+                &b0_bits,
+                Some((&tmp, out_w)),
+                lhs,
+                out_w,
+                clk_opt,
+            )
+        }
+    }
+}
+
+/// Signal-width map for a module, shared by the DSP pass, the splice,
+/// and the flatten-cap exemption.
+pub(crate) fn mul_wmap<'a>(rtl: &Rtl<'a>) -> HashMap<&'a str, usize> {
+    let mut wmap: HashMap<&'a str, usize> = HashMap::new();
+    for s in &rtl.signals {
+        wmap.insert(s.name, s.width.max(1));
+    }
+    for (pn, _, pw) in &rtl.ports {
+        wmap.entry(*pn).or_insert((*pw).max(1));
+    }
+    wmap
+}
+
+/// True when a combinational assign RHS is a whole-RHS multiply form the
+/// DSP machinery lowers exactly, so `flatten_leftover_signal` must not
+/// cap the module on it. Any size qualifies: a wide form still lowers
+/// exactly through the DSP steps. Explicit `use_dsp = "no"` / `"logic"`
+/// does not qualify, because that path only lowers a bare multiply.
+pub(crate) fn whole_mul_form_eligible(
+    rhs: &RExpr<'_>,
+    rtl: &Rtl<'_>,
+    wmap: &HashMap<&str, usize>,
+    ug: &Ug901ModuleAttrs,
+    lhs: &str,
+    out_w: usize,
+) -> bool {
+    if matches!(
+        ug.effective_for(lhs).use_dsp,
+        Some(UseDspMode::No | UseDspMode::Logic)
+    ) {
+        return false;
+    }
+    match_whole_mul_form(rhs, rtl, wmap, out_w).is_some()
+}
+
+/// Try to lower one NBA/assign RHS as a small whole-RHS multiply form in
+/// a capped module, where the DSP pass never runs. Returns true when the
+/// form was lowered to LUTs; false (wide form, explicit `use_dsp`, or no
+/// match) means the caller keeps its existing cap-path behaviour. `tag`
+/// is a unique prefix for constant-operand cells.
+pub(crate) fn lower_small_whole_mul(
+    d: &mut Design,
+    rtl: &Rtl<'_>,
+    wmap: &HashMap<&str, usize>,
+    lhs: &str,
+    rhs: &RExpr<'_>,
+    ug: &Ug901ModuleAttrs,
+    clk_opt: Option<&str>,
+    tag: &str,
+) -> bool {
+    if !ug.effective_for(lhs).use_dsp.is_none() {
+        return false;
+    }
+    let Some(&out_w) = wmap.get(lhs) else {
+        return false;
+    };
+    let Some(form) = match_whole_mul_form(rhs, rtl, wmap, out_w) else {
+        return false;
+    };
+    if form.uses_dsp() {
+        return false;
+    }
+    emit_whole_mul_form(d, rtl, &form, wmap, lhs, out_w, clk_opt, tag)
+}
+
+/// G127: popcount / Hamming weight as a LUT compressor tree.
+///
+/// A popcount form is a pure Add tree whose leaves are all 1-bit terms
+/// (bit selects, 1-bit idents, NOT/XOR/AND/OR of 1-bit terms, 0/1
+/// constants, and zero-extended 1-bit concats such as `{5'b00000, a[i]}`).
+/// Any sum of 1-bit terms is a population count, so the tree
+/// is lowered as a Wallace tree of LUT6 full/half adders instead of the
+/// serial carry-adder chain the generic lowering builds: a full adder is
+/// two LUT6 (XOR3 for the sum, MAJ3 for the carry) and a half adder is
+/// two LUT6 (XOR2, AND2), so popcount32 costs 26 full adders plus 5 half
+/// adders, 62 LUTs and 0 Carry4, against Vivado's 53 LUTs (1.17x, inside
+/// the 1.2x stop condition).
+/// Compound leaves (the XOR of a Hamming form) fold into the first-level
+/// full-adder LUTs by truth-table composition, so no separate XOR LUTs
+/// are emitted. Returns the leaf terms in leaf order, or None when the
+/// RHS is not a popcount form (a wider leaf, a Sub/Mul mixed in, or
+/// fewer than 3 leaves: a 1- or 2-bit sum is cheaper as a plain add).
+pub(crate) fn match_popcount_form<'a>(
+    rhs: &'a RExpr<'a>,
+    rtl: &Rtl<'a>,
+    wmap: &HashMap<&'a str, usize>,
+) -> Option<Vec<&'a RExpr<'a>>> {
+    // A 1-bit term: Bit, a width-1 Range, a width-1 Ident, a 0/1 Const,
+    // or Not/Xor/And/Or built only from 1-bit terms. Also a Concat
+    // whose value is provably 0 or 1: every part above the LSB is a
+    // zero constant and the LSB part is a 1-bit term of width 1 (the
+    // VHDL explicit-sum popcount form is `{5'b00000, a[i]}`).
+    fn is_one_bit_term(e: &RExpr<'_>, rtl: &Rtl<'_>, wmap: &HashMap<&str, usize>) -> bool {
+        let mut stack: Vec<&RExpr<'_>> = vec![e];
+        while let Some(n) = stack.pop() {
+            match n {
+                RExpr::Bit(_, _) => {}
+                RExpr::Range(_, lo, hi) => {
+                    if hi - lo + 1 != 1 {
+                        return false;
+                    }
+                }
+                RExpr::Ident(s) => {
+                    if wmap.get(s).copied().unwrap_or_else(|| sig_width(rtl, s)) != 1 {
+                        return false;
+                    }
+                }
+                RExpr::Const { val, width, .. } => {
+                    if *width != 1 || *val > 1 {
+                        return false;
+                    }
+                }
+                RExpr::Not(x) => stack.push(x),
+                RExpr::Xor(a, b) | RExpr::And(a, b) | RExpr::Or(a, b) => {
+                    stack.push(b);
+                    stack.push(a);
+                }
+                RExpr::Concat(parts) => {
+                    let Some((last, rest)) = parts.split_last() else {
+                        return false;
+                    };
+                    for p in rest {
+                        if !matches!(p, RExpr::Const { val: 0, .. }) {
+                            return false;
+                        }
+                    }
+                    match last {
+                        RExpr::Bit(_, _) => {}
+                        RExpr::Range(_, lo, hi) => {
+                            if hi - lo + 1 != 1 {
+                                return false;
+                            }
+                        }
+                        RExpr::Ident(s) => {
+                            if wmap.get(s).copied().unwrap_or_else(|| sig_width(rtl, s)) != 1 {
+                                return false;
+                            }
+                        }
+                        RExpr::Const { val, width, .. } => {
+                            if *width != 1 || *val > 1 {
+                                return false;
+                            }
+                        }
+                        RExpr::Not(x) => stack.push(x),
+                        RExpr::Xor(a, b) | RExpr::And(a, b) | RExpr::Or(a, b) => {
+                            stack.push(b);
+                            stack.push(a);
+                        }
+                        _ => return false,
+                    }
+                }
+                _ => return false,
+            }
+        }
+        true
+    }
+    let mut leaves: Vec<&'a RExpr<'a>> = Vec::new();
+    let mut stack: Vec<&'a RExpr<'a>> = vec![rhs];
+    while let Some(n) = stack.pop() {
+        match n {
+            RExpr::Add(a, b) => {
+                stack.push(b);
+                stack.push(a);
+            }
+            leaf => {
+                if !is_one_bit_term(leaf, rtl, wmap) {
+                    return None;
+                }
+                leaves.push(leaf);
+            }
+        }
+    }
+    if leaves.len() < 3 {
+        return None;
+    }
+    Some(leaves)
+}
+
+/// G127: the flatten-cap exemption for popcount forms, mirroring
+/// `whole_mul_form_eligible`: a module whose only nested arith is a
+/// popcount sum must not be dropped by the cap before the popcount pass
+/// runs. No `use_dsp` gate applies: popcount never uses a DSP.
+pub(crate) fn popcount_form_eligible(
+    rhs: &RExpr<'_>,
+    rtl: &Rtl<'_>,
+    wmap: &HashMap<&str, usize>,
+) -> bool {
+    match_popcount_form(rhs, rtl, wmap).is_some()
+}
+
+/// Try to lower one NBA/assign RHS as a popcount LUT tree in a capped
+/// module, where the popcount pass never runs. Returns true when the form
+/// was lowered; false means the caller keeps its existing cap-path
+/// behaviour. Mirrors `lower_small_whole_mul`.
+pub(crate) fn lower_popcount(
+    d: &mut Design,
+    rtl: &Rtl<'_>,
+    wmap: &HashMap<&str, usize>,
+    lhs: &str,
+    rhs: &RExpr<'_>,
+    clk_opt: Option<&str>,
+    tag: &str,
+) -> bool {
+    let Some(&out_w) = wmap.get(lhs) else {
+        return false;
+    };
+    let Some(leaves) = match_popcount_form(rhs, rtl, wmap) else {
+        return false;
+    };
+    emit_popcount_lut_tree(d, rtl, &leaves, lhs, out_w, clk_opt, tag)
+}
+
+/// A Boolean value as a LUT6 truth table over at most 6 input nets.
+/// `init` holds the 2^m table for the m inputs (input j is address bit
+/// j); the emitter replicates it across the unused LUT inputs.
+#[derive(Clone, Debug)]
+struct LutVal {
+    init: u64,
+    inputs: Vec<String>,
+}
+
+impl LutVal {
+    fn net(name: &str) -> Self {
+        LutVal {
+            init: 0b10,
+            inputs: vec![name.to_string()],
+        }
+    }
+    fn const_val(v: bool) -> Self {
+        LutVal {
+            init: if v { u64::MAX } else { 0 },
+            inputs: Vec::new(),
+        }
+    }
+    /// Evaluate this value under an assignment of its inputs.
+    fn eval(&self, assign: &[bool]) -> bool {
+        let mut addr = 0usize;
+        for (j, v) in assign.iter().enumerate() {
+            if *v {
+                addr |= 1 << j;
+            }
+        }
+        (self.init >> addr) & 1 == 1
+    }
+}
+
+/// Compose a k-input Boolean function `g` (given as its 2^k table) over
+/// LutVals. Returns None when the union of inputs exceeds 6, in which
+/// case the caller must materialize an input to a net first.
+fn compose_lutvals(g_init: u64, vals: &[LutVal]) -> Option<LutVal> {
+    let mut union: Vec<String> = Vec::new();
+    for v in vals {
+        for inp in &v.inputs {
+            if !union.contains(inp) {
+                union.push(inp.clone());
+            }
+        }
+    }
+    if union.len() > 6 {
+        return None;
+    }
+    let m = union.len();
+    let mut table = 0u64;
+    for addr in 0..(1usize << m) {
+        let assign: Vec<bool> = (0..m).map(|j| (addr >> j) & 1 == 1).collect();
+        let mut g_addr = 0usize;
+        for (k, v) in vals.iter().enumerate() {
+            let sub: Vec<bool> = v
+                .inputs
+                .iter()
+                .map(|inp| {
+                    let j = union.iter().position(|u| u == inp).unwrap();
+                    assign[j]
+                })
+                .collect();
+            if v.eval(&sub) {
+                g_addr |= 1 << k;
+            }
+        }
+        if (g_init >> g_addr) & 1 == 1 {
+            table |= 1 << addr;
+        }
+    }
+    Some(LutVal {
+        init: table,
+        inputs: union,
+    })
+}
+
+/// One compressor step in the planned tree. The sum goes to the step's
+/// weight, the carry to the weight above it.
+struct PcStep {
+    sum_in: LutVal,
+    carry_in: LutVal,
+    sum_net: String,
+    carry_net: String,
+}
+
+/// Plan the Wallace reduction of `leaves` (all weight 0) to one value
+/// per weight. Returns the steps in emission order plus, per output
+/// weight, the net holding the final value there. Reduction is greedy
+/// per round, lowest weight first: triples become full adders, pairs
+/// become half adders only when no carry can arrive from the weight
+/// below in a later round (otherwise the pair waits for the carry and
+/// becomes a full adder, which is one LUT cheaper than two half
+/// adders).
+fn plan_popcount_tree(leaves: Vec<LutVal>, tag: &str) -> (Vec<PcStep>, Vec<String>) {
+    let mut cols: Vec<Vec<LutVal>> = vec![leaves];
+    let mut steps: Vec<PcStep> = Vec::new();
+    let mut seq = 0usize;
+    loop {
+        // Extend columns so a carry into a new top weight has a home.
+        if cols.len() < 33 {
+            cols.resize(33, Vec::new());
+        }
+        let any_over = cols.iter().any(|c| c.len() > 1);
+        if !any_over {
+            break;
+        }
+        // One round: reduce every column, lowest weight first, so a
+        // carry produced below is visible when the column above is
+        // decided in the same round.
+        let mut round_carry_below = false;
+        for w in 0..cols.len() {
+            let mut produced_carry = false;
+            while cols[w].len() >= 3 {
+                let z = cols[w].pop().unwrap();
+                let y = cols[w].pop().unwrap();
+                let x = cols[w].pop().unwrap();
+                seq += 1;
+                let sum_net = format!("n_pc_{tag}_s{w}_{seq}");
+                let carry_net = format!("n_pc_{tag}_c{w}_{seq}");
+                // Three inputs of at most 2 distinct nets each (leaves
+                // are materialized to at most 2 inputs before planning,
+                // compressor outputs are plain nets), so the union never
+                // exceeds one LUT6. A failure here is a bug, not a form
+                // to silently miscompile.
+                let sum_in = compose_lutvals(0x96, &[x.clone(), y.clone(), z.clone()])
+                    .expect("G127: popcount full-adder inputs exceed one LUT6");
+                let carry_in = compose_lutvals(0xE8, &[x, y, z])
+                    .expect("G127: popcount full-adder inputs exceed one LUT6");
+                steps.push(PcStep {
+                    sum_in,
+                    carry_in,
+                    sum_net: sum_net.clone(),
+                    carry_net: carry_net.clone(),
+                });
+                cols[w].push(LutVal::net(&sum_net));
+                if w + 1 >= cols.len() {
+                    cols.push(Vec::new());
+                }
+                cols[w + 1].push(LutVal::net(&carry_net));
+                produced_carry = true;
+            }
+            if cols[w].len() == 2 {
+                // Half-adder the pair only when no carry can arrive from
+                // below in a later round. A carry arrives exactly when
+                // the column below still holds 2 bits (it will be
+                // reduced next round) or produced one this round.
+                let below_pending = round_carry_below || (w > 0 && cols[w - 1].len() >= 2);
+                if !below_pending {
+                    let y = cols[w].pop().unwrap();
+                    let x = cols[w].pop().unwrap();
+                    seq += 1;
+                    let sum_net = format!("n_pc_{tag}_s{w}_{seq}");
+                    let carry_net = format!("n_pc_{tag}_c{w}_{seq}");
+                    let sum_in = compose_lutvals(0x6, &[x.clone(), y.clone()])
+                        .expect("G127: popcount half-adder inputs exceed one LUT6");
+                    let carry_in = compose_lutvals(0x8, &[x, y])
+                        .expect("G127: popcount half-adder inputs exceed one LUT6");
+                    steps.push(PcStep {
+                        sum_in,
+                        carry_in,
+                        sum_net: sum_net.clone(),
+                        carry_net: carry_net.clone(),
+                    });
+                    cols[w].push(LutVal::net(&sum_net));
+                    if w + 1 >= cols.len() {
+                        cols.push(Vec::new());
+                    }
+                    cols[w + 1].push(LutVal::net(&carry_net));
+                    produced_carry = true;
+                }
+            }
+            round_carry_below = produced_carry;
+        }
+    }
+    let mut finals: Vec<String> = Vec::new();
+    for col in &cols {
+        if let Some(v) = col.first() {
+            // A final value is a plain net (leaves and compressor
+            // outputs are all materialized to nets).
+            finals.push(v.inputs.first().cloned().unwrap_or_default());
+        } else {
+            finals.push(String::new());
+        }
+    }
+    // Trim trailing empty weights; the caller only reads 0..out_w.
+    while finals.last().map(|s| s.is_empty()).unwrap_or(false) {
+        finals.pop();
+    }
+    (steps, finals)
+}
+
+/// Materialize one LutVal as a LUT6 cell driving `out`. The table is
+/// replicated across the unused inputs, so unconnected LUT inputs are
+/// don't-cares.
+fn emit_lutval(d: &mut Design, cell: &str, out: &str, v: &LutVal) {
+    let m = v.inputs.len();
+    let mask = if m >= 6 {
+        u64::MAX
+    } else {
+        (1u64 << (1usize << m)) - 1
+    };
+    let table = v.init & mask;
+    let mut init = 0u64;
+    for addr in 0..64usize {
+        if (table >> (addr & ((1usize << m) - 1))) & 1 == 1 {
+            init |= 1 << addr;
+        }
+    }
+    d.add_cell(cell, CellKind::Lut6 { init });
+    let _ = d.dont_touch(cell);
+    for (j, inp) in v.inputs.iter().enumerate() {
+        d.connect(inp, cell, &format!("I{j}"));
+    }
+    d.connect(out, cell, "O");
+}
+
+/// Turn one popcount leaf term into a LutVal: a plain net for bit
+/// selects and 1-bit idents, a composed table for NOT/XOR/AND/OR of
+/// 1-bit terms, a constant for 0/1. Returns None for a term the matcher
+/// should have rejected.
+fn popcount_leaf_val(rtl: &Rtl<'_>, e: &RExpr<'_>) -> Option<LutVal> {
+    match e {
+        RExpr::Bit(name, b) => Some(LutVal::net(&bit_name(name, sig_width(rtl, name), *b))),
+        RExpr::Range(name, lo, hi) => {
+            if hi - lo + 1 != 1 {
+                return None;
+            }
+            Some(LutVal::net(&bit_name(name, sig_width(rtl, name), *lo)))
+        }
+        RExpr::Ident(s) => Some(LutVal::net(s)),
+        RExpr::Const { val, width, .. } => {
+            if *width == 1 && *val <= 1 {
+                Some(LutVal::const_val(*val == 1))
+            } else {
+                None
+            }
+        }
+        RExpr::Not(x) => {
+            let inner = popcount_leaf_val(rtl, x)?;
+            compose_lutvals(0x1, &[inner])
+        }
+        RExpr::Xor(a, b) => {
+            let va = popcount_leaf_val(rtl, a)?;
+            let vb = popcount_leaf_val(rtl, b)?;
+            compose_lutvals(0x6, &[va, vb])
+        }
+        RExpr::And(a, b) => {
+            let va = popcount_leaf_val(rtl, a)?;
+            let vb = popcount_leaf_val(rtl, b)?;
+            compose_lutvals(0x8, &[va, vb])
+        }
+        RExpr::Or(a, b) => {
+            let va = popcount_leaf_val(rtl, a)?;
+            let vb = popcount_leaf_val(rtl, b)?;
+            compose_lutvals(0xE, &[va, vb])
+        }
+        // A zero-extended 1-bit term: the matcher already verified every
+        // part above the LSB is a zero constant, so the value is the LSB
+        // part's value.
+        RExpr::Concat(parts) => {
+            let last = parts.last()?;
+            popcount_leaf_val(rtl, last)
+        }
+        _ => None,
+    }
+}
+
+/// G127: emit a popcount form as a LUT compressor tree. `leaves` are the
+/// 1-bit terms from `match_popcount_form`, `out_w` the LHS width. When
+/// `clk_opt` is set the tree outputs are registered into HFFs driving
+/// `lhs` (NBA case); otherwise the final compressor LUTs drive the
+/// `lhs` bit nets directly (assign case). Returns false when a leaf
+/// could not be materialized, in which case the caller must leave the
+/// assignment on its existing path.
+fn emit_popcount_lut_tree(
+    d: &mut Design,
+    rtl: &Rtl<'_>,
+    leaves: &[&RExpr<'_>],
+    lhs: &str,
+    out_w: usize,
+    clk_opt: Option<&str>,
+    tag: &str,
+) -> bool {
+    let out_w = out_w.clamp(1, 32);
+    let mut leaf_vals: Vec<LutVal> = Vec::with_capacity(leaves.len());
+    for (k, leaf) in leaves.iter().enumerate() {
+        let Some(v) = popcount_leaf_val(rtl, leaf) else {
+            return false;
+        };
+        // A nested compound leaf (XOR of XORs) can span more than 2
+        // nets; materialize it to a net first so every compressor input
+        // spans at most 2 nets and three of them always fit one LUT6.
+        if v.inputs.len() > 2 {
+            let net = format!("n_pc_{tag}_leaf{k}");
+            emit_lutval(d, &format!("u_pc_{tag}_leaf{k}"), &net, &v);
+            leaf_vals.push(LutVal::net(&net));
+        } else {
+            leaf_vals.push(v);
+        }
+    }
+    let (steps, finals) = plan_popcount_tree(leaf_vals, tag);
+    // The final value at each output weight is the O of one compressor
+    // LUT (or, rarely, a leaf net): that LUT drives the lhs bit net
+    // directly in the combinational case, or an HFF in the clocked case.
+    let mut final_step: HashMap<String, usize> = HashMap::new();
+    for (i, net) in finals.iter().enumerate().take(out_w) {
+        if !net.is_empty() {
+            final_step.insert(net.clone(), i);
+        }
+    }
+    for (si, step) in steps.iter().enumerate() {
+        let sum_out = match final_step.get(&step.sum_net) {
+            Some(&w) if clk_opt.is_none() => bit_name(lhs, out_w, w),
+            _ => step.sum_net.clone(),
+        };
+        let carry_out = match final_step.get(&step.carry_net) {
+            Some(&w) if clk_opt.is_none() => bit_name(lhs, out_w, w),
+            _ => step.carry_net.clone(),
+        };
+        emit_lutval(
+            d,
+            &format!("u_pc_{tag}_sum{si}"),
+            &sum_out,
+            &step.sum_in,
+        );
+        emit_lutval(
+            d,
+            &format!("u_pc_{tag}_cry{si}"),
+            &carry_out,
+            &step.carry_in,
+        );
+    }
+    if let Some(clk) = clk_opt {
+        for w in 0..out_w {
+            let Some(net) = finals.get(w).filter(|n| !n.is_empty()) else {
+                continue;
+            };
+            let qnet = bit_name(lhs, out_w, w);
+            if *net == qnet {
+                continue;
+            }
+            let ff = format!("u_pc_{tag}_ff{w}");
+            d.add_cell(&ff, CellKind::Hff);
+            d.connect(clk, &ff, "CLK");
+            d.connect(net, &ff, "D");
+            d.connect(&qnet, &ff, "Q");
+        }
+    } else {
+        // A final value that is a leaf net (no compressor produced it)
+        // still needs a driver: a BUF LUT. This does not happen for a
+        // matched popcount (every weight is reduced), but stay total.
+        for w in 0..out_w {
+            let Some(net) = finals.get(w).filter(|n| !n.is_empty()) else {
+                continue;
+            };
+            let qnet = bit_name(lhs, out_w, w);
+            if *net == qnet {
+                continue;
+            }
+            let produced = steps
+                .iter()
+                .any(|s| s.sum_net == *net || s.carry_net == *net);
+            if !produced {
+                emit_lutval(
+                    d,
+                    &format!("u_pc_{tag}_buf{w}"),
+                    &qnet,
+                    &LutVal::net(net),
+                );
+            }
+        }
+    }
+    true
+}
+
+/// G127: the single popcount decision point. Scans the module's assigns
+/// and NBAs for whole-RHS popcount forms, emits each as a LUT
+/// compressor tree, and removes the consumed entries so no later stage
+/// re-lowers them. Returns the number of forms lowered.
+pub(crate) fn apply_popcount_lut_pass<'a>(
+    rtl: &mut Rtl<'a>,
+    d: &mut Design,
+    clk: &str,
+) -> usize {
+    let wmap = mul_wmap(rtl);
+    let mut lowered = 0usize;
+    let mut tag = 0usize;
+    let assigns = std::mem::take(&mut rtl.assigns);
+    let mut keep_assigns = Vec::new();
+    for (lhs, bit, rhs) in assigns {
+        if bit.is_none() && sig_depth(rtl, lhs) == 0 {
+            let out_w = wmap.get(lhs).copied().unwrap_or(1);
+            if let Some(leaves) = match_popcount_form(&rhs, rtl, &wmap) {
+                tag += 1;
+                let t = format!("a{tag}");
+                if emit_popcount_lut_tree(d, rtl, &leaves, lhs, out_w, None, &t) {
+                    lowered += 1;
+                    continue;
+                }
+            }
+        }
+        keep_assigns.push((lhs, bit, rhs));
+    }
+    rtl.assigns = keep_assigns;
+    let nbas = std::mem::take(&mut rtl.nbas);
+    let mut keep_nbas = Vec::new();
+    for (lhs, bit, rhs) in nbas {
+        if bit.is_none() && sig_depth(rtl, lhs) == 0 {
+            let out_w = wmap.get(lhs).copied().unwrap_or(1);
+            if let Some(leaves) = match_popcount_form(&rhs, rtl, &wmap) {
+                tag += 1;
+                let t = format!("n{tag}");
+                if emit_popcount_lut_tree(d, rtl, &leaves, lhs, out_w, Some(clk), &t) {
+                    lowered += 1;
+                    continue;
+                }
+            }
+        }
+        keep_nbas.push((lhs, bit, rhs));
+    }
+    rtl.nbas = keep_nbas;
+    lowered
+}
+
+/// G126: Carry4-based array multiplier for small unsigned products, the low
+/// `out_w` bits of `a * b` (requires `out_w <= wa + wb`). The operands are
+/// bit nets, LSB first, so slices, constants, and concats lower without a
+/// temp signal: row 0 is one AND LUT per partial-product bit; each later
+/// row adds its partial-product row into the running sum with one S LUT
+/// per bit (the AND folded into the carry-chain S input,
+/// `S = sum ^ (a & b)`) and Carry4 cells for the carry. Cost is one LUT
+/// per partial-product bit: an 8x8 multiply is 64 LUTs plus 14 Carry4
+/// cells, matching Vivado's 61-71 LUTs for an 8x8 LUT multiplier, where
+/// the LUT6-only array multiplier needs 128 LUTs. When `clk_opt` is set,
+/// the product bits are registered into HFFs driving `lhs` (NBA case);
+/// otherwise the product bits drive `lhs` directly (assign case).
+fn emit_carry4_array_multiplier(
+    d: &mut Design,
+    a_bits: &[String],
+    b_bits: &[String],
+    lhs: &str,
+    out_w: usize,
+    clk_opt: Option<&str>,
+) {
+    const AND2_INIT: u64 = 0x8888_8888_8888_8888;
+    let wa = a_bits.len().max(1).min(16);
+    let wb = b_bits.len().max(1).min(16);
+    if a_bits.is_empty() || b_bits.is_empty() {
+        return;
+    }
+    let out_w = out_w.max(1).min(32);
+    let s_init = lut6_from_i012(|s, a, b| s ^ (a & b));
+    let last_row = wb.min(out_w).saturating_sub(1);
+    let mut prod_nets: Vec<String> = Vec::with_capacity(out_w);
+    // row_sums[t] is the running-sum net at column (j - 1) + t before row j
+    // is processed (row 0 builds it; later rows rebuild it each iteration).
+    let mut row_sums: Vec<String> = Vec::with_capacity(wa + 1);
+    for j in 0..wb {
+        let nbits = wa.min(out_w.saturating_sub(j));
+        if nbits == 0 {
+            break;
+        }
+        let is_last = j == last_row;
+        if j == 0 {
+            let b0 = b_bits[0].clone();
+            for i in 0..nbits {
+                let ai = a_bits[i].clone();
+                let snet = if clk_opt.is_none() && (i == 0 || is_last) {
+                    bit_name(lhs, out_w, i)
+                } else {
+                    format!("u_cmul_{lhs}_r0_{i}")
+                };
+                let cell = format!("u_cmul_pp_{lhs}_0_{i}");
+                d.add_cell(&cell, CellKind::Lut6 { init: AND2_INIT });
+                let _ = d.dont_touch(&cell);
+                d.connect(&ai, &cell, "I0");
+                d.connect(&b0, &cell, "I1");
+                d.connect(&snet, &cell, "O");
+                row_sums.push(snet.clone());
+                if i == 0 {
+                    prod_nets.push(snet);
+                }
+            }
+            continue;
+        }
+        // Rows 1..wb: add the partial-product row into the running sum.
+        let bj = b_bits[j].clone();
+        // S LUTs: S[t] = row_sums[t+1] ^ (a[t] & b[j]).
+        let mut s_nets: Vec<String> = Vec::with_capacity(nbits);
+        for t in 0..nbits {
+            let ai = a_bits[t].clone();
+            let snet = format!("n_cmul_{lhs}_s{j}_{t}");
+            let scell = format!("u_cmul_sum_{lhs}_{j}_{t}");
+            d.add_cell(&scell, CellKind::Lut6 { init: s_init });
+            let _ = d.dont_touch(&scell);
+            if let Some(acc) = row_sums.get(t + 1) {
+                d.connect(acc, &scell, "I0");
+            }
+            d.connect(&ai, &scell, "I1");
+            d.connect(&bj, &scell, "I2");
+            d.connect(&snet, &scell, "O");
+            s_nets.push(snet);
+        }
+        // Carry-out of this row, if its column is still inside the output.
+        let cout_opt: Option<String> = if j + nbits < out_w {
+            Some(if clk_opt.is_none() && is_last {
+                bit_name(lhs, out_w, j + nbits)
+            } else {
+                format!("n_cmul_{lhs}_cout{j}")
+            })
+        } else {
+            None
+        };
+        // Carry4 chain over the nbits sum bits.
+        let mut next_row: Vec<String> = Vec::with_capacity(nbits + 1);
+        let mut carry_in: Option<String> = None;
+        let n_chunks = (nbits + 3) / 4;
+        for chunk in 0..n_chunks {
+            let base = chunk * 4;
+            let cell = format!("u_cmul_c4_{lhs}_{j}_{chunk}");
+            d.add_cell(&cell, CellKind::Carry4);
+            if let Some(ci_net) = &carry_in {
+                d.connect(ci_net, &cell, "CI");
+            }
+            for i in 0..4 {
+                let t = base + i;
+                if t >= nbits {
+                    break;
+                }
+                let col = j + t;
+                if let Some(acc) = row_sums.get(t + 1) {
+                    d.connect(acc, &cell, &format!("DI{i}"));
+                }
+                d.connect(&s_nets[t], &cell, &format!("S{i}"));
+                let onet = if clk_opt.is_none() && (t == 0 || is_last) {
+                    bit_name(lhs, out_w, col)
+                } else {
+                    format!("n_cmul_{lhs}_o{j}_{t}")
+                };
+                d.connect(&onet, &cell, &format!("O{i}"));
+                next_row.push(onet.clone());
+                if t == 0 {
+                    prod_nets.push(onet);
+                }
+            }
+            if chunk + 1 == n_chunks {
+                // Last chunk: the carry-out is CO of the last used slot.
+                if let Some(cout) = &cout_opt {
+                    let co_pin = format!("CO{}", (nbits - 1) % 4);
+                    d.connect(cout, &cell, &co_pin);
+                }
+            } else {
+                let co_net = format!("n_cmul_{lhs}_co{j}_{chunk}");
+                d.connect(&co_net, &cell, "CO3");
+                carry_in = Some(co_net);
+            }
+        }
+        if let Some(cout) = cout_opt {
+            next_row.push(cout);
+        }
+        row_sums = next_row;
+    }
+    // Tail (registered case only): the remaining running-sum bits are the
+    // high product bits. In the combinational case they were connected
+    // directly to `lhs` by the last row.
+    if clk_opt.is_some() {
+        for (t, net) in row_sums.iter().enumerate().skip(1) {
+            let col = last_row + t;
+            if col < out_w {
+                prod_nets.push(net.clone());
+            }
+        }
+    }
+    if let Some(clk) = clk_opt {
+        for (k, pnet) in prod_nets.iter().take(out_w).enumerate() {
+            let qnet = bit_name(lhs, out_w, k);
+            let ff = format!("u_cmul_ff_{lhs}_{k}");
+            d.add_cell(&ff, CellKind::Hff);
+            d.connect(clk, &ff, "CLK");
+            d.connect(pnet, &ff, "D");
+            d.connect(&qnet, &ff, "Q");
+        }
+    }
+}
+
+/// G126: emit a small multiply (or multiply-accumulate) as LUTs.
+/// Bare multiply: a Carry4 array multiplier. Multiply-accumulate: the
+/// product into temp nets, then a Carry4 add of `c`. A clocked (NBA) MAC
+/// registers the sum once, so it stays a single register stage like the
+/// DSP PREG it replaces. Returns false if the add could not be emitted,
+/// in which case the caller must leave the assignment on the DSP path.
+fn emit_small_mul_lut(
+    d: &mut Design,
+    a_bits: &[String],
+    b_bits: &[String],
+    c_opt: Option<(&str, usize)>,
+    lhs: &str,
+    out_w: usize,
+    clk_opt: Option<&str>,
+) -> bool {
+    match c_opt {
+        None => {
+            emit_carry4_array_multiplier(d, a_bits, b_bits, lhs, out_w, clk_opt);
+            true
+        }
+        Some((c, wc)) => {
+            let tmp_prod = format!("u_macl_{lhs}");
+            emit_carry4_array_multiplier(d, a_bits, b_bits, &tmp_prod, out_w, None);
+            match clk_opt {
+                None => emit_carry4_add_buses(d, lhs, out_w, &tmp_prod, out_w, c, wc),
+                Some(clk) => {
+                    let tmp_sum = format!("u_macs_{lhs}");
+                    if !emit_carry4_add_buses(d, &tmp_sum, out_w, &tmp_prod, out_w, c, wc) {
+                        return false;
+                    }
+                    for k in 0..out_w {
+                        let ff = format!("u_macl_ff_{lhs}_{k}");
+                        d.add_cell(&ff, CellKind::Hff);
+                        d.connect(clk, &ff, "CLK");
+                        d.connect(&bit_name(&tmp_sum, out_w, k), &ff, "D");
+                        d.connect(&bit_name(lhs, out_w, k), &ff, "Q");
+                    }
+                    true
+                }
+            }
+        }
+    }
+}
+
+/// Coverage: emit a small multiply-subtract (`a * b - c`) as LUTs, the
+/// mirror of `emit_small_mul_lut`: the product into temp nets, then a
+/// Carry4 subtract of `c` (S = XNOR, CYINIT = 1). A clocked (NBA) sub
+/// registers the difference once, like the DSP PREG it replaces.
+/// Returns false if the subtract could not be emitted, in which case the
+/// caller must leave the assignment on the DSP path.
+fn emit_small_sub_lut(
+    d: &mut Design,
+    a_bits: &[String],
+    b_bits: &[String],
+    c: &str,
+    wc: usize,
+    lhs: &str,
+    out_w: usize,
+    clk_opt: Option<&str>,
+) -> bool {
+    let tmp_prod = format!("u_macl_{lhs}");
+    emit_carry4_array_multiplier(d, a_bits, b_bits, &tmp_prod, out_w, None);
+    match clk_opt {
+        None => emit_carry4_sub_buses(d, lhs, out_w, &tmp_prod, out_w, c, wc),
+        Some(clk) => {
+            let tmp_diff = format!("u_macs_{lhs}");
+            if !emit_carry4_sub_buses(d, &tmp_diff, out_w, &tmp_prod, out_w, c, wc) {
+                return false;
+            }
+            for k in 0..out_w {
+                let ff = format!("u_macl_ff_{lhs}_{k}");
+                d.add_cell(&ff, CellKind::Hff);
+                d.connect(clk, &ff, "CLK");
+                d.connect(&bit_name(&tmp_diff, out_w, k), &ff, "D");
+                d.connect(&bit_name(lhs, out_w, k), &ff, "Q");
+            }
+            true
+        }
+    }
+}
+
+/// Per-module state for the step-1c splice: one shared temp per unique
+/// multiply (`mul_cache`) and per unique embedded add (`add_cache`),
+/// with a counter each for temp naming. Bundled so the splice helpers
+/// stay under clippy's argument limit.
+struct SpliceState<'a> {
+    arena: &'a Bump,
+    mul_cache: HashMap<String, (&'a str, usize)>,
+    mul_counter: usize,
+    add_cache: HashMap<String, (&'a str, usize)>,
+    add_counter: usize,
+}
+
+impl<'a> SpliceState<'a> {
+    fn new(arena: &'a Bump) -> Self {
+        Self {
+            arena,
+            mul_cache: HashMap::new(),
+            mul_counter: 0,
+            add_cache: HashMap::new(),
+            add_counter: 0,
+        }
+    }
+}
+
+/// Try to lower one multiply node to a shared temp product. Returns the
+/// temp signal name on success, None when the multiply stays for the DSP
+/// steps (wide operands, unresolvable widths, non-flat operands, or a
+/// bit-resolution failure, which the checks above make unreachable).
+fn try_splice_mul<'a>(
+    a: &RExpr<'a>,
+    b: &RExpr<'a>,
+    d: &mut Design,
+    rtl: &mut Rtl<'a>,
+    wmap: &mut HashMap<&'a str, usize>,
+    state: &mut SpliceState<'a>,
+) -> Option<&'a str> {
+    if !mul_operand_flat(a, rtl) || !mul_operand_flat(b, rtl) {
+        return None;
+    }
+    let wa = mul_operand_width(a, wmap)?;
+    let wb = mul_operand_width(b, wmap)?;
+    if wa == 0 || wb == 0 || wa > 16 || wb > 16 {
+        return None;
+    }
+    if mul_uses_dsp(wa, wb) {
+        return None;
+    }
+    let key = format!("{a:?}|{b:?}");
+    if let Some(&(temp, _)) = state.mul_cache.get(&key) {
+        return Some(temp);
+    }
+    let n = state.mul_counter + 1;
+    let a_bits = mul_operand_bits(d, rtl, a, wmap, &format!("mul_u{n}_a"))?;
+    let b_bits = mul_operand_bits(d, rtl, b, wmap, &format!("mul_u{n}_b"))?;
+    state.mul_counter = n;
+    let temp: &'a str = state.arena.alloc_str(&format!("u_mul_{n}"));
+    let prod_w = wa + wb;
+    emit_carry4_array_multiplier(d, &a_bits, &b_bits, temp, prod_w, None);
+    rtl.signals.push(Signal {
+        name: temp,
+        width: prod_w,
+        depth: 0,
+        keep: false,
+        mark_debug: false,
+        force_bram: false,
+    });
+    wmap.insert(temp, prod_w);
+    state.mul_cache.insert(key, (temp, prod_w));
+    Some(temp)
+}
+
+/// G128: try to lower one embedded whole-vector add to a shared temp sum.
+/// Mirrors `try_splice_mul`: the enable-wrapped MAC flattens to one NBA
+/// per bit of `c`, each containing the same `Add(c, Mul(a, b))`; after the
+/// multiply is spliced the Add is left behind and the NBA loop bit-blasts
+/// it (172 LUTs for 16 bits) because no Carry4 helper ever sees it. A
+/// temp sum emitted once via `emit_carry4_add_buses` lets the per-bit
+/// NBAs mux the sum bits instead. Returns the temp signal name on
+/// success, None when the add stays for the generic lowering (non-bus
+/// operands, a width the ripple cannot cover, or a temp whose high bits
+/// the ripple would leave undriven).
+fn try_splice_add<'a>(
+    a: &RExpr<'a>,
+    b: &RExpr<'a>,
+    d: &mut Design,
+    rtl: &mut Rtl<'a>,
+    wmap: &mut HashMap<&'a str, usize>,
+    state: &mut SpliceState<'a>,
+    out_w: usize,
+) -> Option<&'a str> {
+    // Only plain buses: Ident, or a low-anchored Range whose bits are the
+    // signal's low bits. A Const operand is a different lowering (const
+    // add); a Bit operand is 1 bit wide and never worth a ripple.
+    fn bus_operand<'a>(
+        e: &RExpr<'a>,
+        rtl: &Rtl,
+        wmap: &HashMap<&'a str, usize>,
+    ) -> Option<(&'a str, usize)> {
+        match e {
+            RExpr::Ident(s) => {
+                if sig_depth(rtl, s) != 0 {
+                    return None;
+                }
+                let w = wmap.get(s).copied()?;
+                if w == 0 {
+                    None
+                } else {
+                    Some((*s, w))
+                }
+            }
+            RExpr::Range(s, lo, hi) => {
+                if *lo != 0 || sig_depth(rtl, s) != 0 {
+                    return None;
+                }
+                let sw = wmap.get(s).copied()?;
+                if *hi >= sw {
+                    return None;
+                }
+                Some((*s, hi - lo + 1))
+            }
+            _ => None,
+        }
+    }
+    let (mut a_name, mut wa) = bus_operand(a, rtl, wmap)?;
+    let (mut b_name, mut wb) = bus_operand(b, rtl, wmap)?;
+    if wa == 0 || wb == 0 || wa > RIPPLE_ADD_MAX || wb > RIPPLE_ADD_MAX || out_w == 0 {
+        return None;
+    }
+    // The ripple drives exactly the low `out_w` sum bits. When both
+    // operands are narrower than the result, the high sum bits (the
+    // carry-out and the zeros above it) would have no driver, so leave
+    // the add for the generic path.
+    if wa.max(wb) < out_w {
+        return None;
+    }
+    // Addition commutes: canonicalize the cache key by operand so the
+    // same add written in either order shares one temp.
+    let ka = format!("{a:?}");
+    let kb = format!("{b:?}");
+    let (first, second) = if ka <= kb { (ka, kb) } else { (kb, ka) };
+    let key = format!("add|{first}|{second}|{out_w}");
+    if let Some(&(temp, _)) = state.add_cache.get(&key) {
+        return Some(temp);
+    }
+    // `emit_carry4_add_buses` only wires the second operand's bits where
+    // the first has a bit, so put the wider bus first.
+    if wa < wb {
+        std::mem::swap(&mut a_name, &mut b_name);
+        std::mem::swap(&mut wa, &mut wb);
+    }
+    let n = state.add_counter + 1;
+    let temp: &'a str = state.arena.alloc_str(&format!("u_add_{n}"));
+    if !emit_carry4_add_buses(d, temp, out_w, a_name, wa, b_name, wb) {
+        return None;
+    }
+    state.add_counter = n;
+    rtl.signals.push(Signal {
+        name: temp,
+        width: out_w,
+        depth: 0,
+        keep: false,
+        mark_debug: false,
+        force_bram: false,
+    });
+    wmap.insert(temp, out_w);
+    state.add_cache.insert(key, (temp, out_w));
+    Some(temp)
+}
+
+/// Coverage: rebuild an RHS with every small multiply replaced by an
+/// Ident of a shared temp product. The temp is emitted once per unique
+/// multiply (keyed by the rebuilt operands) and registered as a signal
+/// of the full product width, so later steps and the bit-blast see it as
+/// an ordinary bus. Wide multiplies stay in place for the DSP steps.
+/// IndexPart and WordAt subtrees are opaque (address math is not a DSP
+/// multiply); Call args are left as written (calls are inlined by now).
+/// G128: in an NBA, a non-root whole-vector Add is likewise replaced by
+/// an Ident of a shared temp sum emitted via `emit_carry4_add_buses`
+/// (`splice_adds`, `out_w` is the NBA lhs width). The root Add keeps its
+/// existing lowering here (whole-RHS forms are absorbed in step 1, plain
+/// root adds in assigns have the ripple paths); a root Add in a whole-bus
+/// NBA is routed through the same temp sum by the loop below, since the
+/// NBA loop has no ripple path. G128 second cause: assigns get the same
+/// non-root treatment, so an add in a mux arm routes through Carry4
+/// while a root add keeps its ripple path. Iterative post-order rebuild,
+/// like `normalize_mul_operands`.
+fn splice_small_muls<'a, 'e>(
+    e: &'e RExpr<'a>,
+    d: &mut Design,
+    rtl: &mut Rtl<'a>,
+    wmap: &mut HashMap<&'a str, usize>,
+    state: &mut SpliceState<'a>,
+    splice_adds: bool,
+    out_w: usize,
+) -> RExpr<'a>
+where
+    'a: 'e,
+{
+    let post: Vec<&'e RExpr<'a>> = rexpr_post_order(e);
+    let mut memo: HashMap<*const RExpr<'a>, &'a RExpr<'a>> =
+        HashMap::with_capacity(post.len() + 1);
+    let kid = |memo: &HashMap<*const RExpr<'a>, &'a RExpr<'a>>, p: *const RExpr<'a>| -> &'a RExpr<'a> {
+        memo[&p]
+    };
+    for n in post {
+        let rebuilt: RExpr<'a> = match n {
+            RExpr::Mul(a, b) => {
+                let ra = (*kid(&memo, *a as *const RExpr<'a>)).clone();
+                let rb = (*kid(&memo, *b as *const RExpr<'a>)).clone();
+                match try_splice_mul(&ra, &rb, d, rtl, wmap, state) {
+                    Some(temp) => RExpr::Ident(temp),
+                    None => RExpr::Mul(state.arena.alloc(ra), state.arena.alloc(rb)),
+                }
+            }
+            RExpr::Not(x) => RExpr::Not(kid(&memo, *x as *const _)),
+            RExpr::And(a, b) => RExpr::And(kid(&memo, *a as *const _), kid(&memo, *b as *const _)),
+            RExpr::Or(a, b) => RExpr::Or(kid(&memo, *a as *const _), kid(&memo, *b as *const _)),
+            RExpr::Xor(a, b) => RExpr::Xor(kid(&memo, *a as *const _), kid(&memo, *b as *const _)),
+            RExpr::Mux(c, t, f) => RExpr::Mux(
+                kid(&memo, *c as *const _),
+                kid(&memo, *t as *const _),
+                kid(&memo, *f as *const _),
+            ),
+            RExpr::Eq(a, b) => RExpr::Eq(kid(&memo, *a as *const _), kid(&memo, *b as *const _)),
+            RExpr::Ne(a, b) => RExpr::Ne(kid(&memo, *a as *const _), kid(&memo, *b as *const _)),
+            RExpr::Lt(a, b) => RExpr::Lt(kid(&memo, *a as *const _), kid(&memo, *b as *const _)),
+            RExpr::Add(a, b) => {
+                let ra = (*kid(&memo, *a as *const RExpr<'a>)).clone();
+                let rb = (*kid(&memo, *b as *const RExpr<'a>)).clone();
+                let spliced = if splice_adds && !std::ptr::eq(n, e) {
+                    try_splice_add(&ra, &rb, d, rtl, wmap, state, out_w)
+                } else {
+                    None
+                };
+                match spliced {
+                    Some(temp) => RExpr::Ident(temp),
+                    None => RExpr::Add(state.arena.alloc(ra), state.arena.alloc(rb)),
+                }
+            }
+            RExpr::Sub(a, b) => RExpr::Sub(kid(&memo, *a as *const _), kid(&memo, *b as *const _)),
+            RExpr::Shr(a, b) => RExpr::Shr(kid(&memo, *a as *const _), kid(&memo, *b as *const _)),
+            RExpr::Ashr(a, b) => {
+                RExpr::Ashr(kid(&memo, *a as *const _), kid(&memo, *b as *const _))
+            }
+            RExpr::Shl(a, b) => RExpr::Shl(kid(&memo, *a as *const _), kid(&memo, *b as *const _)),
+            RExpr::Concat(parts) => RExpr::Concat(
+                parts
+                    .iter()
+                    .map(|p| (*kid(&memo, p as *const RExpr<'a>)).clone())
+                    .collect(),
+            ),
+            RExpr::RedXor(x) => RExpr::RedXor(kid(&memo, *x as *const _)),
+            RExpr::RedAnd(x) => RExpr::RedAnd(kid(&memo, *x as *const _)),
+            RExpr::RedOr(x) => RExpr::RedOr(kid(&memo, *x as *const _)),
+            RExpr::IndexPart { .. } | RExpr::WordAt { .. } | RExpr::Call { .. } => (*n).clone(),
+            other => (*other).clone(),
+        };
+        memo.insert(n as *const RExpr<'a>, state.arena.alloc(rebuilt));
+    }
+    (*memo.get(&(e as *const RExpr<'a>)).copied().unwrap_or(e)).clone()
+}
+
+/// G128 third cause: true when a root-Add operand is a multiply register
+/// that step 3 folds into a DSP48E1 accumulate. Only a whole Ident can
+/// be such a register; a Range of one is not a step-3 form.
+fn add_operand_is_mul_reg(e: &RExpr<'_>, mul_reg_lhs: &HashSet<&str>) -> bool {
+    match e {
+        RExpr::Ident(s) => mul_reg_lhs.contains(s),
+        _ => false,
+    }
+}
+
 pub(crate) fn apply_ug901_dsp_pass<'a>(
     rtl: &mut Rtl<'a>,
     d: &mut Design,
@@ -1391,13 +2911,8 @@ pub(crate) fn apply_ug901_dsp_pass<'a>(
 ) {
     // 1. Handle `use_dsp = "no"` and `use_dsp = "logic"`: emit a LUT6 array multiplier
     //    directly into `d` so `Dsp48e1` is inhibited without tripping `wide_cone`.
-    let mut wmap: HashMap<&'a str, usize> = HashMap::new();
-    for s in &rtl.signals {
-        wmap.insert(s.name, s.width.max(1));
-    }
-    for (pn, _, pw) in &rtl.ports {
-        wmap.entry(*pn).or_insert((*pw).max(1));
-    }
+    let mut wmap = mul_wmap(rtl);
+    let mut mul_tag = 0usize;
     let mut no_dsp_nbas: HashSet<&'a str> = HashSet::new();
     for (lhs, bit, rhs) in &rtl.nbas {
         if !matches!(bit, None | Some(0)) {
@@ -1419,6 +2934,23 @@ pub(crate) fn apply_ug901_dsp_pass<'a>(
                 };
                 d.attrs.set("USE_DSP", tag);
                 no_dsp_nbas.insert(*lhs);
+            }
+        }
+        // Coverage (G126 generalized): small whole-RHS multiply forms with
+        // no explicit `use_dsp` go to LUTs (Vivado DSP threshold), not to
+        // a DSP block. The single decision is `mul_uses_dsp`, consulted
+        // here through `WholeMulForm::uses_dsp`.
+        if mode.is_none() && bit.is_none() {
+            if let Some(&out_w) = wmap.get(lhs) {
+                if let Some(form) = match_whole_mul_form(rhs, rtl, &wmap, out_w) {
+                    if !form.uses_dsp() {
+                        mul_tag += 1;
+                        let tag = format!("m{mul_tag}");
+                        if emit_whole_mul_form(d, rtl, &form, &wmap, lhs, out_w, Some(clk), &tag) {
+                            no_dsp_nbas.insert(*lhs);
+                        }
+                    }
+                }
             }
         }
     }
@@ -1447,10 +2979,131 @@ pub(crate) fn apply_ug901_dsp_pass<'a>(
                 no_dsp_assigns.insert(*lhs);
             }
         }
+        // Coverage (G126 generalized): small whole-RHS multiply forms with
+        // no explicit `use_dsp` go to LUTs (Vivado DSP threshold).
+        if mode.is_none() {
+            if let Some(&out_w) = wmap.get(lhs) {
+                if let Some(form) = match_whole_mul_form(rhs, rtl, &wmap, out_w) {
+                    if !form.uses_dsp() {
+                        mul_tag += 1;
+                        let tag = format!("m{mul_tag}");
+                        if emit_whole_mul_form(d, rtl, &form, &wmap, lhs, out_w, None, &tag) {
+                            no_dsp_assigns.insert(*lhs);
+                        }
+                    }
+                }
+            }
+        }
     }
     if !no_dsp_assigns.is_empty() {
         rtl.assigns
             .retain(|(lhs, _, _)| !no_dsp_assigns.contains(lhs));
+    }
+
+    // G128 third cause: multiply registers that step 3 folds into a
+    // DSP48E1 accumulate (MREG/PREG). A root Add with such an operand
+    // must keep its existing lowering: splicing it would strand the DSP
+    // fold and pay a Carry4 add instead. Computed here, after step 1
+    // absorption, with the same detection step 3 uses (a bare multiply
+    // pair as the peeled core); it is a superset of step 3's set, since
+    // step 1c can only remove mul cores by splicing, never add one.
+    let mul_reg_lhs: HashSet<&'a str> = rtl
+        .nbas
+        .iter()
+        .filter(|(lhs, bit, rhs)| {
+            bit.is_none()
+                && !matches!(
+                    ug.effective_for(lhs).use_dsp,
+                    Some(UseDspMode::No | UseDspMode::Logic)
+                )
+                && extract_mul_pair(peel_sync_reset_or_en(rhs, lhs)).is_some()
+        })
+        .map(|(lhs, _, _)| *lhs)
+        .collect();
+
+    // 1c. Coverage: splice small multiplies embedded in a larger RHS (a
+    // mux arm, a wider Add tree, a per-bit NBA from if/else flattening)
+    // to a shared temp product, leaving the rest of the expression to
+    // lower normally. Runs after whole-RHS absorption so an exact form
+    // keeps its Carry4 add/sub fast path, and before steps 2-5 so they
+    // see the rewritten RHSs. Each unique multiply is emitted once per
+    // module and shared: the enable-wrapped MAC flattens to one NBA per
+    // bit of `c`, all containing the same Mul, and one temp product
+    // serves all of them.
+    // G128: the same splice also routes an embedded whole-vector Add in
+    // an NBA through a shared Carry4 temp sum, so the per-bit NBAs mux
+    // the sum bits instead of bit-blasting the add. G128 second cause:
+    // assigns get the same treatment for non-root Adds (an add in a mux
+    // arm, `assign out = sel ? (x + y) : z`); a root Add still keeps its
+    // existing lowering (whole-RHS forms are absorbed in step 1, plain
+    // root adds have the ripple paths), because the splice skips the
+    // root node. G128 third cause: a root Add in a whole-bus NBA gets
+    // the same temp sum in the loop below (NBAs have no ripple path, so
+    // the root Add would bit-blast), unless an operand is a multiply
+    // register that step 3 folds into a DSP48E1 accumulate.
+    {
+        let mut state = SpliceState::new(arena);
+        for idx in 0..rtl.nbas.len() {
+            if !ug.effective_for(rtl.nbas[idx].0).use_dsp.is_none() {
+                continue;
+            }
+            let rhs = std::mem::replace(
+                &mut rtl.nbas[idx].2,
+                RExpr::Const {
+                    val: 0,
+                    width: 1,
+                    care: u128::MAX,
+                },
+            );
+            let out_w = wmap.get(rtl.nbas[idx].0).copied().unwrap_or(0);
+            let whole_bus = rtl.nbas[idx].1.is_none();
+            let new_rhs = splice_small_muls(
+                &rhs, d, rtl, &mut wmap, &mut state, true, out_w,
+            );
+            // G128 third cause: a root Add in a whole-bus NBA has no
+            // ripple path (unlike assigns, where packed_add_pair routes
+            // it through Carry4), so it bit-blasts in the NBA loop.
+            // Route it through the same shared Carry4 temp sum, unless
+            // an operand is a multiply register that step 3 folds into
+            // a DSP48E1 accumulate. Per-bit NBAs keep the existing
+            // lowering: a full temp sum for one bit would cost more
+            // than the bit-blast.
+            let new_rhs = if whole_bus {
+                match new_rhs {
+                    RExpr::Add(a, b)
+                        if !add_operand_is_mul_reg(a, &mul_reg_lhs)
+                            && !add_operand_is_mul_reg(b, &mul_reg_lhs) =>
+                    {
+                        match try_splice_add(a, b, d, rtl, &mut wmap, &mut state, out_w) {
+                            Some(temp) => RExpr::Ident(temp),
+                            None => RExpr::Add(a, b),
+                        }
+                    }
+                    other => other,
+                }
+            } else {
+                new_rhs
+            };
+            rtl.nbas[idx].2 = new_rhs;
+        }
+        for idx in 0..rtl.assigns.len() {
+            if !ug.effective_for(rtl.assigns[idx].0).use_dsp.is_none() {
+                continue;
+            }
+            let rhs = std::mem::replace(
+                &mut rtl.assigns[idx].2,
+                RExpr::Const {
+                    val: 0,
+                    width: 1,
+                    care: u128::MAX,
+                },
+            );
+            let out_w = wmap.get(rtl.assigns[idx].0).copied().unwrap_or(0);
+            let new_rhs = splice_small_muls(
+                &rhs, d, rtl, &mut wmap, &mut state, true, out_w,
+            );
+            rtl.assigns[idx].2 = new_rhs;
+        }
     }
 
     // 2. Detect simple input pipeline registers (`a_reg <= a_in`) for AREG/BREG absorption.

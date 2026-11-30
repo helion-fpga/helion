@@ -227,6 +227,12 @@ impl Elab {
     /// Write `v` through `lv` (rooted at memory `m`, first step the element).
     pub(super) fn mem_write(&mut self, m: usize, lv: &Lv, v: N, nonblocking: bool, env: &mut Env) -> R<()> {
         let ew = self.mem.mems[m].ew;
+        if lv.steps.is_empty() {
+            // The whole memory is written at once (no element index): not a
+            // RAM write port. Decline the memory so it is built from flops
+            // instead of indexing past the end of the step list.
+            return self.retry(m, "the whole memory is written");
+        }
         let LStep::Elem { idx: addr, .. } = lv.steps[0] else { return self.retry(m, "an element is written without an index") };
         let (mut lo, mut w) = (0, ew);
         for s in &lv.steps[1..] {
