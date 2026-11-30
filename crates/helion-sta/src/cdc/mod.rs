@@ -65,6 +65,12 @@ endmodule"#,
 
     #[test]
     fn single_ff_sync_flagged() {
+        // One capture flop, whatever the mapper puts on its D path.
+        //
+        // Measured on Vivado 2017.3 `report_cdc -details` (xc7z020clg484-1):
+        // this shape reports `CDC-1 Critical "1-bit unknown CDC circuitry"`,
+        // Depth 0, Source launch_reg/C, Destination cap_reg/D. It stays
+        // Critical: one flop is not a synchronizer.
         let r = report_two_clocks(
             r#"module top(input logic clk_a, clk_b, input logic d, output logic q);
   logic launch;
@@ -72,11 +78,12 @@ endmodule"#,
   always @(posedge clk_b) q <= launch;
 endmodule"#,
         );
-        let single = of_class(&r, CdcClass::SingleFfSync);
-        assert_eq!(single.len(), 1, "{}", r.text());
-        assert_eq!(single[0].severity, CdcSeverity::Critical);
-        assert_eq!(single[0].check, "CDC-10");
-        assert_eq!(single[0].sync_depth, 1);
+        let unsync = of_class(&r, CdcClass::UnsyncCrossing);
+        assert_eq!(unsync.len(), 1, "{}", r.text());
+        assert_eq!(unsync[0].severity, CdcSeverity::Critical);
+        assert_eq!(unsync[0].check, "CDC-10");
+        assert_eq!(unsync[0].sync_depth, 0);
+        assert!(of_class(&r, CdcClass::SingleFfSync).is_empty(), "{}", r.text());
     }
 
     #[test]
@@ -98,10 +105,11 @@ endmodule"#,
 
     #[test]
     fn multibit_bus_single_ff() {
-        // Note: tech-map inserts a buffer LUT on every D, so each synth'd
-        // bit is depth 1 (SINGLE_FF_SYNC). The depth-0 UNSYNC + aggregate
-        // path is covered by the hand-built test in classify.rs; the synth
-        // D-net names (d4..d7) carry no bus stem to aggregate on.
+        // Four bits, each captured by one flop: four depth-0 crossings.
+        //
+        // Measured on Vivado 2017.3 `report_cdc -details` (xc7z020clg484-1):
+        // a single capture flop is `CDC-1 Critical`, Depth 0, for each bit,
+        // whether or not the mapper leaves a LUT on the D path.
         let r = report_two_clocks(
             r#"module top(input logic clk_a, clk_b, output logic [3:0] q);
   logic [3:0] cnt;
@@ -109,15 +117,16 @@ endmodule"#,
   always @(posedge clk_b) q <= cnt;
 endmodule"#,
         );
-        let single = of_class(&r, CdcClass::SingleFfSync);
-        assert_eq!(single.len(), 4, "{}", r.text());
-        for s in &single {
+        let unsync = of_class(&r, CdcClass::UnsyncCrossing);
+        assert_eq!(unsync.len(), 4, "{}", r.text());
+        for s in &unsync {
             assert_eq!(s.severity, CdcSeverity::Critical);
             assert_eq!(s.check, "CDC-10");
-            assert_eq!(s.sync_depth, 1);
+            assert_eq!(s.sync_depth, 0);
             assert_eq!(s.from_domain, "clk_a");
             assert_eq!(s.to_domain, "clk_b");
         }
+        assert!(of_class(&r, CdcClass::SingleFfSync).is_empty(), "{}", r.text());
         assert_eq!(r.structural_critical_count(), 4, "{}", r.text());
     }
 

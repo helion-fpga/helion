@@ -4,13 +4,13 @@
 //! chain walk (`sync_chain`), plus the mux-select `init`-word predicate,
 //! the handshake shape detector, and the async-FIFO heuristic.
 //!
-//! Depth semantics: `sync_depth` counts destination-domain synchronizer
-//! stages. A stage link through a LUT counts only when the LUT's `init`
-//! word is a buffer/inverter of the driving FF `Q` (`is_buffer_init`): a
-//! LUT with a single FF-`Q` input that computes something else (e.g. an AND
-//! with another input) is combinational logic, not a stage. A lone capture
-//! FF whose `D` is driven directly by another domain's FF `Q` (no LUT) or
-//! by non-passthrough combinational logic has depth 0.
+//! Depth semantics: `sync_depth` counts the destination-domain flops the
+//! crossing passes through, which is what Vivado 2017.3's `report_cdc`
+//! reports. A single capture FF has depth 0 (`UNSYNC_CROSSING`, CDC-1
+//! Critical) whatever drives its `D`: a foreign `Q` directly, a buffer or
+//! inverter LUT, or combinational logic. `is_buffer_init` still decides
+//! which LUT links the *backward* walk follows to find the launch FF, but
+//! a LUT on the `D` path is not itself a synchronizer stage.
 
 use helion_ir::{intern, resolve, CellKind, Design};
 use std::collections::{HashMap, HashSet};
@@ -232,10 +232,13 @@ pub(crate) fn cdc_synchronizer(design: &Design, from_net: &str, to_net: &str) ->
 pub struct SyncChain {
     /// Destination-domain FFs on the chain, load FF first, then downstream.
     pub stages: Vec<String>,
-    /// Reported `sync_depth`: the number of synchronizer stages. A lone FF
-    /// whose `D` is driven directly by a foreign `Q` (no LUT) or by
-    /// non-passthrough combinational logic is depth 0 (`UNSYNC_CROSSING`);
-    /// one stage through a passthrough LUT is depth 1 (`SINGLE_FF_SYNC`).
+    /// Reported `sync_depth`: the number of destination-domain flops the
+    /// crossing passes through. One capture FF is depth 0 (`UNSYNC_CROSSING`)
+    /// whatever drives its `D` -- directly by a foreign `Q`, through a
+    /// passthrough LUT, or through combinational logic -- because a LUT on
+    /// the `D` path is logic in front of the capture flop, not a stage.
+    /// Vivado 2017.3's `report_cdc` reports all three as CDC-1 Critical,
+    /// Depth 0; see the depth rule in [`sync_chain`].
     pub depth: u8,
     /// The cross-domain launch FF, when the chain terminates at one.
     pub launch: Option<String>,
@@ -324,8 +327,9 @@ pub fn sync_chain(
     let mut chain = SyncChain::default();
     chain.stages.push(load_ff.to_string());
     let mut visited: HashSet<String> = HashSet::from([load_ff.to_string()]);
-    // Backward walk to the launch FF. Remember the shape of the first link:
-    // a lone FF driven directly by a foreign Q (or by combo logic) is depth 0.
+    // Backward walk to the launch FF. The shape of the first link no longer
+    // decides the depth (see the depth rule at the end): a capture FF is
+    // depth 0 whatever drives its D.
     let mut first_link_direct_cross = false;
     let mut first_link_other = false;
     let mut cur = load_ff.to_string();
@@ -386,16 +390,21 @@ pub fn sync_chain(
         chain.stages.push(next.clone());
         cur = next.clone();
     }
-    // Depth: every destination-domain FF on the chain is a stage, except a
-    // lone FF driven directly by a foreign Q or by combo logic (depth 0).
+    // Depth: the number of destination-domain flops the crossing actually
+    // passes through before the design uses the value. One capture FF is
+    // depth 0 whether or not a LUT sits on its D: a LUT on the D path is
+    // combinational logic in front of the capture flop, not a synchronizer
+    // stage.
+    //
+    // Measured on Vivado 2017.3 (`report_cdc -details`, xc7z020clg484-1):
+    // a direct Q->D capture, the same with a buffer LUT between, and the
+    // same through an AND gate all report `CDC-1 Critical "1-bit unknown
+    // CDC circuitry"`, Depth 0; only a two-flop chain with ASYNC_REG
+    // reports `CDC-3 Info`, Depth 2. Vivado optimized the buffer LUT away
+    // entirely in the second case, which is why the LUT must not matter.
     let n = chain.stages.len();
-    chain.depth = if n >= 2 {
-        n.min(u8::MAX as usize) as u8
-    } else if first_link_direct_cross || first_link_other {
-        0
-    } else {
-        1
-    };
+    chain.depth = if n >= 2 { n.min(u8::MAX as usize) as u8 } else { 0 };
+    let _ = (first_link_direct_cross, first_link_other);
     chain
 }
 
