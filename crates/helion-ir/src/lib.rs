@@ -19,9 +19,9 @@ pub use power_opt::{
 };
 pub mod fraig;
 pub use fraig::{
-    default_pi_pattern, eval_lut6_parallel_u64, fraig_sat_sweep, partition_candidate_classes,
-    rewrite_aig_4cut, simulate_parallel_64, CandidateEquivClass, FraigSweepStats, Rewrite4CutStats,
-    FRAIG_VAR_INIT,
+    default_pi_pattern, eval_lut6_parallel_u64, fraig_sat_sweep, fraig_sat_sweep_with_budget,
+    partition_candidate_classes, rewrite_aig_4cut, simulate_parallel_64, CandidateEquivClass,
+    FraigSweepStats, Rewrite4CutStats, FRAIG_VAR_INIT,
 };
 pub mod src_loc;
 pub use src_loc::{LineProbe, LineProbeKind, SrcLoc, LCOV_ALWAYS, LCOV_ATTR, SRC_ATTR, SRC_SEP};

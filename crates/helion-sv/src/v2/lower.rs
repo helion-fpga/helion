@@ -1,10 +1,17 @@
 //! Word-level graph to netlist: bit-blast into an and-inverter graph, cover
 //! it with 6-input LUTs, and write LUT, flop and pad cells.
 //!
-//! The cover is depth-optimal over priority cuts (a bounded set of cuts per
-//! node, best depth first, then area flow). Every LUT's truth table is
-//! computed from the graph, so the netlist is the design by construction;
-//! `tools/svcheck` compares it with the RTL anyway.
+//! The cover is area-flow over priority cuts (a bounded set of cuts per
+//! node, best depth first, then area flow): each node emits the lowest-flow
+//! cut whose actual LUT level fits its baseline level plus
+//! `AREA_LEVEL_SLACK`, so with slack 0 no node sits deeper than in the
+//! depth-optimal cover. The cover is then recovered twice by exact local
+//! area: after the first recovery the area flows are recomputed from the
+//! emitted cover and the flow cover is re-selected, so the second
+//! recovery prices shared cones the way the cover uses them; the better
+//! of the two rounds wins. Every LUT's truth table is computed from the
+//! graph, so the netlist is the design by construction; `tools/svcheck`
+//! compares it with the RTL anyway.
 
 use super::dag::{Dag, Op, N};
 use helion_ir::{CellKind, Design, PortDir};
@@ -400,7 +407,44 @@ struct Chain {
     xs: Vec<Lit>,
     ys: Vec<Lit>,
     cin: bool,
+    /// Variable carry-in (pico-mux lane, Nov 29, 2026): a fused add/sub
+    /// chain. When set, the S LUT computes `x ^ y ^ sel`, DI is `x`, and
+    /// the head Carry4 takes its carry-in from the `sel` net on CYINIT
+    /// instead of a constant. `None` is a plain add/sub chain.
+    sel: Option<Lit>,
+    /// Ibex B-negation lane (Nov 29, 2026): when true, `sel` is the
+    /// carry-in on CYINIT (pico fused add/sub). When false, `sel`
+    /// feeds only the S LUTs and the head Carry4 takes its carry-in
+    /// from `cin` (Ibex B-negation: B' = y ^ sel, carry-in 0, so the
+    /// pico CYINIT form would get bit 0 wrong). Only meaningful when
+    /// `sel` is set.
+    sel_cin: bool,
+    /// Ibex B-negation lane: an outer B mux, `Some((sel, bits))`, for
+    /// the multdiv arm. Below `sel_top` the S LUT computes
+    /// `x ^ (outer_sel ? outer : (y ^ sel))`; the DI is still `x`
+    /// (when S = 0, x == the effective B, so the generate is x).
+    b_outer: Option<(Lit, Vec<Lit>)>,
+    /// Ibex B-negation lane: the select and the outer mux apply to
+    /// bits below this index only. The adder's operands are zero
+    /// extended past the mux width (Ibex: 33-bit mux, 34-bit add), so
+    /// at and above `sel_top` the chain is a plain `x ^ y` and the
+    /// top bit is the carry out, as in `chain`. A pico fused chain
+    /// has `sel_top` equal to the full width.
+    sel_top: usize,
     sums: Vec<Lit>,
+}
+
+/// A whole-RHS rotate written as a one-hot mux: an OR of
+/// `replicate(sel == k) & rotate(data, k)` arms over the same
+/// `(data, sel)`, one arm per `k` in `0..w`, all the same direction.
+/// A shift is the same shape with the wrapped part replaced by zeros
+/// (maskgen lane, Nov 29, 2026): `shift` marks it, and the barrel
+/// lowering zero-fills instead of wrapping.
+struct RotateSpec {
+    data: N,
+    sel: N,
+    left: bool,
+    shift: bool,
 }
 
 impl<'a> Blaster<'a> {
@@ -451,11 +495,480 @@ impl<'a> Blaster<'a> {
         Ok(l)
     }
 
+    /// True when `n` contributes exactly its bit-0 value to a sum: width
+    /// one, or a wider node whose bits above bit 0 are all constant zero.
+    /// Bitwise `And`/`Or`/`Xor` preserve the property (their upper bits
+    /// combine zero upper bits), as does a `Mux` of two such terms;
+    /// `Const`/`Slice`/`Concat` are decided by `const_bit`, which folds
+    /// them. `Not` does NOT preserve it (`~000001` is `111110`), and
+    /// `Add`/`Sub`/`Mul` can carry into the upper bits, so neither is
+    /// accepted here; `const_bit` does not fold those, so the fallback
+    /// rejects them.
+    fn one_bit_term(dag: &Dag, n: N) -> bool {
+        if dag.w(n) == 1 {
+            return true;
+        }
+        match dag.op(n) {
+            Op::And(a, b) | Op::Or(a, b) | Op::Xor(a, b) => {
+                Self::one_bit_term(dag, *a) && Self::one_bit_term(dag, *b)
+            }
+            Op::Mux(_, a, b) => Self::one_bit_term(dag, *a) && Self::one_bit_term(dag, *b),
+            _ => (1..dag.w(n)).all(|k| matches!(const_bit(dag, n, k), Ok(Some(false)))),
+        }
+    }
+
+    /// Collect the one-bit terms of a whole-RHS popcount sum: an `Add`
+    /// tree whose leaves are all one-bit values (width one, or a wider node
+    /// whose bits above bit 0 are all constant zero, i.e. a zero extension
+    /// of one bit). Returns `None` when the node is not such a tree, or
+    /// when it has fewer than three terms (a one- or two-term sum needs no
+    /// tree: the generic adder lowers it as well or better).
+    ///
+    /// Frontend2 lane (G127 port): the zb path recognises this form in
+    /// `apply_popcount_lut_pass` and lowers it as a Wallace LUT compressor
+    /// tree instead of a serial carry chain. The v2 path had no such pass,
+    /// so a manual sum `a[0]+a[1]+...+a[31]` bit-blasted into 31 six-bit
+    /// adds chained on 54 Carry4s (popcount32: 163 LUTs / 54 Carry4; the
+    /// zb G127 tree is 62 LUTs / 0 Carry4). The walker here is the same
+    /// recognition, over the v2 DAG: any one-bit term counts, not only the
+    /// syntactic set the zb matcher lists, because the tree computes the
+    /// sum of the leaf values, and every leaf contributes exactly its bit-0
+    /// value. `$countones` needs no help: `exec.rs` already builds a
+    /// balanced tree for it, and the balanced adds lower well (58 LUTs).
+    fn popcount_leaves(&self, n: N) -> Option<Vec<N>> {
+        let dag = &self.flat.dag;
+        let mut terms = Vec::new();
+        let mut stack = vec![n];
+        while let Some(m) = stack.pop() {
+            match dag.op(m) {
+                Op::Add(a, b) => {
+                    stack.push(*a);
+                    stack.push(*b);
+                }
+                _ => {
+                    if !Self::one_bit_term(dag, m) {
+                        return None;
+                    }
+                    terms.push(m);
+                }
+            }
+        }
+        if terms.len() < 3 {
+            return None;
+        }
+        Some(terms)
+    }
+
+    /// Lower a popcount sum to a Wallace LUT compressor tree over the AIG,
+    /// mirroring `plan_popcount_tree` in `ug901.rs`: rounds over all
+    /// columns, lowest weight first, so a carry produced below is visible
+    /// when the column above is decided in the same round; triples to full
+    /// adders, pairs to half adders only when no carry can arrive from
+    /// below (the column below still holds 2 bits, or produced a carry
+    /// this round). The loop ends only when every column holds at most one
+    /// bit, so the result is just the first bit of each column; a carry
+    /// out of the top column is dropped, which is safe because the caller
+    /// only reads 0..w and the sum of the leaves cannot reach it. The
+    /// caller stores the returned bits in `whole`.
+    fn popcount_wallace(&mut self, leaves: &[N], w: u32) -> Result<Vec<Lit>, String> {
+        let mut cols: Vec<Vec<Lit>> = vec![Vec::new(); (w as usize).max(1)];
+        for &leaf in leaves {
+            cols[0].push(self.bit(leaf, 0)?);
+        }
+        loop {
+            if cols.len() < (w as usize) + 1 {
+                cols.resize((w as usize) + 1, Vec::new());
+            }
+            if !cols.iter().any(|c| c.len() > 1) {
+                break;
+            }
+            let mut round_carry_below = false;
+            for c in 0..cols.len() {
+                let mut produced_carry = false;
+                while cols[c].len() >= 3 {
+                    let z = cols[c].pop().unwrap();
+                    let y = cols[c].pop().unwrap();
+                    let x = cols[c].pop().unwrap();
+                    let (s, co) = self.fa(x, y, z);
+                    cols[c].push(s);
+                    if c + 1 < cols.len() {
+                        cols[c + 1].push(co);
+                    }
+                    produced_carry = true;
+                }
+                if cols[c].len() == 2 {
+                    // Half-adder the pair only when no carry can arrive
+                    // from below in a later round.
+                    let below_pending =
+                        round_carry_below || (c > 0 && cols[c - 1].len() >= 2);
+                    if !below_pending {
+                        let y = cols[c].pop().unwrap();
+                        let x = cols[c].pop().unwrap();
+                        let (s, co) = self.ha(x, y);
+                        cols[c].push(s);
+                        if c + 1 < cols.len() {
+                            cols[c + 1].push(co);
+                        }
+                        produced_carry = true;
+                    }
+                }
+                round_carry_below = produced_carry;
+            }
+        }
+        let mut sums = Vec::with_capacity(w as usize);
+        for c in 0..w as usize {
+            sums.push(cols[c].first().copied().unwrap_or(FALSE));
+        }
+        Ok(sums)
+    }
+
+    /// `(sel, k)` when `n` is `sel == const k` (either operand order).
+    fn eq_const(dag: &Dag, n: N) -> Option<(N, u32)> {
+        let (a, b) = match dag.op(n) {
+            Op::Eq(a, b) => (*a, *b),
+            _ => return None,
+        };
+        let (sel, c) = match (dag.op(a), dag.op(b)) {
+            (Op::Const(_), _) => (b, a),
+            (_, Op::Const(_)) => (a, b),
+            _ => return None,
+        };
+        let k = match dag.op(c) {
+            Op::Const(bits) => super::dag::to_u128(bits)?,
+            _ => return None,
+        };
+        if k >= (1u128 << dag.w(sel)) {
+            return None;
+        }
+        Some((sel, k as u32))
+    }
+
+    /// The `Eq` node when `m` is a replicate of one 1-bit compare:
+    /// `Concat([e; w])` with every part the same node `e`.
+    fn replicate_eq(dag: &Dag, m: N) -> Option<N> {
+        let parts = match dag.op(m) {
+            Op::Concat(parts) => parts,
+            _ => return None,
+        };
+        if parts.len() != dag.w(m) as usize || parts.is_empty() {
+            return None;
+        }
+        let e = parts[0];
+        if dag.w(e) != 1 || !parts.iter().all(|&p| p == e) {
+            return None;
+        }
+        if matches!(dag.op(e), Op::Eq(..)) {
+            Some(e)
+        } else {
+            None
+        }
+    }
+
+    /// True when `n` is an all-zero constant of any width (a shift's
+    /// zero fill, which may be a bare `Const` or a slice/concat of one).
+    fn is_zero_const(dag: &Dag, n: N) -> bool {
+        (0..dag.w(n)).all(|k| matches!(const_bit(dag, n, k), Ok(Some(false))))
+    }
+
+    /// One arm of a one-hot rotate mux: `(sel, k, data, left, shift)`.
+    /// The arm is `And(mask, perm)` in either order, where the mask is a
+    /// replicate of `sel == k` and the perm is `data` rotated by `k`:
+    /// `data` itself when `k == 0`, else a two-part concat of slices of
+    /// one bus. A left rotate by `k` and a right rotate by `w - k`
+    /// have the same perm, so the direction is read off the Eq's `k`,
+    /// not the slice layout: left by `k` is
+    /// `{d[w-k-1:0], d[w-1:w-k]}`, right by `k` is
+    /// `{d[k-1:0], d[w-1:k]}`. The direction is `None` when the arm
+    /// cannot tell it: `k == 0` (identity) and `k == w/2` (a half turn
+    /// reads the same either way), so those arms never break the
+    /// direction agreement of the whole mux. The `shift` flag is `None`
+    /// on the same arms: a shift by `k` and a rotate by `k` share the
+    /// identity at `k == 0`, and a half-turn shift is not direction
+    /// neutral, so its `Some` always carries the layout's direction.
+    /// A shift arm is a two-part concat where one part is a slice of
+    /// the data bus and the other is an all-zero constant fill: zeros
+    /// below the data is a left shift by `k`, zeros above it a right
+    /// shift by `k`.
+    fn rotate_arm(dag: &Dag, arm: N, w: u32) -> Option<(N, u32, N, Option<bool>, Option<bool>)> {
+        let (x, y) = match dag.op(arm) {
+            Op::And(x, y) => (*x, *y),
+            _ => return None,
+        };
+        for (mask, perm) in [(x, y), (y, x)] {
+            let Some(e) = Self::replicate_eq(dag, mask) else {
+                continue;
+            };
+            let Some((sel, k)) = Self::eq_const(dag, e) else {
+                continue;
+            };
+            if k >= w {
+                continue;
+            }
+            if k == 0 {
+                return Some((sel, 0, perm, None, None));
+            }
+            let (s1, s2) = match dag.op(perm) {
+                Op::Concat(parts) if parts.len() == 2 => (parts[0], parts[1]),
+                _ => continue,
+            };
+            let (w1, w2) = (dag.w(s1), dag.w(s2));
+            if w1 + w2 != w {
+                continue;
+            }
+            let as_slice = |p: N| match dag.op(p) {
+                Op::Slice(d, lo) => Some((*d, *lo)),
+                _ => None,
+            };
+            match (as_slice(s1), as_slice(s2)) {
+                (Some((d1, 0)), Some((d2, lo2))) if d1 == d2 => {
+                    let left = if w1 == w - k && lo2 == w - k && w2 == k {
+                        true
+                    } else if w1 == k && lo2 == k && w2 == w - k {
+                        false
+                    } else {
+                        continue;
+                    };
+                    let left = if 2 * k == w { None } else { Some(left) };
+                    return Some((sel, k, d1, left, Some(false)));
+                }
+                // Shift (maskgen lane, Nov 29, 2026): one part is a
+                // slice of the data bus, the other an all-zero constant
+                // fill. Zeros below the data is a left shift by `k`;
+                // zeros above it is a right shift by `k`. The direction
+                // is read off the layout, so there is no `k == w/2`
+                // neutral case: left-by-16 and right-by-16 shifts differ.
+                (Some((d1, 0)), None)
+                    if Self::is_zero_const(dag, s2) && w1 == w - k && w2 == k =>
+                {
+                    return Some((sel, k, d1, Some(true), Some(true)));
+                }
+                (None, Some((d2, lo2)))
+                    if Self::is_zero_const(dag, s1)
+                        && w1 == k
+                        && w2 == w - k
+                        && lo2 == k =>
+                {
+                    return Some((sel, k, d2, Some(false), Some(true)));
+                }
+                _ => continue,
+            }
+        }
+        None
+    }
+
+    /// Match a whole-RHS one-hot rotate mux: an `Or` tree of exactly `w`
+    /// arms, one per `k` in `0..w`, all over the same `(data, sel)` and
+    /// the same direction (the `k == 0` and `k == w/2` arms are
+    /// direction-neutral, see `rotate_arm`). A shift mux matches the
+    /// same way with every arm a shift arm (see `rotate_arm`); rotate
+    /// and shift arms never mix. The width must be a power
+    /// of two of at least 8 and the selector exactly `log2(w)` bits wide, so the barrel shifter has one stage
+    /// per selector bit. A partial Or tree (a subtree of the full mux)
+    /// fails the arm-count gate, so no subtree is ever built as a
+    /// shifter on its own.
+    fn rotate_mux(&self, n: N) -> Option<RotateSpec> {
+        let dag = &self.flat.dag;
+        let w = dag.w(n);
+        if w < 8 || !w.is_power_of_two() {
+            return None;
+        }
+        let mut arms = Vec::new();
+        let mut stack = vec![n];
+        while let Some(m) = stack.pop() {
+            match dag.op(m) {
+                Op::Or(a, b) => {
+                    stack.push(*a);
+                    stack.push(*b);
+                }
+                _ => arms.push(m),
+            }
+        }
+        if arms.len() != w as usize {
+            return None;
+        }
+        let mut data = None;
+        let mut sel = None;
+        let mut left = None;
+        let mut shift = None;
+        let mut seen = vec![false; w as usize];
+        for arm in arms {
+            let (s, k, d, l, sh) = Self::rotate_arm(dag, arm, w)?;
+            if k as usize >= w as usize || seen[k as usize] {
+                return None;
+            }
+            seen[k as usize] = true;
+            match data {
+                None => data = Some(d),
+                Some(prev) if prev != d => return None,
+                _ => {}
+            }
+            match sel {
+                None => sel = Some(s),
+                Some(prev) if prev != s => return None,
+                _ => {}
+            }
+            if k > 0 {
+                if let Some(l) = l {
+                    match left {
+                        None => left = Some(l),
+                        Some(prev) if prev != l => return None,
+                        _ => {}
+                    }
+                }
+                if let Some(sh) = sh {
+                    match shift {
+                        None => shift = Some(sh),
+                        Some(prev) if prev != sh => return None,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if !seen.iter().all(|&b| b) {
+            return None;
+        }
+        let (data, sel) = (data?, sel?);
+        if dag.w(sel) != w.trailing_zeros() {
+            return None;
+        }
+        Some(RotateSpec {
+            data,
+            sel,
+            left: left.unwrap_or(true),
+            shift: shift.unwrap_or(false),
+        })
+    }
+
+    /// Match a fused bidirectional rotate: `Mux(dir, ror, rol)` (either
+    /// arm order) where both arms are one-hot rotate muxes over the same
+    /// `(data, sel)` with opposite directions. Returns the sel=1 arm's
+    /// spec first, then the sel=0 arm's, then the direction node.
+    fn fused_rotate(&self, n: N) -> Option<(RotateSpec, RotateSpec, N)> {
+        let dag = &self.flat.dag;
+        let (s, a, b) = match dag.op(n) {
+            Op::Mux(s, a, b) => (*s, *a, *b),
+            _ => return None,
+        };
+        if dag.w(s) != 1 {
+            return None;
+        }
+        let ra = self.rotate_mux(a)?;
+        let rb = self.rotate_mux(b)?;
+        if ra.data != rb.data || ra.sel != rb.sel || ra.left == rb.left || ra.shift != rb.shift {
+            return None;
+        }
+        Some((ra, rb, s))
+    }
+
+    /// Lower a rotate to a barrel shifter: one LUT6 per bit per stage,
+    /// `log2(w)` stages. `left1` is the direction taken when `dir` is 1
+    /// (the sel=1 arm of a fused mux); `left0` the direction when `dir`
+    /// is 0. With `dir` None the shifter has the single direction
+    /// `left1`. In the fused case each stage bit is one 5-input function
+    /// of `sel_s`, `dir`, the bit, and its two rotated sources, so the
+    /// mapper covers it as one LUT6: the two directions share the one
+    /// shifter instead of costing two shifters plus a direction mux.
+    /// Stage `s` shifts by `2^s` when `sel[s]` is 1, so the stage count
+    /// is exactly the selector width the matcher enforces. When `shift`
+    /// is set the mux is a shift, not a rotate: bits shifted in from
+    /// outside the word read zero instead of wrapping around.
+    fn rotate_barrel(
+        &mut self,
+        data: N,
+        sel: N,
+        left1: bool,
+        left0: Option<bool>,
+        dir: Option<N>,
+        shift: bool,
+    ) -> Result<Vec<Lit>, String> {
+        let w = self.flat.dag.w(data) as usize;
+        let stages = (w as u32).trailing_zeros() as usize;
+        let mut v = self.all(data)?;
+        for stage in 0..stages {
+            let sh = 1usize << stage;
+            let sbit = self.bit(sel, stage as u32)?;
+            let dbit = match dir {
+                Some(d) => Some(self.bit(d, 0)?),
+                None => None,
+            };
+            let mut next = Vec::with_capacity(w);
+            for j in 0..w {
+                let l = if shift {
+                    if j >= sh {
+                        v[j - sh]
+                    } else {
+                        FALSE
+                    }
+                } else {
+                    v[(j + w - sh) % w]
+                };
+                let r = if shift {
+                    if j + sh < w {
+                        v[j + sh]
+                    } else {
+                        FALSE
+                    }
+                } else {
+                    v[(j + sh) % w]
+                };
+                let shifted = match (dbit, left0) {
+                    (Some(d), Some(l0)) => {
+                        let a = if left1 { l } else { r };
+                        let b = if l0 { l } else { r };
+                        self.aig.mux(d, a, b)
+                    }
+                    _ => {
+                        if left1 {
+                            l
+                        } else {
+                            r
+                        }
+                    }
+                };
+                next.push(self.aig.mux(sbit, shifted, v[j]));
+            }
+            v = next;
+        }
+        Ok(v)
+    }
+
+    fn fa(&mut self, a: Lit, b: Lit, cin: Lit) -> (Lit, Lit) {
+        let ab = self.aig.xor(a, b);
+        let s = self.aig.xor(ab, cin);
+        let aandb = self.aig.and(a, b);
+        let abcin = self.aig.and(ab, cin);
+        let co = self.aig.or(aandb, abcin);
+        (s, co)
+    }
+
+    fn ha(&mut self, a: Lit, b: Lit) -> (Lit, Lit) {
+        let s = self.aig.xor(a, b);
+        let co = self.aig.and(a, b);
+        (s, co)
+    }
+
     /// `xs + ys + cin` on a carry chain. Constant low bits (the `1 + 1` of
     /// `a + b + 1`) fold into the carry in; constant high bits (operands
-    /// widened to 32 bits) take only the chain's carry out. A short chain,
-    /// or one with a constant side, is plain logic the AIG simplifies (the
-    /// `31 - i` of an array index is `!i`).
+    /// widened to 32 bits) take only the chain's carry out. A short chain
+    /// is plain logic the AIG simplifies; a one-sided ADD wider than 4
+    /// bits belongs on a chain instead (frontend1 lane, Nov 28, 2026):
+    /// the AIG ripple costs a real LUT per bit, while the chain's S
+    /// inputs are pass-throughs (route-thrus, subtracted by run.py as
+    /// `lut_rt`). Only unit increments chain: the constant side must be
+    /// exactly 1, i.e. a counter (`hold + 1`), whose sums are register
+    /// next-values. Three cases stay in LUT logic: the identity `x + 0`
+    /// (the constant side is all zero); subtractions, which arrive here
+    /// with `cin` set (the Sub lowering's `a + ~b + 1`) and whose
+    /// const-minus-variable form simplifies to bitwise NOT (the `31 - i`
+    /// index idiom, pinned by `constant_side_index_math_needs_no_chain`);
+    /// and non-unit constants (`width + 32`, `pc + K`), whose sums feed
+    /// combinational mux/comparator logic: chaining makes the sums
+    /// opaque leaves and that logic loses the sharing it had through
+    /// the ripple (measured on this lane: mask_gen +48 LUTs, pico +11,
+    /// ibex +26 from one such chain each). A chained `+1` increment's
+    /// low bit would otherwise be a NOT S LUT (propagate `~x`); the
+    /// constant 1 folds into the carry-in instead (CYINIT=1 on the
+    /// chain head), making that S a pass-through BUF.
     fn chain(&mut self, xs: Vec<Lit>, ys: Vec<Lit>, cin: bool) -> Vec<Lit> {
         let w = xs.len();
         let (mut c, mut sums) = (cin, Vec::with_capacity(w));
@@ -468,6 +981,21 @@ impl<'a> Blaster<'a> {
         let konst = |l: Lit| l <= TRUE;
         let hi = (lo..w).rev().find(|&k| !konst(xs[k]) || !konst(ys[k])).map_or(lo, |k| k + 1);
         let one_side = (lo..hi).all(|k| konst(xs[k])) || (lo..hi).all(|k| konst(ys[k]));
+        // A one-sided add is a unit increment only when its constant side
+        // is exactly 1 (bit 0 set, every other bit clear). Larger
+        // constants are offsets and comparisons (`width + 32`, `pc + K`):
+        // chaining those made the sums opaque leaves and the downstream
+        // mux/comparator logic lost the sharing it had through the
+        // ripple (mask_gen +48 LUTs, pico +11, ibex +26 on this lane),
+        // while unit increments are counters whose sums feed flops.
+        let const_one = if one_side {
+            let side = if (lo..hi).all(|k| konst(xs[k])) { &xs } else { &ys };
+            side.iter()
+                .enumerate()
+                .all(|(k, &l)| if k == 0 { l == TRUE } else { l == FALSE })
+        } else {
+            false
+        };
         let mut cl = if c { TRUE } else { FALSE };
         let ripple = |bl: &mut Self, sums: &mut Vec<Lit>, cl: &mut Lit, k: usize| {
             let p = bl.aig.xor(xs[k], ys[k]);
@@ -475,7 +1003,15 @@ impl<'a> Blaster<'a> {
             let (g, t) = (bl.aig.and(xs[k], ys[k]), bl.aig.and(p, *cl));
             *cl = bl.aig.or(g, t);
         };
-        if hi - lo <= super::dag::PREFIX_MIN_W as usize || (one_side && hi - lo <= 8) {
+        // One-sided adds wider than 4 bits go on a chain (see the doc
+        // comment above): their S inputs are pass-throughs, not logic.
+        // Subtractions, the `x + 0` identity, and non-unit constants
+        // stay in LUT logic.
+        let const_side_zero =
+            (lo..hi).all(|k| xs[k] == FALSE) || (lo..hi).all(|k| ys[k] == FALSE);
+        if hi - lo <= super::dag::PREFIX_MIN_W as usize
+            || (one_side && hi - lo <= 8 && (cin || const_side_zero || !const_one))
+        {
             for k in lo..w {
                 ripple(self, &mut sums, &mut cl, k);
             }
@@ -484,11 +1020,32 @@ impl<'a> Blaster<'a> {
         // The chain runs one bit past the varying part, so that bit's sum
         // gives the carry out (both its operands are constants).
         let top = (hi + 1).min(w);
+        // Fold a constant-1 low operand bit into the carry-in (frontend1
+        // lane, Nov 28, 2026): at the chain's first bit, with carry-in 0,
+        // a `+1` low bit makes the propagate `~x` (a NOT S LUT);
+        // rewriting the constant to 0 and the carry-in to 1 keeps the
+        // sum and the carry-out (sum `~x` either way, carry-out `x`
+        // either way) and makes the propagate `x` (a pass-through BUF S
+        // LUT, with CYINIT=1 on the chain head). Only valid with
+        // carry-in 0 into this bit, so it does not apply when the low
+        // bits folded to a 1 carry. Only the chain's copy is patched;
+        // the ripple path above already returned, so it is untouched.
+        let mut cxs = xs[..top].to_vec();
+        let mut cys = ys[..top].to_vec();
+        if !c && lo < top {
+            if cxs[lo] == TRUE {
+                cxs[lo] = FALSE;
+                c = true;
+            } else if cys[lo] == TRUE {
+                cys[lo] = FALSE;
+                c = true;
+            }
+        }
         while sums.len() < top {
             let l = self.aig.input();
             sums.push(l);
         }
-        self.chains.push(Chain { lo, xs: xs[..top].to_vec(), ys: ys[..top].to_vec(), cin: c, sums: sums.clone() });
+        self.chains.push(Chain { lo, xs: cxs, ys: cys, cin: c, sel: None, sel_cin: false, b_outer: None, sel_top: sums.len(), sums: sums.clone() });
         if top < w {
             cl = sums[hi] ^ ((xs[hi] ^ ys[hi]) & 1);
             let (g, t) = (self.aig.and(xs[hi], ys[hi]), self.aig.and(xs[hi] ^ ys[hi], cl));
@@ -498,6 +1055,335 @@ impl<'a> Blaster<'a> {
             }
         }
         sums
+    }
+
+    /// One carry chain for a fused add/sub: no constant folding (the
+    /// carry-in is the select, a variable), the full width on the chain.
+    fn chain_sel(&mut self, xs: Vec<Lit>, ys: Vec<Lit>, sel: Lit) -> Vec<Lit> {
+        let w = xs.len();
+        let mut sums = Vec::with_capacity(w);
+        while sums.len() < w {
+            sums.push(self.aig.input());
+        }
+        self.chains.push(Chain { lo: 0, xs, ys, cin: false, sel: Some(sel), sel_cin: true, b_outer: None, sel_top: w, sums: sums.clone() });
+        sums
+    }
+
+    /// One carry chain for an Ibex-style B-negation fusion (Nov 29,
+    /// 2026): the adder's B operand is `outer_sel ? outer :
+    /// (base ^ sel)` below `sel_top` and a plain operand at and above
+    /// it (zero extension past the mux width). No constant folding
+    /// (the S LUTs carry the select), the full width on the chain,
+    /// carry-in 0: the select feeds only the S LUTs, never CYINIT.
+    fn chain_bneg(&mut self, xs: Vec<Lit>, ys: Vec<Lit>, sel: Lit, sel_top: usize, b_outer: Option<(Lit, Vec<Lit>)>) -> Vec<Lit> {
+        let w = xs.len();
+        let mut sums = Vec::with_capacity(w);
+        while sums.len() < w {
+            sums.push(self.aig.input());
+        }
+        self.chains.push(Chain { lo: 0, xs, ys, cin: false, sel: Some(sel), sel_cin: false, b_outer, sel_top, sums: sums.clone() });
+        sums
+    }
+
+    /// Fused add/sub (pico-mux lane, Nov 29, 2026): `Mux(s, Add(x, y),
+    /// Sub(x, y))` in either arm order, with the same operand pair, is
+    /// one carry chain: B' = y ^ s and carry-in = s computes a + b when
+    /// s = 0 and a - b when s = 1, so the two chains plus the per-bit
+    /// sum mux (97 LUTs, 17 Carry4 for 32 bits) collapse to one chain
+    /// (32 S LUTs, 8 Carry4). The select is the Sub arm's select when
+    /// Sub is the `s = 1` arm, else its complement. Only direct Add/Sub
+    /// arms with the identical operand pair match; anything else falls
+    /// through to the two-chain lowering below.
+    ///
+    /// Wide subtraction never reaches here as `Op::Sub`: `Dag::sub`
+    /// rewrites it as `a + ~b + 1` on a carry chain
+    /// (`carry_add_plus_one`), so the Sub arm is
+    /// `Slice(Add(Concat([0, x, 1]), Concat([0, Not(y), 1])), 1)`.
+    /// The matcher unwraps that shape; an ambiguous or missing shape
+    /// (both sides negated, a negated minuend) falls back safely.
+    fn fused_addsub(&mut self, n: N) -> Result<Option<Vec<Lit>>, String> {
+        let dag = &self.flat.dag;
+        let w = dag.w(n);
+        if w <= super::dag::PREFIX_MIN_W || !super::dag::carry_arith() {
+            return Ok(None);
+        }
+        let (s, a, b) = match dag.op(n) {
+            Op::Mux(s, a, b) => (*s, *a, *b),
+            _ => return Ok(None),
+        };
+        // One side of the `a + ~b + 1` concat: `[const 0, X, const 1]`
+        // (MSB first); returns the middle operand and whether it is
+        // under a `Not` (the subtrahend side).
+        let plus_one_side = |dag: &Dag, m: N| -> Option<(N, bool)> {
+            let Op::Concat(parts) = dag.op(m) else { return None };
+            if parts.len() != 3 {
+                return None;
+            }
+            if dag.as_const(parts[0]) != Some([false].as_slice()) {
+                return None;
+            }
+            if dag.as_const(parts[2]) != Some([true].as_slice()) {
+                return None;
+            }
+            match dag.op(parts[1]) {
+                Op::Not(y) => Some((*y, true)),
+                _ => Some((parts[1], false)),
+            }
+        };
+        // The (x, y) of a Sub arm, in either DAG shape.
+        let sub_operands = |dag: &Dag, m: N| -> Option<(N, N)> {
+            match dag.op(m) {
+                Op::Sub(x, y) => Some((*x, *y)),
+                Op::Slice(add, 1) if dag.w(m) == w => {
+                    let Op::Add(cx, cy) = dag.op(*add) else { return None };
+                    if dag.w(*add) != w + 2 {
+                        return None;
+                    }
+                    let (x1, n1) = plus_one_side(dag, *cx)?;
+                    let (x2, n2) = plus_one_side(dag, *cy)?;
+                    // Exactly one side is negated (the subtrahend).
+                    match (n1, n2) {
+                        (false, true) => Some((x1, x2)),
+                        (true, false) => Some((x2, x1)),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            }
+        };
+        let add_operands = |dag: &Dag, m: N| -> Option<(N, N)> {
+            match dag.op(m) {
+                Op::Add(x, y) => Some((*x, *y)),
+                _ => None,
+            }
+        };
+        let (sub, add) = match (sub_operands(dag, a), sub_operands(dag, b)) {
+            (Some(_), None) => (a, b),
+            (None, Some(_)) => (b, a),
+            _ => return Ok(None),
+        };
+        let Some((sx, sy)) = sub_operands(dag, sub) else { return Ok(None) };
+        let Some((ax, ay)) = add_operands(dag, add) else { return Ok(None) };
+        if !((ax == sx && ay == sy) || (ax == sy && ay == sx)) {
+            return Ok(None);
+        }
+        let xs = self.all(sx)?;
+        let ys = self.all(sy)?;
+        // The select picks the Sub arm when s = 1: `Mux(s, Sub, Add)`
+        // fuses with sel = s; `Mux(s, Add, Sub)` with sel = !s.
+        let sel_node = self.bit(s, 0)?;
+        let sel = if sub == a { sel_node } else { sel_node ^ 1 };
+        Ok(Some(self.chain_sel(xs, ys, sel)))
+    }
+
+    /// Follow a `Read` to the word-level node computing it, when every
+    /// bit of the signal maps to the same node with identity offsets
+    /// (Ibex B-negation lane, Nov 29, 2026): the elaborator keeps a
+    /// named signal (e.g. Ibex's `operand_b_neg`, the micro's `b_neg`)
+    /// as a `Read` in the mux arms, so the shape matcher must see
+    /// through it. Inputs, registers and offset drivers stay as-is.
+    fn deref_word(flat: &Flat, n: N) -> N {
+        let Op::Read(sig) = flat.dag.op(n) else { return n };
+        let s = &flat.sigs[*sig as usize];
+        let w = flat.dag.w(n) as usize;
+        if s.drv.len() != w {
+            return n;
+        }
+        let mut m0: Option<N> = None;
+        for k in 0..w {
+            match s.drv[k] {
+                Drv::Comb(m, b) if b as usize == k => match m0 {
+                    Some(m0) if m0 == m => {}
+                    Some(_) => return n,
+                    None => m0 = Some(m),
+                },
+                _ => return n,
+            }
+        }
+        m0.unwrap_or(n)
+    }
+
+    /// Bitwise-complement test on DAG nodes (Ibex B-negation lane,
+    /// Nov 29, 2026): `Not`, `Xor` with an all-ones constant, and
+    /// `Concat` of complementary parts all count. Reads are followed
+    /// to their drivers first, since the mux arms reference named
+    /// signals. Anything else bails (the matcher is conservative: a
+    /// missed fusion only costs LUTs).
+    fn dag_is_not(flat: &Flat, a: N, b: N) -> bool {
+        let (a, b) = (Self::deref_word(flat, a), Self::deref_word(flat, b));
+        if a == b {
+            return false;
+        }
+        let dag = &flat.dag;
+        let all_ones = |c: N| dag.as_const(c).is_some_and(|v| v.iter().all(|&t| t));
+        match (dag.op(a), dag.op(b)) {
+            (Op::Not(x), _) if Self::deref_word(flat, *x) == b => true,
+            (_, Op::Not(x)) if Self::deref_word(flat, *x) == a => true,
+            (Op::Xor(x, c), _) => {
+                (Self::deref_word(flat, *x) == b && all_ones(*c))
+                    || (Self::deref_word(flat, *c) == b && all_ones(*x))
+            }
+            (_, Op::Xor(x, c)) => {
+                (Self::deref_word(flat, *x) == a && all_ones(*c))
+                    || (Self::deref_word(flat, *c) == a && all_ones(*x))
+            }
+            (Op::Concat(pa), Op::Concat(pb)) if pa.len() == pb.len() => {
+                pa.iter().zip(pb.iter()).all(|(x, y)| Self::dag_is_not(flat, *x, *y))
+            }
+            (Op::Const(va), Op::Const(vb)) if va.len() == vb.len() => {
+                va.iter().zip(vb.iter()).all(|(x, y)| x != y)
+            }
+            _ => false,
+        }
+    }
+
+    /// Follow an Add operand to the word-level node computing its
+    /// non-constant bits: every non-const bit must resolve through
+    /// `wire` to the same node with bit index equal to its position,
+    /// and any constant bits must be a suffix (the zero extension
+    /// past the mux width). Returns the node and the count of
+    /// non-constant bits (the mux width), or None.
+    fn word_node(&self, m: N, w: usize) -> Option<(N, usize)> {
+        let mut node: Option<N> = None;
+        let mut count = 0;
+        for k in 0..w {
+            let (nk, bk) = wire(&self.flat, m, k as u32);
+            if matches!(self.flat.dag.op(nk), Op::Const(_)) {
+                if node.is_none() {
+                    // A const prefix: the mux does not start at bit 0.
+                    return None;
+                }
+                continue;
+            }
+            if bk as usize != k {
+                return None;
+            }
+            match node {
+                Some(n) if n == nk => {}
+                Some(_) => return None,
+                None => node = Some(nk),
+            }
+            count += 1;
+        }
+        let n = node?;
+        if self.flat.dag.w(n) as usize != count {
+            return None;
+        }
+        Some((n, count))
+    }
+
+    /// Unwrap a negated-mux shape to `(sel, sel_inv, outer, base)`,
+    /// where the effective B is `outer_sel ? outer : (base ^ sel)`
+    /// (outer `None` is the simple `base ^ sel`). Three shapes, all
+    /// verified against the real Ibex ALU DAG (Nov 29, 2026):
+    /// simple `Mux(s, ~base, base)`; nested ternary
+    /// `Mux(s1, outer, Mux(s2, ~base, base))` (either arm order);
+    /// case-tree `Mux(Or(s1, s2), Mux(s1, outer, ~base), base)`.
+    /// Anything else returns None and the add lowers normally.
+    fn bneg_shape(&self, m: N) -> Option<(N, bool, Option<(N, bool, N)>, N)> {
+        let flat = &self.flat;
+        let Op::Mux(s, a, b) = flat.dag.op(m) else { return None };
+        let (s, a, b) = (*s, *a, *b);
+        if Self::dag_is_not(flat, a, b) {
+            return Some((s, false, None, b));
+        }
+        if Self::dag_is_not(flat, b, a) {
+            return Some((s, true, None, a));
+        }
+        let a_d = Self::deref_word(flat, a);
+        let b_d = Self::deref_word(flat, b);
+        if let Op::Mux(s2, a2, b2) = flat.dag.op(b_d) {
+            let (s2, a2, b2) = (*s2, *a2, *b2);
+            if Self::dag_is_not(flat, a2, b2) {
+                return Some((s2, false, Some((s, false, a)), b2));
+            }
+            if Self::dag_is_not(flat, b2, a2) {
+                return Some((s2, true, Some((s, false, a)), a2));
+            }
+        }
+        if let Op::Mux(s2, a2, b2) = flat.dag.op(a_d) {
+            let (s2, a2, b2) = (*s2, *a2, *b2);
+            if Self::dag_is_not(flat, a2, b2) {
+                return Some((s2, false, Some((s, true, b)), b2));
+            }
+            if Self::dag_is_not(flat, b2, a2) {
+                return Some((s2, true, Some((s, true, b)), a2));
+            }
+        }
+        let s_d = Self::deref_word(flat, s);
+        if let Op::Or(o1, o2) = flat.dag.op(s_d) {
+            let (o1, o2) = (*o1, *o2);
+            if let Op::Mux(s1, x, y) = flat.dag.op(a_d) {
+                let (s1, x, y) = (*s1, *x, *y);
+                let s2 = if o1 == s1 && o2 != s1 {
+                    Some(o2)
+                } else if o2 == s1 && o1 != s1 {
+                    Some(o1)
+                } else {
+                    None
+                };
+                if let Some(s2) = s2 {
+                    if Self::dag_is_not(flat, y, b) {
+                        return Some((s2, false, Some((s1, false, x)), b));
+                    }
+                    if Self::dag_is_not(flat, x, b) {
+                        return Some((s2, false, Some((s1, true, y)), b));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Ibex B-negation fusion (Nov 29, 2026): an `Add` whose one
+    /// operand is a mux between a value and its bitwise complement
+    /// (optionally under an outer mux arm, as in Ibex's
+    /// `adder_in_b`) is one carry chain: the S LUT computes
+    /// `x ^ (outer_sel ? outer : (y ^ sel))`, DI is `x`, carry-in
+    /// 0. Ibex's 33-bit `operand_b_neg` mux plus one adder (58 LUTs,
+    /// 9 Carry4 on the micro, vs 33 LUTs for a plain add) collapses
+    /// to the chain alone; the multdiv arm fuses into the same S
+    /// LUTs (5 inputs, fits in a LUT6). The `operand_b_neg` node
+    /// itself is untouched, so the bwlogic path's separate use of
+    /// `~b` (RV32BFull) keeps working. Falls back to the plain chain
+    /// on any shape mismatch.
+    fn fused_bneg(&mut self, n: N) -> Result<Option<Vec<Lit>>, String> {
+        let dag = &self.flat.dag;
+        let w = dag.w(n);
+        if w <= super::dag::PREFIX_MIN_W || !super::dag::carry_arith() {
+            return Ok(None);
+        }
+        let Op::Add(a, b) = dag.op(n) else { return Ok(None) };
+        let (a, b) = (*a, *b);
+        for (mux_side, other) in [(a, b), (b, a)] {
+            if let Some(sums) = self.try_bneg(w as usize, mux_side, other)? {
+                return Ok(Some(sums));
+            }
+        }
+        Ok(None)
+    }
+
+    fn try_bneg(&mut self, w: usize, mux_side: N, other: N) -> Result<Option<Vec<Lit>>, String> {
+        let Some((m, wm)) = self.word_node(mux_side, w) else { return Ok(None) };
+        let Some((sel_n, sel_inv, outer, base)) = self.bneg_shape(m) else {
+            return Ok(None);
+        };
+        let xs = self.all(other)?;
+        let mut ys = Vec::with_capacity(w);
+        for k in 0..w {
+            ys.push(if k < wm { self.bit(base, k as u32)? } else { FALSE });
+        }
+        let mut ob: Option<(Lit, Vec<Lit>)> = None;
+        if let Some((os_n, os_inv, outer_n)) = outer {
+            let os = self.bit(os_n, 0)? ^ (os_inv as u32);
+            let mut obits = Vec::with_capacity(w);
+            for k in 0..w {
+                obits.push(if k < wm { self.bit(outer_n, k as u32)? } else { FALSE });
+            }
+            ob = Some((os, obits));
+        }
+        let sel = self.bit(sel_n, 0)? ^ (sel_inv as u32);
+        Ok(Some(self.chain_bneg(xs, ys, sel, wm, ob)))
     }
 
     fn all(&mut self, n: N) -> Result<Vec<Lit>, String> {
@@ -600,6 +1486,71 @@ impl<'a> Blaster<'a> {
         if let Some(&l) = self.memo.get(&(n, i)) {
             return Ok(l);
         }
+        // Shifter lane (Nov 28, 2026): a whole-RHS rotate written as a
+        // one-hot mux is lowered as a barrel shifter, not a 32-way mux
+        // per bit. The fused form `Mux(dir, ror, rol)` shares one
+        // bidirectional shifter (160 LUTs for 32 bits) instead of two
+        // shifters plus a direction mux; a lone one-hot rotate gets a
+        // single-direction shifter. Maskgen lane (Nov 29, 2026): the
+        // same matcher covers shifts (zero fill instead of wraparound),
+        // which is what h_mask_gen's `shifted` net is. The matcher only
+        // fires on the full mux (exactly `w` arms, `k = 0..w-1` each once, selector exactly
+        // `log2(w)` bits), so a partial Or subtree never matches.
+        if matches!(self.flat.dag.op(n), Op::Mux(..)) && !self.whole.contains_key(&n) {
+            if let Some((ra, rb, dir)) = self.fused_rotate(n) {
+                let sums = self.rotate_barrel(
+                    ra.data,
+                    ra.sel,
+                    ra.left,
+                    Some(rb.left),
+                    Some(dir),
+                    ra.shift,
+                )?;
+                self.whole.insert(n, sums);
+            }
+            // Pico-mux lane (Nov 29, 2026): a mux over an add and a sub
+            // with the same operands is one fused carry chain, not two
+            // chains plus a sum mux.
+            if !self.whole.contains_key(&n) {
+                if let Some(sums) = self.fused_addsub(n)? {
+                    self.whole.insert(n, sums);
+                }
+            }
+        }
+        if matches!(self.flat.dag.op(n), Op::Or(..)) && !self.whole.contains_key(&n) {
+            if let Some(spec) = self.rotate_mux(n) {
+                let sums = self.rotate_barrel(
+                    spec.data,
+                    spec.sel,
+                    spec.left,
+                    None,
+                    None,
+                    spec.shift,
+                )?;
+                self.whole.insert(n, sums);
+            }
+        }
+        // Frontend2 lane (G127 port): a whole-RHS popcount sum is lowered
+        // as a Wallace LUT compressor tree, not a serial carry chain. The
+        // tree is built once per Add node, on its first bit, and stored in
+        // `whole` so both Add arms below take it; the matcher only fires
+        // when every leaf is a one-bit term (see `popcount_leaves`).
+        if matches!(self.flat.dag.op(n), Op::Add(..)) && !self.whole.contains_key(&n) {
+            if let Some(leaves) = self.popcount_leaves(n) {
+                let w = self.flat.dag.w(n);
+                let sums = self.popcount_wallace(&leaves, w)?;
+                self.whole.insert(n, sums);
+            }
+        }
+        // Ibex B-negation lane (Nov 29, 2026): an add over a
+        // negated-mux operand is one fused carry chain, not a mux
+        // forest plus a chain. Runs after the popcount check; a
+        // non-matching add falls through to the plain chain below.
+        if matches!(self.flat.dag.op(n), Op::Add(..)) && !self.whole.contains_key(&n) {
+            if let Some(sums) = self.fused_bneg(n)? {
+                self.whole.insert(n, sums);
+            }
+        }
         let dag = &self.flat.dag;
         let w = dag.w(n);
         debug_assert!(i < w);
@@ -620,8 +1571,15 @@ impl<'a> Blaster<'a> {
                 self.aig.and(x, y)
             }
             Op::Or(a, b) => {
-                let (x, y) = (self.bit(a, i)?, self.bit(b, i)?);
-                self.aig.or(x, y)
+                // Shifter lane: a one-hot rotate matched by the pre-step
+                // above is already in `whole`; this arm only fires for an
+                // unmatched Or.
+                if let Some(sums) = self.whole.get(&n) {
+                    sums[i as usize]
+                } else {
+                    let (x, y) = (self.bit(a, i)?, self.bit(b, i)?);
+                    self.aig.or(x, y)
+                }
             }
             Op::Xor(a, b) => {
                 let (x, y) = (self.bit(a, i)?, self.bit(b, i)?);
@@ -638,12 +1596,20 @@ impl<'a> Blaster<'a> {
                 self.whole[&n][i as usize]
             }
             Op::Add(a, b) | Op::Sub(a, b) => {
-                let inv = matches!(dag.op(n), Op::Sub(..));
-                let c = self.carry(n, a, b, inv, i)?;
-                let x = self.bit(a, i)?;
-                let y = self.bit(b, i)? ^ (inv as u32);
-                let p = self.aig.xor(x, y);
-                self.aig.xor(p, c)
+                // Frontend2 lane (G127 port): a popcount sum matched by the
+                // pre-step above is already in `whole`; a Sub never
+                // matches, so this arm only fires for an accepted Add. The
+                // wide arm takes the same path.
+                if let Some(sums) = self.whole.get(&n) {
+                    sums[i as usize]
+                } else {
+                    let inv = matches!(dag.op(n), Op::Sub(..));
+                    let c = self.carry(n, a, b, inv, i)?;
+                    let x = self.bit(a, i)?;
+                    let y = self.bit(b, i)? ^ (inv as u32);
+                    let p = self.aig.xor(x, y);
+                    self.aig.xor(p, c)
+                }
             }
             Op::Mul(a, b) => {
                 if !self.whole.contains_key(&n) && w > super::dag::PREFIX_MIN_W && super::dag::carry_arith() {
@@ -738,14 +1704,21 @@ impl<'a> Blaster<'a> {
                 self.carry(n, a, b, true, aw)? ^ 1
             }
             Op::Mux(s, a, b) => {
-                let sel = self.bit(s, 0)?;
-                if sel == TRUE {
-                    self.bit(a, i)?
-                } else if sel == FALSE {
-                    self.bit(b, i)?
+                // Shifter lane: a fused bidirectional rotate matched by
+                // the pre-step above is already in `whole`; this arm only
+                // fires for an unmatched Mux.
+                if let Some(sums) = self.whole.get(&n) {
+                    sums[i as usize]
                 } else {
-                    let (x, y) = (self.bit(a, i)?, self.bit(b, i)?);
-                    self.aig.mux(sel, x, y)
+                    let sel = self.bit(s, 0)?;
+                    if sel == TRUE {
+                        self.bit(a, i)?
+                    } else if sel == FALSE {
+                        self.bit(b, i)?
+                    } else {
+                        let (x, y) = (self.bit(a, i)?, self.bit(b, i)?);
+                        self.aig.mux(sel, x, y)
+                    }
                 }
             }
             Op::RedAnd(a) => {
@@ -835,9 +1808,113 @@ fn merge_leaves(a: &[u32], b: &[u32]) -> Option<Vec<u32>> {
 }
 
 struct Mapper {
+    /// Cover cuts per node: the depth list plus the cheapest area-flow
+    /// cuts of the same candidate set. `best[i]` indexes into this
+    /// list; `emit` uses `cuts[i][best[i]]`.
     cuts: Vec<Vec<Cut>>,
+    /// Depth-only cuts per node: exactly the old mapper's cut set
+    /// (sorted by (depth, flow, leaves), truncated). Candidate
+    /// generation runs on this list only, so the enumeration never
+    /// drifts from the old mapper, and `dcuts[i][0]` is the
+    /// depth-optimal cut the old mapper emitted.
+    dcuts: Vec<Vec<Cut>>,
     depth: Vec<u32>,
+    /// Depth-priced flow per node, exactly as the old mapper computed
+    /// it: the depth-optimal cut's flow, shared over its fanouts.
+    /// Downstream candidate generation prices with this, so the
+    /// enumeration stays the old one.
     flow: Vec<f32>,
+    /// Area flow per node, the ABC recursion: the cheapest merged
+    /// cut's area flow, shared over its fanouts. The cover choice
+    /// compares this, and downstream candidates price their area
+    /// flow with it.
+    aflow: Vec<f32>,
+    /// Cover choice per node: index into `cuts[i]` of the cut `emit` uses.
+    /// The depth-optimal (baseline) cover is `best[i]` pointing at
+    /// `dcuts[i][0]` for every node; the area-flow cover picks the
+    /// lowest-area-flow cut within the level budget (see
+    /// [`Mapper::run`]).
+    best: Vec<usize>,
+    /// LUT level of each node in the depth-optimal cover (`dcuts[0]`
+    /// everywhere): 0 for inputs and carry-chain sums (a sum is driven by
+    /// a CARRY4, not a LUT), else 1 + the deepest leaf level. The
+    /// area-flow cover may not raise any node above `level0[i] +
+    /// AREA_LEVEL_SLACK`.
+    level0: Vec<u32>,
+    /// LUT level of each node in the current cover (`best`): same
+    /// convention as `level0`, recomputed as cuts are chosen.
+    level: Vec<u32>,
+}
+
+/// Levels of LUT depth the area-flow cover may add, per node, over the
+/// depth-optimal cover. This is a cap on the ACTUAL level (computed
+/// bottom-up from the chosen cuts), not on a cut's depth field: a cap on
+/// cut depth compounds along a path (every level can add one), while a
+/// cap on the actual level cannot. 0 keeps the emitted cover no deeper
+/// than the depth-optimal one at any node; raise it only with a measured
+/// area/depth trade-off on the QoR designs.
+const AREA_LEVEL_SLACK: u32 = 0;
+
+/// A deeper cut must beat the best cut at the shallowest actual level by
+/// at least this factor of area flow to be worth the level it costs. The
+/// flow is an estimate (it divides by AIG fanout, not by cover usage),
+/// so the bar is a ratio, not an absolute count; the recovery pass below
+/// re-checks the choice against the actual cover.
+const FLOW_WORTH_IT: f32 = 0.8;
+
+/// Choose the cover cut for one node: the lowest-flow cut whose worst-case
+/// level fits `budget`, preferring the shallowest level when flows are
+/// close. `cuts` is sorted by (depth, flow, leaves); `level0` is the
+/// baseline level per node. Returns the index into `cuts`.
+/// The level of a cut is its WORST-CASE level: `1 + the deepest leaf cap
+/// level`, where a leaf's cap level is its baseline level plus `slack`,
+/// the deepest it can ever sit. That makes the check order-independent:
+/// using the current cover levels instead would let a leaf re-selected
+/// deeper after its parent push the parent above its cap, so the final
+/// cover could exceed the budget even though every choice fit it when
+/// made. (Measured: with current levels and slack 1, Ibex's cover
+/// reached depth 23 against a budget of 19.)
+fn select_cut(cuts: &[Cut], level0: &[u32], slack: u32, budget: u32) -> usize {
+    // Worst-case level of each cut under the leaf cap levels.
+    let actual = |c: &Cut| -> u32 {
+        1 + c.leaves.iter().map(|&l| level0[l as usize] + slack).max().unwrap_or(0)
+    };
+    let shallowest = cuts.iter().map(actual).min().unwrap_or(0);
+    let best_at_shallowest = cuts
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| actual(c) == shallowest)
+        .min_by(|(_, a), (_, b)| {
+            a.flow
+                .partial_cmp(&b.flow)
+                .unwrap()
+                .then(a.leaves.len().cmp(&b.leaves.len()))
+        })
+        .map(|(ix, _)| ix)
+        .unwrap_or(0);
+    let best_in_budget = cuts
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| actual(c) <= budget)
+        .min_by(|(_, a), (_, b)| {
+            a.flow
+                .partial_cmp(&b.flow)
+                .unwrap()
+                .then(a.leaves.len().cmp(&b.leaves.len()))
+                .then(actual(a).cmp(&actual(b)))
+        })
+        .map(|(ix, _)| ix)
+        // Fallback: if the current cover has already pushed every leaf
+        // above the budget (an upstream area choice), take the
+        // shallowest cut rather than nothing.
+        .unwrap_or(best_at_shallowest);
+    if actual(&cuts[best_in_budget]) > shallowest
+        && cuts[best_in_budget].flow > FLOW_WORTH_IT * cuts[best_at_shallowest].flow
+    {
+        best_at_shallowest
+    } else {
+        best_in_budget
+    }
 }
 
 impl Mapper {
@@ -852,7 +1929,7 @@ impl Mapper {
                 refs[(b / 2) as usize] += 1;
             }
         }
-        let mut m = Mapper { cuts: vec![Vec::new(); n], depth: vec![0; n], flow: vec![0.0; n] };
+        let mut m = Mapper { cuts: vec![Vec::new(); n], dcuts: vec![Vec::new(); n], depth: vec![0; n], flow: vec![0.0; n], aflow: vec![0.0; n], best: vec![usize::MAX; n], level0: vec![0; n], level: vec![0; n] };
         for i in 0..n {
             let (a, b) = aig.nodes[i];
             if a == u32::MAX {
@@ -863,9 +1940,19 @@ impl Mapper {
             }
             let (na, nb) = ((a / 2) as usize, (b / 2) as usize);
             let trivial = |k: usize, m: &Mapper| Cut { leaves: vec![k as u32], tt: VAR[0], depth: m.depth[k], flow: m.flow[k] };
-            let ca: Vec<Cut> = std::iter::once(trivial(na, &m)).chain(m.cuts[na].iter().cloned()).collect();
-            let cb: Vec<Cut> = std::iter::once(trivial(nb, &m)).chain(m.cuts[nb].iter().cloned()).collect();
-            let mut cand: Vec<(Vec<u32>, usize, usize, u32, f32)> = Vec::new();
+            // Candidate generation runs on the DEPTH-ONLY lists, so the
+            // enumeration is exactly the old mapper's: the depth list
+            // below is the old `cuts[i]`, and `dcuts[i][0]` is the
+            // depth-optimal cut the old mapper emitted.
+            let ca: Vec<Cut> = std::iter::once(trivial(na, &m)).chain(m.dcuts[na].iter().cloned()).collect();
+            let cb: Vec<Cut> = std::iter::once(trivial(nb, &m)).chain(m.dcuts[nb].iter().cloned()).collect();
+            // Each candidate carries two flows. `flow` is the old
+            // depth-priced flow (1 + the leaves' depth-optimal flows),
+            // which orders the depth list and so reproduces the old
+            // enumeration exactly. `aflow` is the area flow (1 + the
+            // leaves' area flows), the ABC recursion, which orders the
+            // cheap-cut additions and which the cover choice compares.
+            let mut cand: Vec<(Vec<u32>, usize, usize, u32, f32, f32)> = Vec::new();
             for (ia, x) in ca.iter().enumerate() {
                 for (ib, y) in cb.iter().enumerate() {
                     let Some(leaves) = merge_leaves(&x.leaves, &y.leaves) else { continue };
@@ -874,28 +1961,486 @@ impl Mapper {
                     }
                     let depth = 1 + leaves.iter().map(|&l| m.depth[l as usize]).max().unwrap_or(0);
                     let flow = 1.0 + leaves.iter().map(|&l| m.flow[l as usize]).sum::<f32>();
-                    cand.push((leaves, ia, ib, depth, flow));
+                    let aflow = 1.0 + leaves.iter().map(|&l| m.aflow[l as usize]).sum::<f32>();
+                    cand.push((leaves, ia, ib, depth, flow, aflow));
                 }
             }
+            // The depth list: the old mapper's cut set, sorted by
+            // (depth, flow, leaves) and truncated. This list is what
+            // downstream candidate generation uses, so the enumeration
+            // never drifts from the old mapper.
+            let keep = cuts();
             cand.sort_by(|p, q| p.3.cmp(&q.3).then(p.4.partial_cmp(&q.4).unwrap()).then(p.0.len().cmp(&q.0.len())));
-            cand.truncate(cuts());
-            let mut out = Vec::with_capacity(cand.len());
-            for (leaves, ia, ib, depth, flow) in cand {
-                let mut ta = expand(ca[ia].tt, &ca[ia].leaves, &leaves);
-                let mut tb = expand(cb[ib].tt, &cb[ib].leaves, &leaves);
+            let by_depth: Vec<(Vec<u32>, usize, usize, u32, f32, f32)> =
+                cand.iter().take(keep).cloned().collect();
+            // The cheap cuts: the lowest area-flow cuts of the same
+            // candidate set, for the cover choice. Sorting purely by
+            // depth and truncating drops the deep-but-cheap cuts, so
+            // designs whose win is sharing a subfunction across cones
+            // could never move.
+            let mut by_flow = cand;
+            by_flow.sort_by(|p, q| p.5.partial_cmp(&q.5).unwrap().then(p.3.cmp(&q.3)).then(p.0.len().cmp(&q.0.len())));
+            by_flow.truncate(keep / 3);
+            let mut merged: Vec<(Vec<u32>, usize, usize, u32, f32, f32)> = by_depth.clone();
+            for c in by_flow {
+                if !merged.iter().any(|m| m.0 == c.0) {
+                    merged.push(c);
+                }
+            }
+            merged.sort_by(|p, q| p.3.cmp(&q.3).then(p.5.partial_cmp(&q.5).unwrap()).then(p.0.len().cmp(&q.0.len())));
+            // Build the Cut structs. The depth list carries the old
+            // flow (it is the old mapper's cut set); the merged list
+            // carries the area flow (the cover choice compares area
+            // flows). The truth tables are the same in both.
+            let mk = |leaves: &Vec<u32>, ia: usize, ib: usize, depth: u32, flow: f32| -> Cut {
+                let mut ta = expand(ca[ia].tt, &ca[ia].leaves, leaves);
+                let mut tb = expand(cb[ib].tt, &cb[ib].leaves, leaves);
                 if a & 1 == 1 {
                     ta = !ta;
                 }
                 if b & 1 == 1 {
                     tb = !tb;
                 }
-                out.push(Cut { leaves, tt: ta & tb, depth, flow });
-            }
+                Cut { leaves: leaves.clone(), tt: ta & tb, depth, flow }
+            };
+            let dout: Vec<Cut> = by_depth
+                .iter()
+                .map(|(leaves, ia, ib, depth, flow, _)| mk(leaves, *ia, *ib, *depth, *flow))
+                .collect();
+            // The baseline cut: the depth-optimal cut the old mapper
+            // emitted (first of the depth-sorted list). Its leaves give
+            // the baseline cover's level.
+            let baseline_leaves: Vec<u32> = by_depth[0].0.clone();
+            let out: Vec<Cut> = merged
+                .iter()
+                .map(|(leaves, ia, ib, depth, _, aflow)| mk(leaves, *ia, *ib, *depth, *aflow))
+                .collect();
             m.depth[i] = out[0].depth;
-            m.flow[i] = out[0].flow / refs[i].max(1) as f32;
+            // Depth-priced flow, exactly as the old mapper computed it:
+            // the depth-optimal cut's flow, shared over its fanouts.
+            // This is what downstream candidate generation prices with,
+            // so the enumeration stays the old one.
+            m.flow[i] = dout[0].flow / refs[i].max(1) as f32;
+            // Area flow, the ABC recursion: the cheapest merged cut's
+            // area flow, shared over its fanouts. This is what the
+            // cover choice compares and what downstream candidates
+            // price their area flow with.
+            m.aflow[i] = out.iter().map(|c| c.flow).fold(f32::INFINITY, f32::min) / refs[i].max(1) as f32;
+            // Baseline level: the depth-optimal (baseline) cover's level
+            // for this node, from the baseline cut's leaves. The
+            // baseline cut is always in budget (its actual level is at
+            // most level0, since every leaf's current level is at most
+            // its baseline level), so the baseline cover is always
+            // reachable: the cap can only ever keep the emitted cover
+            // at or below the baseline cover's depth, and the recovery
+            // pass can always restore the baseline.
+            m.level0[i] = 1 + baseline_leaves.iter().map(|&l| m.level0[l as usize]).max().unwrap_or(0);
+            // Cover choice, capped on the actual level: this node may not
+            // sit above its baseline level plus slack. The cap is on the
+            // level the chosen cut really produces (from the current cover
+            // levels of its leaves), so it cannot compound along a path.
+            m.best[i] = select_cut(&out, &m.level0, AREA_LEVEL_SLACK, m.level0[i] + AREA_LEVEL_SLACK);
+            let chosen = &out[m.best[i]];
+            m.level[i] = 1 + chosen.leaves.iter().map(|&l| m.level[l as usize]).max().unwrap_or(0);
             m.cuts[i] = out;
+            m.dcuts[i] = dout;
         }
         m
+    }
+
+    /// Area recovery, two rounds: exact local area after area flow.
+    /// Round 1 is the flow cover plus one exact recovery (the previous
+    /// behaviour). Round 2 recomputes the area flows from the round-1
+    /// cover, re-selects the flow cover from those flows, and recovers
+    /// exactly again. The round-1 flows come from the cheapest-cut
+    /// recursion, which prices every cone as if its leaves' subcones
+    /// were disjoint; the round-2 flows come from the cover that
+    /// really got emitted, so a cone shared by many users prices the
+    /// way the cover uses it. The better of the two rounds wins, by
+    /// exact LUTs then depth, so round 2 can only help; each round
+    /// on its own never leaves the cover worse than the depth-optimal
+    /// baseline (see `recover_once`).
+    fn recover(&mut self, aig: &Aig, roots: &[u32]) {
+        self.recover_once(aig, roots);
+        let best1 = self.best.clone();
+        let (luts1, depth1) = self.cover_stats(aig, roots, &best1);
+        self.reflow(aig);
+        self.reselect_flow_cover(aig);
+        self.recover_once(aig, roots);
+        let (luts2, depth2) = self.cover_stats(aig, roots, &self.best);
+        if luts2 > luts1 || (luts2 == luts1 && depth2 > depth1) {
+            self.best = best1;
+            self.recompute_levels(aig);
+        }
+    }
+
+    /// Recompute the area flows from the current cover: each cut's flow
+    /// is 1 plus its leaves' flows under the cover, and each node's
+    /// flow is its chosen cut's flow shared over its AIG fanouts.
+    /// This is the ABC `if` iteration: after a mapping, the flows are
+    /// recomputed from the mapping itself rather than from the
+    /// cheapest-cut recursion, so the next cover choice prices cones
+    /// the way the cover uses them. Nodes are visited bottom-up, so
+    /// every leaf's flow is final when its users are recomputed.
+    fn reflow(&mut self, aig: &Aig) {
+        let n = aig.nodes.len();
+        let mut refs = vec![0u32; n];
+        for &(a, b) in &aig.nodes {
+            if a != u32::MAX {
+                refs[(a / 2) as usize] += 1;
+                refs[(b / 2) as usize] += 1;
+            }
+        }
+        for i in 0..n {
+            if aig.nodes[i].0 == u32::MAX {
+                self.aflow[i] = 0.0;
+                continue;
+            }
+            for cut in self.cuts[i].iter_mut() {
+                cut.flow = 1.0
+                    + cut
+                        .leaves
+                        .iter()
+                        .map(|&l| self.aflow[l as usize])
+                        .sum::<f32>();
+            }
+            let chosen = self.cuts[i][self.best[i]].flow;
+            self.aflow[i] = chosen / refs[i].max(1) as f32;
+        }
+    }
+
+    /// Re-run the area-flow cover choice for every node from the
+    /// recomputed flows, keeping the level cap: no node sits above its
+    /// baseline level plus `AREA_LEVEL_SLACK`. The recovery pass that
+    /// follows re-checks every choice against exact area.
+    fn reselect_flow_cover(&mut self, aig: &Aig) {
+        for i in 0..aig.nodes.len() {
+            if aig.nodes[i].0 == u32::MAX {
+                continue;
+            }
+            self.best[i] = select_cut(
+                &self.cuts[i],
+                &self.level0,
+                AREA_LEVEL_SLACK,
+                self.level0[i] + AREA_LEVEL_SLACK,
+            );
+        }
+        self.recompute_levels(aig);
+    }
+
+    /// One exact area recovery pass: re-select each node's cut by exact
+    /// area, the number of LUTs the cover really emits, keeping depth
+    /// within the level cap. Area flow is only a heuristic: it prices a
+    /// cone as if its leaves' subcones were disjoint, so a cut that
+    /// looks cheap can cost more once shared subcones are counted once,
+    /// and a cut that looks dear can be free because its leaves are
+    /// already paid for by another cone. This pass fixes those
+    /// mistakes. It walks the nodes top-down (every user before its
+    /// leaves, so a node's reference count is final when it is visited)
+    /// and, for each node in the cover, tries every cut within the
+    /// level cap, keeping the one whose exact LUT delta is most
+    /// negative. The delta is exact: a new leaf's cone adds only the
+    /// LUTs nothing else references, and an old leaf's cone drops only
+    /// the LUTs that lose their last reference. The pass never leaves
+    /// the cover worse than the old mapper's depth-optimal cover: if
+    /// the recovered cover has more LUTs or a deeper max depth than
+    /// that baseline, the whole pass is reverted to the baseline.
+    fn recover_once(&mut self, aig: &Aig, roots: &[u32]) {
+        let n = aig.nodes.len();
+        let is_and = |i: usize| aig.nodes[i].0 != u32::MAX;
+        // The baseline cover: the depth-optimal cut per node, which is
+        // what the old mapper emitted. Its index into the merged list
+        // is found by leaves; the depth list's first cut is always in
+        // the merged list.
+        let baseline_best: Vec<usize> = (0..n)
+            .map(|i| {
+                if !is_and(i) {
+                    usize::MAX
+                } else {
+                    let d0 = &self.dcuts[i][0];
+                    self.cuts[i].iter().position(|c| c.leaves == d0.leaves).unwrap()
+                }
+            })
+            .collect();
+        let (base_luts, base_depth) = self.cover_stats(aig, roots, &baseline_best);
+        // Reference counts under the current (flow) cover, maintained
+        // incrementally as cuts are re-selected. A node gets a LUT
+        // exactly when it is an AND node with a positive count.
+        let mut refc = self.cover_refs(aig, roots, &self.best);
+        // Trial scratch: a timestamp per node so the exact-delta walk
+        // counts each node once per trial.
+        let mut seen = vec![0u32; n];
+        let mut stamp: u32 = 0;
+        // Repeat the re-selection until a full pass changes nothing (at
+        // most 3 passes): one pass's changes create new sharing that
+        // the next pass can use. Each accepted change strictly reduces
+        // the LUT count, so the total only decreases across passes.
+        for _pass in 0..3 {
+            let mut changed = false;
+            // Top-down: descending index visits every user before its
+            // leaves, so a node's reference count is final when visited.
+            // A node nothing references is not in the cover and cannot
+            // change the LUT count.
+            for i in (0..n).rev() {
+                if !is_and(i) || refc[i] == 0 {
+                    continue;
+                }
+                let cur = self.best[i];
+                // Cap level of the current cut, for the shallower-is-better
+                // tie-break below.
+                let cur_level = 1
+                    + self.cuts[i][cur]
+                        .leaves
+                        .iter()
+                        .map(|&l| self.level0[l as usize] + AREA_LEVEL_SLACK)
+                        .max()
+                        .unwrap_or(0);
+                let mut best_delta: i64 = 0;
+                let mut best_ix = cur;
+                let mut best_level = cur_level;
+                for (ix, cut) in self.cuts[i].iter().enumerate() {
+                    if ix == cur {
+                        continue;
+                    }
+                    // Worst-case level, from the leaves' cap levels (see
+                    // `select_cut`): the leaves may be re-selected deeper
+                    // after this node, so the current levels understate it.
+                    let actual = 1
+                        + cut
+                            .leaves
+                            .iter()
+                            .map(|&l| self.level0[l as usize] + AREA_LEVEL_SLACK)
+                            .max()
+                            .unwrap_or(0);
+                    if actual > self.level0[i] + AREA_LEVEL_SLACK {
+                        continue;
+                    }
+                    let delta = self.cover_delta(aig, i, cut, &refc, &mut seen, &mut stamp);
+                    if delta < best_delta || (delta == best_delta && delta < 0 && actual < best_level) {
+                        best_delta = delta;
+                        best_ix = ix;
+                        best_level = actual;
+                    }
+                }
+                if best_ix != cur {
+                    self.commit_cut(aig, i, best_ix, &mut refc);
+                    changed = true;
+                    // `level` is recomputed exactly from the final cover
+                    // below; it is not maintained per commit.
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        // Levels may have dropped as leaves were re-selected shallower;
+        // recompute them exactly, then judge the pass against the
+        // baseline cover, not just against the flow cover it started
+        // from: the lane must not regress on the old mapper.
+        self.recompute_levels(aig);
+        let (luts, depth) = self.cover_stats(aig, roots, &self.best);
+        if luts > base_luts || depth > base_depth {
+            self.best = baseline_best;
+            self.recompute_levels(aig);
+        }
+    }
+
+    /// Reference counts under the cover given by `best`: how many times
+    /// each node is used, as a root or as a leaf of a chosen cut. A
+    /// node is in the cover exactly when its count is positive.
+    fn cover_refs(&self, aig: &Aig, roots: &[u32], best: &[usize]) -> Vec<u32> {
+        let n = aig.nodes.len();
+        let mut refc = vec![0u32; n];
+        let mut stack: Vec<u32> = Vec::new();
+        for &r in roots {
+            if refc[r as usize] == 0 {
+                stack.push(r);
+            }
+            refc[r as usize] += 1;
+        }
+        while let Some(j) = stack.pop() {
+            let j = j as usize;
+            if aig.nodes[j].0 == u32::MAX {
+                continue;
+            }
+            for &l in &self.cuts[j][best[j]].leaves {
+                let l = l as usize;
+                if refc[l] == 0 {
+                    stack.push(l as u32);
+                }
+                refc[l] += 1;
+            }
+        }
+        refc
+    }
+
+    /// (LUTs, max depth) of the cover given by `best`: LUTs are the AND
+    /// nodes reachable from `roots` through the chosen cuts, and depth
+    /// is the deepest root level under that cover.
+    fn cover_stats(&self, aig: &Aig, roots: &[u32], best: &[usize]) -> (usize, u32) {
+        let n = aig.nodes.len();
+        let refc = self.cover_refs(aig, roots, best);
+        let luts = (0..n).filter(|&i| aig.nodes[i].0 != u32::MAX && refc[i] > 0).count();
+        let mut level = vec![0u32; n];
+        for i in 0..n {
+            if aig.nodes[i].0 != u32::MAX {
+                level[i] = 1
+                    + self.cuts[i][best[i]]
+                        .leaves
+                        .iter()
+                        .map(|&l| level[l as usize])
+                        .max()
+                        .unwrap_or(0);
+            }
+        }
+        let depth = roots.iter().map(|&r| level[r as usize]).max().unwrap_or(0);
+        (luts, depth)
+    }
+
+    /// Exact change in total LUTs if node `i` switches from its current
+    /// cut to `cut`. A new leaf's cone adds only the LUTs nothing else
+    /// references; an old leaf's cone drops only the LUTs that lose
+    /// their last reference. Each node is counted at most once per
+    /// trial (via `seen`/`stamp`), and the added and removed walks use
+    /// separate stamps so a node shared by both sides nets to zero.
+    fn cover_delta(
+        &self,
+        aig: &Aig,
+        i: usize,
+        cut: &Cut,
+        refc: &[u32],
+        seen: &mut [u32],
+        stamp: &mut u32,
+    ) -> i64 {
+        let old = &self.cuts[i][self.best[i]];
+        *stamp += 1;
+        let add_stamp = *stamp;
+        let mut added: i64 = 0;
+        for &l in &cut.leaves {
+            let l = l as usize;
+            if old.leaves.contains(&(l as u32)) {
+                continue;
+            }
+            added += Self::activate_count(self, aig, l, refc, seen, add_stamp);
+        }
+        *stamp += 1;
+        let rem_stamp = *stamp;
+        let mut removed: i64 = 0;
+        for &l in &old.leaves {
+            let l = l as usize;
+            if cut.leaves.contains(&(l as u32)) {
+                continue;
+            }
+            removed += Self::deactivate_count(self, aig, l, refc, seen, rem_stamp);
+        }
+        added - removed
+    }
+
+    /// LUTs the cone of `l` would add if `l` became referenced: 0 if
+    /// `l` is already in the cover, else 1 for `l` itself (if it is an
+    /// AND node) plus its cone's additions, following its current cut.
+    fn activate_count(
+        map: &Mapper,
+        aig: &Aig,
+        l: usize,
+        refc: &[u32],
+        seen: &mut [u32],
+        stamp: u32,
+    ) -> i64 {
+        if refc[l] > 0 || seen[l] == stamp {
+            return 0;
+        }
+        seen[l] = stamp;
+        if aig.nodes[l].0 == u32::MAX {
+            return 0;
+        }
+        let mut n: i64 = 1;
+        for &m in &map.cuts[l][map.best[l]].leaves {
+            n += Self::activate_count(map, aig, m as usize, refc, seen, stamp);
+        }
+        n
+    }
+
+    /// LUTs the cone of `l` would drop if `l` lost its last reference:
+    /// 0 if something else still references `l`, else 1 for `l` itself
+    /// (if it is an AND node) plus its cone's drops.
+    fn deactivate_count(
+        map: &Mapper,
+        aig: &Aig,
+        l: usize,
+        refc: &[u32],
+        seen: &mut [u32],
+        stamp: u32,
+    ) -> i64 {
+        if refc[l] != 1 || seen[l] == stamp {
+            return 0;
+        }
+        seen[l] = stamp;
+        if aig.nodes[l].0 == u32::MAX {
+            return 0;
+        }
+        let mut n: i64 = 1;
+        for &m in &map.cuts[l][map.best[l]].leaves {
+            n += Self::deactivate_count(map, aig, m as usize, refc, seen, stamp);
+        }
+        n
+    }
+
+    /// Commit node `i` switching to cut `new_ix`: update the reference
+    /// counts (activating newly referenced cones, deactivating cones
+    /// that lost their last reference) and record the choice.
+    fn commit_cut(&mut self, aig: &Aig, i: usize, new_ix: usize, refc: &mut [u32]) {
+        let old_leaves = self.cuts[i][self.best[i]].leaves.clone();
+        let new_leaves = self.cuts[i][new_ix].leaves.clone();
+        for &l in &old_leaves {
+            if new_leaves.contains(&l) {
+                continue;
+            }
+            Self::deactivate_ref(self, aig, l as usize, refc);
+        }
+        for &l in &new_leaves {
+            if old_leaves.contains(&l) {
+                continue;
+            }
+            Self::activate_ref(self, aig, l as usize, refc);
+        }
+        self.best[i] = new_ix;
+    }
+
+    /// One more reference to `l`: if it just entered the cover, its
+    /// cone (under its current cut) enters with it.
+    fn activate_ref(map: &Mapper, aig: &Aig, l: usize, refc: &mut [u32]) {
+        let was_zero = refc[l] == 0;
+        refc[l] += 1;
+        if was_zero && aig.nodes[l].0 != u32::MAX {
+            for &m in &map.cuts[l][map.best[l]].leaves {
+                Self::activate_ref(map, aig, m as usize, refc);
+            }
+        }
+    }
+
+    /// One fewer reference to `l`: if it just left the cover, its cone
+    /// (under its current cut) leaves with it.
+    fn deactivate_ref(map: &Mapper, aig: &Aig, l: usize, refc: &mut [u32]) {
+        refc[l] -= 1;
+        if refc[l] == 0 && aig.nodes[l].0 != u32::MAX {
+            for &m in &map.cuts[l][map.best[l]].leaves {
+                Self::deactivate_ref(map, aig, m as usize, refc);
+            }
+        }
+    }
+
+    /// Recompute `level` bottom-up from the current `best` cover.
+    fn recompute_levels(&mut self, aig: &Aig) {
+        for i in 0..aig.nodes.len() {
+            if aig.nodes[i].0 == u32::MAX {
+                self.level[i] = 0;
+            } else {
+                let cut = &self.cuts[i][self.best[i]];
+                self.level[i] =
+                    1 + cut.leaves.iter().map(|&l| self.level[l as usize]).max().unwrap_or(0);
+            }
+        }
     }
 }
 
@@ -917,6 +2462,36 @@ pub struct Stats {
     pub ffs: usize,
     pub depth: u32,
     pub ands: usize,
+}
+
+/// A hard cell's clock pin and the enable pin(s) a clock gate folds into.
+///
+/// A gated clock is a latch ANDed with a clock (see [`clock_shape`]); the
+/// cell runs on the root clock, and the gate's enables AND into the enable
+/// pin so the cell only acts while the gate is open. Without the fold the
+/// cell would act on root edges the RTL gates off, which is a miscompile.
+/// The latch itself must never reach the data path: reading a latch bit as
+/// data is an error, so a gated clock on a hard-cell pin has to resolve
+/// here, the way flop clocks and DSP clocks already do.
+fn hard_clock_pins(module: &str) -> &'static [(&'static str, &'static [&'static str])] {
+    match module {
+        // LUTRAM (RAM32/64/128/256X1S/D, RAM32M, RAM64M): one write clock,
+        // the write enable carries the gate. The read is asynchronous, so
+        // no other pin needs it.
+        "RAM32X1S" | "RAM32X1D" | "RAM64X1S" | "RAM64X1D" | "RAM128X1S" | "RAM128X1D"
+        | "RAM256X1S" | "RAM256X1D" | "RAM32M" | "RAM64M" => &[("WCLK", &["WE"])],
+        // Block RAM: one clock and one enable per port. The enable also
+        // gates the synchronous read, so folding into it covers both.
+        "RAMB18E1" | "RAMB36E1" => &[
+            ("CLKARDCLK", &["ENARDEN"]),
+            ("CLKBWRCLK", &["ENBWREN"]),
+        ],
+        // DSP48E1: the inference already passes the root clock (a gated
+        // clock refuses the registered-operand path), so there is never
+        // anything to fold; listing it keeps the resolution uniform.
+        "DSP48E1" => &[("CLK", &[])],
+        _ => &[],
+    }
 }
 
 /// Build the netlist of `flat`. Returns it with statistics and the names
@@ -974,10 +2549,45 @@ pub fn lower(flat: &Flat) -> Result<(Design, Stats, Vec<String>), String> {
         sr: Option<(Lit, bool)>,
     }
     let mut reg_bits: Vec<RegBit> = Vec::new();
-    // Every hard cell is built; its inputs are roots.
+    // Every hard cell is built; its inputs are roots. A clock pin resolves
+    // through `clock_shape` (a gated clock becomes its root clock, and the
+    // gate's enables fold into the cell's enable pins); every other pin is
+    // built as data. Building a gated clock as data would read the latch
+    // bit and fail, so the clock pins must not go through `bl.bit`.
     let mut hard_ins: Vec<Vec<Lit>> = Vec::with_capacity(flat.hard.len());
     for h in &flat.hard {
-        hard_ins.push(h.ins.iter().map(|(_, n, b)| bl.bit(*n, *b)).collect::<Result<_, _>>()?);
+        let clocks = hard_clock_pins(&h.module);
+        let mut ins: Vec<Lit> = Vec::with_capacity(h.ins.len());
+        // (enable pin index, gate enable lits) to fold once all pins exist.
+        let mut folds: Vec<(usize, Vec<Lit>)> = Vec::new();
+        for (pin, n, b) in &h.ins {
+            if let Some((_, en_pins)) = clocks.iter().find(|(c, _)| c == pin) {
+                let ((cn, cb), enables) = clock_shape(flat, *n);
+                let l = bl.bit(cn, cb)?;
+                if !enables.is_empty() {
+                    let mut en_lits = Vec::with_capacity(enables.len());
+                    for (en_n, en_b) in &enables {
+                        en_lits.push(bl.bit(*en_n, *en_b)?);
+                    }
+                    for en_pin in *en_pins {
+                        if let Some(idx) = h.ins.iter().position(|(p, _, _)| p == en_pin) {
+                            folds.push((idx, en_lits.clone()));
+                        }
+                    }
+                }
+                ins.push(l);
+            } else {
+                ins.push(bl.bit(*n, *b)?);
+            }
+        }
+        for (idx, en_lits) in folds {
+            let mut l = ins[idx];
+            for e in en_lits {
+                l = bl.aig.and(l, e);
+            }
+            ins[idx] = l;
+        }
+        hard_ins.push(ins);
     }
     let mut done = 0usize;
     while done < bl.live_regs.len() {
@@ -1079,6 +2689,15 @@ pub fn lower(flat: &Flat) -> Result<(Design, Stats, Vec<String>), String> {
         let mut before: HashMap<u32, Vec<u32>> = HashMap::new();
         for ch in &chains {
             roots.extend(ch.xs.iter().chain(&ch.ys).chain(&ch.sums[ch.lo..]));
+            if let Some(sel) = ch.sel {
+                roots.push(sel);
+            }
+            // Ibex B-negation lane (Nov 29, 2026): the outer mux select
+            // and arm are S LUT inputs too.
+            if let Some((os, ob)) = &ch.b_outer {
+                roots.push(*os);
+                roots.extend(ob.iter().copied());
+            }
             for k in ch.lo..ch.sums.len() {
                 before.insert(ch.sums[k] / 2, ch.xs[ch.lo..=k].iter().chain(&ch.ys[ch.lo..=k]).map(|l| l / 2).collect());
             }
@@ -1104,6 +2723,20 @@ pub fn lower(flat: &Flat) -> Result<(Design, Stats, Vec<String>), String> {
             for l in ch.xs.iter_mut().chain(ch.ys.iter_mut()).chain(ch.sums.iter_mut()) {
                 *l = m(*l).unwrap_or(*l);
             }
+            // A fused add/sub chain's select is an S LUT input and the
+            // head CYINIT net: it must be remapped like the operands,
+            // or the writer emits a stale literal from the old AIG.
+            if let Some(sel) = ch.sel.as_mut() {
+                *sel = m(*sel).unwrap_or(*sel);
+            }
+            // Ibex B-negation lane (Nov 29, 2026): the outer mux select
+            // and arm are S LUT inputs and must be remapped the same way.
+            if let Some((os, ob)) = ch.b_outer.as_mut() {
+                *os = m(*os).unwrap_or(*os);
+                for l in ob.iter_mut() {
+                    *l = m(*l).unwrap_or(*l);
+                }
+            }
         }
         for ins in &mut hard_ins {
             for l in ins.iter_mut() {
@@ -1120,12 +2753,73 @@ pub fn lower(flat: &Flat) -> Result<(Design, Stats, Vec<String>), String> {
     let mut arrive: HashMap<u32, Vec<u32>> = HashMap::new();
     for ch in &chains {
         let mut src = Vec::new();
+        // A fused add/sub chain's select feeds every S LUT, like the
+        // operands; it counts toward the sum's arrival time.
+        if let Some(sel) = ch.sel {
+            src.push(sel / 2);
+        }
+        // Ibex B-negation lane (Nov 29, 2026): the outer mux select
+        // feeds every S LUT, the outer arm feeds its own bit's S LUT.
+        if let Some((os, _)) = &ch.b_outer {
+            src.push(os / 2);
+        }
         for k in ch.lo..ch.sums.len() {
             src.extend([ch.xs[k] / 2, ch.ys[k] / 2]);
+            if let Some((_, ob)) = &ch.b_outer {
+                src.push(ob[k] / 2);
+            }
             arrive.insert(ch.sums[k] / 2, src.clone());
         }
     }
-    let map = Mapper::run(&aig, &arrive);
+    let mut map = Mapper::run(&aig, &arrive);
+    // Area recovery: re-select the cover by exact area. The roots are
+    // every literal `emit` starts from below: output and debug bits,
+    // register inputs, hard-cell inputs, and the carry chains' operands
+    // (the S LUT inputs and the DI generate). The chain sums are CARRY4
+    // outputs, not LUTs, so they are not roots.
+    let mut roots: Vec<u32> = Vec::new();
+    for o in &out_bits {
+        roots.push(o.2 / 2);
+    }
+    for o in &debug_bits {
+        roots.push(o.2 / 2);
+    }
+    for rb in &reg_bits {
+        roots.push(rb.d / 2);
+        roots.push(rb.clk / 2);
+        if let Some(a) = rb.arst {
+            roots.push(a.0 / 2);
+        }
+        if let Some(c) = rb.ce {
+            roots.push(c / 2);
+        }
+        if let Some((l, _)) = rb.sr {
+            roots.push(l / 2);
+        }
+    }
+    for ins in &hard_ins {
+        for &l in ins {
+            roots.push(l / 2);
+        }
+    }
+    for ch in &chains {
+        if let Some(sel) = ch.sel {
+            roots.push(sel / 2);
+        }
+        // Ibex B-negation lane (Nov 29, 2026): the outer mux select and
+        // arm are S LUT inputs and are roots like the select.
+        if let Some((os, ob)) = &ch.b_outer {
+            roots.push(os / 2);
+            for l in ob {
+                roots.push(l / 2);
+            }
+        }
+        for k in ch.lo..ch.sums.len() {
+            roots.push(ch.xs[k] / 2);
+            roots.push(ch.ys[k] / 2);
+        }
+    }
+    map.recover(&aig, &roots);
 
     let mut d = Design::new(&flat.top);
     for p in &flat.ports {
@@ -1233,7 +2927,7 @@ pub fn lower(flat: &Flat) -> Result<(Design, Stats, Vec<String>), String> {
                 stack.pop();
                 continue;
             }
-            let cut = &map.cuts[node as usize][0];
+            let cut = &map.cuts[node as usize][map.best[node as usize]];
             let mut ready = true;
             for &leaf in &cut.leaves {
                 if !net_of.contains_key(&(leaf * 2)) {
@@ -1290,7 +2984,21 @@ pub fn lower(flat: &Flat) -> Result<(Design, Stats, Vec<String>), String> {
             d.add_cell(&cell, CellKind::Carry4);
             let _ = d.set_cell_attr(&cell, "ADDER", "1");
             if g == 0 {
-                let _ = d.set_cell_attr(&cell, "CYINIT", if ch.cin { "1" } else { "0" });
+                match (ch.sel, ch.sel_cin) {
+                    // Fused add/sub (pico-mux lane, Nov 29, 2026): the
+                    // carry-in is the select net on the CYINIT pin, not
+                    // a constant; pack reads the pin and route/emit take
+                    // it to AX. A B-negation chain (sel_cin false) takes
+                    // its carry-in from the `cin` constant instead: the
+                    // select feeds only the S LUTs.
+                    (Some(sel), true) => {
+                        let sel_net = emit(sel, &aig, &map, &mut d, &mut net_of, &hint, &mut taken, &mut n_lut);
+                        d.connect(&sel_net, &cell, "CYINIT");
+                    }
+                    _ => {
+                        let _ = d.set_cell_attr(&cell, "CYINIT", if ch.cin { "1" } else { "0" });
+                    }
+                }
             } else {
                 d.connect(&format!("cc{ci}_co{}", g - 1), &cell, "CI");
             }
@@ -1301,11 +3009,30 @@ pub fn lower(flat: &Flat) -> Result<(Design, Stats, Vec<String>), String> {
             for j in 0..4.min(bits - g * 4) {
                 let k = ch.lo + g * 4 + j;
                 let (x, y) = (ch.xs[k], ch.ys[k]);
-                // Propagate x ^ y over the true nets, the polarity in the table.
+                // Propagate x ^ y (x ^ y ^ sel on a fused add/sub chain)
+                // over the true nets, the polarity in the table.
                 let mut ins: Vec<Lit> = Vec::new();
                 for v in [x & !1, y & !1] {
                     if v > TRUE && !ins.contains(&v) {
                         ins.push(v);
+                    }
+                }
+                if let Some(sel) = ch.sel {
+                    let v = sel & !1;
+                    if v > TRUE && !ins.contains(&v) {
+                        ins.push(v);
+                    }
+                }
+                // Ibex B-negation lane (Nov 29, 2026): the outer mux
+                // select and arm feed the S LUTs on the bits the mux
+                // covers; at and above sel_top the chain is plain.
+                if k < ch.sel_top {
+                    if let Some((os, ob)) = &ch.b_outer {
+                        for v in [*os & !1, ob[k] & !1] {
+                            if v > TRUE && !ins.contains(&v) {
+                                ins.push(v);
+                            }
+                        }
                     }
                 }
                 let mut tt = 0u64;
@@ -1317,7 +3044,22 @@ pub fn lower(flat: &Flat) -> Result<(Design, Stats, Vec<String>), String> {
                         };
                         base ^ (l & 1 == 1)
                     };
-                    if val(x) ^ val(y) {
+                    let sv = ch.sel.is_some_and(|s| val(s));
+                    // Ibex B-negation lane: below sel_top the effective
+                    // B is outer_sel ? outer : (y ^ sel); at and above
+                    // sel_top the mux does not cover the bit and B is
+                    // the plain y.
+                    let bprime = if k < ch.sel_top {
+                        match &ch.b_outer {
+                            Some((os, ob)) => {
+                                if val(*os) { val(ob[k]) } else { val(y) ^ sv }
+                            }
+                            None => val(y) ^ sv,
+                        }
+                    } else {
+                        val(y)
+                    };
+                    if val(x) ^ bprime {
                         tt |= 1 << a;
                     }
                 }
@@ -1332,7 +3074,11 @@ pub fn lower(flat: &Flat) -> Result<(Design, Stats, Vec<String>), String> {
                 n_lut += 1;
                 d.connect(&s_net, &cell, &format!("S{j}"));
                 // With the propagate 0 the operands are equal: either is the generate.
-                let generate = if x & 1 == 0 || y & 1 == 1 { x } else { y };
+                // On a fused add/sub chain the generate is always x: when
+                // S = 0, x == y ^ sel, so x & (y ^ sel) == x. The same
+                // holds on a B-negation chain (Ibex lane, Nov 29, 2026):
+                // S = 0 means x == the effective B, so x & B == x.
+                let generate = if ch.sel.is_some() { x } else if x & 1 == 0 || y & 1 == 1 { x } else { y };
                 let di = emit(generate, &aig, &map, &mut d, &mut net_of, &hint, &mut taken, &mut n_lut);
                 d.connect(&di, &cell, &format!("DI{j}"));
                 d.connect(&net_of[&ch.sums[k]], &cell, &format!("O{j}"));

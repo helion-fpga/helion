@@ -59,6 +59,13 @@ pub struct FraigSweepStats {
     pub sat_unsat_proofs: usize,
     /// SAT queries that returned SAT (counterexamples used to refine simulation classes).
     pub sat_counterexamples: usize,
+    /// SAT queries abandoned at the per-query conflict limit (neither
+    /// proven nor refuted; the candidate is skipped).
+    pub sat_unknown: usize,
+    /// The SAT-query budget stopped the sweep early (set by
+    /// [`fraig_sat_sweep_with_budget`]); merges already applied are all
+    /// proven, so the design stays exact.
+    pub budget_hit: bool,
 }
 
 impl FraigSweepStats {
@@ -306,6 +313,45 @@ struct TrailItem {
     reason: Option<usize>,
 }
 
+/// Outcome of one CDCL query: `Sat` carries a satisfying model,
+/// `Unsat` is a proof, `Unknown` means the per-query conflict limit was
+/// hit and the query is neither proven nor refuted (the candidate must
+/// be skipped, never merged).
+#[derive(Debug)]
+enum SolveOutcome {
+    Sat(Vec<bool>),
+    Unsat,
+    Unknown,
+}
+
+/// Per-query CDCL conflict cap for the sweep (ABC-style): a miter query
+/// that needs more conflicts is abandoned as `Unknown`. Without it a
+/// single hard query can grind for minutes (PicoRV32 sweep: one query
+/// ran 8+ min in debug with no result). 1000 conflicts bounds a query
+/// to roughly tens of ms.
+const SWEEP_SAT_CONFLICT_LIMIT: usize = 1000;
+
+/// Per-query propagation-work cap for the sweep: the propagator below is
+/// a naive full clause scan (no watched literals), so one query can
+/// burn minutes in unit propagation without ever reaching a conflict
+/// (PicoRV32 sweep: still grinding after 8 min with the conflict limit
+/// in place, 0 conflicts hit). Each clause examined counts one visit;
+/// past the cap the query is abandoned as `Unknown`. 2M visits is
+/// 10-100x what the proofs on the small QoR designs need.
+const SWEEP_SAT_PROP_LIMIT: usize = 2_000_000;
+
+/// Outcome of one `propagate` pass.
+#[derive(Debug, PartialEq, Eq)]
+enum PropOut {
+    /// A clause is empty under the current assignment.
+    Conflict(usize),
+    /// Fixpoint reached with no conflict.
+    Clean,
+    /// The propagation-work cap was hit; the state is incomplete and
+    /// the query must be abandoned as `Unknown`, never proven.
+    Aborted,
+}
+
 #[derive(Clone, Debug, Default)]
 struct CdclSolver {
     num_vars: usize,
@@ -319,12 +365,22 @@ struct CdclSolver {
     var_inc: f64,
     const_false: Option<Lit>,
     const_true: Option<Lit>,
+    /// Conflicts used by the current `solve_under` call.
+    conflicts: usize,
+    /// Abandon a query as `Unknown` past this many conflicts.
+    conflict_limit: usize,
+    /// Clause examinations used by the current `solve_under` call.
+    prop_visits: usize,
+    /// Abandon a query as `Unknown` past this many clause examinations.
+    prop_limit: usize,
 }
 
 impl CdclSolver {
     fn new() -> Self {
         Self {
             var_inc: 1.0,
+            conflict_limit: usize::MAX,
+            prop_limit: usize::MAX,
             ..Self::default()
         }
     }
@@ -410,10 +466,17 @@ impl CdclSolver {
         }
     }
 
-    fn propagate(&mut self, level: usize, trail: &mut Vec<TrailItem>) -> Option<usize> {
+    fn propagate(&mut self, level: usize, trail: &mut Vec<TrailItem>) -> PropOut {
         loop {
             let mut any_unit = false;
             for ci in 0..self.clauses.len() {
+                // Naive full clause scan (no watched literals): each
+                // clause examined is one unit of propagation work, and
+                // the sweep caps it per query (see SWEEP_SAT_PROP_LIMIT).
+                self.prop_visits += 1;
+                if self.prop_visits > self.prop_limit {
+                    return PropOut::Aborted;
+                }
                 let clause = &self.clauses[ci];
                 let mut sat = false;
                 let mut unass_cnt = 0usize;
@@ -438,7 +501,7 @@ impl CdclSolver {
                     continue;
                 }
                 if unass_cnt == 0 {
-                    return Some(ci);
+                    return PropOut::Conflict(ci);
                 }
                 if unass_cnt == 1 {
                     self.assign(last_unass, level, Some(ci), trail);
@@ -446,7 +509,7 @@ impl CdclSolver {
                 }
             }
             if !any_unit {
-                return None;
+                return PropOut::Clean;
             }
         }
     }
@@ -510,10 +573,19 @@ impl CdclSolver {
         (learned, bt_level)
     }
 
-    /// Solve under `assumptions`; returns `Some(model)` if SAT, `None` if UNSAT.
-    fn solve_under(&mut self, assumptions: &[Lit]) -> Option<Vec<bool>> {
+    /// Solve under `assumptions`; returns `Sat(model)` if SAT,
+    /// `Unsat` if proven, `Unknown` if the conflict limit was hit.
+    /// The conflict and propagation counters reset per call and persist
+    /// across the unit-learned restart inside `solve_under_impl`.
+    fn solve_under(&mut self, assumptions: &[Lit]) -> SolveOutcome {
+        self.conflicts = 0;
+        self.prop_visits = 0;
+        self.solve_under_impl(assumptions)
+    }
+
+    fn solve_under_impl(&mut self, assumptions: &[Lit]) -> SolveOutcome {
         if self.unsat {
-            return None;
+            return SolveOutcome::Unsat;
         }
         for a in &mut self.assigns {
             *a = None;
@@ -526,9 +598,16 @@ impl CdclSolver {
         }
 
         let mut trail = Vec::with_capacity(self.num_vars);
-        if self.propagate(0, &mut trail).is_some() {
-            self.unsat = true;
-            return None;
+        match self.propagate(0, &mut trail) {
+            PropOut::Conflict(_) => {
+                self.unsat = true;
+                return SolveOutcome::Unsat;
+            }
+            PropOut::Aborted => {
+                self.backtrack(0, &mut trail);
+                return SolveOutcome::Unknown;
+            }
+            PropOut::Clean => {}
         }
 
         let mut level = 0usize;
@@ -537,14 +616,21 @@ impl CdclSolver {
                 Some(true) => {}
                 Some(false) => {
                     self.backtrack(0, &mut trail);
-                    return None;
+                    return SolveOutcome::Unsat;
                 }
                 None => {
                     level += 1;
                     self.assign(a_lit, level, None, &mut trail);
-                    if self.propagate(level, &mut trail).is_some() {
-                        self.backtrack(0, &mut trail);
-                        return None;
+                    match self.propagate(level, &mut trail) {
+                        PropOut::Conflict(_) => {
+                            self.backtrack(0, &mut trail);
+                            return SolveOutcome::Unsat;
+                        }
+                        PropOut::Aborted => {
+                            self.backtrack(0, &mut trail);
+                            return SolveOutcome::Unknown;
+                        }
+                        PropOut::Clean => {}
                     }
                 }
             }
@@ -552,26 +638,38 @@ impl CdclSolver {
         let base_level = level;
 
         loop {
-            if let Some(conf_ci) = self.propagate(level, &mut trail) {
-                if level <= base_level {
+            match self.propagate(level, &mut trail) {
+                PropOut::Aborted => {
                     self.backtrack(0, &mut trail);
-                    return None;
+                    return SolveOutcome::Unknown;
                 }
-                let (learned, bt_lvl) = self.analyze_conflict(conf_ci, level, &trail);
-                let uip = learned[0];
-                let target = bt_lvl.max(base_level);
-                self.backtrack(target, &mut trail);
-                level = target;
-                if learned.len() == 1 {
-                    self.backtrack(0, &mut trail);
-                    self.add_clause(&learned);
-                    return self.solve_under(assumptions);
-                } else {
-                    let ci = self.clauses.len();
-                    self.clauses.push(learned);
-                    self.assign(uip, level, Some(ci), &mut trail);
+                PropOut::Conflict(conf_ci) => {
+                    if level <= base_level {
+                        self.backtrack(0, &mut trail);
+                        return SolveOutcome::Unsat;
+                    }
+                    self.conflicts += 1;
+                    if self.conflicts > self.conflict_limit {
+                        self.backtrack(0, &mut trail);
+                        return SolveOutcome::Unknown;
+                    }
+                    let (learned, bt_lvl) = self.analyze_conflict(conf_ci, level, &trail);
+                    let uip = learned[0];
+                    let target = bt_lvl.max(base_level);
+                    self.backtrack(target, &mut trail);
+                    level = target;
+                    if learned.len() == 1 {
+                        self.backtrack(0, &mut trail);
+                        self.add_clause(&learned);
+                        return self.solve_under_impl(assumptions);
+                    } else {
+                        let ci = self.clauses.len();
+                        self.clauses.push(learned);
+                        self.assign(uip, level, Some(ci), &mut trail);
+                    }
+                    continue;
                 }
-                continue;
+                PropOut::Clean => {}
             }
 
             let mut next_var = None;
@@ -587,7 +685,7 @@ impl CdclSolver {
                     .map(|i| self.assigns[i].unwrap_or(false))
                     .collect();
                 self.backtrack(0, &mut trail);
-                return Some(model);
+                return SolveOutcome::Sat(model);
             };
             level += 1;
             let dec = Lit::from_var(v, self.phase[v]);
@@ -659,6 +757,17 @@ pub fn fraig_sat_sweep(design: &mut Design) -> FraigSweepStats {
     design.fraig_sat_sweep()
 }
 
+/// Run SAT-sweeping with a cap on SAT queries (`max_sat_queries` counts
+/// every `solve_under` call, proof or counterexample). The unbounded
+/// sweep can burn minutes on 1000+ LUT designs whose candidate classes
+/// keep refuting (h_mask_gen: 291 refutations, 0 merges, 44 s); the
+/// budget bounds that while keeping every applied merge proven. When
+/// the budget is spent the sweep stops with `budget_hit` set and the
+/// merges found so far.
+pub fn fraig_sat_sweep_with_budget(design: &mut Design, max_sat_queries: usize) -> FraigSweepStats {
+    design.fraig_sat_sweep_with_budget(max_sat_queries)
+}
+
 /// Run 4-input cut DAG-aware AIG/LUT rewriting (`rewrite_aig_4cut`) on `design`.
 pub fn rewrite_aig_4cut(design: &mut Design) -> Rewrite4CutStats {
     design.rewrite_aig_4cut()
@@ -675,8 +784,20 @@ impl Design {
     ///    - If SAT: injects the counterexample vector into the 64-bit simulation pattern table
     ///      to immediately refine remaining candidate classes.
     pub fn fraig_sat_sweep(&mut self) -> FraigSweepStats {
+        self.fraig_sat_sweep_with_budget(usize::MAX)
+    }
+
+    /// Same as [`Design::fraig_sat_sweep`] but stops after
+    /// `max_sat_queries` solver calls and reports the stop in
+    /// `stats.budget_hit`. Merges already applied are all proven, so
+    /// the design stays exact.
+    pub fn fraig_sat_sweep_with_budget(&mut self, max_sat_queries: usize) -> FraigSweepStats {
         self.rebuild_indexes();
         let mut stats = FraigSweepStats::default();
+        // Exact count of solver calls this sweep has spent (each recorded
+        // proof/counterexample is 1-2 calls, so the stats fields alone
+        // undercount); the budget stops the sweep at this count.
+        let mut sat_queries = 0usize;
         let i_pins = [
             intern("I0"),
             intern("I1"),
@@ -695,7 +816,7 @@ impl Design {
         }
         let mut cex_bit_cursor = 1usize; // bit 0 is reserved for all-zero vector
 
-        for _round in 0..8 {
+        'rounds: for _round in 0..8 {
             self.rebuild_indexes();
             let (topo_luts, lut_out_net, lut_raw_ins) = self.extract_topo_luts();
             if topo_luts.is_empty() {
@@ -707,6 +828,13 @@ impl Design {
 
             // Build incremental CDCL solver over the current topological LUT DAG.
             let mut solver = CdclSolver::new();
+            // Per-query conflict cap: a miter query that needs more
+            // conflicts is abandoned as Unknown, never merged.
+            solver.conflict_limit = SWEEP_SAT_CONFLICT_LIMIT;
+            // Per-query propagation-work cap: the propagator is a naive
+            // full clause scan, so a query can burn minutes in unit
+            // propagation without reaching a conflict.
+            solver.prop_limit = SWEEP_SAT_PROP_LIMIT;
             let mut net_lits: HashMap<Spur, Lit> = HashMap::new();
             net_lits.insert(intern("0"), solver.const_lit(false));
             net_lits.insert(intern("1"), solver.const_lit(true));
@@ -773,8 +901,13 @@ impl Design {
                 let out_lit = net_lits[&out_net];
                 // Query if `out_net != const_val` is satisfiable:
                 let violate_lit = if const_val { !out_lit } else { out_lit };
+                if sat_queries >= max_sat_queries {
+                    stats.budget_hit = true;
+                    break 'rounds;
+                }
+                sat_queries += 1;
                 match solver.solve_under(&[violate_lit]) {
-                    None => {
+                    SolveOutcome::Unsat => {
                         // Proven constant across all 2^N inputs!
                         stats.sat_unsat_proofs += 1;
                         self.fold_const_net_into_lut_fanouts(ci, out_net, const_val);
@@ -782,7 +915,7 @@ impl Design {
                         did_merge = true;
                         break;
                     }
-                    Some(model) => {
+                    SolveOutcome::Sat(model) => {
                         stats.sat_counterexamples += 1;
                         inject_cex_into_pi_patterns(
                             &leaf_nets,
@@ -792,6 +925,10 @@ impl Design {
                             &mut cex_bit_cursor,
                         );
                         sigs = simulate_parallel_64(self, &pi_patterns);
+                    }
+                    SolveOutcome::Unknown => {
+                        // Conflict limit hit: neither proven nor refuted.
+                        stats.sat_unknown += 1;
                     }
                 }
             }
@@ -824,21 +961,75 @@ impl Design {
                     if is_inv_cand && !self.all_loads_are_movable_lut_inputs(ci_v, net_v) {
                         continue;
                     }
+                    // A direct merge rewires every load of net_v to
+                    // net_u. When net_v has a load that is not a LUT
+                    // input (a Carry4 S pin, an FF pin, a DSP input),
+                    // the representative must itself be a LUT output
+                    // with at most 5 distinct inputs, or the rewired
+                    // load loses its LUT driver: the packer fractures
+                    // adder-carry S LUTs and hard-errors when an S net
+                    // is not LUT-driven, or when its LUT has more
+                    // than 5 inputs. (Measured on zedboard_mmcm: the
+                    // unguarded sweep merged 8 S BUF LUTs into their
+                    // FF-Q leaf nets and pack failed on u_cc0_c0.S1.)
+                    if is_direct_cand && self.has_non_lut_load(ci_v, net_v) {
+                        let rep_ok = match net_to_lut_ci.get(&net_u) {
+                            Some(&ci_u) => {
+                                let mut distinct: Vec<Spur> = Vec::new();
+                                for n in lut_raw_ins[ci_u].iter().flatten() {
+                                    if !distinct.contains(n) {
+                                        distinct.push(*n);
+                                    }
+                                }
+                                distinct.len() <= 5
+                            }
+                            None => false,
+                        };
+                        if !rep_ok {
+                            continue;
+                        }
+                    }
 
                     let lit_u = net_lits[&net_u];
                     let lit_v = net_lits[&net_v];
                     // Miter check: can `u` and `v` disagree with the candidate relation?
                     // For direct (`u == v`): test `(u & ~v)` or `(~u & v)`.
                     // For inverted (`v == ~u`): test `(u & v)` or `(~u & ~v)`.
-                    let cex_model = if is_direct_cand {
-                        solver
-                            .solve_under(&[lit_u, !lit_v])
-                            .or_else(|| solver.solve_under(&[!lit_u, lit_v]))
+                    // Each miter direction is one SAT query; stop the
+                    // sweep when the budget is spent (merges already
+                    // applied are all proven, so the design stays exact).
+                    let mut cex_model: Option<Vec<bool>> = None;
+                    // False when a direction hit the conflict limit: the
+                    // pair is neither proven nor refuted, so it must not
+                    // merge even if the other direction is UNSAT.
+                    let mut pair_proven = true;
+                    let dirs: [[Lit; 2]; 2] = if is_direct_cand {
+                        [[lit_u, !lit_v], [!lit_u, lit_v]]
                     } else {
-                        solver
-                            .solve_under(&[lit_u, lit_v])
-                            .or_else(|| solver.solve_under(&[!lit_u, !lit_v]))
+                        [[lit_u, lit_v], [!lit_u, !lit_v]]
                     };
+                    'dirs: for assumps in dirs {
+                        if sat_queries >= max_sat_queries {
+                            stats.budget_hit = true;
+                            break 'rounds;
+                        }
+                        sat_queries += 1;
+                        match solver.solve_under(&assumps) {
+                            SolveOutcome::Sat(model) => {
+                                cex_model = Some(model);
+                                break 'dirs;
+                            }
+                            SolveOutcome::Unsat => {}
+                            SolveOutcome::Unknown => {
+                                stats.sat_unknown += 1;
+                                pair_proven = false;
+                                break 'dirs;
+                            }
+                        }
+                    }
+                    if !pair_proven {
+                        continue 'class_search;
+                    }
 
                     match cex_model {
                         None => {
@@ -1229,6 +1420,41 @@ impl Design {
             }
         }
         (topo, lut_out_net, lut_raw_ins)
+    }
+
+    /// True when `net` has a load that is not a LUT input pin (a Carry4
+    /// S/DI pin, an FF D/CE/SR pin, a DSP/BRAM input, ...). Such a load
+    /// needs its driver to stay a LUT: the 7-series packer fractures
+    /// adder-carry S LUTs and hard-errors when an S net is not
+    /// LUT-driven (and re-inserts the BUF LUTs the sweep would merge
+    /// away for non-adder carries, so the "saving" is illusory there).
+    fn has_non_lut_load(&self, driver_ci: usize, net_spur: Spur) -> bool {
+        let Some(&ni) = self.net_ix.get(&net_spur) else {
+            return false;
+        };
+        let i_pins = [
+            intern("I0"),
+            intern("I1"),
+            intern("I2"),
+            intern("I3"),
+            intern("I4"),
+            intern("I5"),
+        ];
+        let o_pin = intern("O");
+        let drv_name = self.cells[driver_ci].name;
+        for ep in &self.nets[ni].endpoints {
+            if ep.cell == drv_name && ep.pin == o_pin {
+                continue;
+            }
+            let Some(&ci) = self.cell_ix.get(&ep.cell) else {
+                return true;
+            };
+            if !matches!(self.cells[ci].kind, CellKind::Lut6 { .. }) || !i_pins.contains(&ep.pin)
+            {
+                return true;
+            }
+        }
+        false
     }
 
     fn all_loads_are_movable_lut_inputs(&self, driver_ci: usize, net_spur: Spur) -> bool {

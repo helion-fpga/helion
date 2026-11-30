@@ -5,7 +5,7 @@
 //! contiguous bit-vector arrays (`Vec<u64>`) with zero heap allocations per cycle.
 
 use helion_ir::{resolve, Cell, CellKind, Design, PortDir};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 /// Sentinel net ID for an unconnected input pin (ties to logic 0 by default).
 pub const NET_ZERO: u32 = 0;
@@ -478,6 +478,52 @@ impl LevelizedSchedule {
         let mut ff_ids = HashMap::new();
         let mut raw_nodes: Vec<CompiledNode> = Vec::new();
 
+        // Top-level input/inout port names. A whole-bus DSP operand whose
+        // base is one of these gets its bits synthesized by the `bus`
+        // closure below, so the testbench can drive it per bit.
+        let input_port_names: HashSet<String> = design
+            .ports
+            .iter()
+            .filter(|p| matches!(p.dir, PortDir::In | PortDir::Inout))
+            .map(|p| resolve(p.name).to_string())
+            .collect();
+        // Per-bit nets synthesized for whole-bus DSP operands, as
+        // (bit name, net id), so they can be registered as drivable
+        // input ports when the input-port map is built below.
+        let mut synth_bus_bits: Vec<(String, u32)> = Vec::new();
+
+        // Net names driven by a 1-bit data output of a non-Mul cell (LUT
+        // `O`, FF `Q`, IobIn `O`, Carry4 `O0`-`O3`, MUXF `O`). A DSP
+        // operand on such a net is a 1-bit signal and the bare net is its
+        // bit; a bus with no such driver gets its bits synthesized
+        // instead. A Mul `P` output is a bus, not a 1-bit driver, so it
+        // never lands here: the producer synthesizes the product bits
+        // and a downstream Mul reads them by the same names.
+        let mul_cells: HashSet<String> = design
+            .cells
+            .iter()
+            .filter(|c| matches!(c.kind, CellKind::Mac27 | CellKind::Dsp48e1 { .. }))
+            .map(|c| resolve(c.name).to_string())
+            .collect();
+        let mut single_bit_nets: HashSet<String> = HashSet::new();
+        for n in &design.nets {
+            let name = resolve(n.name).to_string();
+            for e in &n.endpoints {
+                let pin = resolve(e.pin);
+                if pin == "O"
+                    || pin == "Q"
+                    || pin == "O0"
+                    || pin == "O1"
+                    || pin == "O2"
+                    || pin == "O3"
+                {
+                    if !mul_cells.contains(resolve(e.cell)) {
+                        single_bit_nets.insert(name.clone());
+                    }
+                }
+            }
+        }
+
         for c in &design.cells {
             let cname = resolve(c.name);
             match c.kind {
@@ -528,10 +574,20 @@ impl LevelizedSchedule {
                         Some(s) => intern_net(resolve(s), &mut net_names, &mut net_ids),
                         None => NET_UNCONNECTED,
                     };
-                    let cyinit_net = match pin_ix.net_on(cname, "CYINIT") {
+                    let mut cyinit_net = match pin_ix.net_on(cname, "CYINIT") {
                         Some(s) => intern_net(resolve(s), &mut net_names, &mut net_ids),
                         None => NET_UNCONNECTED,
                     };
+                    // Chain heads carry CYINIT as a cell attribute, not a
+                    // pin (v2/lower.rs); honor it when no CI/CYINIT pin is
+                    // connected so a subtractor does not sim with cin=0
+                    // (sim-gaps lane, Nov 29, 2026; same rule as sby.rs).
+                    if ci_net == NET_UNCONNECTED
+                        && cyinit_net == NET_UNCONNECTED
+                        && matches!(c.attrs.get("CYINIT"), Some("1" | "true" | "TRUE"))
+                    {
+                        cyinit_net = NET_ONE;
+                    }
                     let mut di_nets = [NET_ZERO; 4];
                     let mut s_nets = [NET_ZERO; 4];
                     let mut o_nets = [NET_UNCONNECTED; 4];
@@ -541,6 +597,14 @@ impl LevelizedSchedule {
                         s_nets[i] = resolve_in_pin(cname, &format!("S{i}"), &mut net_names, &mut net_ids);
                         o_nets[i] = resolve_out_pin(cname, &format!("O{i}"), &mut net_names, &mut net_ids);
                         co_nets[i] = resolve_out_pin(cname, &format!("CO{i}"), &mut net_names, &mut net_ids);
+                    }
+                    // The v2 front end wires a chain's carry-out to the
+                    // `CO` pin (pack reads it as CO3); without this the
+                    // carry never reaches the next group and every
+                    // multi-group chain sims wrong past bit 3 (pico-mux
+                    // lane, Nov 29, 2026).
+                    if co_nets[3] == NET_UNCONNECTED {
+                        co_nets[3] = resolve_out_pin(cname, "CO", &mut net_names, &mut net_ids);
                     }
                     raw_nodes.push(CompiledNode {
                         cell_name: cname.to_string(),
@@ -557,9 +621,29 @@ impl LevelizedSchedule {
                 }
                 CellKind::Mac27 | CellKind::Dsp48e1 { .. } if c.attrs.get("sim_mul").is_some() => {
                     // Operand/product pins name whole buses (`a`); their bits
-                    // are the `a_0, a_1, ...` nets (or `a` itself for 1 bit).
-                    let bus = |pin: &str, names: &mut Vec<String>, ids: &mut HashMap<String, u32>| -> Vec<u32> {
-                        let Some(base) = pin_ix.net_on(cname, pin).map(|s| resolve(s).to_string()) else {
+                    // are the `a_0, a_1, ...` nets. When a bus has no bit nets
+                    // at all, the front end connected the bare bus
+                    // (emit_mac27): synthesize the pin's architectural bits
+                    // so the multiply sees the whole operand instead of only
+                    // its bit 0, unless the bare net is a 1-bit signal driven
+                    // by a LUT/FF/IOB/Carry4 output, in which case the bare
+                    // net is its bit. Widths are the DSP48E1
+                    // multiplier/adder port widths (UG479): the multiplier
+                    // takes A[24:0] by B[17:0], the adder takes C[47:0], P
+                    // is 48 bits. Bits synthesized for a top-level input
+                    // bus are recorded so they can be driven per bit;
+                    // undriven bits read 0 in 2-state, matching unconnected
+                    // DSP inputs in the netlist. A genuinely 1-bit operand
+                    // keeps working because driving its bare port also
+                    // drives its bit 0 (see drive_input_4state).
+                    let bus = |pin: &str,
+                               width: usize,
+                               names: &mut Vec<String>,
+                               ids: &mut HashMap<String, u32>,
+                               synth: &mut Vec<(String, u32)>|
+                     -> Vec<u32> {
+                        let Some(base) = pin_ix.net_on(cname, pin).map(|s| resolve(s).to_string())
+                        else {
                             return Vec::new();
                         };
                         let mut bits = Vec::new();
@@ -567,14 +651,24 @@ impl LevelizedSchedule {
                             bits.push(id);
                         }
                         if bits.is_empty() {
-                            bits.push(intern_net(&base, names, ids));
+                            if single_bit_nets.contains(&base) {
+                                bits.push(intern_net(&base, names, ids));
+                            } else {
+                                for i in 0..width {
+                                    let id = intern_net(&format!("{base}_{i}"), names, ids);
+                                    bits.push(id);
+                                    if input_port_names.contains(&base) {
+                                        synth.push((format!("{base}_{i}"), id));
+                                    }
+                                }
+                            }
                         }
                         bits
                     };
-                    let a = bus("A", &mut net_names, &mut net_ids);
-                    let b = bus("B", &mut net_names, &mut net_ids);
-                    let cc = bus("C", &mut net_names, &mut net_ids);
-                    let p = bus("P", &mut net_names, &mut net_ids);
+                    let a = bus("A", 25, &mut net_names, &mut net_ids, &mut synth_bus_bits);
+                    let b = bus("B", 18, &mut net_names, &mut net_ids, &mut synth_bus_bits);
+                    let cc = bus("C", 48, &mut net_names, &mut net_ids, &mut synth_bus_bits);
+                    let p = bus("P", 48, &mut net_names, &mut net_ids, &mut synth_bus_bits);
                     if a.is_empty() || b.is_empty() || p.is_empty() {
                         continue;
                     }
@@ -695,6 +789,13 @@ impl LevelizedSchedule {
                     output_ports.insert(pname.to_string(), id);
                 }
             }
+        }
+        // Bits synthesized for whole-bus DSP operands are drivable input
+        // ports, so a testbench can drive a bus operand per bit
+        // (`drive_input("a_3", ...)`). A shared operand synthesized by
+        // two cells registers once.
+        for (name, id) in &synth_bus_bits {
+            input_ports.entry(name.clone()).or_insert(*id);
         }
 
         let led_net = first_iob_in_net.or_else(|| output_ports.get("led").copied());
@@ -1258,6 +1359,15 @@ impl CompiledSim {
             .get(port)
             .ok_or_else(|| format!("drive_input: no input port {port}"))?;
         set_logic4(&mut self.net_val, &mut self.net_xz, net_id, value);
+        // A whole-bus input port also drives its bit 0: a DSP operand bus
+        // synthesized its bits (`{port}_0, ...`) and the Mul model reads
+        // them, not the bare bus net, so driving the bare port must set
+        // bit 0 or a 1-bit operand (whose only drive is the bare port)
+        // would read 0. Per-bit drives set their own bit; the last drive
+        // of either form wins for bit 0.
+        if let Some(&bit0) = self.schedule.input_ports.get(&format!("{port}_0")) {
+            set_logic4(&mut self.net_val, &mut self.net_xz, bit0, value);
+        }
         Ok(())
     }
 

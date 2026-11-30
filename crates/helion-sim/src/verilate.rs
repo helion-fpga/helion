@@ -11,8 +11,8 @@
 //!   `vpi_put_value`, `vpi_iterate_ports`, `vpi_iterate_nets`) over [`Sim`](crate::Sim).
 
 use crate::{Sim, SimForceKind};
-use helion_ir::{resolve, Cell, CellKind, Design, PortDir};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use helion_ir::{resolve, Cell, CellKind, Design, PinIndex, PortDir};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 // ============================================================================
 // Part 1: Topological Levelization & C++20 / Rust Cycle-Accurate Codegen
@@ -30,6 +30,10 @@ enum VerilateCombOp {
         cell_name: String,
         ci_net: Option<String>,
         cyinit_net: Option<String>,
+        /// CYINIT cell attribute ("1"/"true"/"TRUE"): the head carry-in
+        /// when no CI/CYINIT pin is connected (v2/lower.rs writes it as
+        /// an attribute, not a pin; sim-gaps lane, Nov 29, 2026).
+        cyinit_attr: bool,
         di_nets: [Option<String>; 4],
         s_nets: [Option<String>; 4],
         o_nets: [Option<String>; 4],
@@ -42,6 +46,21 @@ enum VerilateCombOp {
         i1_net: Option<String>,
         s_net: Option<String>,
         out_net: String,
+    },
+    /// Multiplier / MAC (`P = A * B + C`, LSB-first bit nets, wrapping
+    /// at the width of `P`). Built for `Mac27`/`DSP48E1` cells that
+    /// helion-sv marks with a `sim_mul` attribute, mirroring the
+    /// compiled Mul model in fast.rs (verilate-mul lane, Nov 29, 2026).
+    /// `registered` is sim_mul == "preg": the product is registered,
+    /// so `p_nets` are internal nets captured by FFs onto the real P
+    /// bits (see the `VerilateFf` entries the schedule builder adds).
+    Mul {
+        cell_name: String,
+        a_nets: Vec<String>,
+        b_nets: Vec<String>,
+        c_nets: Vec<String>,
+        p_nets: Vec<String>,
+        registered: bool,
     },
     Assign {
         dst_net: String,
@@ -84,6 +103,16 @@ impl VerilateCombOp {
                     out.push(inp.as_str());
                 }
             }
+            Self::Mul {
+                a_nets,
+                b_nets,
+                c_nets,
+                ..
+            } => {
+                for inp in a_nets.iter().chain(b_nets).chain(c_nets) {
+                    out.push(inp.as_str());
+                }
+            }
             Self::Assign { src_net, .. } => out.push(src_net.as_str()),
         }
         out
@@ -100,6 +129,7 @@ impl VerilateCombOp {
                 .chain(co_nets.iter().flatten())
                 .map(String::as_str)
                 .collect(),
+            Self::Mul { p_nets, .. } => p_nets.iter().map(String::as_str).collect(),
             Self::Assign { dst_net, .. } => vec![dst_net.as_str()],
         }
     }
@@ -175,6 +205,90 @@ fn classify_muxf(cell: &Cell) -> Option<bool> {
     None
 }
 
+/// Resolve one DSP48E1 operand/product bus to LSB-first bit nets,
+/// mirroring `LevelizedSchedule::compile` in fast.rs (dsp-sim lane,
+/// Nov 29, 2026): existing `{base}_{i}` nets are used as-is; a bus
+/// with no bit nets at all gets its architectural bits synthesized
+/// (A 25, B 18, C 48, P 48, UG479) unless the bare net is a 1-bit
+/// signal driven by a LUT/FF/IOB/Carry4/MUXF output, in which case
+/// the bare net is its bit. Synthesized nets are added to `net_set`
+/// so the emitted models declare them.
+fn mul_bus_nets(
+    pin_ix: &PinIndex,
+    cname: &str,
+    pin: &str,
+    width: usize,
+    net_set: &mut BTreeMap<String, ()>,
+    single_bit_nets: &HashSet<String>,
+) -> Vec<String> {
+    let Some(base) = pin_ix.net_on(cname, pin).map(|s| resolve(s).to_string()) else {
+        return Vec::new();
+    };
+    let mut bits = Vec::new();
+    let mut i = 0;
+    while net_set.contains_key(&format!("{base}_{i}")) {
+        bits.push(format!("{base}_{i}"));
+        i += 1;
+    }
+    if bits.is_empty() {
+        if single_bit_nets.contains(&base) {
+            bits.push(base);
+        } else {
+            for i in 0..width {
+                let name = format!("{base}_{i}");
+                net_set.insert(name.clone(), ());
+                bits.push(name);
+            }
+        }
+    }
+    bits
+}
+
+/// Value of LSB-first bit nets as one integer expression, in 128-bit
+/// arithmetic so buses wider than 64 bits match fast.rs (which reads
+/// up to 128 bits). C++ form; the product itself is computed in
+/// `unsigned __int128` (a GCC/Clang extension, accepted under
+/// `-std=c++20 -Wall -Wextra -Werror` on both toolchains).
+fn bus_value_expr_cpp(nets: &[String]) -> String {
+    if nets.is_empty() {
+        return "0ULL".to_string();
+    }
+    let terms: Vec<String> = nets
+        .iter()
+        .enumerate()
+        .map(|(i, n)| {
+            let e = net_expr_cpp(Some(n));
+            if i == 0 {
+                format!("(unsigned __int128)({e})")
+            } else {
+                format!("((unsigned __int128)({e}) << {i}U)")
+            }
+        })
+        .collect();
+    terms.join(" | ")
+}
+
+/// Value of LSB-first bit nets as one integer expression (Rust form,
+/// `u128`, matching fast.rs).
+fn bus_value_expr_rust(nets: &[String]) -> String {
+    if nets.is_empty() {
+        return "0u128".to_string();
+    }
+    let terms: Vec<String> = nets
+        .iter()
+        .enumerate()
+        .map(|(i, n)| {
+            let e = net_expr_rust(Some(n));
+            if i == 0 {
+                format!("({e} as u128)")
+            } else {
+                format!("(({e} as u128) << {i})")
+            }
+        })
+        .collect();
+    terms.join(" | ")
+}
+
 fn build_verilate_schedule(design: &Design) -> VerilateSchedule {
     let pin_ix = design.pin_index();
     let mut net_set: BTreeMap<String, ()> = BTreeMap::new();
@@ -193,6 +307,32 @@ fn build_verilate_schedule(design: &Design) -> VerilateSchedule {
     let mut ffs: Vec<VerilateFf> = Vec::new();
     let mut rams: Vec<VerilateRam18> = Vec::new();
     let mut led_source: Option<String> = None;
+
+    // Net names driven by a 1-bit data output of a non-Mul cell (LUT
+    // `O`, FF `Q`, IobIn `O`, Carry4 `O0`-`O3`, MUXF `O`). A DSP
+    // operand on such a net is a 1-bit signal and the bare net is its
+    // bit; a bus with no such driver gets its bits synthesized
+    // instead. A Mul `P` output is a bus, not a 1-bit driver, so it
+    // never lands here (mirrors fast.rs, dsp-sim lane, Nov 29, 2026).
+    let mul_cells: HashSet<String> = design
+        .cells
+        .iter()
+        .filter(|c| matches!(c.kind, CellKind::Mac27 | CellKind::Dsp48e1 { .. }))
+        .map(|c| resolve(c.name).to_string())
+        .collect();
+    let mut single_bit_nets: HashSet<String> = HashSet::new();
+    for n in &design.nets {
+        let name = resolve(n.name).to_string();
+        for e in &n.endpoints {
+            let pin = resolve(e.pin);
+            if pin == "O" || pin == "Q" || pin == "O0" || pin == "O1" || pin == "O2" || pin == "O3"
+            {
+                if !mul_cells.contains(resolve(e.cell)) {
+                    single_bit_nets.insert(name.clone());
+                }
+            }
+        }
+    }
 
     for cell in &design.cells {
         let cname = resolve(cell.name);
@@ -237,14 +377,68 @@ fn build_verilate_schedule(design: &Design) -> VerilateSchedule {
                         .net_on(cname, &format!("CO{i}"))
                         .map(|s| resolve(s).to_string());
                 }
+                // The v2 front end wires a chain's carry-out to the bare
+                // `CO` pin (fast.rs reads it as the CO3 fallback); without
+                // this the carry never reaches the next group in emitted
+                // models (sim-gaps lane, Nov 29, 2026).
+                if co_nets[3].is_none() {
+                    co_nets[3] = pin_ix.net_on(cname, "CO").map(|s| resolve(s).to_string());
+                }
                 raw_ops.push(VerilateCombOp::Carry4 {
                     cell_name: cname.to_string(),
                     ci_net,
                     cyinit_net,
+                    cyinit_attr: matches!(cell.attrs.get("CYINIT"), Some("1" | "true" | "TRUE")),
                     di_nets,
                     s_nets,
                     o_nets,
                     co_nets,
+                });
+            }
+            CellKind::Mac27 | CellKind::Dsp48e1 { .. } if cell.attrs.get("sim_mul").is_some() => {
+                // Operand/product pins name whole buses (`a`); their bits
+                // are the `a_0, a_1, ...` nets, synthesized when the bus
+                // has none (mirrors fast.rs, dsp-sim lane, Nov 29, 2026).
+                // Widths are the DSP48E1 multiplier/adder port widths
+                // (UG479): the multiplier takes A[24:0] by B[17:0],
+                // the adder takes C[47:0], P is 48 bits.
+                let a = mul_bus_nets(&pin_ix, cname, "A", 25, &mut net_set, &single_bit_nets);
+                let b = mul_bus_nets(&pin_ix, cname, "B", 18, &mut net_set, &single_bit_nets);
+                let cc = mul_bus_nets(&pin_ix, cname, "C", 48, &mut net_set, &single_bit_nets);
+                let p = mul_bus_nets(&pin_ix, cname, "P", 48, &mut net_set, &single_bit_nets);
+                if a.is_empty() || b.is_empty() || p.is_empty() {
+                    continue;
+                }
+                let registered = cell.attrs.get("sim_mul").is_some_and(|v| v == "preg");
+                // A registered product is captured by one FF per P bit
+                // (same shape as fast.rs: D is an internal net, Q is
+                // the P bit, CE 1, RST 0, SRVAL 0).
+                let p_nets = if registered {
+                    let mut internal = Vec::with_capacity(p.len());
+                    for (i, q_net) in p.iter().enumerate() {
+                        let d_net = format!("{cname}$p{i}");
+                        net_set.insert(d_net.clone(), ());
+                        internal.push(d_net.clone());
+                        ffs.push(VerilateFf {
+                            cell_name: format!("{cname}$preg{i}"),
+                            d_net: Some(d_net),
+                            q_net: Some(q_net.clone()),
+                            ce_net: None,
+                            rst_net: None,
+                            srval: false,
+                        });
+                    }
+                    internal
+                } else {
+                    p
+                };
+                raw_ops.push(VerilateCombOp::Mul {
+                    cell_name: cname.to_string(),
+                    a_nets: a,
+                    b_nets: b,
+                    c_nets: cc,
+                    p_nets,
+                    registered,
                 });
             }
             CellKind::Hff => {
@@ -520,6 +714,7 @@ pub fn emit_cpp_cycle_model(design: &Design) -> String {
                 cell_name,
                 ci_net,
                 cyinit_net,
+                cyinit_attr,
                 di_nets,
                 s_nets,
                 o_nets,
@@ -528,8 +723,12 @@ pub fn emit_cpp_cycle_model(design: &Design) -> String {
                 let cid = sanitize_ident(cell_name);
                 let c0 = if ci_net.is_some() {
                     net_expr_cpp(ci_net.as_deref())
-                } else {
+                } else if cyinit_net.is_some() {
                     net_expr_cpp(cyinit_net.as_deref())
+                } else if *cyinit_attr {
+                    "1ULL".to_string()
+                } else {
+                    net_expr_cpp(None)
                 };
                 out.push_str(&format!("        uint64_t c_{cid} = {c0};\n"));
                 for i in 0..4 {
@@ -553,6 +752,29 @@ pub fn emit_cpp_cycle_model(design: &Design) -> String {
                             sanitize_ident(con)
                         ));
                     }
+                }
+            }
+            VerilateCombOp::Mul {
+                cell_name,
+                a_nets,
+                b_nets,
+                c_nets,
+                p_nets,
+                registered,
+            } => {
+                let cid = sanitize_ident(cell_name);
+                let a_e = bus_value_expr_cpp(a_nets);
+                let b_e = bus_value_expr_cpp(b_nets);
+                let c_e = bus_value_expr_cpp(c_nets);
+                out.push_str(&format!(
+                    "        // mul {cid}{} P = A * B + C\n        const unsigned __int128 prod_{cid} = ({a_e}) * ({b_e}) + ({c_e});\n",
+                    if *registered { " (preg)" } else { "" }
+                ));
+                for (i, pn) in p_nets.iter().enumerate() {
+                    out.push_str(&format!(
+                        "        this->n_{} = (uint64_t)((prod_{cid} >> {i}U) & 1U);\n",
+                        sanitize_ident(pn)
+                    ));
                 }
             }
             VerilateCombOp::Mux2 {
@@ -770,6 +992,7 @@ pub fn emit_rust_cycle_model(design: &Design) -> String {
                 cell_name,
                 ci_net,
                 cyinit_net,
+                cyinit_attr,
                 di_nets,
                 s_nets,
                 o_nets,
@@ -778,8 +1001,12 @@ pub fn emit_rust_cycle_model(design: &Design) -> String {
                 let cid = sanitize_ident(cell_name);
                 let c0 = if ci_net.is_some() {
                     net_expr_rust(ci_net.as_deref())
-                } else {
+                } else if cyinit_net.is_some() {
                     net_expr_rust(cyinit_net.as_deref())
+                } else if *cyinit_attr {
+                    "1u64".to_string()
+                } else {
+                    net_expr_rust(None)
                 };
                 out.push_str(&format!("        let mut c_{cid}: u64 = {c0};\n"));
                 for i in 0..4 {
@@ -803,6 +1030,29 @@ pub fn emit_rust_cycle_model(design: &Design) -> String {
                             sanitize_ident(con)
                         ));
                     }
+                }
+            }
+            VerilateCombOp::Mul {
+                cell_name,
+                a_nets,
+                b_nets,
+                c_nets,
+                p_nets,
+                registered,
+            } => {
+                let cid = sanitize_ident(cell_name);
+                let a_e = bus_value_expr_rust(a_nets);
+                let b_e = bus_value_expr_rust(b_nets);
+                let c_e = bus_value_expr_rust(c_nets);
+                out.push_str(&format!(
+                    "        // mul {cid}{} P = A * B + C\n        let prod_{cid}: u128 = ({a_e}) * ({b_e}) + ({c_e});\n",
+                    if *registered { " (preg)" } else { "" }
+                ));
+                for (i, pn) in p_nets.iter().enumerate() {
+                    out.push_str(&format!(
+                        "        self.n_{} = ((prod_{cid} >> {i}) & 1) as u64;\n",
+                        sanitize_ident(pn)
+                    ));
                 }
             }
             VerilateCombOp::Mux2 {

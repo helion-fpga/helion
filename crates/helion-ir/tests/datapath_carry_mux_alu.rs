@@ -312,6 +312,58 @@ fn pack_muxf7_muxf8_trees_promotes_2to1_cascade_and_4to1_lut6() {
 }
 
 #[test]
+fn muxf_cells_add_no_lut_level_to_max_lut_depth() {
+    // A 2:1 mux LUT between two plain LUTs: three LUT levels before the
+    // pass, two after, because the promoted MUXF7 is a dedicated slice
+    // multiplexer, not a LUT. The truth table must survive the promotion.
+    let mut d = Design::new("muxdepth");
+    for p in ["x0", "x1", "s0"] {
+        d.add_port(p, PortDir::In);
+    }
+    d.add_port("y", PortDir::Out);
+    d.add_cell("leaf0", CellKind::Lut6 { init: 0x6666_6666_6666_6666 }); // x0 ^ x1
+    d.connect("x0", "leaf0", "I0");
+    d.connect("x1", "leaf0", "I1");
+    d.connect("n_leaf0", "leaf0", "O");
+    d.add_cell("leaf1", CellKind::Lut6 { init: 0x8888_8888_8888_8888 }); // x0 & x1
+    d.connect("x0", "leaf1", "I0");
+    d.connect("x1", "leaf1", "I1");
+    d.connect("n_leaf1", "leaf1", "O");
+    d.add_cell("mux", CellKind::Lut6 { init: MUX2_INIT });
+    d.connect("n_leaf0", "mux", "I0");
+    d.connect("n_leaf1", "mux", "I1");
+    d.connect("s0", "mux", "I2");
+    d.connect("n_mux", "mux", "O");
+    d.add_cell("out", CellKind::Lut6 { init: 0x6666_6666_6666_6666 }); // n_mux ^ x0
+    d.connect("n_mux", "out", "I0");
+    d.connect("x0", "out", "I1");
+    d.connect("y", "out", "O");
+
+    assert_eq!(d.max_lut_depth(), 3, "leaf -> mux -> out is 3 LUT levels");
+    let mut before = Vec::new();
+    for mask in 0..8usize {
+        let mut env = HashMap::new();
+        env.insert(intern("x0"), (mask & 1) != 0);
+        env.insert(intern("x1"), ((mask >> 1) & 1) != 0);
+        env.insert(intern("s0"), ((mask >> 2) & 1) != 0);
+        let res = eval_datapath(&d, &env);
+        before.push(res[&intern("y")]);
+    }
+    let st = pack_muxf7_muxf8_trees(&mut d);
+    assert_eq!((st.muxf7_packed, st.muxf8_packed), (1, 0));
+    assert!(d.cell("mux").unwrap().is_muxf(), "mux promoted to MUXF7");
+    assert_eq!(d.max_lut_depth(), 2, "MUXF7 adds no LUT level");
+    for (mask, expected) in before.into_iter().enumerate() {
+        let mut env = HashMap::new();
+        env.insert(intern("x0"), (mask & 1) != 0);
+        env.insert(intern("x1"), ((mask >> 1) & 1) != 0);
+        env.insert(intern("s0"), ((mask >> 2) & 1) != 0);
+        let res = eval_datapath(&d, &env);
+        assert_eq!(res[&intern("y")], expected, "mask {mask:#b} truth table");
+    }
+}
+
+#[test]
 fn share_resource_muxed_alu_folds_dual_carry4_branches_into_single_shared_carry4() {
     // `y = sel ? (a + b) : (c + d)` with two 4-bit `Carry4` adders (`c4_0` for `c + d`, `c4_1` for `a + b`)
     let mut d = Design::new("muxed_alu");

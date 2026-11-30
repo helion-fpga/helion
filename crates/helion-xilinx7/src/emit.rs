@@ -853,7 +853,15 @@ pub fn emit_fasm(routed: &Routed7, device: &dyn EmitDevice) -> Result<Bitstream7
             let src = match packed_c.cyinit {
                 Some(true) => "C1",
                 Some(false) => "C0",
-                None => "CIN",
+                // Fused add/sub chain (pico-mux lane, Nov 29, 2026): the
+                // head's carry-in is a fabric net on CYINIT, which arrives
+                // at AX (route routes it there). A chained group has no
+                // CYINIT net and takes CIN from the cascade.
+                None => match packed_c.cyinit_net.as_deref() {
+                    Some("1" | "vcc" | "VCC" | "$true") => "C1",
+                    Some("0" | "gnd" | "GND" | "$false") | None => "CIN",
+                    Some(_) => "AX",
+                },
             };
             lines.push(format!("{}.{}.PRECYINIT.{}", carry.tile, site_rel, src));
             for (j, letter) in ['A', 'B', 'C', 'D'].into_iter().enumerate() {
@@ -1760,6 +1768,33 @@ mod tests {
             let other = if high { "PRECYINIT.C0" } else { "PRECYINIT.C1" };
             assert!(!text.contains(other), "crossed CYINIT source, got:\n{text}");
         }
+    }
+
+    /// Fused add/sub chain (pico-mux lane, Nov 29, 2026): an adder head
+    /// whose carry-in is a fabric net on CYINIT emits PRECYINIT.AX
+    /// (route delivers the net to AX); without the net it would take
+    /// CIN from the cascade, which is unconnected on a head.
+    #[test]
+    fn emit_adder_head_with_cyinit_net_selects_ax() {
+        use crate::pack::PackedCarry;
+        use crate::place::PlacedCarry;
+        let mut r = routed_blinky();
+        r.placed.packed.carries = vec![PackedCarry {
+            name: "u_h".into(), ci_net: String::new(), cyinit: None,
+            cyinit_net: Some("sel".into()),
+            co_net: Some("coh".into()),
+            s_nets: [Some("s0".into()), None, None, None],
+            di_nets: [Some("d0".into()), None, None, None],
+            o_nets: [Some("o0".into()), None, None, None],
+            ..Default::default()
+        }];
+        r.placed.packed.adder_carries.insert("u_h".into());
+        r.placed.carries = vec![PlacedCarry {
+            name: "u_h".into(), tile: "CLBLL_L_X0Y0".into(), site: "SLICE_X0Y0".into(),
+        }];
+        let text = emit_fasm(&r, &FakeEmit).unwrap().fasm.join("\n");
+        assert!(text.contains("CLBLL_L_X0Y0.SLICEL_X0.PRECYINIT.AX"), "got:\n{text}");
+        assert!(!text.contains("PRECYINIT.CIN"), "fused head took CIN, got:\n{text}");
     }
 
     /// A PRECYINIT.C0 head computes bit 0 from DI0 = AX, which must read 1.

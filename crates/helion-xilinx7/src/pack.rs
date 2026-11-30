@@ -699,6 +699,35 @@ pub fn pack(netlist: &Design) -> Result<Packed7, String> {
         let cell_name = resolve(cell.name);
         match &cell.kind {
             CellKind::Lut6 { init } => {
+                // A dedicated MUXF7/MUXF8 cell (Lut6 kind, PRIM attr set by
+                // `helion_ir::pack_muxf7_muxf8_trees` or
+                // `Design::decompose_wide_cone_muxf`) packs as a slice
+                // multiplexer, not a LUT: its select lives on pin I2 (the
+                // LUT-style pinout), where `pack_muxf` for BlackBox MUXF
+                // cells expects S. Route it here so the pass's cells reach
+                // `out.muxfs` instead of inflating the LUT count.
+                if let Some(ir_kind) = cell.muxf_kind() {
+                    let kind = match ir_kind {
+                        helion_ir::MuxfKind::Muxf7 => MuxfKind::Muxf7,
+                        helion_ir::MuxfKind::Muxf8 => MuxfKind::Muxf8,
+                    };
+                    let need = |pin: &str| {
+                        pins.net_on(cell_name, pin)
+                            .map(|s| resolve(s).to_string())
+                            .ok_or_else(|| {
+                                format!("pack: MUXF {cell_name} has no {pin} net")
+                            })
+                    };
+                    out.muxfs.push(PackedMuxf {
+                        name: cell_name.to_string(),
+                        kind,
+                        i0_net: need("I0")?,
+                        i1_net: need("I1")?,
+                        s_net: need("I2")?,
+                        o_net: need("O")?,
+                    });
+                    continue;
+                }
                 let mut input_nets: [Option<String>; 6] = Default::default();
                 for (i, slot) in input_nets.iter_mut().enumerate() {
                     let pin = format!("I{i}");
@@ -2314,12 +2343,19 @@ fn pack_dsp(
 
 /// Carries of chains built from directly instantiated `CARRY4` primitives:
 /// the chain head wires its `CYINIT` pin.
+///
+/// A v2 adder chain is never a primitive even when its head drives
+/// `CYINIT` from a net (pico-mux lane, Nov 29, 2026: the fused add/sub
+/// chain's variable carry-in): its DI still comes from the S LUT's O5,
+/// so route must not apply the primitive DI0/CYINIT AX check to it and
+/// emit must not take the primitive branch for it.
 pub fn prim_carries(packed: &Packed7) -> HashSet<&str> {
     let co_driver: std::collections::HashMap<&str, &PackedCarry> =
         packed.carries.iter().filter_map(|c| c.co_net.as_deref().map(|co| (co, c))).collect();
     packed
         .carries
         .iter()
+        .filter(|c| !packed.adder_carries.contains(&c.name))
         .filter(|c| {
             let mut cur = *c;
             for _ in 0..packed.carries.len() {
@@ -3078,7 +3114,48 @@ fn fracture_adder_luts(packed: &mut Packed7) -> Result<(), String> {
                         VAR5[vars.len() - 1]
                     }
                     None => {
-                        return Err(format!("pack: carry {} DI{j} net `{di}` does not fit the S{j} LUT", c.name));
+                        // Ibex B-negation lane (Nov 29, 2026): the
+                        // generate can still fit when its driving LUT is
+                        // the same LUT (or its complement) as the LUT
+                        // driving one of the S LUT's inputs. The lowering
+                        // emits a chain operand's two polarities as two
+                        // LUTs with identical inputs and complementary
+                        // inits (one for the S LUT's stripped input, one
+                        // for the DI), so the DI is that S input (or its
+                        // complement) and its truth table over the S
+                        // variables is VAR5[k] (or its complement). The
+                        // DI LUT is absorbed like a merged one: it is
+                        // swept below unless another reader keeps it.
+                        // This only runs where the merge above did not
+                        // fit, so designs that already pack are
+                        // untouched.
+                        let mut found: Option<(u32, usize)> = None;
+                        if let Some(&di_li) = lut_by_out.get(di) {
+                            let di_init = packed.luts[di_li].init;
+                            for (k, v) in vars.iter().enumerate() {
+                                if let Some(&v_li) = lut_by_out.get(v) {
+                                    let v_init = packed.luts[v_li].init;
+                                    if packed.luts[v_li].input_nets == packed.luts[di_li].input_nets {
+                                        if v_init == di_init {
+                                            found = Some((VAR5[k], di_li));
+                                            break;
+                                        } else if v_init == !di_init {
+                                            found = Some((!VAR5[k], di_li));
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        match found {
+                            Some((tt, di_li)) => {
+                                absorbed.insert(di_li);
+                                tt
+                            }
+                            None => {
+                                return Err(format!("pack: carry {} DI{j} net `{di}` does not fit the S{j} LUT", c.name));
+                            }
+                        }
                     }
                 }
             };
@@ -3882,6 +3959,64 @@ mod tests {
         assert_eq!(c1.di_nets[3], None);
         assert_eq!(c1.o_nets[0].as_deref(), Some("o4"));
         assert_eq!(c1.o_nets[3], None);
+    }
+
+    /// Ibex B-negation lane (Nov 29, 2026): an adder bit whose generate
+    /// LUT is the complement of the LUT driving one of the S LUT's
+    /// inputs must fracture (the DI is that S input, inverted) instead
+    /// of erroring, and the DI LUT is swept as dead.
+    #[test]
+    fn pack_fractures_complement_generate() {
+        let mut d = Design::new("compl_gen");
+        for n in ["p", "q", "r", "b0", "c0", "d0", "e0", "f1", "f2", "f3"] {
+            d.add_port(n, PortDir::In);
+        }
+        // The A-mux pair: u_apos and u_di0 have identical inputs and
+        // complementary inits, so the DI net is the complement of a_pos.
+        let mux_init = 0x96_96_96_96_96_96_96_96u64;
+        d.add_cell("u_apos", CellKind::Lut6 { init: mux_init });
+        d.connect("p", "u_apos", "I0");
+        d.connect("q", "u_apos", "I1");
+        d.connect("r", "u_apos", "I2");
+        d.connect("a_pos", "u_apos", "O");
+        d.add_cell("u_di0", CellKind::Lut6 { init: !mux_init });
+        d.connect("p", "u_di0", "I0");
+        d.connect("q", "u_di0", "I1");
+        d.connect("r", "u_di0", "I2");
+        d.connect("di0", "u_di0", "O");
+        // S0 LUT with 5 distinct inputs, so the DI can neither merge
+        // (8 vars) nor be added as a sixth var.
+        d.add_cell("u_s0", CellKind::Lut6 { init: 0x6996_6996_6996_6996 });
+        d.connect("a_pos", "u_s0", "I0");
+        d.connect("b0", "u_s0", "I1");
+        d.connect("c0", "u_s0", "I2");
+        d.connect("d0", "u_s0", "I3");
+        d.connect("e0", "u_s0", "I4");
+        d.connect("s0", "u_s0", "O");
+        for j in 1..4 {
+            d.add_cell(&format!("u_s{j}"), CellKind::Lut6 { init: 0x5555_5555_5555_5555 });
+            d.connect(&format!("f{j}"), &format!("u_s{j}"), "I0");
+            d.connect(&format!("s{j}"), &format!("u_s{j}"), "O");
+        }
+        d.add_cell("u_c0", CellKind::Carry4);
+        d.set_cell_attr("u_c0", "ADDER", "1").unwrap();
+        d.set_cell_attr("u_c0", "CYINIT", "0").unwrap();
+        for j in 0..4 {
+            d.connect(&format!("s{j}"), "u_c0", &format!("S{j}"));
+            d.connect(&format!("o{j}"), "u_c0", &format!("O{j}"));
+        }
+        d.connect("di0", "u_c0", "DI0");
+        for j in 1..4 {
+            d.connect("zero", "u_c0", &format!("DI{j}"));
+        }
+        let packed = pack(&d).unwrap();
+        // The S0 LUT became dual with O5 = !VAR5[0], and the DI LUT
+        // is gone.
+        let s0 = packed.luts.iter().find(|l| l.name == "u_s0").unwrap();
+        assert!(packed.dual_luts.contains("u_s0"));
+        assert_eq!(s0.init & 0xFFFF_FFFF, 0x5555_5555, "!VAR5[0]");
+        assert!(packed.luts.iter().all(|l| l.name != "u_di0"));
+        assert_eq!(packed.luts.len(), 5, "u_s0, u_apos, u_s1..u_s3");
     }
 
     #[test]
