@@ -862,6 +862,12 @@ pub fn route(placed: &Placed7, device: &dyn RouteQuery) -> Result<Routed7, Strin
             continue;
         }
         if drivers.is_empty() {
+            // A port net of an out-of-context build has no IOB cell: its
+            // source is outside the block, so there is nothing to route from
+            // and the path simply starts at the boundary.
+            if packed.ooc_ports.contains(&net) {
+                continue;
+            }
             // Nothing drives this net. Logic that reads it (a LUT input, a
             // flop pin, an output pad) would float on silicon: that is an
             // error, never a net quietly left out. Clock outputs of blocks

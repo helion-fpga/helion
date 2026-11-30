@@ -647,6 +647,9 @@ pub struct Packed7 {
     pub luts: Vec<PackedLut>,
     pub ffs: Vec<PackedFf>,
     pub iobs: Vec<PackedIob>,
+    /// Out-of-context builds only: the port nets, which come from outside the
+    /// block and so have no IOB cell to drive or read them.
+    pub ooc_ports: HashSet<String>,
     pub bufgs: Vec<PackedBufg>,
     pub brams: Vec<PackedBram>,
     pub dsps: Vec<PackedDsp>,

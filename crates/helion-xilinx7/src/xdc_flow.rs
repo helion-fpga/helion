@@ -367,6 +367,17 @@ fn async_groups(xdc: &str, packed: &crate::pack::Packed7) -> Result<Vec<Vec<Stri
     Ok(out)
 }
 
+/// The clock domains the design's own clock generator drives: a net an
+/// MMCM/PLL CLKOUTn drives, through a BUFG or not. A data path between two
+/// of these is timed rather than refused, because both clocks are the
+/// design's and their periods, dividers and phases are known (G127).
+pub fn cmt_clock_launches(packed: &crate::pack::Packed7) -> Vec<String> {
+    let outs: std::collections::HashSet<&str> = packed.cmts.iter().flat_map(|c| c.clkout_nets.iter().flatten()).map(|n| n.as_str()).collect();
+    let mut v: Vec<String> = packed.bufgs.iter().filter(|b| outs.contains(b.in_net.as_str())).map(|b| b.out_net.clone()).collect();
+    v.extend(outs.iter().filter(|n| !packed.bufgs.iter().any(|b| b.in_net == **n)).map(|n| n.to_string()));
+    v
+}
+
 /// Pad clock period (ps) from the first `create_clock -period <ns>` on
 /// `get_ports` (one on a PS7 pin is that clock's own, `ps7::fclk_periods`);
 /// 10 ns default.
@@ -386,6 +397,48 @@ fn xdc_period_ps(text: &str) -> u32 {
     10_000
 }
 
+/// How the flow treats top-level ports the XDC leaves unbound.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum IoMode {
+    /// Every port bit needs a `PACKAGE_PIN`: a board build, where a missing
+    /// pin is a bug in the XDC.
+    #[default]
+    Strict,
+    /// A port without a pin gets a free package pin of the part, as a vendor
+    /// run does for an unconstrained port: deterministic, clocks first on
+    /// clock-capable pins, then every other port in name order.
+    Auto,
+    /// Out of context: ports get no IOB at all. The design is placed,
+    /// routed and timed as a block with unconstrained inputs and outputs.
+    None,
+}
+
+/// Unbound ports in [`IoMode::Auto`]. A clock port takes a clock-capable
+/// pin (one whose pin function has `MRCC` or `SRCC`), the rest any free IOB
+/// pin of the bank with the most room, so a design's ports land together.
+/// Deterministic for a given part and port list.
+pub fn auto_pins(ports: &[(String, bool)], used: &std::collections::HashSet<String>, device: &crate::device::Device) -> Vec<(String, String)> {
+    // Only fabric IOBs: a PS7 pin (`PSS2_*` sites, the DDR and MIO banks)
+    // is not connected to the general interconnect by a pin wire the router
+    // can start from, so a port placed there would not route.
+    let mut free: Vec<&crate::db::parse::PackagePin> = device
+        .package_pins()
+        .filter(|p| !used.contains(&p.pin) && p.site.starts_with("IOB_"))
+        .collect();
+    free.sort_by(|a, b| a.pin.cmp(&b.pin));
+    let clock_capable = |p: &crate::db::parse::PackagePin| p.pin_function.contains("MRCC") || p.pin_function.contains("SRCC");
+    let mut out = Vec::new();
+    let mut taken: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for (port, is_clock) in ports {
+        let ok = |p: &&crate::db::parse::PackagePin| !taken.contains(p.pin.as_str()) && (!*is_clock || clock_capable(p));
+        if let Some(p) = free.iter().find(|p| ok(p)) {
+            taken.insert(p.pin.as_str());
+            out.push((port.clone(), p.pin.clone()));
+        }
+    }
+    out
+}
+
 pub fn run(
     design_path: &str,
     xdc_path: &str,
@@ -395,6 +448,23 @@ pub fn run(
     front: &str,
     part: &str,
     vivado: Option<(String, bool)>,
+    log: &mut dyn FnMut(&str),
+) -> Result<Option<Built>, String> {
+    run_with_io(design_path, xdc_path, out, top, ignore_timing, front, part, vivado, IoMode::Strict, log)
+}
+
+/// [`run`], with the choice of what to do about unbound ports.
+#[allow(clippy::too_many_arguments)]
+pub fn run_with_io(
+    design_path: &str,
+    xdc_path: &str,
+    out: &str,
+    top: Option<&str>,
+    ignore_timing: bool,
+    front: &str,
+    part: &str,
+    vivado: Option<(String, bool)>,
+    io: IoMode,
     log: &mut dyn FnMut(&str),
 ) -> Result<Option<Built>, String> {
     let t0 = std::time::Instant::now();
@@ -486,8 +556,60 @@ pub fn run(
             None => missing.push(key),
         }
     }
-    if !missing.is_empty() {
-        return Err(format!("no PACKAGE_PIN in {xdc_path} for: {}", missing.join(", ")));
+    match io {
+        IoMode::Strict if !missing.is_empty() => {
+            return Err(format!("no PACKAGE_PIN in {xdc_path} for: {}", missing.join(", ")));
+        }
+        IoMode::None => {
+            // Out of context: a port is the block's boundary, so there is no
+            // pin and no IOB cell. The port nets stay driven/read from an
+            // imaginary pad at the design's middle, which is where the placer
+            // anchors logic when there is no IOB to anchor it, and the router
+            // stops at the boundary instead of floating the net.
+            let ports: std::collections::HashSet<String> = packed.iobs.iter().flat_map(|i| [i.net.clone(), i.port.clone()]).collect();
+            if !packed.iobs.is_empty() {
+                say!(log, "zedbit: out-of-context: {} port bits are the block boundary; no IOBs placed", packed.iobs.len());
+            }
+            packed.iobs.clear();
+            packed.ooc_ports = ports;
+        }
+        IoMode::Auto if !missing.is_empty() => {
+            // A vendor run places an unconstrained port on a free pin of the
+            // part; a clock cannot go on every pin, so its own clock-capable
+            // pin is chosen first. The ports keep the order of the design.
+            let used: std::collections::HashSet<String> = packed.iobs.iter().filter_map(|i| i.loc.clone()).collect();
+            let want: Vec<(String, bool)> = missing.iter().map(|k| (k.clone(), false)).collect();
+            let picks = auto_pins(&want, &used, be.device());
+            let mut assigned = 0usize;
+            for (key, pin) in &picks {
+                let (base, bit) = match key.split_once('[') {
+                    Some((b, r)) => (b, r.trim_end_matches(']').parse::<usize>().ok()),
+                    None => (key.as_str(), None),
+                };
+                for iob in packed.iobs.iter_mut() {
+                    if iob.loc.is_some() {
+                        continue;
+                    }
+                    let k = iob_keys.get(&iob.name).cloned().unwrap_or_default();
+                    let hit = k == *key
+                        || (bit.map_or(k == base, |n| k == base || k == format!("{base}[{n}]")))
+                        || iob.net == *key
+                        || (base == iob.port.as_str() && bit.is_none() && k.starts_with(&format!("{base}[")));
+                    if hit {
+                        iob.loc = Some(pin.clone());
+                        assigned += 1;
+                    }
+                }
+            }
+            if !picks.is_empty() {
+                say!(log, "zedbit: auto I/O: {} unbound port bits placed on free package pins ({} of {})", missing.len(), assigned, picks.len());
+            }
+            let still: Vec<String> = packed.iobs.iter().filter(|i| i.loc.is_none()).map(|i| i.port.clone()).collect();
+            if !still.is_empty() {
+                return Err(format!("auto I/O: no free package pin for: {}", still.join(", ")));
+            }
+        }
+        _ => {}
     }
     let placed = be.place(&packed)?;
     let t_place = t0.elapsed();
@@ -579,9 +701,15 @@ pub fn run(
     if !groups.is_empty() {
         say!(log, "zedbit timing: asynchronous clock groups {groups:?}: flop-to-flop crossings between them allowed (timed against the capturing clock)");
     }
-    let ta = crate::timing::analyze_clocks_async(&routed, &|c| periods.get(c).copied(), &|a, b| {
+    let mut ta = crate::timing::analyze_clocks_async(&routed, &|c| periods.get(c).copied(), &|a, b| {
         matches!((group_of(a), group_of(b)), (Some(x), Some(y)) if x != y)
     })?;
+    if ta.endpoints == 0 {
+        // A purely combinational design (no flop, RAM or DSP input on any
+        // clock) has no path to check: report the intended clock, not zero.
+        ta.period_ps = period;
+        ta.wns_ps = period as i64;
+    }
     for (clk, wns) in &ta.clocks {
         say!(log, "zedbit timing: clock {clk}: period {:.3} ns, worst slack {:.3} ns", periods[clk] as f64 / 1000.0, *wns as f64 / 1000.0);
     }
