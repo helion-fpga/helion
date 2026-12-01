@@ -37,8 +37,11 @@ pub const RETRY: &str = "\u{1}flops:";
 /// Memories smaller than this are not block RAM (LUT RAM, see [`super::lutram`]).
 pub const MIN_BITS: u32 = 1024;
 
-/// Memories smaller than this stay in flops.
-const MIN_LUTRAM_BITS: u32 = 64;
+/// Memories smaller than this stay in flops. There is no floor any more:
+/// a multi-element array of any total size builds as LUT RAM (a cell holds
+/// at least 32 entries, and the unused INIT bits read 0); a one-element
+/// array is still not a memory candidate (see `mem_candidate`).
+const MIN_LUTRAM_BITS: u32 = 1;
 
 pub struct WPort {
     proc: u32,
@@ -257,6 +260,12 @@ impl Elab {
             return self.retry(m, "the whole memory is written");
         }
         let LStep::Elem { idx: addr, .. } = lv.steps[0] else { return self.retry(m, "an element is written without an index") };
+        // A variable indexed part-select (`mem[a][off +: w]`) is a Slide
+        // step: expand it into one write per byte lane (see
+        // `mem_write_slide`). Anything else variable still goes to flops.
+        if env.mode == Mode::Seq && let [LStep::Slide { off, w: sw }] = &lv.steps[1..] {
+            return self.mem_write_slide(m, addr, *off, *sw, v, nonblocking, env);
+        }
         let (mut lo, mut w) = (0, ew);
         for s in &lv.steps[1..] {
             let LStep::Fixed(l, sw) = s else { return self.retry(m, "a variable part of an element is written") };
@@ -273,16 +282,36 @@ impl Elab {
             self.sigs[sig].init[off..off + w as usize].copy_from_slice(&bits);
             return Ok(());
         }
-        let Some((p, clk, neg)) = self.mem.proc.filter(|_| env.mode == Mode::Seq) else {
+        if self.mem.proc.filter(|_| env.mode == Mode::Seq).is_none() {
             return self.retry(m, "it is written outside a clocked process");
-        };
+        }
         if !(lo == 0 && w == ew) && !(lo % 8 == 0 && (w % 8 == 0 || lo + w == ew)) {
             return self.retry(m, "part of an element that is not whole bytes is written");
         }
+        let (wd, we) = self.mem_write_port(m, addr, !(lo == 0 && w == ew), nonblocking, env)?;
+        let lv_d = Lv { root: Root::Sig(wd), steps: vec![LStep::Fixed(lo, w)], ty: Ty::bits(w, false) };
+        self.store_lv(&lv_d, v, true, env)?;
+        let (b0, b1) = (lo / 8, (lo + w).div_ceil(8));
+        let ones = self.dag.ones(b1 - b0);
+        let lv_e = Lv { root: Root::Sig(we), steps: vec![LStep::Fixed(b0, b1 - b0)], ty: Ty::bits(b1 - b0, false) };
+        self.store_lv(&lv_e, ones, true, env)
+    }
+
+    /// Register (or find) the write port for the current clocked process at
+    /// `addr`, and return its hidden write-data and byte-enable signals.
+    /// `partial` marks the memory as partly written. A blocking write marks
+    /// the (memory, process) pair so a later read in the same block declines
+    /// the memory. The caller has already checked the write is in a
+    /// clocked process.
+    fn mem_write_port(&mut self, m: usize, addr: N, partial: bool, nonblocking: bool, env: &mut Env) -> R<(u32, u32)> {
+        let ew = self.mem.mems[m].ew;
+        let Some((p, clk, neg)) = self.mem.proc.filter(|_| env.mode == Mode::Seq) else {
+            return self.retry(m, "it is written outside a clocked process");
+        };
         if !nonblocking {
             self.mem.blocking.insert((m, p));
         }
-        self.mem.mems[m].partial |= !(lo == 0 && w == ew);
+        self.mem.mems[m].partial |= partial;
         let nb = ew.div_ceil(8);
         let k = match self.mem.mems[m].w.iter().position(|x| x.proc == p && x.addr == addr) {
             Some(k) => k,
@@ -296,13 +325,91 @@ impl Elab {
                 k
             }
         };
-        let (wd, we) = (self.mem.mems[m].w[k].wd, self.mem.mems[m].w[k].we);
-        let lv_d = Lv { root: Root::Sig(wd), steps: vec![LStep::Fixed(lo, w)], ty: Ty::bits(w, false) };
-        self.store_lv(&lv_d, v, true, env)?;
-        let (b0, b1) = (lo / 8, (lo + w).div_ceil(8));
-        let ones = self.dag.ones(b1 - b0);
-        let lv_e = Lv { root: Root::Sig(we), steps: vec![LStep::Fixed(b0, b1 - b0)], ty: Ty::bits(b1 - b0, false) };
-        self.store_lv(&lv_e, ones, true, env)
+        Ok((self.mem.mems[m].w[k].wd, self.mem.mems[m].w[k].we))
+    }
+
+    /// Whether the bit offset `off` is provably a multiple of 8: a constant
+    /// multiple of 8, a shift left by at least 3, a multiple-of-8 multiply,
+    /// a sum or difference of aligned offsets, or a concatenation ending in
+    /// at least three zero bits.
+    fn slide_aligned(&self, off: N) -> bool {
+        match self.dag.op(off).clone() {
+            Op::Const(b) => super::dag::to_u128(&b).is_some_and(|v| v % 8 == 0),
+            Op::Shl(_, amt) => self.dag.const_u128(amt).is_some_and(|k| k >= 3),
+            Op::Mul(a, b) => [a, b].iter().any(|&x| self.dag.const_u128(x).is_some_and(|v| v % 8 == 0)),
+            Op::Add(a, b) => self.slide_aligned(a) && self.slide_aligned(b),
+            Op::Sub(a, b) => self.slide_aligned(a) && self.dag.const_u128(b).is_some_and(|v| v % 8 == 0),
+            Op::Concat(parts) => {
+                let mut zeros = 0u32;
+                for p in parts.iter().rev() {
+                    match self.dag.as_const(*p) {
+                        Some(bits) if bits.iter().all(|b| !b) => zeros += bits.len() as u32,
+                        _ => break,
+                    }
+                    if zeros >= 3 {
+                        return true;
+                    }
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
+    /// A variable byte part-select write (`mem[a][off +: w] <= v`) in a
+    /// clocked process. The slide must cover a whole number of bytes at a
+    /// byte-aligned offset that fits the element; each byte lane then gets
+    /// its own write, enabled only where the slide covers that lane, so the
+    /// LUT RAM byte lanes carry the write exactly. The fit condition
+    /// (`off + w <= ew`) matches `write`'s all-or-nothing slide: a window
+    /// that would run past the element writes nothing.
+    #[allow(clippy::too_many_arguments)]
+    fn mem_write_slide(&mut self, m: usize, addr: N, off: N, w: u32, v: N, nonblocking: bool, env: &mut Env) -> R<()> {
+        let ew = self.mem.mems[m].ew;
+        if w == 0 || w > ew || !w.is_multiple_of(8) || !self.slide_aligned(off) {
+            return self.retry(m, "a variable part of an element is written");
+        }
+        let (wd, we) = self.mem_write_port(m, addr, true, nonblocking, env)?;
+        let nb = ew.div_ceil(8);
+        let sb = w / 8; // slide bytes
+        let ow = self.dag.w(off).max(bits_for_u((nb * 8) as u128)).max(bits_for_u(ew as u128));
+        let offx = self.dag.zext(off, ow);
+        let lim = self.dag.kval((ew - w + 1) as u128, ow);
+        let fit = self.dag.ult(offx, lim);
+        for b in 0..nb {
+            // A slide byte can never land in a short last lane: the window
+            // is byte-aligned and whole bytes, so it would run past the
+            // element and the fit condition already refuses the write.
+            if ew - b * 8 < 8 {
+                continue;
+            }
+            // Lane b takes slide byte k when the offset is (b - k) bytes in.
+            let mut hit = self.dag.bit(false);
+            let mut data = self.dag.zero(8);
+            for k in 0..sb {
+                if k > b {
+                    break;
+                }
+                let kv = self.dag.kval(((b - k) * 8) as u128, ow);
+                let eq = self.dag.eq(offx, kv);
+                hit = self.dag.or(hit, eq);
+                let vb = self.dag.slice(v, k * 8, 8);
+                data = self.dag.mux(eq, vb, data);
+            }
+            let hit = self.dag.and(fit, hit);
+            let cur_wd = env.nba.get(&wd).copied().or_else(|| env.sig.get(&wd).copied()).unwrap_or_else(|| self.dag.read(wd, ew));
+            let old = self.dag.slice(cur_wd, b * 8, 8);
+            let lane_v = self.dag.mux(hit, data, old);
+            let lv_d = Lv { root: Root::Sig(wd), steps: vec![LStep::Fixed(b * 8, 8)], ty: Ty::bits(8, false) };
+            self.store_lv(&lv_d, lane_v, true, env)?;
+            let cur_we = env.nba.get(&we).copied().or_else(|| env.sig.get(&we).copied()).unwrap_or_else(|| self.dag.read(we, nb));
+            let old_e = self.dag.slice(cur_we, b, 1);
+            let one = self.dag.bit(true);
+            let lane_e = self.dag.mux(hit, one, old_e);
+            let lv_e = Lv { root: Root::Sig(we), steps: vec![LStep::Fixed(b, 1)], ty: Ty::bits(1, false) };
+            self.store_lv(&lv_e, lane_e, true, env)?;
+        }
+        Ok(())
     }
 
     /// `initial` block: power-up values. Only constant code is allowed.
