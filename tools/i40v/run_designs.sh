@@ -4,7 +4,7 @@
 # against the RTL, formal, timing). Prints PASS or FAIL per design and a
 # final verdict.
 #
-#   tools/i40v/run_designs.sh [--asc-dir DIR] [design ...]
+#   tools/i40v/run_designs.sh [--golden] [--asc-dir DIR] [design ...]
 #   tools/i40v/run_designs.sh --list
 #
 # Without --asc-dir each design is built with the icebit example: $ICEBIT
@@ -13,9 +13,14 @@
 # taken from DIR/<design>.asc as they are. --list prints the design table
 # (name|top|pcf|i40v options|rtl files) and exits.
 #
+# --golden builds each design with yosys + nextpnr-ice40 instead, checks
+# that bitstream with i40v the same way, and requires Helion's IO bits
+# (PINTYPE, input enable, pull-up) of every constrained pin to equal
+# nextpnr's (i40v golden --compare-io).
+#
 # Exit status: 0 all PASS, 1 a design FAILed, 2 usage or build error,
-# 77 SKIP (an IceStorm, yosys, Icarus or python3 tool is missing; nothing
-# was checked).
+# 77 SKIP (an IceStorm, yosys, Icarus, python3 or, with --golden,
+# nextpnr-ice40 tool is missing; nothing was checked).
 set -u
 root=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$root"
@@ -28,18 +33,22 @@ designs=(
 )
 
 asc_dir=""
+golden=0
 want=()
 while [ $# -gt 0 ]; do
   case "$1" in
     --asc-dir) asc_dir=$2; shift 2 ;;
     --list) printf '%s\n' "${designs[@]}"; exit 0 ;;
-    -h|--help) sed -n '2,18p' "$0"; exit 0 ;;
+    --golden) golden=1; shift ;;
+    -h|--help) sed -n '2,23p' "$0"; exit 0 ;;
     -*) echo "run_designs: unknown option $1" >&2; exit 2 ;;
     *) want+=("$1"); shift ;;
   esac
 done
 
-for t in python3 icepack iceunpack icebox_vlog icetime yosys iverilog vvp; do
+tools=(python3 icepack iceunpack icebox_vlog icetime yosys iverilog vvp)
+[ $golden -eq 1 ] && tools+=(nextpnr-ice40)
+for t in "${tools[@]}"; do
   if ! command -v "$t" >/dev/null 2>&1; then
     echo "SKIP: $t not found on PATH; no iCE40 design was checked"
     exit 77
@@ -80,8 +89,13 @@ for row in "${designs[@]}"; do
   fi
   rtl_args=()
   for f in $rtl; do rtl_args+=(--rtl "$f"); done
-  # shellcheck disable=SC2086
-  python3 tools/i40v/i40v.py check "${rtl_args[@]}" --top "$top" --pcf "$pcf" --asc "$asc" $opts >"$work/$name.i40v.log" 2>&1
+  if [ $golden -eq 1 ]; then
+    # shellcheck disable=SC2086
+    python3 tools/i40v/i40v.py golden "${rtl_args[@]}" --top "$top" --pcf "$pcf" --compare-io "$asc" --work "$work/$name.golden" $opts >"$work/$name.i40v.log" 2>&1
+  else
+    # shellcheck disable=SC2086
+    python3 tools/i40v/i40v.py check "${rtl_args[@]}" --top "$top" --pcf "$pcf" --asc "$asc" $opts >"$work/$name.i40v.log" 2>&1
+  fi
   rc=$?
   sed 's/^/    /' "$work/$name.i40v.log"
   case $rc in

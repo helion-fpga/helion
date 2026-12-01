@@ -1,8 +1,8 @@
 //! ASC emission: [`RoutedIce`] → IceStorm `.asc` text bitstream.
 //!
 //! Sets routing bits from the routed edges, LC config bits (LUT truth
-//! tables, DffEnable) from placement, and IO PINTYPE bits from the pin
-//! directions. Global clocks program the per-tile
+//! tables, DffEnable) from placement, and IO PINTYPE, input-enable and
+//! pull-up bits from the pin directions. Global clocks program the per-tile
 //! `glb_netwk -> lutff_global/clk` buffers, the `ColBufCtrl` column-buffer
 //! bits, and the `padin_glb_netwk` extra bits. The `.asc` is converted to
 //! binary with IceStorm's `icepack`.
@@ -141,6 +141,16 @@ fn colbufctrl_bit(kind: TileKind, glb: u8) -> Result<(u8, u8), String> {
 }
 
 /// The `CarryInSet` bit (B1[50]).
+/// An IO tile's `IoCtrl` bit named `name` (`IE_0`, `REN_1`, ...).
+fn ioctrl_bit(kind: TileKind, name: &str) -> Result<(u8, u8), String> {
+    tile_db(kind)
+        .iter()
+        .find(|e| matches!(&e.func, crate::db::DbFunc::Other(f) if f == "IoCtrl") && e.src == name)
+        .and_then(|e| e.bits.first())
+        .map(|b| (b.row, b.bit))
+        .ok_or_else(|| format!("ice40: no IoCtrl {name} entry in the {kind:?} IO tile DB"))
+}
+
 /// The logic tile's `NegClk` bit: its flip-flops take the falling edge.
 fn negclk_bit() -> Result<(u8, u8), String> {
     tile_db(TileKind::Logic)
@@ -459,6 +469,18 @@ pub fn emit_asc(router: &Router, routed: &RoutedIce) -> Result<String, String> {
         let pintype_bits = iob_pintype_bits(kind);
         if let Some(t) = tiles.get_mut(&(*x, *y)) {
             for io in ios {
+                // Input enable and pull-up, as nextpnr-ice40 writes them for
+                // the 8K: IE = 1 turns an input pad's buffer on (the 1K has
+                // the opposite polarity; Helion builds 8K only), REN = 1
+                // turns the pull-up off on every used pad, and unused pads
+                // keep both 0. On the 8K icebox's ieren_db maps each pad to
+                // its own tile and slot.
+                let (bank, bit) = ioctrl_bit(kind, &format!("REN_{}", io.iob))?;
+                t.set(bank, bit);
+                if io.dir == IoDir::In {
+                    let (bank, bit) = ioctrl_bit(kind, &format!("IE_{}", io.iob))?;
+                    t.set(bank, bit);
+                }
                 let pintype = match io.dir {
                     IoDir::In => PINTYPE_INPUT,
                     IoDir::Out => PINTYPE_OUTPUT,
