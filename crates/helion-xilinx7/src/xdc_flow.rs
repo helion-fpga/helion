@@ -660,19 +660,28 @@ pub fn run_with_io(
     let placed = be.place(&packed)?;
     let t_place = t0.elapsed();
     say!(log, "zedbit: placed in {:.1}s", (t_place - t_dev).as_secs_f64());
+    let mut exported = None;
     if let Some((prefix, only)) = &vivado {
         let base = Path::new(prefix).file_name().and_then(|s| s.to_str()).ok_or("bad --vivado prefix")?;
         let f = crate::vivado_export::export(&design, &placed, &iob_keys, &xdc, resolve(design.name), part, base)?;
-        for (ext, text) in [(".v", &f.verilog), (".xdc", &f.xdc), (".tcl", &f.tcl), ("_noroute.tcl", &f.tcl_noroute)] {
+        for (ext, text) in [(".v", &f.verilog), (".xdc", &f.xdc), (".tcl", &f.tcl), ("_noroute.tcl", &f.tcl_noroute), ("_fixed.tcl", &f.tcl_fixed)] {
             std::fs::write(format!("{prefix}{ext}"), text).map_err(|e| format!("{prefix}{ext}: {e}"))?;
         }
-        say!(log, "zedbit: Vivado export written to {prefix}.v/.xdc/.tcl/_noroute.tcl");
+        say!(log, "zedbit: Vivado export written to {prefix}.v/.xdc/.tcl/_noroute.tcl/_fixed.tcl");
         if *only {
             return Ok(None);
         }
+        exported = Some((prefix.clone(), f));
     }
     say!(log, "zedbit: routing");
     let routed = be.route(&placed)?;
+    if let Some((prefix, f)) = &exported {
+        // Helion's routes for `<prefix>_fixed.tcl` (G20).
+        let (text, unnamed) = crate::vivado_export::fixed_routes(f, &routed);
+        std::fs::write(format!("{prefix}_routes.tcl"), text).map_err(|e| format!("{prefix}_routes.tcl: {e}"))?;
+        say!(log, "zedbit: Helion's routes written to {prefix}_routes.tcl (for {prefix}_fixed.tcl){}",
+            if unnamed > 0 { format!("; WARNING: {unnamed} routed nets have no name in the exported netlist and are left to Vivado") } else { String::new() });
+    }
     let t_route = t0.elapsed();
     // G41 wire-model probe: `HELION_HOP_DUMP=<path>` writes
     // `<dx> <dy> <lx> <ly> <routed_ps> <pips>` for every fabric load, so the

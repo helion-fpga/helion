@@ -32,7 +32,38 @@ pub struct VivadoFiles {
     pub tcl: String,
     /// The same without routing: estimated timing on the placement alone.
     pub tcl_noroute: String,
+    /// Vivado on Helion's own routes (G20): reads `<base>_routes.tcl`
+    /// (`fixed_routes`, written after routing), sets each net's FIXED_ROUTE
+    /// and routes only what Helion left (clocks, cascades). Its timing is
+    /// Vivado's delay model on Helion's wires, so a gap to Helion's timer is
+    /// the timer's, not a different route.
+    pub tcl_fixed: String,
+    /// Helion net -> the net name in the exported Verilog.
+    pub net_names: HashMap<String, String>,
 }
+
+/// `<base>_routes.tcl` for `tcl_fixed`: one `{net {pips}}` entry per net
+/// Helion routed through pips, in Vivado's net names. Returns the text and
+/// the number of routed nets the export has no name for (must be 0).
+pub fn fixed_routes(f: &VivadoFiles, routed: &crate::route::Routed7) -> (String, usize) {
+    let mut s = String::from("# Helion's routes for FIXED_ROUTE: {net {{tile src_wire dst_wire} ...}}. Generated; do not edit.\nset helion_routes {\n");
+    let mut unnamed = 0;
+    for rn in &routed.nets {
+        let crate::route::RouteKind::Pips(pips) = &rn.kind else { continue };
+        let Some(name) = f.net_names.get(&rn.net) else {
+            unnamed += 1;
+            continue;
+        };
+        let pl: Vec<String> = pips.iter().map(|p| format!("{{{} {} {}}}", p.tile, p.src_wire, p.dst_wire)).collect();
+        let _ = writeln!(s, "  {{{name} {{{}}}}}", pl.join(" "));
+    }
+    s.push_str("}\n");
+    (s, unnamed)
+}
+
+/// Route strings from pips (`helion_route_string`), checked against
+/// Vivado's own routes by tools/vivado_ref/route_string_check.tcl.
+const VIVADO_ROUTE_TCL: &str = include_str!("vivado_route.tcl");
 
 fn is_const(net: &str) -> Option<bool> {
     match net {
@@ -668,11 +699,13 @@ pub fn export(
         let _ = writeln!(x, "# {} cells Helion did not place: {}", o.unplaced.len(), o.unplaced.join(" "));
     }
 
-    let script = |route: bool| -> String {
-        let tag = if route { "routed" } else { "placed" };
+    // 0: placement only; 1: Vivado routes; 2: Helion's routes fixed (G20).
+    let script = |mode: u8| -> String {
+        let route = mode > 0;
+        let tag = ["placed", "routed", "fixed"][mode as usize];
         let mut t = String::new();
         let _ = writeln!(t, "# Vivado as a timing oracle for Helion's placement of `{top}`.");
-        let _ = writeln!(t, "#   vivado -mode batch -source {base}{}.tcl", if route { "" } else { "_noroute" });
+        let _ = writeln!(t, "#   vivado -mode batch -source {base}{}.tcl", ["_noroute", "", "_fixed"][mode as usize]);
         let _ = writeln!(t, "# Reports are written next to this script, named {base}_{tag}_*.rpt.");
         let _ = writeln!(t, "set d [file normalize [file dirname [info script]]]");
         let _ = writeln!(t, "read_verilog $d/{base}.v\nread_xdc $d/{base}.xdc");
@@ -692,6 +725,20 @@ pub fn export(
              }\n\
              puts \"helion: $moved cells moved by place_design (must be 0)\"\n",
         );
+        if mode == 2 {
+            t.push_str(VIVADO_ROUTE_TCL);
+            let _ = writeln!(t, "source $d/{base}_routes.tcl");
+            t.push_str(
+                "set fixed 0; set failed 0\n\
+                 foreach r $helion_routes {\n\
+                 \x20 lassign $r name pips\n\
+                 \x20 set n [get_nets -quiet $name]\n\
+                 \x20 if {$n eq \"\"} { incr failed; if {$failed <= 20} { puts \"helion: no net $name\" }; continue }\n\
+                 \x20 if {[catch {set_property FIXED_ROUTE [helion_route_string $pips] $n} e]} { incr failed; if {$failed <= 20} { puts \"helion: FIXED_ROUTE $name: $e\" } } else { incr fixed }\n\
+                 }\n\
+                 puts \"helion: $fixed nets on Helion's routes, $failed not (must be 0)\"\n",
+            );
+        }
         if route {
             t.push_str("route_design\n");
             let _ = writeln!(t, "report_route_status -file $d/{base}_{tag}_route_status.rpt");
@@ -700,10 +747,11 @@ pub fn export(
         let _ = writeln!(t, "report_timing -max_paths 50 -nworst 1 -sort_by slack -file $d/{base}_{tag}_timing.rpt");
         let _ = writeln!(t, "report_utilization -file $d/{base}_{tag}_utilization.rpt");
         let _ = writeln!(t, "report_clocks -file $d/{base}_{tag}_clocks.rpt");
-        let _ = writeln!(t, "puts \"helion: WNS [get_property SLACK [get_timing_paths -max_paths 1 -setup]] ns, WHS [get_property SLACK [get_timing_paths -max_paths 1 -hold]] ns ({})\"", if route { "routed by Vivado" } else { "estimated, unrouted" });
+        let _ = writeln!(t, "puts \"helion: WNS [get_property SLACK [get_timing_paths -max_paths 1 -setup]] ns, WHS [get_property SLACK [get_timing_paths -max_paths 1 -hold]] ns ({})\"", ["estimated, unrouted", "routed by Vivado", "on Helion's routes"][mode as usize]);
         t
     };
-    Ok(VivadoFiles { verilog: v, xdc: x, tcl: script(true), tcl_noroute: script(false) })
+    let net_names = o.names.map.iter().filter_map(|(k, v)| k.strip_prefix("n:").map(|n| (n.to_string(), v.clone()))).collect();
+    Ok(VivadoFiles { verilog: v, xdc: x, tcl: script(1), tcl_noroute: script(0), tcl_fixed: script(2), net_names })
 }
 
 /// Source-netlist pins of each cell: cell -> [(pin, net)].
@@ -960,5 +1008,23 @@ mod tests {
             assert!(x.contains(want), "missing `{want}` in\n{x}");
         }
         assert!(f.tcl.contains("route_design") && !f.tcl_noroute.contains("route_design"));
+        // G20: the fixed script loads Helion's routes before routing the rest.
+        let fx = &f.tcl_fixed;
+        let (at_fix, at_route) = (fx.find("set_property FIXED_ROUTE").unwrap(), fx.find("route_design").unwrap());
+        assert!(fx.contains("proc helion_route_string") && fx.contains("source $d/t_routes.tcl") && at_fix < at_route, "{fx}");
+        use crate::route::{RouteKind, RoutedNet7, RoutedPip, Routed7};
+        let pip = |t: &str, a: &str, b: &str| RoutedPip { tile: t.into(), src_wire: a.into(), dst_wire: b.into(), is_pseudo: false };
+        let routed = Routed7 {
+            nets: vec![
+                RoutedNet7 { net: "q".into(), kind: RouteKind::Pips(vec![pip("INT_L_X2Y3", "LOGIC_OUTS4", "NR1BEG0"), pip("INT_L_X2Y4", "NR1END0", "IMUX_L5")]) },
+                RoutedNet7 { net: "clk_bufg".into(), kind: RouteKind::ClockSpine },
+                RoutedNet7 { net: "not_exported".into(), kind: RouteKind::Pips(vec![pip("INT_L_X0Y0", "A", "B")]) },
+            ],
+            ..Default::default()
+        };
+        let (text, unnamed) = fixed_routes(&f, &routed);
+        assert!(text.contains("  {q {{INT_L_X2Y3 LOGIC_OUTS4 NR1BEG0} {INT_L_X2Y4 NR1END0 IMUX_L5}}}\n"), "{text}");
+        assert!(!text.contains("clk_bufg"), "clock spines stay with Vivado's router");
+        assert_eq!(unnamed, 1, "a routed net the export never named is counted");
     }
 }
