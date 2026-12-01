@@ -27,10 +27,15 @@ What the model rests on (no Helion code):
   (INIT bit 8) is latch bit 16 (measured on Vivado 2017.3 builds,
   tools/x7v/tests/ramb36_gen.py ramb18_probe: 16 of 16 values).
 
+A RAMB36 port 1 or 9 bits wide (`RAMB36.BRAM36_*_WIDTH_*_1`) couples the
+halves: the address LSB picks the half that holds the bit (the parity bit
+at 9 bits), and the lower half's pins carry it. Such a tile is modelled as
+one RAMB36 (`x7v_ramb36`, one array in RAMB36 bit order; checked against
+Xilinx's unisim RAMB36E1 in tests/ramb36_unisim.py) instead of two halves.
+
 Reported as errors rather than guessed (none is needed for a plain RAM or
-ROM): FIFO mode, ECC, RAMB36 cascade, RAMB36 1-bit width mode (the halves'
-address-LSB select), WRITE_FIRST with different read and write widths on
-one port, and SDP with DOA_REG != DOB_REG.
+ROM): FIFO mode, ECC, RAMB36 cascade, an SDP RAMB36 in the 1-bit mode, and
+SDP with DOA_REG != DOB_REG.
 
 Write enables: each site lane (`WEA0..3`, `WEBWE0..7`) gates one nibble of
 the half's row (bits 4l..4l+3 of a 16-bit row, of a 32-bit row for the
@@ -51,9 +56,10 @@ WRITE_MODES = ("WRITE_FIRST", "READ_FIRST", "NO_CHANGE")
 # to the tile above, which Vivado uses as routing; see model_ramb18.)
 UNMODELLED_TILE = ("EN_SYN", "FIRST_WORD_FALL_THROUGH",
                    "RAMB36.EN_ECC_READ", "RAMB36.EN_ECC_WRITE", "RAMB36.RAM_EXTENSION_A_LOWER",
-                   "RAMB36.RAM_EXTENSION_B_LOWER", "RAMB36.BRAM36_READ_WIDTH_A_1",
-                   "RAMB36.BRAM36_READ_WIDTH_B_1", "RAMB36.BRAM36_WRITE_WIDTH_A_1",
-                   "RAMB36.BRAM36_WRITE_WIDTH_B_1")
+                   "RAMB36.RAM_EXTENSION_B_LOWER")
+# A RAMB36 port 1 or 9 bits wide: the tile is one x7v_ramb36 (model_ramb36).
+W1_TILE = ("RAMB36.BRAM36_READ_WIDTH_A_1", "RAMB36.BRAM36_READ_WIDTH_B_1",
+           "RAMB36.BRAM36_WRITE_WIDTH_A_1", "RAMB36.BRAM36_WRITE_WIDTH_B_1")
 
 
 @dataclass
@@ -164,11 +170,136 @@ def _sum32(v: int, nbits: int) -> int:
 # ---- netlist models ------------------------------------------------------------
 
 def model_ramb36(x, s, nl):
-    """The RAMB36 site has no storage of its own (see module doc); only check
-    that no RAMB36-only mode (ECC, cascade, 1-bit) is configured."""
+    """The RAMB36 site has no storage of its own (see module doc): check
+    that no RAMB36-only mode (ECC, cascade) is configured, and model a tile
+    in the 1-bit mode as one RAMB36 (its halves then model nothing)."""
+    from .netlist import sig  # netlist imports this module
     bad = sorted(f"RAMB36.{f}" for f in s.features if f"RAMB36.{f}" in UNMODELLED_TILE)
     if bad:
         x.errors.append(f"{s.name}: RAMB36 mode not modelled: {bad}")
+    if not any(f"RAMB36.{f}" in W1_TILE for f in s.features):
+        return
+    err = lambda m: x.errors.append(f"{s.name} ({s.tile}.RAMB36): {m}")
+    tt = x.fab.tt(x.db.tilegrid[s.tile]["type"])
+    idx = {st["type"]: i for i, st in enumerate(tt.sites)}
+    halves = [x.site_at(s.tile, idx["FIFO18E1"]), x.site_at(s.tile, idx["RAMB18E1"])]
+    hl, hu = (decode_half(h.features) for h in halves)
+    if not (hl.in_use and hu.in_use):
+        err("1-bit mode with a half not IN_USE")
+    if hl.ra == 36 or hl.wb == 36:
+        err("SDP in the 1-bit mode not modelled")
+    for k in ("wmode_a", "wmode_b", "doa_reg", "dob_reg", "regce_pri_a", "regce_pri_b"):
+        if getattr(hl, k) != getattr(hu, k):
+            err(f"halves differ in {k}")
+    flag = lambda f: f"BRAM36_{f}_1" in s.features
+    w36 = lambda hw, one: {1: 1 if one else 2, 2: 4, 4: 9, 9: 18, 18: 36}.get(hw, 0)
+    ra, rb = w36(hl.ra, flag("READ_WIDTH_A")), w36(hl.rb, flag("READ_WIDTH_B"))
+    wa, wb = w36(hl.wa, flag("WRITE_WIDTH_A")), w36(hl.wb, flag("WRITE_WIDTH_B"))
+    pin_wire = {pin: w for w, (si, pin) in tt.site_pin_wire.items() if si == idx["RAMBFIFO36E1"]}
+    zinv = hl.zinv
+
+    def wire_of(pin: str) -> int:
+        return x.fab.node(s.tile, pin_wire[pin])
+
+    def base(pin: str) -> str:  # RAMB36 pin -> the halves' ZINV name
+        return re.sub(r"(LRST|L|U)$", "", pin)
+
+    def inp(pin: str, what: str, inv_pin: bool = False) -> str:
+        d = x.driver(wire_of(pin))
+        if d[0] == "site":
+            x.used_sites.add(d[1])
+        elif d[0] != "const":
+            err(f"{pin} ({what}) is undriven")
+        e = x.expr(d)
+        return f"(~{e})" if inv_pin and base(pin) not in zinv else e
+
+    def clock(pin: str) -> str | None:
+        d = x.driver(wire_of(pin))
+        if d[0] != "site":
+            return None
+        x.used_sites.add(d[1])
+        e = x.expr(d)
+        return f"(~{e})" if base(pin) not in zinv else e
+
+    pins = {"A": ("CLKARDCLKL", "ENARDENL", "RSTRAMARSTRAMLRST", "REGCLKARDRCLKL", "REGCEAREGCEL", "RSTREGARSTREGL", "WEAL", "ADDRARDADDRL", "DIADI", "DIPADIP"),
+            "B": ("CLKBWRCLKL", "ENBWRENL", "RSTRAMBL", "REGCLKBL", "REGCEBL", "RSTREGBL", "WEBWEL", "ADDRBWRADDRL", "DIBDI", "DIPBDIP")}
+    shift = {1: 0, 2: 1, 4: 2, 9: 3, 18: 4, 36: 5}
+    ndata = {1: 1, 2: 2, 4: 4, 9: 8, 18: 16, 36: 32}
+    npar = {9: 1, 18: 2, 36: 4}
+    conn = {}
+    for p in "AB":
+        clk_p, en_p, rstram_p, regclk_p, regce_p, rstreg_p, we_p, addr_p, di_p, dip_p = pins[p]
+        rw, ww = (ra, wa) if p == "A" else (rb, wb)
+        c = dict(CLK="1'b0", EN="1'b0", WE="4'b0", RSTRAM="1'b0", REGCLK="1'b0", REGCE="1'b0", RSTREG="1'b0",
+                 ADDR="15'b0", DI="32'b0", DIP="4'b0")
+        clk = clock(clk_p)
+        en = inp(en_p, "enable", True) if clk else "1'b0"
+        if en not in ("1'b0", "(~1'b1)"):
+            c.update(CLK=clk, EN=en, RSTRAM=inp(rstram_p, "output latch reset", True))
+            wes = [inp(f"{we_p}{i}", "write enable") for i in range(4)]
+            writes = ww > 0 and any(w != "1'b0" for w in wes)
+            used = [w for w in (rw, ww) if w]
+            lo = min(shift[w] for w in used) if used else 15
+            c["ADDR"] = "{" + ",".join(inp(f"{addr_p}{i}", "address") if i >= lo else "1'b0" for i in reversed(range(15))) + "}"
+            if writes:
+                c["WE"] = "{" + ",".join(reversed(wes)) + "}"
+                c["DI"] = "{" + ",".join(inp(f"{di_p}{i}", "write data") if i < ndata[ww] else "1'b0" for i in reversed(range(32))) + "}"
+                c["DIP"] = "{" + ",".join(inp(f"{dip_p}{i}", "write parity") if i < npar.get(ww, 0) else "1'b0" for i in reversed(range(4))) + "}"
+            if rw and (hl.doa_reg if p == "A" else hl.dob_reg):
+                regclk = clock(regclk_p)
+                if regclk:
+                    c.update(REGCLK=regclk, REGCE=inp(regce_p, "output register enable"),
+                             RSTREG=inp(rstreg_p, "output register reset", True))
+        for k, v in c.items():
+            conn[k + p] = v
+    n = sig(s.name, "RAM")
+    outs = {}
+    for port, n_bits in (("DOA", 32), ("DOB", 32), ("DOPA", 4), ("DOPB", 4)):
+        nl.lines.append(f"wire [{n_bits - 1}:0] {n}_{port};")
+        outs[port] = f"{n}_{port}"
+    # Half h's output pin i is RAMB36 bit 2i + h.
+    for h, (hs, (_, wp)) in enumerate(zip(halves, (HALVES["FIFO18E1"], HALVES["RAMB18E1"]))):
+        for port, wpre, k in (("DOA", "DOADO", 16), ("DOB", "DOBDO", 16), ("DOPA", "DOPADOP", 2), ("DOPB", "DOPBDOP", 2)):
+            for i in range(k):
+                o = sig(hs.name, tt.site_pin_wire[f"{wp}{wpre}{i}"][1])
+                nl.lines.append(f"wire {o} = {n}_{port}[{2 * i + h}];")
+    lat = lambda name, w: ramb36_value([latch(h.features, name, 0) for h in halves], w)
+    wmi = {m: i for i, m in enumerate(WRITE_MODES)}
+    params = dict(RA=ra, RB=rb, WA=wa, WB=wb, WMA=wmi[hl.wmode_a], WMB=wmi[hl.wmode_b],
+                  DOA_REG=int(hl.doa_reg), DOB_REG=int(hl.dob_reg), PRIA=int(hl.regce_pri_a), PRIB=int(hl.regce_pri_b),
+                  INIT_A=f"36'h{lat('ZINIT_A', ra):09x}", INIT_B=f"36'h{lat('ZINIT_B', rb):09x}",
+                  SRVAL_A=f"36'h{lat('ZSRVAL_A', ra):09x}", SRVAL_B=f"36'h{lat('ZSRVAL_B', rb):09x}",
+                  DATA=f"32768'h{interleave(hl.data, hu.data, 16384):08192x}",
+                  PAR=f"4096'h{interleave(hl.parity, hu.parity, 2048):01024x}")
+    ps = ", ".join(f".{k}({v})" for k, v in params.items())
+    cs = ", ".join(f".{k}({v})" for k, v in {**conn, **outs}.items())
+    nl.lines.append(f"// {s.name} ({s.tile}) RAMB36 A r{ra}/w{wa} B r{rb}/w{wb}, 1-bit mode")
+    nl.lines.append(f"x7v_ramb36 #({ps}) u_{n} ({cs});")
+
+
+def interleave(lo: int, hi: int, n: int) -> int:
+    """Two halves' n-bit arrays -> the RAMB36 array: bit 2i + h is half h's bit i."""
+    out = 0
+    for i in range(n):
+        out |= (lo >> i & 1) << 2 * i | (hi >> i & 1) << 2 * i + 1
+    return out
+
+
+def ramb36_value(latches: list[int], width: int) -> int:
+    """The halves' raw 18-bit output latches -> the RAMB36 port's 36-bit
+    INIT/SRVAL value: the inverse of Helion's bram.rs `ramb36_latches`
+    (measured on Vivado's ramb36_probe and initab_probe)."""
+    def src(h: int, i: int) -> int:
+        if width == 9 and h == 0 and i < 16:
+            return 2 * i if i < 4 else 2 * i + 2
+        if width == 9 and h == 0 and i == 16:
+            return 8
+        if width == 18 and i < 16:
+            return 2 * i + h if i < 8 else 2 * i + 2 + h
+        if width == 18 and i == 16:
+            return 16 + h
+        return 2 * i + h if i < 16 else 32 + 2 * (i - 16) + h
+    return sum((latches[h] >> i & 1) << src(h, i) for h in (0, 1) for i in range(18))
 
 
 def model_ramb18(x, s, nl):
@@ -176,6 +307,8 @@ def model_ramb18(x, s, nl):
     half, wp = HALVES[s.stype]
     h = decode_half(s.features)
     tile_f = x.active.get(s.tile, set())
+    if any(f in tile_f for f in W1_TILE):
+        return  # one RAMB36 in the 1-bit mode: model_ramb36 models the tile
     err = lambda m: x.errors.append(f"{s.name} ({s.tile}.{half}): {m}")
     if not h.in_use:
         err(f"configured but not IN_USE: {sorted(s.features)[:6]}")
@@ -183,7 +316,7 @@ def model_ramb18(x, s, nl):
         err("FIFO mode not modelled")
     bad = sorted(f for f in UNMODELLED_TILE if f in tile_f)
     if bad:
-        err(f"FIFO/ECC/cascade/RAMB36 1-bit mode not modelled: {bad}")
+        err(f"FIFO/ECC/cascade mode not modelled: {bad}")
     tt = x.fab.tt(x.db.tilegrid[s.tile]["type"])
     # An address bus read from the tile below (BRAM_CASCINBOT_* pips) is
     # driven only with CASCOUT_<bus>_ACTIVE set there: Vivado sets it in every
@@ -398,5 +531,98 @@ module x7v_ramb18 #(
   assign DOPA = oa[33:32];
   assign DOB = RA == 36 ? oa[31:16] : ob[15:0];
   assign DOPB = RA == 36 ? oa[35:34] : ob[33:32];
+endmodule
+
+// x7v model of a RAMB36 in the 1-bit mode (TDP widths 1/2/4/9/18/36 on
+// either port): one array in RAMB36 bit order (bit m is half m%2's bit
+// m>>1). Write lanes WE[3:0]: data bit m in lane (m%32)/8, parity bit j in
+// lane j%4. Same semantics as x7v_ramb18 otherwise; checked against unisim
+// RAMB36E1 (tests/ramb36_unisim.py).
+module x7v_ramb36 #(
+  parameter integer RA = 1, RB = 1, WA = 1, WB = 1, WMA = 0, WMB = 0,
+  parameter integer DOA_REG = 0, DOB_REG = 0, PRIA = 0, PRIB = 0,
+  parameter [35:0] INIT_A = 0, INIT_B = 0, SRVAL_A = 0, SRVAL_B = 0,
+  parameter [32767:0] DATA = 0,
+  parameter [4095:0] PAR = 0
+) (
+  input CLKA, ENA, RSTRAMA, REGCLKA, REGCEA, RSTREGA, input [3:0] WEA, input [14:0] ADDRA, input [31:0] DIA, input [3:0] DIPA,
+  input CLKB, ENB, RSTRAMB, REGCLKB, REGCEB, RSTREGB, input [3:0] WEB, input [14:0] ADDRB, input [31:0] DIB, input [3:0] DIPB,
+  output [31:0] DOA, output [3:0] DOPA, output [31:0] DOB, output [3:0] DOPB
+);
+  function integer dw(input integer w); dw = w == 36 ? 32 : w == 18 ? 16 : w == 9 ? 8 : w; endfunction
+  function integer pw(input integer w); pw = w == 36 ? 4 : w == 18 ? 2 : w == 9 ? 1 : 0; endfunction
+  function integer sh(input integer w); sh = w == 36 ? 5 : w == 18 ? 4 : w == 9 ? 3 : w == 4 ? 2 : w == 2 ? 1 : 0; endfunction
+  reg [32767:0] mem;
+  reg [4095:0] par;
+  function [35:0] word(input integer w, input [31:0] d, input [3:0] p);
+    integer i;
+    begin
+      word = {36{1'bx}};
+      for (i = 0; i < dw(w); i = i + 1) word[i] = d[i];
+      for (i = 0; i < pw(w); i = i + 1) word[32 + i] = p[i];
+    end
+  endfunction
+  function [35:0] rd(input integer w, input [14:0] a);
+    integer i, k;
+    begin
+      rd = {36{1'bx}};
+      k = a >> sh(w);
+      for (i = 0; i < dw(w); i = i + 1) rd[i] = mem[k * dw(w) + i];
+      for (i = 0; i < pw(w); i = i + 1) rd[32 + i] = par[k * pw(w) + i];
+    end
+  endfunction
+  function [35:0] val(input integer w, input [35:0] v); val = word(w, v, v >> dw(w)); endfunction
+  function integer dl(input integer m); dl = (m % 32) / 8; endfunction
+  function integer pl(input integer j); pl = j % 4; endfunction
+  function [35:0] merged(input integer rw, input integer ww, input [14:0] a, input [31:0] d, input [3:0] p, input [3:0] we);
+    integer i, kr, kw, m;
+    begin
+      merged = rd(rw, a);
+      kr = a >> sh(rw);
+      kw = a >> sh(ww);
+      for (i = 0; i < dw(ww); i = i + 1) begin
+        m = kw * dw(ww) + i - kr * dw(rw);
+        if (we[dl(kw * dw(ww) + i)] && m >= 0 && m < dw(rw)) merged[m] = d[i];
+      end
+      for (i = 0; i < pw(ww); i = i + 1) begin
+        m = kw * pw(ww) + i - kr * pw(rw);
+        if (we[pl(kw * pw(ww) + i)] && m >= 0 && m < pw(rw)) merged[32 + m] = p[i];
+      end
+    end
+  endfunction
+  reg [35:0] la, lb, qa, qb;
+  integer i, ka, kb;
+  initial begin
+    mem = DATA; par = PAR;
+    la = val(RA, INIT_A); qa = la;
+    lb = val(RB, INIT_B); qb = lb;
+  end
+  wire wa = |WEA, wb = |WEB;
+  always @(posedge CLKA) if (ENA) begin
+    if (RSTRAMA) la <= val(RA, SRVAL_A);
+    else if (!(wa && WMA == 2)) la <= (wa && WMA == 0) ? merged(RA, WA, ADDRA, DIA, DIPA, WEA) : rd(RA, ADDRA);
+    if (wa) begin
+      ka = ADDRA >> sh(WA);
+      for (i = 0; i < dw(WA); i = i + 1) if (WEA[dl(ka * dw(WA) + i)]) mem[ka * dw(WA) + i] <= DIA[i];
+      for (i = 0; i < pw(WA); i = i + 1) if (WEA[pl(ka * pw(WA) + i)]) par[ka * pw(WA) + i] <= DIPA[i];
+    end
+  end
+  always @(posedge CLKB) if (ENB) begin
+    if (RSTRAMB) lb <= val(RB, SRVAL_B);
+    else if (!(wb && WMB == 2)) lb <= (wb && WMB == 0) ? merged(RB, WB, ADDRB, DIB, DIPB, WEB) : rd(RB, ADDRB);
+    if (wb) begin
+      kb = ADDRB >> sh(WB);
+      for (i = 0; i < dw(WB); i = i + 1) if (WEB[dl(kb * dw(WB) + i)]) mem[kb * dw(WB) + i] <= DIB[i];
+      for (i = 0; i < pw(WB); i = i + 1) if (WEB[pl(kb * pw(WB) + i)]) par[kb * pw(WB) + i] <= DIPB[i];
+    end
+  end
+  always @(posedge REGCLKA) if (RSTREGA && (PRIA == 0 || REGCEA)) qa <= val(RA, SRVAL_A); else if (REGCEA) qa <= la;
+  always @(posedge REGCLKB) if (RSTREGB && (PRIB == 0 || REGCEB)) qb <= val(RB, SRVAL_B); else if (REGCEB) qb <= lb;
+  wire [35:0] oa = DOA_REG ? qa : la;
+  wire [35:0] ob = DOB_REG ? qb : lb;
+  assign DOA = oa[31:0];
+  assign DOPA = oa[35:32];
+  assign DOB = ob[31:0];
+  assign DOPB = ob[35:32];
 endmodule
 """

@@ -163,3 +163,50 @@ v.append("endmodule")
 open(f"{out}/rtl/mode_probe.sv", "w").write("\n".join(v) + "\n")
 open(f"{out}/rtl/mode_probe.xdc", "w").write("\n".join(x) + "\n")
 print("mode_probe")
+
+# ---- Co-simulation probe (cosim36_probe): the RAMB36 configurations of
+# tests/ramb36_unisim.py, built so x7v can co-simulate the bitstream against
+# the RTL (Xilinx's unisim RAMB36E1, --rtl): every LED folds only the output
+# bits its port's read width drives, the write enables repeat over the lanes
+# the way the site pins wire them, and the two ports always sit in opposite
+# halves of the address space (ADDR[14] = c[k], ~c[k]), as a same-row
+# collision is X in unisim. Ports 1 or 9 bits wide put the RAMB36 in the
+# 1-bit mode.
+co = [(1, 1, 1, 1, "WRITE_FIRST", "READ_FIRST", 0, 0), (9, 9, 9, 9, "READ_FIRST", "WRITE_FIRST", 0, 0),
+      (1, 1, 9, 9, "NO_CHANGE", "WRITE_FIRST", 0, 1), (9, 9, 36, 36, "WRITE_FIRST", "NO_CHANGE", 1, 0),
+      (36, 36, 1, 1, "READ_FIRST", "READ_FIRST", 1, 1), (2, 2, 4, 4, "WRITE_FIRST", "WRITE_FIRST", 0, 0),
+      (18, 18, 36, 36, "NO_CHANGE", "READ_FIRST", 0, 0), (36, 9, 9, 1, "WRITE_FIRST", "WRITE_FIRST", 0, 0)]
+DW, PW, NWE = {36: 32, 18: 16, 9: 8}, {36: 4, 18: 2, 9: 1}, {36: 4, 18: 2}
+
+
+def cs(lo, n):  # n counter bits from lo, wrapping round the 64
+    return "{" + ", ".join(f"c[{(lo + i) % 64}]" for i in reversed(range(n))) + "}"
+
+
+v = ["module cosim36_probe(input logic clk, output logic [7:0] led);",
+     "  logic cb; BUFG ubin(.I(clk), .O(cb));",
+     "  logic [63:0] c = '0; always_ff @(posedge cb) c <= c + 64'h9E3779B97F4A7C15;"]
+for k, (ra, wa, rb, wb, ma, mb, rga, rgb) in enumerate(co):
+    s = 7 * k
+    ps = ['.RAM_MODE("TDP")', f".READ_WIDTH_A({ra})", f".WRITE_WIDTH_A({wa})", f".READ_WIDTH_B({rb})", f".WRITE_WIDTH_B({wb})",
+          f'.WRITE_MODE_A("{ma}")', f'.WRITE_MODE_B("{mb}")', f".DOA_REG({rga})", f".DOB_REG({rgb})"]
+    ps += [f".INIT_{i:02X}(256'h{hexpat(3000 + 200 * k + i, 256):064X})" for i in range(128)]
+    ps += [f".INITP_{i:02X}(256'h{hexpat(3150 + 200 * k + i, 256):064X})" for i in range(16)]
+    ps += [f".{p}(36'h{hexpat(3190 + 200 * k + j, 36):09X})" for j, p in enumerate(("INIT_A", "INIT_B", "SRVAL_A", "SRVAL_B"))]
+    we = lambda lo, w: "{" + ", ".join(f"c[{(lo + l % NWE.get(w, 1)) % 64}]" for l in (3, 2, 1, 0)) + "}"
+    used = lambda d, p, w: [f"{d}{k}[{DW.get(w, w) - 1}:0]"] + ([f"{p}{k}[{PW[w] - 1}:0]"] if w in PW else [])
+    v.append(f"  logic [31:0] doa{k}, dob{k}; logic [3:0] dopa{k}, dopb{k};")
+    v.append(f"  RAMB36E1 #({', '.join(ps)}) p{k}(")
+    v.append(f"    .CLKARDCLK(cb), .CLKBWRCLK(cb), .ENARDEN(c[{s}]), .ENBWREN(c[{s + 1}]), .REGCEAREGCE(c[{s + 2}]), .REGCEB(c[{s + 3}]),")
+    v.append(f"    .RSTRAMARSTRAM(c[{s + 4}] & c[{s + 5}]), .RSTRAMB(c[{s + 5}] & c[{s + 6}]),"
+             f" .RSTREGARSTREG(c[{s + 6}] & c[{s + 7}]), .RSTREGB(c[{s + 7}] & c[{s + 8}]),")
+    v.append(f"    .ADDRARDADDR({{1'b1, c[{k}], {cs(s + 9, 14)}}}), .ADDRBWRADDR({{1'b1, ~c[{k}], {cs(s + 23, 14)}}}),")
+    v.append(f"    .WEA({we(s + 37, wa)}), .WEBWE({{4'b0, {we(s + 41, wb)}}}),")
+    v.append(f"    .DIADI({cs(s + 11, 32)}), .DIBDI({cs(s + 29, 32)}), .DIPADIP({cs(s + 45, 4)}), .DIPBDIP({cs(s + 50, 4)}),")
+    v.append(f"    .DOADO(doa{k}), .DOBDO(dob{k}), .DOPADOP(dopa{k}), .DOPBDOP(dopb{k}),")
+    v.append("    .CASCADEINA(1'b0), .CASCADEINB(1'b0), .INJECTDBITERR(1'b0), .INJECTSBITERR(1'b0));")
+    v.append(f"  assign led[{k}] = ^{{{', '.join(used('doa', 'dopa', ra) + used('dob', 'dopb', rb))}}};")
+v.append("endmodule")
+open(f"{out}/rtl/cosim36_probe.sv", "w").write("\n".join(v) + "\n")
+open(f"{out}/rtl/cosim36_probe.xdc", "w").write("\n".join(x) + "\n")
+print("cosim36_probe")
