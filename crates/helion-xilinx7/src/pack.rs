@@ -2092,13 +2092,25 @@ fn pack_bram(
         cascade_order_b,
         cascade_in_a: pins
             .net_on(cell_name, "CASCADEINA")
-            .map(|s| resolve(s).to_string()),
+            .map(|s| resolve(s).to_string())
+            .filter(|n| {
+                !matches!(
+                    n.as_str(),
+                    "0" | "1" | "const0" | "const1" | "GND" | "VCC" | "$false" | "$true"
+                )
+            }),
         cascade_out_a: pins
             .net_on(cell_name, "CASCADEOUTA")
             .map(|s| resolve(s).to_string()),
         cascade_in_b: pins
             .net_on(cell_name, "CASCADEINB")
-            .map(|s| resolve(s).to_string()),
+            .map(|s| resolve(s).to_string())
+            .filter(|n| {
+                !matches!(
+                    n.as_str(),
+                    "0" | "1" | "const0" | "const1" | "GND" | "VCC" | "$false" | "$true"
+                )
+            }),
         cascade_out_b: pins
             .net_on(cell_name, "CASCADEOUTB")
             .map(|s| resolve(s).to_string()),
@@ -4116,6 +4128,24 @@ mod tests {
         assert_eq!(packed.cmts.len(), 1);
         assert_eq!(packed.cmts[0].rst_net.as_deref(), Some("rst"));
         assert!(packed.iobs.iter().any(|i| i.dir == IobDir::In && i.net == "rst"), "iobs: {:?}", packed.iobs.iter().map(|i| &i.net).collect::<Vec<_>>());
+    }
+
+    /// G138: a RAMB36E1 whose cascade inputs are tied to a constant has
+    /// no cascade input. Before the fix, pack stored the const0 tie and
+    /// route added it as a cascade endpoint, which cannot route
+    /// (`const0 unroutable to RAMB36_X0Y0.CASCADEINA`).
+    #[test]
+    fn pack_ram36_with_tied_cascade_inputs_has_no_cascade_in() {
+        let mut d = Design::new("ram36_tie");
+        d.add_port("clk", PortDir::In);
+        d.add_cell("u_ram", CellKind::BlackBox { module: intern("RAMB36E1") });
+        d.connect("clk", "u_ram", "CLKARDCLK");
+        d.connect("const0", "u_ram", "CASCADEINA");
+        d.connect("const0", "u_ram", "CASCADEINB");
+        let packed = pack(&d).unwrap();
+        assert_eq!(packed.brams.len(), 1);
+        assert_eq!(packed.brams[0].cascade_in_a, None, "cascade_in_a: {:?}", packed.brams[0].cascade_in_a);
+        assert_eq!(packed.brams[0].cascade_in_b, None, "cascade_in_b: {:?}", packed.brams[0].cascade_in_b);
     }
 
     #[test]
