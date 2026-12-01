@@ -624,6 +624,42 @@ impl Design {
             }
         }
 
+        // G139: a MUXF7 input is only the O6 of the two LUTs beside it in
+        // its slice; there is no routing wire into I0/I1. Promote a 4:1
+        // mux only when every data driver is a plain LUT6 that is not
+        // itself a candidate in this pass and whose output feeds no other
+        // promoted MUXF input. A driver shared with another tree (pico:
+        // 28 of 31 MUXF inputs) or a driver that is itself promoted
+        // leaves a MUXF7 reading a net the slice cannot build, which
+        // Vivado refuses at place and Helion's router cannot reach.
+        let cand_cells: HashSet<usize> = mux4_replacements.iter().map(|r| r.0).collect();
+        let mut mux4_replacements: Vec<(usize, Spur, [Spur; 4], Spur, Spur)> =
+            mux4_replacements
+                .into_iter()
+                .filter(|(_, _, d_nets, _, _)| {
+                    d_nets.iter().all(|dn| {
+                        net_lut_drv
+                            .get(dn)
+                            .map(|&drv| {
+                                self.cells[drv].attrs.get("PRIM").is_none()
+                                    && !cand_cells.contains(&drv)
+                            })
+                            .unwrap_or(false)
+                    })
+                })
+                .collect();
+        let mut use_count: HashMap<Spur, usize> = HashMap::new();
+        for (_, _, d_nets, _, _) in &mux4_replacements {
+            for dn in d_nets {
+                *use_count.entry(*dn).or_default() += 1;
+            }
+        }
+        mux4_replacements.retain(|(_, _, d_nets, _, _)| {
+            d_nets
+                .iter()
+                .all(|dn| use_count.get(dn).copied().unwrap_or(0) == 1)
+        });
+
         let mut dead_mux4 = Vec::new();
         for (idx, (ci, out_net, d_nets, sel0, sel1)) in mux4_replacements.into_iter().enumerate() {
             let base_name = resolve(self.cells[ci].name).to_string();
@@ -666,6 +702,7 @@ impl Design {
             self.rebuild_indexes();
             let m = self.cells.len();
             let mut cur_ins = vec![[None; 6]; m];
+            let mut cur_out = vec![None; m];
             let mut cur_drv: HashMap<Spur, usize> = HashMap::new();
             for net in &self.nets {
                 for ep in &net.endpoints {
@@ -676,6 +713,7 @@ impl Design {
                         continue;
                     }
                     if ep.pin == o_pin {
+                        cur_out[ci] = Some(net.name);
                         cur_drv.insert(net.name, ci);
                     } else {
                         for (idx, &p_sp) in i_pins.iter().enumerate() {
@@ -684,6 +722,29 @@ impl Design {
                                 break;
                             }
                         }
+                    }
+                }
+            }
+
+            // G139: nets feeding a MUXF I0/I1 pin (from pass 1, or level 0
+            // when this is level 1). A LUT whose output is one of these
+            // must not promote: the mux it feeds would end up reading a
+            // MUXF output, which the slice cannot build.
+            let mut muxf_fed: HashSet<Spur> = HashSet::new();
+            for net in &self.nets {
+                for ep in &net.endpoints {
+                    if ep.pin != i_pins[0] && ep.pin != i_pins[1] {
+                        continue;
+                    }
+                    let Some(&ci) = self.cell_ix.get(&ep.cell) else {
+                        continue;
+                    };
+                    if self.cells[ci]
+                        .attrs
+                        .get("PRIM")
+                        .is_some_and(|p| p.starts_with("MUXF"))
+                    {
+                        muxf_fed.insert(net.name);
                     }
                 }
             }
@@ -709,6 +770,13 @@ impl Design {
             let mut promotions: Vec<(usize, Spur, Spur, Spur, &'static str, &'static str)> =
                 Vec::new();
             for (&ci, &(in0, in1, sel, c0, c1)) in &mux2_cands {
+                // G139: a candidate whose output already feeds a MUXF
+                // input must stay a LUT, or that mux would end up reading
+                // a MUXF output (pass 1 trees, or level 0 trees at
+                // level 1).
+                if cur_out[ci].is_some_and(|o| muxf_fed.contains(&o)) {
+                    continue;
+                }
                 let p0 = self.cells[c0].attrs.get("PRIM");
                 let p1 = self.cells[c1].attrs.get("PRIM");
                 if level == 0
@@ -722,6 +790,19 @@ impl Design {
                     promotions.push((ci, in0, in1, sel, "MUXF8", "F8MUX"));
                 }
             }
+            // G139: a data driver shared by two promoted muxes would
+            // leave both MUXF inputs reading one LUT. Count each input
+            // net across this level's promotions and keep only the trees
+            // whose drivers feed no other promoted mux.
+            let mut use_count: HashMap<Spur, usize> = HashMap::new();
+            for (_, in0, in1, _, _, _) in &promotions {
+                *use_count.entry(*in0).or_default() += 1;
+                *use_count.entry(*in1).or_default() += 1;
+            }
+            promotions.retain(|(_, in0, in1, _, _, _)| {
+                use_count.get(in0).copied().unwrap_or(0) == 1
+                    && use_count.get(in1).copied().unwrap_or(0) == 1
+            });
             promotions.sort_by_key(|p| p.0);
 
             for (ci, in0, in1, sel, prim, bel) in promotions {

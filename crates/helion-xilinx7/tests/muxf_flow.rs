@@ -172,8 +172,27 @@ fn muxf_flow() {
     // pairs per LUT6. Moved packed counts: mmcm 155 to 149, pico 1405
     // to 1388, ibex 5336 to 5342 (6 cells shift MUXF to LUT there,
     // total cells flat); net minus 17 packed across the table.
+    // G139 lane (Dec 1, 2026): the MUXF pass promoted trees a slice
+    // cannot build (a MUXF7 input is only the O6 of the two LUTs
+    // beside it; no routing wire into I0/I1), so Vivado refused pico
+    // at place and Helion's router could not reach the F7 inputs.
+    // Promotion now needs every data driver to be a plain LUT6 that
+    // is not itself a candidate and feeds no other promoted MUXF
+    // input. The pre-fix MUXF counts were unroutable, not savings:
+    // sharing is structural (rot_mm: all 64 pass-1 trees share a
+    // data LUT, pico: 28 of 31 MUXF inputs), so most trees drop and
+    // their mux LUTs come back. Against the 6563d8ab base, moved
+    // packed counts: rot_mm 135 to 199 (depth 2 to 3, MUXF 192 to
+    // 0), mask_gen 95 to 128 (MUXF 107 to 4), pico 1405 to 1415
+    // (MUXF 31 to 1), ibex 5336 to 5439 (MUXF 447 to 142). lut_rt
+    // is unchanged by the pass (carry S drivers are never mux
+    // candidates), so effective moves with packed: pico 1375 to
+    // 1385, ibex 5083 to 5186. Re-measured on the rebased tree
+    // (on top of the G66 tip 48182599): rot_mm 199, mask_gen 128,
+    // pico 1398 (MUXF 1), ibex 5443 (MUXF 142); effective pico
+    // 1368, ibex 5190. The table below carries those numbers.
     let cases: &[(&str, &str, &str, (usize, usize, usize, usize))] = &[
-        ("rot_mm", "ip/h_rot_mm/h_rot_mm.v", "h_rot_mm", (135, 135, 2, 192)),
+        ("rot_mm", "ip/h_rot_mm/h_rot_mm.v", "h_rot_mm", (199, 199, 3, 0)),
         ("carry", "tools/x7v/tests/micro_vhdl/carry_add_sub_cmp.vhd", "top", (42, 42, 1, 0)),
         ("mmcm", "examples/zedboard_mmcm.sv", "zedboard_mmcm", (149, 33, 3, 0)),
         ("hamming", "ip/h_hamming/h_hamming.v", "h_hamming", (84, 84, 8, 0)),
@@ -182,9 +201,9 @@ fn muxf_flow() {
         ("popcount", "ip/h_popcount/h_popcount.v", "h_popcount", (63, 63, 8, 0)),
         ("serv", "examples/serv/serv_aligner.v", "serv_aligner", (98, 67, 1, 0)),
         ("dsp_comb", "tools/svcheck/tests_hard/dsp_comb.sv", "dsp_comb", (83, 71, 2, 0)),
-        ("mask_gen", "ip/h_mask_gen/h_mask_gen.v", "h_mask_gen", (95, 95, 4, 107)),
-        ("pico", "examples/zedboard_pico_soc.sv,third_party/picorv32/picorv32.v", "zedboard_pico_soc", (1388, 1358, 6, 31)),
-        ("ibex", "examples/ysyx_ibex.sv,examples/ibex_obs_wrap.sv", "ibex_obs_wrap", (5342, 5089, 17, 441)),
+        ("mask_gen", "ip/h_mask_gen/h_mask_gen.v", "h_mask_gen", (128, 128, 4, 4)),
+        ("pico", "examples/zedboard_pico_soc.sv,third_party/picorv32/picorv32.v", "zedboard_pico_soc", (1398, 1368, 6, 1)),
+        ("ibex", "examples/ysyx_ibex.sv,examples/ibex_obs_wrap.sv", "ibex_obs_wrap", (5443, 5190, 17, 142)),
     ];
     for (name, paths, top, expect) in cases {
         let got = flow_one(name, paths, top);
