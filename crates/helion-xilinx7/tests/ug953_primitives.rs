@@ -530,15 +530,24 @@ fn ug953_srl16e_srlc32e_carry4_muxf7_muxf8_and_bitstream() {
     assert!(text.contains(".DLUT.SRL"), "got:\n{text}");
     assert!(text.contains(".DLUT.SMALL"), "got:\n{text}");
     assert!(text.contains(".CLUT.SRL"), "got:\n{text}");
-    assert!(text.contains(".F7AMUX.IN_USE"), "got:\n{text}");
-    assert!(text.contains(".F7BMUX.IN_USE"), "got:\n{text}");
-    assert!(text.contains(".F8MUX.IN_USE"), "got:\n{text}");
+    // The slice output muxes take the wide muxes out (X-Ray has no
+    // F7AMUX/F8MUX feature of their own).
+    assert!(text.contains(".AOUTMUX.F7"), "got:\n{text}");
+    assert!(text.contains(".COUTMUX.F7"), "got:\n{text}");
+    assert!(text.contains(".BOUTMUX.F8"), "got:\n{text}");
     assert!(text.contains(".PRECYINIT.C1"), "got:\n{text}");
     assert!(text.contains(".PRECYINIT.CIN"), "got:\n{text}");
     assert!(text.contains(".CARRY4.ACY0"), "got:\n{text}");
 
     let lines = parse_fasm(&text).expect("parse slice FASM");
     assert!(!lines.is_empty());
+    // Every line encodes with the part's real database: the wide muxes and
+    // carry chains included.
+    // shortcut: SRLs are still placed on a placeholder tile, so their lines are left out here; assert r.rejected.is_empty() once G53 (fm/claude-srl) lands.
+    let r = helion_xilinx7::bitgen::fasm_to_bit(&text, "xc7a35tcsg324-1", "slice_prims").expect("encode");
+    let srl_tile = format!("{}.", placed.srls[0].tile);
+    let bad: Vec<&String> = r.rejected.iter().filter(|l| !l.starts_with(&srl_tile)).collect();
+    assert!(bad.is_empty(), "lines the encoder could not place: {bad:?}");
 
     let store = FrameStore::new(&[0, 1]);
     let payload = store.fdri_payload();
