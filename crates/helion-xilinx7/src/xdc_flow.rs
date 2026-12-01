@@ -56,11 +56,40 @@ fn synth_zb(paths: &[&str], top: Option<&str>) -> Result<Design, String> {
         src.push_str(&std::fs::read_to_string(p).map_err(|e| format!("{p}: {e}"))?);
         src.push('\n');
     }
-    if is_vhdl(paths[0]) {
+    let d = if is_vhdl(paths[0]) {
         helion_zb_front::synth_vhdl_top(&src, top)
     } else {
         helion_zb_front::synth_sv(&src, paths[0])
+    }?;
+    let undriven = undriven_reads(&d);
+    if !undriven.is_empty() {
+        // The zb front end is frozen (crates/zb/README.md): refuse here, at
+        // synthesis, instead of failing an hour later in route (G88).
+        return Err(format!(
+            "zb front end: {} net(s) read by logic but never driven: {}; it cannot build this design (a constant array read by a variable index is one known case). Use --front=v2",
+            undriven.len(),
+            undriven.iter().take(5).map(|n| format!("`{n}`")).collect::<Vec<_>>().join(", ")
+        ));
     }
+    Ok(d)
+}
+
+/// Nets with readers and no driver. Only nets whose every endpoint is a LUT
+/// input or a flop input count, so a net touching a port or a primitive this
+/// check does not model is never flagged.
+fn undriven_reads(d: &Design) -> Vec<String> {
+    d.nets
+        .iter()
+        .filter(|n| {
+            !n.endpoints.is_empty()
+                && n.endpoints.iter().all(|e| match d.cell(resolve(e.cell)).map(|c| &c.kind) {
+                    Some(CellKind::Lut6 { .. }) => resolve(e.pin) != "O",
+                    Some(CellKind::Hff) => resolve(e.pin) != "Q",
+                    _ => false,
+                })
+        })
+        .map(|n| resolve(n.name).to_string())
+        .collect()
 }
 
 /// The current front end. VHDL goes through the VHDL-to-SystemVerilog
@@ -803,6 +832,10 @@ pub fn run_with_io(
             ("features", r.applied as f64),
             ("fasm", bs.fasm.len() as f64),
         ]);
+    // Beside the .bit for the load paths' flash gate (G19,
+    // `helion_hw::x7_timing_gate`): a build overridden with --ignore-timing
+    // must not reach the board unannounced.
+    std::fs::write(std::path::Path::new(out).with_extension("summary.json"), &summary).map_err(|e| e.to_string())?;
     let done = format!(
         "zedbit: {} -> {} ({} FASM lines, {} features, cells {:?}, {} luts / {} ffs / {} iobs packed)",
         design_path,
@@ -886,6 +919,17 @@ mod tests {
 
     const PAD: &str = "create_clock -period 3.000 -name gclk [get_ports gclk]";
     const FCLK: &str = "create_clock -period 10.000 -name fclk0 [get_pins ps7/FCLKCLK[0]]";
+
+    #[test]
+    fn zb_refuses_an_undriven_rom_at_synthesis() {
+        // G88: the OLED demo's FONT table, read by a variable index, came out
+        // of the zb front end as an undriven net and failed only in route.
+        let demo = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/zedboard_oled_demo.sv");
+        let e = synth(demo, Some("zedboard_oled_demo"), "zb", &mut |_| {}).map(|_| ()).unwrap_err();
+        assert!(e.contains("`FONT`") && e.contains("--front=v2"), "{e}");
+        let blinky = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/zedboard_blinky.sv");
+        assert!(synth(blinky, Some("zedboard_blinky"), "zb", &mut |_| {}).is_ok(), "a design zb builds is not refused");
+    }
 
     #[test]
     fn pad_period_ignores_a_ps7_clock_in_either_order() {

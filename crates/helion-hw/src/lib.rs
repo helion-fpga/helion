@@ -1054,6 +1054,37 @@ pub fn hbits_only_reason(part: &str, artifact: Option<&std::path::Path>) -> Opti
     lattice_program_reason(part, artifact)
 }
 
+/// The build summary Helion writes next to a 7-series `.bit`
+/// (`top.bit` -> `top.summary.json`, the `zedbit: summary` line).
+pub fn x7_summary_path(bit: &std::path::Path) -> std::path::PathBuf {
+    bit.with_extension("summary.json")
+}
+
+/// The flash gate (G19): refuse to load a `.bit` whose Helion build reported
+/// negative slack. The build itself refuses unless `--ignore-timing` was
+/// given, so this catches overridden builds before they reach the board,
+/// where x7v's zero-delay check cannot see a timing failure. A `.bit` with
+/// no summary next to it (a Vivado build, a copied file) is not Helion's
+/// claim to check and loads as before.
+pub fn x7_timing_gate(bit: &std::path::Path) -> Result<(), String> {
+    let Ok(s) = std::fs::read_to_string(x7_summary_path(bit)) else { return Ok(()) };
+    let num = |k: &str| -> Option<f64> {
+        let rest = &s[s.find(&format!("\"{k}\":"))? + k.len() + 3..];
+        rest[..rest.find([',', '}'])?].trim().parse().ok()
+    };
+    match num("slack_ns") {
+        Some(slack) if slack < 0.0 => Err(format!(
+            "{}: timing not met (worst slack {slack:.3} ns at {:.3} ns, {} failing endpoints); it was built with --ignore-timing and \
+             can fail on the board even though x7v verify passes. Pass --ignore-timing to load it anyway",
+            bit.display(),
+            num("period_ns").unwrap_or(f64::NAN),
+            num("failing").unwrap_or(f64::NAN)
+        )),
+        Some(_) => Ok(()),
+        None => Err(format!("{}: unreadable slack_ns; rebuild or pass --ignore-timing", x7_summary_path(bit).display())),
+    }
+}
+
 /// A copy of a 7-series `.bit` that is safe to load over a running design:
 /// `CMD=SHUTDOWN`, 32 NOOPs and a fresh `RCRC` go in right after the first
 /// `RCRC`. On the ZedBoard a JTAG reload with openFPGALoader does not clear
@@ -2169,6 +2200,23 @@ mod tests {
         assert_eq!(&out[at + 136..at + 144], be(&[0x3000_8001, 7]));
         assert_eq!(&out[at + 144..], &data[20..]);
         assert!(x7_bit_with_shutdown(&bit[..body + 8]).is_err(), "length mismatch must be refused");
+    }
+
+    #[test]
+    fn x7_timing_gate_refuses_a_negative_slack_build() {
+        let dir = std::env::temp_dir().join(format!("helion-g19-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bit = dir.join("top.bit");
+        assert!(x7_timing_gate(&bit).is_ok(), "no summary (a Vivado .bit): not ours to check");
+        let summary = |slack: &str| format!("{{\"lut\":12.0,\"period_ns\":10.0,\"slack_ns\":{slack},\"failing\":3.0,\"endpoints\":40.0}}");
+        std::fs::write(dir.join("top.summary.json"), summary("-1.37")).unwrap();
+        let e = x7_timing_gate(&bit).unwrap_err();
+        assert!(e.contains("-1.370") && e.contains("--ignore-timing"), "{e}");
+        std::fs::write(dir.join("top.summary.json"), summary("0.25")).unwrap();
+        assert!(x7_timing_gate(&bit).is_ok());
+        std::fs::write(dir.join("top.summary.json"), "{\"lut\":1.0}").unwrap();
+        assert!(x7_timing_gate(&bit).is_err(), "a summary without slack must not pass silently");
+        let _ = std::fs::remove_dir_all(&dir);
     }
     use super::*;
     use helion_device::Device;

@@ -639,10 +639,18 @@ pub fn export(
     let mut x = String::new();
     let _ = writeln!(x, "# Constraints for Helion's placement of `{top}` ({part}). Generated; do not edit.");
     let _ = writeln!(x, "\n# From the design's XDC (lines naming internal cells, nets or pins are dropped).");
+    let port_names: HashSet<&str> = design.ports.iter().map(|p| resolve(p.name)).collect();
     for line in user_xdc.lines() {
-        let internal = ["get_cells", "get_nets", "get_pins"].iter().any(|k| line.contains(k)) && !line.trim_start().starts_with('#');
+        let comment = line.trim_start().starts_with('#');
+        let internal = ["get_cells", "get_nets", "get_pins"].iter().any(|k| line.contains(k)) && !comment;
+        // A board XDC pins every port of the board; Vivado warns (CRITICAL) on
+        // each line for a port this design lacks (G52), so those go too.
+        let named = xdc_port_names(line);
+        let foreign = !comment && !named.is_empty() && named.iter().all(|n| !n.contains(['*', '?']) && !port_names.contains(n.split('[').next().unwrap()));
         if internal {
             let _ = writeln!(x, "# dropped: {line}");
+        } else if foreign {
+            let _ = writeln!(x, "# dropped (no such port): {line}");
         } else {
             let _ = writeln!(x, "{line}");
         }
@@ -795,6 +803,21 @@ fn ir_instance(
     Ok(())
 }
 
+/// The port names an XDC line passes to `get_ports` (`get_ports x`,
+/// `get_ports {a b[3]}`), as written.
+fn xdc_port_names(line: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    for (i, _) in line.match_indices("get_ports") {
+        let rest = line[i + "get_ports".len()..].trim_start();
+        let arg = match rest.strip_prefix('{') {
+            Some(r) => r.split('}').next().unwrap_or(""),
+            None => rest.split([']', ' ', '\t']).next().unwrap_or(""),
+        };
+        out.extend(arg.split_whitespace());
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -913,7 +936,7 @@ mod tests {
             ..Default::default()
         };
         let ports: HashMap<String, String> = [("ib_a", "a"), ("ob_y", "y"), ("ibuf_clk", "clk")].iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
-        let f = export(&d, &placed, &ports, "create_clock -period 10 [get_ports clk]\nset_false_path -to [get_cells x]\n", "t", "xc7z020clg484-1", "t").unwrap();
+        let f = export(&d, &placed, &ports, "create_clock -period 10 [get_ports clk]\nset_false_path -to [get_cells x]\nset_property PACKAGE_PIN T22 [get_ports {led[7]}]\nset_property IOSTANDARD LVCMOS33 [get_ports {a led*}]\n", "t", "xc7z020clg484-1", "t").unwrap();
         let v = &f.verilog;
         assert!(v.contains("LUT2 #(.INIT(4'h6)) s0_lut (.O(s0), .I0(a_1), .I1(q))"), "{v}");
         assert!(v.contains("LUT2 #(.INIT(4'ha)) s0_lut__lut5 (.O(s0_lut__o5), .I0(a_1), .I1(q))"), "{v}");
@@ -930,6 +953,9 @@ mod tests {
             "set_property BEL CARRY4 [get_cells c0]",
             "# dropped: set_false_path -to [get_cells x]",
             "create_clock -period 10 [get_ports clk]",
+            // G52: a board XDC's pin for a port the design lacks is dropped; a line naming one real port stays.
+            "# dropped (no such port): set_property PACKAGE_PIN T22 [get_ports {led[7]}]",
+            "\nset_property IOSTANDARD LVCMOS33 [get_ports {a led*}]",
         ] {
             assert!(x.contains(want), "missing `{want}` in\n{x}");
         }

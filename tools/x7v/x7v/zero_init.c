@@ -1,0 +1,51 @@
+/* Power-up zero for x7v's Icarus RTL run (G80): an FPGA starts every flop
+ * and RAM word at INIT, which is 0 unless the code gives a value. Icarus
+ * starts them at X. At start of simulation (before any initial block or
+ * process runs) put 0 into every
+ * register and memory word that is still all X. */
+#include <vpi_user.h>
+
+static void zero_reg(vpiHandle r) {
+    s_vpi_value v;
+    /* Only a value that is still all X: Icarus applies declaration
+     * initializers before this callback, and those must stand. */
+    v.format = vpiBinStrVal;
+    vpi_get_value(r, &v);
+    for (const char *c = v.value.str; c && *c; c++)
+        if (*c != 'x' && *c != 'X') return;
+    v.format = vpiIntVal;
+    v.value.integer = 0;
+    vpi_put_value(r, &v, NULL, vpiNoDelay);
+}
+
+static void zero_scope(vpiHandle scope) {
+    static const PLI_INT32 kinds[] = {vpiReg, vpiIntegerVar};
+    for (unsigned k = 0; k < sizeof kinds / sizeof kinds[0]; k++) {
+        vpiHandle it = vpi_iterate(kinds[k], scope), h;
+        while (it && (h = vpi_scan(it))) zero_reg(h);
+    }
+    vpiHandle it = vpi_iterate(vpiMemory, scope), a;
+    while (it && (a = vpi_scan(it))) {
+        vpiHandle w = vpi_iterate(vpiMemoryWord, a), h;
+        while (w && (h = vpi_scan(w))) zero_reg(h);
+    }
+    it = vpi_iterate(vpiInternalScope, scope);
+    vpiHandle s;
+    while (it && (s = vpi_scan(it))) zero_scope(s);
+}
+
+static PLI_INT32 start(p_cb_data cb) {
+    (void)cb;
+    vpiHandle it = vpi_iterate(vpiModule, NULL), m;
+    while (it && (m = vpi_scan(it))) zero_scope(m);
+    return 0;
+}
+
+static void reg(void) {
+    s_cb_data cb = {0};
+    cb.reason = cbStartOfSimulation;
+    cb.cb_rtn = start;
+    vpi_register_cb(&cb);
+}
+
+void (*vlog_startup_routines[])(void) = {reg, 0};

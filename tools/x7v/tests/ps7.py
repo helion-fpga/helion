@@ -303,10 +303,9 @@ def main() -> int:
     blinky = os.path.join(work, "blinky.bit")
     if not os.path.exists(blinky):
         subprocess.run([ZEDBIT, blinky_sv, os.path.join(REPO, "examples", "zedboard.xdc"), blinky, "zedboard_blinky"], cwd=work, check=True)
-    sim, cosim.RTL_SIM = cosim.RTL_SIM, "verilator"   # its counter has no reset or initial value
+    # Its counter has no reset or initial value: Icarus starts it at 0 (G80).
     rep = verify.verify(db, "blinky_ps7_word", blinky, rtl=[blinky_sv], top="zedboard_blinky",
                         xdc=os.path.join(REPO, "examples", "zedboard.xdc"), workdir=os.path.join(work, "x7v_blinky"), cycles=1000)
-    cosim.RTL_SIM = sim
     print(rep.summary())
     results.append(rep.ok)
     print(f"==> blinky naming PS7 in a comment: {'PASS as expected' if results[-1] else 'UNEXPECTED'}")

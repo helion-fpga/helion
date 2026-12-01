@@ -99,12 +99,16 @@ def verify(db: Db, design: str, bitfile: str, rtl: list[str] | None = None, top:
                             cr.errors + [f"extra: {e}" for e in cr.extra]))
 
     nl = netlist.extract(db, dec)
-    halves = sum(h.in_use for hs in bram.tile_halves(dec).values() for h in hs.values())
+    # A bitstream cannot tell one RAMB36E1 from two RAMB18E1s (bram.py), so
+    # count halves and tiles, never a RAMB36 figure (G52: "(120 RAMB36)"
+    # was printed for a design Vivado built from independent RAMB18s).
+    used = [sum(h.in_use for h in hs.values()) for hs in bram.tile_halves(dec).values()]
+    halves, tiles = sum(used), sum(u > 0 for u in used)
     dsps = sum(len(ds) for ds in dsp.tile_dsps(dec).values())
     pads = lambda ps: sorted(p for p in ps if not p.startswith("PS7_"))
     n_ps = sum(p.startswith("PS7_") for p in [*nl.ports_in, *nl.ports_out])
     rep.checks.append(Check("extract", not nl.errors,
-                            f"{len(nl.regs)} flops, {halves} RAMB18 halves ({halves / 2:g} RAMB36), {dsps} DSP48E1, in {pads(nl.ports_in)}, out {pads(nl.ports_out)}"
+                            f"{len(nl.regs)} flops, {halves} RAMB18 halves in {tiles} BRAM tiles, {dsps} DSP48E1, in {pads(nl.ports_in)}, out {pads(nl.ports_out)}"
                             + (f", PS7 boundary {n_ps} pins" if n_ps else "") + f", {len(nl.errors)} errors",
                             nl.errors))
 

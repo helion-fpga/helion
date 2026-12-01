@@ -425,7 +425,7 @@ fn usage() {
   helion ip list|show <file.helion>|pack <name>
   helion hnf <file.sv> [-o out.hnf]
   helion hw list|detect
-  helion hw program|flash --cable auto|sim|usb|ofl|native [--bitstream FILE.hbits] [--part P]
+  helion hw program|flash --cable auto|sim|usb|ofl|native [--bitstream FILE.hbits|FILE.bit] [--part P] [--ignore-timing]
   helion -mode batch|tcl|gui [-source <script.tcl>] [-tclargs ...] [-log <file>] [-journal <file>] [-nojournal] [-notrace] [--export-dashboard <dir>]",
         v = env!("CARGO_PKG_VERSION")
     );
@@ -2089,8 +2089,10 @@ fn hw(args: Vec<String>) {
     let mut cable = String::from("auto");
     let mut part = String::from("HL10T-C32-1");
     let mut bitstream: Option<String> = None;
+    let mut ignore_timing = false;
     while let Some(a) = it.next() {
         match a.as_str() {
+            "--ignore-timing" => ignore_timing = true,
             "--cable" => cable = it.next().unwrap_or_default(),
             "--part" => part = it.next().unwrap_or_else(|| "HL10T-C32-1".into()),
             "--bitstream" | "-b" => bitstream = it.next(),
@@ -2122,7 +2124,7 @@ fn hw(args: Vec<String>) {
         std::process::exit(2);
     }
     if part.to_ascii_lowercase().starts_with("xc7") {
-        match hw_program_x7(&part, bitstream.as_deref(), &info, flash) {
+        match hw_program_x7(&part, bitstream.as_deref(), &info, flash, ignore_timing) {
             Ok(line) => println!("hw {sub} {line}"),
             Err(e) => {
                 eprintln!("helion hw {sub}: {e}");
@@ -2181,7 +2183,7 @@ fn hw(args: Vec<String>) {
 /// Load a 7-series `.bit` into SRAM with openFPGALoader, with the SHUTDOWN
 /// preamble the IDE adds (`x7_bit_with_shutdown`), so a reload over a
 /// running design starts clean (G87). The file on disk is not changed.
-fn hw_program_x7(part: &str, bitstream: Option<&str>, cable: &helion_hw::CableInfo, flash: bool) -> Result<String, String> {
+fn hw_program_x7(part: &str, bitstream: Option<&str>, cable: &helion_hw::CableInfo, flash: bool, ignore_timing: bool) -> Result<String, String> {
     // The short name projects use, as helion_targets::canonical_part maps it for the IDE.
     let part = if part.eq_ignore_ascii_case("xc7z020") { "xc7z020clg484-1" } else { part };
     if flash {
@@ -2191,6 +2193,11 @@ fn hw_program_x7(part: &str, bitstream: Option<&str>, cable: &helion_hw::CableIn
         return Err(format!("{part}: 7-series parts load through openFPGALoader; use --cable auto or usb (not {})", cable.backend.as_str()));
     }
     let path = bitstream.ok_or_else(|| format!("{part}: give the .bit to load (the IDE run or zedbit writes it)"))?;
+    if ignore_timing {
+        eprintln!("helion hw: --ignore-timing: not checking the build's slack");
+    } else {
+        helion_hw::x7_timing_gate(Path::new(path))?;
+    }
     let bit = std::fs::read(path).map_err(|e| format!("read {path}: {e}"))?;
     let patched = helion_hw::x7_bit_with_shutdown(&bit).map_err(|e| format!("{path}: {e}"))?;
     let tmp = std::env::temp_dir().join(format!("helion-hw-program-{}.bit", std::process::id()));
