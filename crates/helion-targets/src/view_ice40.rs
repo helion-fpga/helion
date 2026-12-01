@@ -10,26 +10,37 @@
 //!   does not carry are site-internal or ride a global network.
 //! - **Usage**: occupied sites per tile; span wires a routed edge drives in
 //!   the tile, by direction, against the span wires the tile can drive.
-//! - **Timing**: [`view_fill::graph_timing`] with the HX8K delay model.
+//! - **Timing**: [`view_fill::routed_timing`] with each load's routed
+//!   delay from icetime's HX8K database ([`data`]).
 //!
 //! What iCE40 does not have is named in [`ImplView::missing`]: clock
-//! regions, per-pin IO standards, a power model, a hold corner, a board.
+//! regions, a power model, a board.
 //!
 //! No em dashes anywhere.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use helion_backend::TimingModel;
 use helion_ice40::device::{MAX_X, MAX_Y, TileKind, tile_kind};
 use helion_ice40::pack::IoDir;
 use helion_ice40::route::{RoutedIce, Router};
 use helion_ir::Design;
 
 use crate::view::{CellPlacement, ClockNet, ClockUtilization, ImplView, IoPin, IoPlan, Overflow, Provenance, ResourceRow, RoutedNet, Stage, TileClass, TileUsage, ViewTile, WireHop};
-use crate::view_fill::{self, GraphFf, GraphLut};
+use crate::view_fill::{self, Delay, TCell};
 use crate::{Family, view_drc};
 
+#[path = "ice40_data.rs"]
+pub mod data;
+
 const SCOPE: &str = "routed design of this run";
+
+/// The IO standard the iCE40 flow programs on a pad without an
+/// `IOSTANDARD`: single-ended LVCMOS at its bank's VCCIO.
+pub const DEFAULT_IO_STANDARD: &str = "SB_LVCMOS";
+
+/// How iCE40 control sets are formed, and why the enable and set/reset
+/// columns are empty.
+pub const CONTROL_SETS: &str = "packed flops grouped by clock: the iCE40 packer maps every flop to a plain SB_DFF (D, Q, clock) and synthesis folds enables and synchronous resets into the LUT before D, so a control set is its clock and the enable, set/reset and kind columns are empty";
 
 fn tile_name(x: u8, y: u8) -> String {
     format!("X{x}Y{y}")
@@ -148,6 +159,32 @@ pub fn from_routed(part: &str, design: &Design, routed: &RoutedIce, router: &Rou
         pins.entry(c.in_net.as_str()).or_default().1.push(format!("{}.I", c.name));
         pins.entry(c.out_net.as_str()).or_default().0 = Some(format!("{}.O", c.name));
     }
+    // Block RAM and PLL pins; the packer ties an unused RAM pin to "gnd".
+    for r in &k.rams {
+        for (i, n) in r.rdata_net.iter().enumerate().filter(|(_, n)| !n.is_empty() && *n != "gnd") {
+            pins.entry(n.as_str()).or_default().0 = Some(format!("{}.RDATA[{i}]", r.name));
+        }
+        let ins = r.wdata_net.iter().enumerate().map(|(i, n)| (format!("WDATA[{i}]"), n))
+            .chain(r.mask_net.iter().enumerate().map(|(i, n)| (format!("MASK[{i}]"), n)))
+            .chain(r.raddr_net.iter().enumerate().map(|(i, n)| (format!("RADDR[{i}]"), n)))
+            .chain(r.waddr_net.iter().enumerate().map(|(i, n)| (format!("WADDR[{i}]"), n)))
+            .chain([("RCLK".to_string(), &r.rclk_net), ("WCLK".to_string(), &r.wclk_net)])
+            .chain(r.re_net.iter().map(|n| ("RE".to_string(), n)))
+            .chain(r.we_net.iter().map(|n| ("WE".to_string(), n)));
+        for (pin, n) in ins.filter(|(_, n)| !n.is_empty() && *n != "gnd") {
+            pins.entry(n.as_str()).or_default().1.push(format!("{}.{pin}", r.name));
+        }
+    }
+    for pl in &k.plls {
+        pins.entry(pl.ref_net.as_str()).or_default().1.push(format!("{}.REFERENCECLK", pl.name));
+        pins.entry(pl.out_net.as_str()).or_default().0 = Some(format!("{}.PLLOUTGLOBAL", pl.name));
+        if let Some(n) = &pl.out_net_b {
+            pins.entry(n.as_str()).or_default().0 = Some(format!("{}.PLLOUTGLOBALB", pl.name));
+        }
+        if let Some(n) = &pl.lock_net {
+            pins.entry(n.as_str()).or_default().0 = Some(format!("{}.LOCK", pl.name));
+        }
+    }
     let global: HashSet<&str> = k.clks.iter().map(|c| c.out_net.as_str()).chain(k.plls.iter().map(|c| c.out_net.as_str())).collect();
     let routed_by: HashMap<&str, &helion_ice40::route::RoutedNet> = routed.nets.iter().map(|n| (n.name.as_str(), n)).collect();
     let mut names: Vec<&str> = pins.keys().copied().chain(routed_by.keys().copied()).collect::<BTreeSet<_>>().into_iter().collect();
@@ -173,7 +210,7 @@ pub fn from_routed(part: &str, design: &Design, routed: &RoutedIce, router: &Rou
     }
     v.set_provenance(
         "routing",
-        Provenance::new("helion-ice40 route", "each routed net's programmed edges (source wire to destination wire in a tile); a net with no edge is inside one logic cell or rides a global network; driver and loads from the placed netlist", SCOPE),
+        Provenance::new("helion-ice40 route", "each routed net's programmed edges (source wire to destination wire in a tile); a net with no edge is inside one logic cell or rides a global network; driver and loads from the placed netlist: LUTs, flops, pads, global buffers, block RAM ports and PLLs", SCOPE),
     );
 
     // Usage: sites and span wires per tile.
@@ -266,64 +303,63 @@ pub fn from_routed(part: &str, design: &Design, routed: &RoutedIce, router: &Rou
     v.clocks = Some(ClockUtilization { clocks: nets, loads_by_region: Default::default(), bufgs_used: routed.glb_clocks.len(), bufgs_available: 8 });
     v.set_provenance("clocks", Provenance::new("helion-ice40 pack/route", "nets clocking a flop or a block RAM port; period from the constraint on the net or on the pad it comes from (0 = unconstrained); buffer is the global network the router assigned", SCOPE));
 
-    // Timing over the placed logic graph.
-    let carry: HashMap<&str, (usize, usize)> = k.luts.iter().filter_map(|l| Some((l.name.as_str(), l.carry.as_ref().map(|c| (c.chain, c.seq))?))).collect();
-    let chain_at: HashMap<(usize, usize), usize> = p.luts.iter().enumerate().filter_map(|(i, l)| Some((*carry.get(l.name.as_str())?, i))).collect();
-    let luts: Vec<GraphLut> = p
-        .luts
-        .iter()
-        .map(|l| GraphLut {
-            name: l.name.clone(),
-            inputs: l.input_nets.iter().enumerate().filter(|(i, _)| !(l.carry && *i == 3)).filter_map(|(_, n)| n.clone()).collect(),
-            output: l.output_net.clone(),
-            carry_prev: carry.get(l.name.as_str()).and_then(|&(c, s)| chain_at.get(&(c, s.checked_sub(1)?)).copied()),
-            xy: (l.x as u32, l.y as u32),
-        })
-        .collect();
-    let ffs: Vec<GraphFf> = p
-        .ffs
-        .iter()
-        .map(|f| GraphFf { name: f.name.clone(), d: f.d_net.clone(), q: f.q_net.clone(), clk: f.clk_net.clone(), xy: (f.x as u32, f.y as u32), site: format!("{}/lc{}", tile_name(f.x, f.y), f.lc) })
-        .collect();
-    match view_fill::graph_timing(&luts, &ffs, &TimingModel::ice40_hx8k(), &period) {
+    // Timing over the routed netlist with icetime's HX8K delays.
+    let (cells, sinks) = timing_cells(routed, router);
+    let (delays, unknown) = sink_delays(routed, router);
+    let wire = |net: &str, ci: usize, i: usize| sinks[ci][i].and_then(|n| delays.get(&(net.to_string(), n)).copied()).unwrap_or((0, 0));
+    match view_fill::routed_timing(&cells, &wire, &period) {
         Some(t) => {
             v.timing = Some(t);
-            v.set_provenance("timing", Provenance::new("helion-targets view_fill", view_fill::graph_timing_method("iCE40-HX8K delay model (datasheet anchored, not correlated against nextpnr or iCEcube2)"), SCOPE));
-            v.mark_missing("hold", view_fill::NO_HOLD);
+            let data = format!(
+                "icetime's HX8K delays (IceStorm timings_hx8k.txt: LogicCell40 arcs and checks, the local, span and pin muxes of each routed edge, PRE_IO and IO_PAD for pads, SB_RAM40_4K ports); a global clock rides its network with no delay counted; {unknown} routed edges are hard-wired connections with no mux delay in the database"
+            );
+            v.set_provenance("timing", Provenance::new("helion-targets view_fill", view_fill::routed_timing_method(&data), SCOPE));
         }
         None => v.mark_missing("timing", if p.ffs.is_empty() { "the design has no flop, so no timed endpoint".to_string() } else { format!("no create_clock constraint reaches a flop's clock ({})", clock_nets.iter().copied().collect::<Vec<_>>().join(", ")) }),
     }
 
     // IO.
-    let pin_of: HashMap<&str, &str> = k.ios.iter().map(|i| (i.name.as_str(), i.pin.as_str())).collect();
+    let std_of = |port: &str| -> Option<String> {
+        let base = port.split('[').next().unwrap_or(port);
+        let p = design.ports.iter().find(|p| helion_ir::resolve(p.name) == port).or_else(|| design.ports.iter().find(|p| helion_ir::resolve(p.name) == base))?;
+        p.attrs.get("IOSTANDARD").or_else(|| p.attrs.get("IO_STANDARD")).map(str::to_ascii_uppercase)
+    };
     let mut io: Vec<IoPin> = p
         .ios
         .iter()
-        .map(|i| IoPin {
-            port: i.port.clone(),
-            package_pin: pin_of.get(i.name.as_str()).copied().unwrap_or_default().to_string(),
-            bank: tile_kind(i.x, i.y).and_then(bank_of),
-            iostandard: String::new(),
-            direction: match i.dir {
-                IoDir::In => "input",
-                IoDir::Out => "output",
-            },
-            iostandard_default: false,
-            pin_default: false,
-            // shortcut: a pad in a global-buffer IO tile counts as clock capable; upgrade to the exact pad of the tile (icebox padin_pio_db).
-            clock_capable: Some(helion_ice40::gclk::GBUFIN_8K.contains(&(i.x, i.y))),
+        .map(|i| {
+            let std = std_of(&i.port);
+            IoPin {
+                port: i.port.clone(),
+                package_pin: data::ct256_pin(i.x, i.y, i.iob).unwrap_or_default().to_string(),
+                bank: tile_kind(i.x, i.y).and_then(bank_of),
+                iostandard_default: std.is_none(),
+                iostandard: std.unwrap_or_else(|| DEFAULT_IO_STANDARD.to_string()),
+                direction: match i.dir {
+                    IoDir::In => "input",
+                    IoDir::Out => "output",
+                },
+                pin_default: false,
+                clock_capable: Some(data::PADIN_8K.contains(&(i.x, i.y, i.iob))),
+            }
         })
         .collect();
     io.sort_by(|a, b| a.package_pin.cmp(&b.package_pin));
-    v.io = Some(IoPlan { pins: io, package_pins: crate::reports::ICE40_HX8K[3].1 });
-    v.set_provenance("io", Provenance::new("helion-ice40 pack/place", "placed pads with their constrained package pin; bank from the pad's die edge; clock capable when the pad's tile holds a global buffer input; package pin count from the CT256 datasheet (the flow's pin map covers the breakout board's pins)", SCOPE));
-    v.mark_missing("io-standard", "the iCE40 flow programs no per-pin IO standard: an HX pad's level follows its bank's VCCIO supply");
+    v.io = Some(IoPlan { pins: io, package_pins: data::CT256.len() });
+    v.set_provenance(
+        "io",
+        Provenance::new(
+            "helion-ice40 pack/place",
+            "placed pads with the CT256 pin of their placed pad (IceStorm chipdb-8k pin table, 206 pins); bank from the pad's die edge; standard from the port's IOSTANDARD, else SB_LVCMOS (the flow programs every pad single-ended; its level is the bank's VCCIO, so a port's IOSTANDARD names the level its bank must supply); clock capable when the pad is one of the eight that drive a global network (icebox padin_pio_db)",
+            SCOPE,
+        ),
+    );
 
     view_fill::fill_control_sets(
         &mut v,
         k.ffs.iter().map(|f| (f.clk_net.clone(), String::new(), String::new(), String::new(), f.name.clone())),
         "helion-ice40 pack",
-        "packed flops grouped by clock; the iCE40 packer maps every flop to a plain DFF and folds enable and reset into LUT logic, so a control set is its clock",
+        CONTROL_SETS,
     );
     let clock_names: HashSet<&str> = clock_nets.iter().copied().collect();
     view_fill::fill_high_fanout(&mut v, &clock_names, 10, "helion-ice40 place");
@@ -342,9 +378,213 @@ pub fn from_routed(part: &str, design: &Design, routed: &RoutedIce, router: &Rou
     v
 }
 
+/// The routed timing graph of an iCE40 run, with the router node of each
+/// cell input (`None` where the router keeps no node: a global clock, a
+/// carry link). A logic cell is its LUT with the flop it holds: with a flop
+/// the LUT inputs are its captured pins (icetime's setup includes the LUT)
+/// and `lcout` is Q. A block RAM is a read port clocked by RCLK and a write
+/// port clocked by WCLK. Carry links are named `$cy<chain>_<bit>` (0 ps).
+pub fn timing_cells(routed: &RoutedIce, router: &Router) -> (Vec<TCell>, Vec<Vec<Option<helion_ice40::route::NodeId>>>) {
+    use data::{arc, check};
+    let p = &routed.placed;
+    let k = &p.packed;
+    let lc = |c: &str, a: &str, b: &str| arc(c, a, b).unwrap_or((0, 0));
+    let carry: HashMap<&str, (usize, usize)> = k.luts.iter().filter_map(|l| Some((l.name.as_str(), l.carry.as_ref().map(|c| (c.chain, c.seq))?))).collect();
+    let in_chain: HashSet<(usize, usize)> = carry.values().copied().collect();
+    let ff_at: HashMap<(u8, u8, u8), &helion_ice40::place::PlacedFf> = p.ffs.iter().map(|f| ((f.x, f.y, f.lc), f)).collect();
+    let mut cells = Vec::new();
+    let mut nodes = Vec::new();
+    let mut with_lut = HashSet::new();
+    for l in &p.luts {
+        let ff = ff_at.get(&(l.x, l.y, l.lc)).copied();
+        let site = format!("{}/lc{}", tile_name(l.x, l.y), l.lc);
+        let mut c = TCell { name: l.name.clone(), outs: vec![("lcout".into(), ff.map_or(l.output_net.clone(), |f| f.q_net.clone()))], xy: (l.x as u32, l.y as u32), site, ..Default::default() };
+        let mut n = Vec::new();
+        for (i, net) in l.input_nets.iter().enumerate() {
+            if let Some(net) = net.as_ref().filter(|_| !(l.carry && i == 3)) {
+                c.ins.push((format!("in{i}"), net.clone()));
+                n.push(router.lookup(l.x, l.y, &format!("lutff_{}/in_{i}", l.lc)));
+            }
+        }
+        let chain = carry.get(l.name.as_str()).copied();
+        if let Some((ch, seq)) = chain.filter(|&(ch, seq)| seq > 0 && in_chain.contains(&(ch, seq - 1))) {
+            c.ins.push(("carryin".into(), format!("$cy{ch}_{}", seq - 1)));
+            n.push(None);
+        }
+        let pin_of = |name: &str| if name == "carryin" { "in3".to_string() } else { name.to_string() };
+        match ff {
+            Some(f) => {
+                with_lut.insert(f.name.as_str());
+                c.name = f.name.clone();
+                c.clock = Some(f.clk_net.clone());
+                c.launch.push((0, lc("LogicCell40", "clk", "lcout")));
+                for (i, (pin, _)) in c.ins.iter().enumerate() {
+                    let (su, ho) = check("LogicCell40", &pin_of(pin)).unwrap_or((0, 0));
+                    c.capture.push((i, su, ho));
+                }
+            }
+            None => {
+                for (i, (pin, _)) in c.ins.iter().enumerate() {
+                    c.arcs.push((i, 0, lc("LogicCell40", &pin_of(pin), "lcout")));
+                }
+            }
+        }
+        if let Some((ch, seq)) = chain {
+            c.outs.push(("carryout".into(), format!("$cy{ch}_{seq}")));
+            for (i, (pin, _)) in c.ins.iter().enumerate() {
+                if let Some(d) = arc("LogicCell40", pin, "carryout") {
+                    c.arcs.push((i, 1, d));
+                }
+            }
+        }
+        cells.push(c);
+        nodes.push(n);
+    }
+    // A flop with no LUT in its cell (the placer normally adds a feedthrough LUT).
+    for f in p.ffs.iter().filter(|f| !with_lut.contains(f.name.as_str())) {
+        let (su, ho) = check("LogicCell40", "in0").unwrap_or((0, 0));
+        cells.push(TCell {
+            name: f.name.clone(),
+            ins: vec![("in0".into(), f.d_net.clone())],
+            outs: vec![("lcout".into(), f.q_net.clone())],
+            clock: Some(f.clk_net.clone()),
+            launch: vec![(0, lc("LogicCell40", "clk", "lcout"))],
+            capture: vec![(0, su, ho)],
+            xy: (f.x as u32, f.y as u32),
+            site: format!("{}/lc{}", tile_name(f.x, f.y), f.lc),
+            ..Default::default()
+        });
+        nodes.push(vec![router.lookup(f.x, f.y, &format!("lutff_{}/in_0", f.lc))]);
+    }
+    let add = |a: Delay, b: Delay| (a.0 + b.0, a.1 + b.1);
+    for i in &p.ios {
+        let mut c = TCell { name: i.name.clone(), xy: (i.x as u32, i.y as u32), site: format!("{}/io{}", tile_name(i.x, i.y), i.iob), ..Default::default() };
+        let mut n = Vec::new();
+        match i.dir {
+            IoDir::In => {
+                c.outs.push(("D_IN_0".into(), i.net.clone()));
+                c.pad_in = Some(add(lc("IO_PAD", "PACKAGEPIN", "DOUT"), lc("PRE_IO", "PADIN", "DIN0")));
+            }
+            IoDir::Out => {
+                c.ins.push(("D_OUT_0".into(), i.net.clone()));
+                n.push(router.lookup(i.x, i.y, &format!("io_{}/D_OUT_0", i.iob)));
+                c.pad_out = Some(add(lc("PRE_IO", "DOUT0", "PADOUT"), lc("IO_PAD", "DIN", "PACKAGEPIN")));
+            }
+        }
+        cells.push(c);
+        nodes.push(n);
+    }
+    // Block RAM ports: RAMB tile (x, y) and RAMT tile (x, y + 1), as the router wires them.
+    for (r, pr) in k.rams.iter().zip(&p.rams) {
+        let (x, y) = (pr.x, pr.y);
+        let used = |n: &String| !n.is_empty() && n != "gnd";
+        let ram = |pin: &str| check("SB_RAM40_4K", pin).unwrap_or((0, 0));
+        let site = format!("{}/ram", tile_name(x, y));
+        let mut rd = TCell { name: format!("{}/read", r.name), clock: Some(r.rclk_net.clone()), xy: (x as u32, y as u32), site: site.clone(), ..Default::default() };
+        let mut rn = Vec::new();
+        for (i, n) in r.raddr_net.iter().enumerate().filter(|(_, n)| used(n)) {
+            rd.capture.push((rd.ins.len(), ram(&format!("RADDR[{i}]")).0, ram(&format!("RADDR[{i}]")).1));
+            rd.ins.push((format!("RADDR[{i}]"), n.clone()));
+            rn.push(router.lookup(x, y, &format!("ram/RADDR_{i}")));
+        }
+        if let Some(n) = r.re_net.as_ref().filter(|n| used(n)) {
+            rd.capture.push((rd.ins.len(), ram("RE").0, ram("RE").1));
+            rd.ins.push(("RE".into(), n.clone()));
+            rn.push(router.lookup(x, y, "ram/RE"));
+        }
+        for (i, n) in r.rdata_net.iter().enumerate().filter(|(_, n)| used(n)) {
+            rd.launch.push((rd.outs.len(), arc("SB_RAM40_4K", "RCLK", &format!("RDATA[{i}]")).unwrap_or((0, 0))));
+            rd.outs.push((format!("RDATA[{i}]"), n.clone()));
+        }
+        let mut wr = TCell { name: format!("{}/write", r.name), clock: Some(r.wclk_net.clone()), xy: (x as u32, y as u32 + 1), site, ..Default::default() };
+        let mut wn = Vec::new();
+        let bus = |name: &str, nets: &[String], tile: &dyn Fn(usize) -> u8, wr: &mut TCell, wn: &mut Vec<_>| {
+            for (i, n) in nets.iter().enumerate().filter(|(_, n)| used(n)) {
+                let c = ram(&format!("{name}[{i}]"));
+                wr.capture.push((wr.ins.len(), c.0, c.1));
+                wr.ins.push((format!("{name}[{i}]"), n.clone()));
+                wn.push(router.lookup(x, tile(i), &format!("ram/{name}_{i}")));
+            }
+        };
+        bus("WADDR", &r.waddr_net, &|_| y + 1, &mut wr, &mut wn);
+        bus("WDATA", &r.wdata_net, &|i| if i < 8 { y + 1 } else { y }, &mut wr, &mut wn);
+        bus("MASK", &r.mask_net, &|i| if i < 8 { y + 1 } else { y }, &mut wr, &mut wn);
+        if let Some(n) = r.we_net.as_ref().filter(|n| used(n)) {
+            wr.capture.push((wr.ins.len(), ram("WE").0, ram("WE").1));
+            wr.ins.push(("WE".into(), n.clone()));
+            wn.push(router.lookup(x, y + 1, "ram/WE"));
+        }
+        cells.extend([rd, wr]);
+        nodes.extend([rn, wn]);
+    }
+    (cells, nodes)
+}
+
+/// Routed delay from each net's driver to every node of its routing tree,
+/// by `(net, node)`, and how many routed edges have no mux in icetime's
+/// database (hard-wired, counted as 0 ps).
+pub fn sink_delays(routed: &RoutedIce, router: &Router) -> (HashMap<(String, helion_ice40::route::NodeId), Delay>, usize) {
+    let mut out = HashMap::new();
+    let mut unknown = 0;
+    for n in &routed.nets {
+        let mut parent: HashMap<helion_ice40::route::NodeId, (helion_ice40::route::NodeId, Delay)> = HashMap::new();
+        for e in &n.edges {
+            let (src, dst) = (router.rel_src(e.kind_idx, e.rel_idx), router.rel_dst(e.kind_idx, e.rel_idx));
+            let (Some(s), Some(d)) = (router.lookup(e.tile_x, e.tile_y, src), router.lookup(e.tile_x, e.tile_y, dst)) else { continue };
+            let delay = data::mux_delay(src, dst).unwrap_or_else(|| {
+                unknown += 1;
+                (0, 0)
+            });
+            parent.insert(d, (s, delay));
+        }
+        for &node in parent.keys() {
+            let (mut at, mut d, mut steps) = (node, (0, 0), 0);
+            while let Some(&(up, x)) = parent.get(&at) {
+                d = (d.0 + x.0, d.1 + x.1);
+                at = up;
+                steps += 1;
+                if steps > parent.len() {
+                    break;
+                }
+            }
+            out.insert((n.name.clone(), node), d);
+        }
+    }
+    (out, unknown)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Guard (G113): every routed load of the timing graph gets its own
+    /// delay from the routed tree (driver to that pin through icetime's
+    /// muxes), never the 0 a missing sink would read as.
+    #[test]
+    fn every_routed_load_has_its_own_routed_delay() {
+        use helion_backend::Backend;
+        let src = "module c(input wire clk, output wire led);\n reg [7:0] q = 0;\n always @(posedge clk) q <= q + 8'd1;\n assign led = q[7];\nendmodule\n";
+        let mut d = helion_sv::synth_sv(src, "c.sv").unwrap();
+        crate::insert_io_buffers(&mut d).unwrap();
+        crate::apply_pin_constraints(&mut d, &[("clk".into(), "J3".into()), ("led".into(), "B5".into())]);
+        let b = helion_ice40::Ice40Backend::new("ice40-hx8k");
+        let routed = b.route(&b.place(&b.pack(&d).unwrap()).unwrap()).unwrap();
+        let (cells, nodes) = timing_cells(&routed, b.router());
+        let (delays, _) = sink_delays(&routed, b.router());
+        let routed_nets: HashSet<&str> = routed.nets.iter().filter(|n| !n.edges.is_empty()).map(|n| n.name.as_str()).collect();
+        let mut loads = 0;
+        for (c, n) in cells.iter().zip(&nodes) {
+            for ((pin, net), node) in c.ins.iter().zip(n) {
+                if let (Some(node), true) = (node, routed_nets.contains(net.as_str())) {
+                    let dl = delays.get(&(net.clone(), *node)).unwrap_or_else(|| panic!("{}.{pin} on {net} is not in its routed tree", c.name));
+                    // At least a local track and an input mux: icetime's fast LocalMux + InMux.
+                    assert!(dl.0 >= 248 + 174 && dl.1 >= dl.0, "{}.{pin}: {dl:?}", c.name);
+                    loads += 1;
+                }
+            }
+        }
+        assert!(loads >= 9, "the counter's LUT inputs and the LED pad: {loads}");
+    }
 
     #[test]
     fn span_wires_have_a_direction_and_local_wires_none() {

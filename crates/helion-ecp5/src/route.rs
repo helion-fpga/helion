@@ -240,6 +240,17 @@ pub struct RoutedNet {
     /// Programmed mux selections forming the routing tree. Empty for
     /// carry/const nets and for signal nets with no loads.
     pub segments: Vec<RoutedSegment>,
+    /// Each routed load with the segments from the driver to it.
+    pub sinks: Vec<RoutedSink>,
+}
+
+/// One load of a routed net and its path through the routing tree.
+#[derive(Clone, Debug)]
+pub struct RoutedSink {
+    /// The load pin as `cell.pin` (`u_ff0.D`, `ob_led.I`).
+    pub load: String,
+    /// Indices into the net's segments, driver first.
+    pub segments: Vec<usize>,
 }
 
 /// One programmed routing mux: in tile `tile_key`, connect `src` to `dst`.
@@ -573,7 +584,7 @@ type EndpointMaps<'a> = (
 /// Clock routing output: routed clocks, net name -> segments, config enums.
 type ClockRouteOut = (
     Vec<RoutedClock>,
-    HashMap<String, Vec<RoutedSegment>>,
+    HashMap<String, (Vec<RoutedSegment>, Vec<RoutedSink>)>,
     Vec<ConfigEnumSetting>,
 );
 
@@ -1051,13 +1062,16 @@ impl Router<'_> {
         &mut self,
         net: &NetWork,
         state: &mut RouteState,
-    ) -> Result<Vec<RoutedSegment>, String> {
+    ) -> Result<(Vec<RoutedSegment>, Vec<RoutedSink>), String> {
         let driver = net.driver.as_ref().map(|(d, _)| *d).ok_or_else(|| {
             format!("route: net '{}' has no driver", net.name)
         })?;
         let mut reached: HashSet<NodeId> = HashSet::from([driver]);
         let mut reached_vec: Vec<NodeId> = vec![driver];
         let mut segments = Vec::new();
+        // The segment driving each reached node, and the node it starts at.
+        let mut via: HashMap<NodeId, usize> = HashMap::new();
+        let mut seg_from: Vec<NodeId> = Vec::new();
 
         for (load, desc) in &net.loads {
             if reached.contains(load) {
@@ -1074,14 +1088,14 @@ impl Router<'_> {
                 let (r, c) = self.entry_pos[e as usize];
                 (r as i32 - lr as i32).abs() + (c as i32 - lc as i32).abs()
             });
-            let mut path: Option<Vec<Edge>> = None;
+            let mut path: Option<(NodeId, Vec<Edge>)> = None;
             for src in sources {
                 if let Some(p) = self.astar(src, *load, &state.used_mux, &state.driven) {
-                    path = Some(p);
+                    path = Some((src, p));
                     break;
                 }
             }
-            let path = path.ok_or_else(|| {
+            let (mut from, path) = path.ok_or_else(|| {
                 format!("route: net '{}': no path to load {desc}", net.name)
             })?;
             for e in &path {
@@ -1105,6 +1119,9 @@ impl Router<'_> {
                 state.driven.insert(e.to);
                 reached.insert(e.to);
                 reached_vec.push(e.to);
+                via.insert(e.to, segments.len());
+                seg_from.push(from);
+                from = e.to;
                 let (tr, tc) = self.entry_pos[e.tile_entry as usize];
                 segments.push(RoutedSegment {
                     tile_key: self.entry_key[e.tile_entry as usize].clone(),
@@ -1118,7 +1135,24 @@ impl Router<'_> {
             reached.insert(*load);
             reached_vec.push(*load);
         }
-        Ok(segments)
+        let sinks = net
+            .loads
+            .iter()
+            .map(|(load, desc)| {
+                let mut path = Vec::new();
+                let mut n = *load;
+                while let Some(&i) = via.get(&n) {
+                    if path.len() > segments.len() {
+                        break;
+                    }
+                    path.push(i);
+                    n = seg_from[i];
+                }
+                path.reverse();
+                RoutedSink { load: desc.split(" @ ").next().unwrap_or(desc).to_string(), segments: path }
+            })
+            .collect();
+        Ok((segments, sinks))
     }
 
     /// Program one mux directly (clock network): validate `(dst, src)`
@@ -1666,13 +1700,13 @@ impl<'a> Router<'a> {
                 &mut config_enums,
             )?);
         }
-        let mut seg_map: HashMap<String, Vec<RoutedSegment>> = HashMap::new();
+        let mut seg_map: HashMap<String, (Vec<RoutedSegment>, Vec<RoutedSink>)> = HashMap::new();
         for name in order {
             let net = &works[*name];
             // Nets with no driver and no loads need nothing (e.g. a
             // PLL-driven clock with no fabric loads).
             if net.driver.is_none() && net.loads.is_empty() {
-                seg_map.insert(net.name.to_string(), Vec::new());
+                seg_map.insert(net.name.to_string(), Default::default());
                 continue;
             }
             let segs = self.route_signal_net(net, &mut state)?;
@@ -1706,15 +1740,16 @@ impl<'a> Router<'a> {
 
         let mut nets = Vec::with_capacity(model.nets.len());
         for pn in &model.nets {
-            let segments = match pn.kind {
+            let (segments, sinks) = match pn.kind {
                 NetKind::Signal => seg_map.get(&pn.name).cloned().unwrap_or_default(),
                 // Carry/const nets: validated/collected above, no segments.
-                NetKind::Carry | NetKind::Const0 | NetKind::Const1 => Vec::new(),
+                NetKind::Carry | NetKind::Const0 | NetKind::Const1 => Default::default(),
             };
             nets.push(RoutedNet {
                 name: pn.name.clone(),
                 kind: pn.kind,
                 segments,
+                sinks,
             });
         }
 

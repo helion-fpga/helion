@@ -115,8 +115,8 @@ pub fn family_timing(
 }
 
 /// The Timing view's state from an implementation run's view contract: the
-/// placed-graph analysis the contract carries, so the Timing pane, the
-/// status bar and the contract reports state one WNS.
+/// routed analysis the contract carries, so the Timing pane, the status bar
+/// and the contract reports state one WNS.
 fn view_timing(v: &helion_targets::view::ImplView, part: &str, send: &dyn Fn(String, MsgSev)) -> Option<TimingState> {
     let Some(t) = &v.timing else {
         let why = v.missing.get("timing").map(String::as_str).unwrap_or("no timing in this run");
@@ -124,7 +124,7 @@ fn view_timing(v: &helion_targets::view::ImplView, part: &str, send: &dyn Fn(Str
         return None;
     };
     let model = v.provenance.get("timing").map(|p| p.method.clone()).unwrap_or_default();
-    send(format!("report_timing WNS_PS={} TNS_PS={} endpoints={} ({} placed logic graph)", t.wns_ps, t.tns_ps, t.total_endpoints, v.family.label()), MsgSev::Info);
+    send(format!("report_timing WNS_PS={} TNS_PS={} endpoints={} ({} routed netlist)", t.wns_ps, t.tns_ps, t.total_endpoints, v.family.label()), MsgSev::Info);
     let clocks = v
         .clocks
         .iter()
@@ -140,6 +140,8 @@ fn view_timing(v: &helion_targets::view::ImplView, part: &str, send: &dyn Fn(Str
     Some(TimingState {
         wns_ps: Some(t.wns_ps),
         tns_ps: t.tns_ps,
+        whs_ps: t.whs_ps,
+        ths_ps: t.ths_ps.unwrap_or(0),
         failing_endpoints: t.failing_endpoints,
         failing_setup: t.failing_endpoints,
         endpoints: t.total_endpoints,
@@ -789,12 +791,21 @@ mod tests {
         assert_eq!((pin("led").package_pin.as_str(), pin("led").bank, pin("led").clock_capable), ("B5", Some(0), Some(false)));
         assert!(v.clocks.as_ref().unwrap().clocks[0].buffer.as_deref().is_some_and(|b| b.starts_with("glb_netwk_")));
         assert!(v.clock_regions().is_empty() && v.missing["clock-regions"].contains("no clock regions"));
-        assert!(v.missing["io-standard"].contains("VCCIO") && v.missing["power"].contains("no power model") && v.missing["hold"].contains("one corner"));
-        assert!(v.power.is_none() && v.timing.as_ref().unwrap().whs_ps.is_none());
-        assert!(v.provenance["timing"].method.contains("iCE40-HX8K delay model"));
+        assert!(v.missing["power"].contains("no power model") && v.power.is_none());
+        // G113: routed per-load delays from icetime's data, hold, the LED pad timed.
+        let t = v.timing.as_ref().unwrap();
+        assert!(v.provenance["timing"].method.contains("icetime") && v.provenance["timing"].method.contains("routed"), "{}", v.provenance["timing"].method);
+        assert!(t.whs_ps.is_some_and(|h| h >= 0) && t.worst_hold_path.is_some() && !v.missing.contains_key("hold"), "hold is checked: {:?}", t.whs_ps);
+        assert!(t.endpoints.iter().any(|e| e.endpoint.ends_with("(pad)")), "the LED pad is an endpoint: {:?}", t.endpoints);
+        assert!(t.wns_ps > 0 && t.wns_ps < 10_000, "a 4-bit counter meets 100 MHz on the HX8K: {}", t.wns_ps);
+        // G116: the full CT256 table, the exact global buffer pad, IO standards, named control sets.
+        assert_eq!(io.package_pins, 206);
+        assert!(io.pins.iter().all(|p| p.iostandard == "SB_LVCMOS" && p.iostandard_default), "{:?}", io.pins);
+        assert!(!v.missing.contains_key("io-standard"));
+        assert_eq!(v.provenance["control_sets"].method, helion_targets::view_ice40::CONTROL_SETS);
         let ran = |id: &str| v.drc_rules.iter().find(|r| r.id == id).unwrap().not_run.is_none();
-        assert!(ran("UCIO-1") && ran("LUTLP-1") && ran("RTSTAT-1") && ran("HLN-CLKPIN") && !ran("NSTD-1") && !ran("ZPS7-1"));
-        assert!(v.drc.is_empty(), "{:?}", v.drc);
+        assert!(ran("UCIO-1") && ran("LUTLP-1") && ran("RTSTAT-1") && ran("HLN-CLKPIN") && ran("NSTD-1") && ran("BIVC-1") && !ran("ZPS7-1"));
+        assert!(v.drc.iter().all(|d| d.rule == "NSTD-1" && d.message.contains("SB_LVCMOS: led, clk")), "only the unset IOSTANDARDs: {:?}", v.drc);
     }
 
     /// Guard: an ECP5 implementation run fills the view contract from the
@@ -812,8 +823,22 @@ mod tests {
         assert!(io.pins.iter().any(|p| p.port == "led" && p.package_pin == "A12"));
         assert!(v.nets.iter().any(|n| n.kind == "clock-spine" && !n.hops.is_empty()), "the global clock's arcs");
         assert!(v.tiles_of(helion_targets::view::TileClass::Dsp).count() > 0 && v.tiles_of(helion_targets::view::TileClass::Ram).count() > 0);
-        assert!(v.missing["io-standard"].contains("IO type") && v.missing["power"].contains("no power model"));
-        assert!(v.drc.is_empty(), "{:?}", v.drc);
+        assert!(v.missing["power"].contains("no power model"));
+        // G114: the placer keeps the counter's flops together, so one quadrant clocks them.
+        assert_eq!(c.regions.len(), 1, "{c:?}");
+        // G113: routed per-load delays from Trellis's speed grade 6 data, hold, the LED pad timed.
+        let t = v.timing.as_ref().unwrap();
+        let m = &v.provenance["timing"].method;
+        assert!(m.contains("Trellis speed grade 6") && m.contains(" 0 routed pips have no Trellis pip class"), "{m}");
+        assert!(t.whs_ps.is_some_and(|h| h >= 0) && t.worst_hold_path.is_some() && !v.missing.contains_key("hold"), "hold is checked: {:?}", t.whs_ps);
+        assert!(t.endpoints.iter().any(|e| e.endpoint.ends_with("(pad)")), "the LED pad is an endpoint: {:?}", t.endpoints);
+        assert!(t.wns_ps > 0, "a 4-bit counter meets 100 MHz on the LFE5U-85F: {}", t.wns_ps);
+        // G117: IO type per port, named control sets and clock regions.
+        assert!(io.pins.iter().all(|p| p.iostandard == "LVCMOS33" && p.iostandard_default), "{:?}", io.pins);
+        assert!(!v.missing.contains_key("io-standard"));
+        assert_eq!(v.provenance["control_sets"].method, helion_targets::view_ecp5::CONTROL_SETS);
+        assert!(v.provenance["tiles"].method.contains(helion_targets::view_ecp5::CLOCK_REGIONS));
+        assert!(v.drc.iter().all(|d| d.rule == "NSTD-1" && d.message.contains("LVCMOS33: clk, led")), "only the unset IO types: {:?}", v.drc);
     }
 
     /// Guard: an HL10 implementation run (the run worker's own flow) fills

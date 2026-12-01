@@ -1,0 +1,9 @@
+Speed grade 6 timing data for ECP5 from Project Trellis (YosysHQ/prjtrellis-db,
+`ECP5/timing/speed_6`), copied unchanged. Licence: CC0 1.0 (see `COPYING`).
+
+- `interconnect.json`: per pip class, `delay` and `fanout` adder as
+  `[min, typ, max]` in ps.
+- `cells.json`: per cell type, `IOPath` arcs and `SetupHold` checks as
+  `[min, typ, max]` in ps.
+
+Read by `src/timing.rs`.
