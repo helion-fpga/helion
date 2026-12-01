@@ -37,6 +37,9 @@ pub fn stage_label(s: &AppState) -> &'static str {
 
 /// Whether the selected report has real data to show.
 pub fn report_ready(s: &AppState, nav: ReportNav) -> bool {
+    if contract_report(s, nav).is_some() {
+        return true;
+    }
     match nav {
         ReportNav::Utilization => analysis::util_ready(s),
         ReportNav::Power => analysis::power_ready(s),
@@ -60,6 +63,17 @@ fn report_util(s: &mut AppState) {
 /// Action bar for the selected report: what produced it plus the one real
 /// re-run action (disabled with the reason when its inputs are missing).
 pub fn action_bar(s: &AppState, nav: ReportNav, t: &VivadoTheme) -> El {
+    if nav == ReportNav::ImplView || contract_report(s, nav).is_some() {
+        // Read-only: the reports are the run's own contract, re-run by
+        // running implementation again.
+        let line = s.runs.impl_view.as_ref().map(|v| format!("{} {} · {}", v.family.label(), v.part, v.stage.label())).unwrap_or_default();
+        return row()
+            .key("reports-actions")
+            .w_full()
+            .h(28.0)
+            .items_center()
+            .child(text(line).font(VivadoTheme::FONT_UI).color(t.text_dim).truncate().key("reports-stage"));
+    }
     if nav.is_io() {
         let (label, key, stage) = super::io::action_meta(nav);
         let reason = super::io::unavailable(s, nav);
@@ -82,17 +96,6 @@ pub fn action_bar(s: &AppState, nav: ReportNav, t: &VivadoTheme) -> El {
             )
             .child(el().grow(1.0))
             .child(button);
-    }
-    if nav == ReportNav::ImplView {
-        // Read-only: the reports are the run's own contract, re-run by
-        // running implementation again.
-        let line = s.runs.impl_view.as_ref().map(|v| format!("{} {} · {}", v.family.label(), v.part, v.stage.label())).unwrap_or_default();
-        return row()
-            .key("reports-actions")
-            .w_full()
-            .h(28.0)
-            .items_center()
-            .child(text(line).font(VivadoTheme::FONT_UI).color(t.text_dim).truncate().key("reports-stage"));
     }
     let design_missing =
         (s.tcl.design.is_none() && s.runs.live_design.is_none()).then_some("Run Synthesis first");
@@ -192,13 +195,15 @@ pub fn not_ready(s: &AppState, nav: ReportNav, t: &VivadoTheme) -> El {
             t,
         )
     } else if crate::views::device_family::is_family_part(&s.project.part) {
-        // These reports read Helion's HL10 device model; a rerun can't fill them (G86).
-        let sentence = format!(
-            "{} is not available for {} yet: it needs a Helion (HL10) device model.",
-            nav.label(),
-            s.project.part
-        );
-        kit::empty_state("reports-no-model", &sentence, None, t)
+        // On these families every page reads the implementation run's view
+        // contract (G86), so the run is what fills it.
+        let sentence = format!("{} for {} is computed from the implementation run.", nav.label(), s.project.part);
+        kit::empty_state(
+            "reports-cta",
+            &sentence,
+            Some(kit::link("reports-run-impl", "Run Implementation", t, |s: &mut AppState| crate::runs::launch(s, crate::runs::RunKind::Impl))),
+            t,
+        )
     } else {
         let (sentence, cta) = match nav {
             ReportNav::Drc => (
@@ -600,42 +605,113 @@ pub fn qor_detail(s: &AppState, snap: &QorSnapshot, t: &VivadoTheme) -> El {
     }
 }
 
+/// The run's view contract when it describes the project's part on a
+/// family whose reports Helion's HL10 engines cannot compute (7-series,
+/// iCE40, ECP5): the report pages then read the contract.
+pub fn contract_view(s: &AppState) -> Option<&helion_targets::view::ImplView> {
+    let part = helion_targets::canonical_part(&s.project.part);
+    s.runs.impl_view.as_ref().filter(|v| v.family != helion_targets::Family::Helion && v.part.eq_ignore_ascii_case(part))
+}
+
+/// The contract report behind a report page on a contract run. Utilization
+/// keeps its own page when the run filled it (it has the hierarchy too).
+pub fn contract_report(s: &AppState, nav: ReportNav) -> Option<crate::views::contract_views::Report> {
+    use crate::views::contract_views::Report as R;
+    contract_view(s)?;
+    Some(match nav {
+        ReportNav::Utilization if analysis::util_ready(s) => return None,
+        ReportNav::Utilization => R::Utilization,
+        ReportNav::Power => R::Power,
+        ReportNav::Drc => R::Drc,
+        ReportNav::Methodology => R::Methodology,
+        ReportNav::Qor => R::Qor,
+        ReportNav::ClockUtil => R::ClockUtilization,
+        ReportNav::ControlSets => R::ControlSets,
+        ReportNav::Ssn => R::Ssn,
+        ReportNav::Ibis => R::Ibis,
+        ReportNav::ImplView => return None,
+    })
+}
+
+/// One contract report as a section: title, method note, then its table or
+/// the named reason it is not computed.
+pub fn contract_panel(p: &crate::views::contract_views::Panel, key: String, t: &VivadoTheme) -> El {
+    use crate::views::contract_views::PanelBody;
+    let mut sec = col().key(key.clone()).w_full().gap(4.0).child(kit::section_title(p.title.clone(), t));
+    if let Some(n) = &p.note {
+        sec = sec.child(kit::wrap_value(n.clone(), t.text_dim));
+    }
+    sec.child(match &p.body {
+        PanelBody::Missing(why) => kit::wrap_value(format!("Not computed: {why}"), t.warn).key(format!("{key}-missing")),
+        PanelBody::Table(tb) => {
+            let mut head = header_row(t);
+            for c in &tb.columns {
+                head = head.child(kit::text_cell(c.clone(), 1.0, t.text_dim));
+            }
+            let mut rows = col().w_full();
+            for (r, cells) in tb.rows.iter().enumerate() {
+                let mut line = plain_row(format!("{key}-{r}"));
+                for c in cells {
+                    line = line.child(kit::text_cell(c.clone(), 1.0, t.text));
+                }
+                rows = rows.child(line);
+            }
+            if tb.rows.is_empty() {
+                rows = rows.child(plain_row(format!("{key}-none")).child(kit::text_cell("none", 1.0, t.text_dim)));
+            }
+            table(head, rows, t)
+        }
+    })
+}
+
+/// A report page read from the run's view contract.
+pub fn contract_body(s: &AppState, report: crate::views::contract_views::Report, t: &VivadoTheme) -> El {
+    let Some(view) = contract_view(s) else {
+        return col();
+    };
+    contract_panel(&crate::views::contract_views::report(view, report), "reports-contract".into(), t)
+}
+
 /// Implemented Design: every report of the run's view contract
 /// ([`crate::views::contract_views::all_reports`]), each with its engine and
 /// method note, or the named reason it could not be computed.
 pub fn impl_view_body(s: &AppState, t: &VivadoTheme) -> El {
-    use crate::views::contract_views::{self as cv, PanelBody};
     let Some(view) = s.runs.impl_view.as_ref() else {
         return col();
     };
     let mut body = col().key("reports-impl-view").w_full().gap(12.0);
-    for (i, p) in cv::all_reports(view).into_iter().enumerate() {
-        let mut sec = col().key(format!("reports-impl-view-{i}")).w_full().gap(4.0).child(kit::section_title(p.title.clone(), t));
-        if let Some(n) = &p.note {
-            sec = sec.child(kit::wrap_value(n.clone(), t.text_dim));
-        }
-        sec = sec.child(match &p.body {
-            PanelBody::Missing(why) => kit::wrap_value(format!("Not computed: {why}"), t.warn),
-            PanelBody::Table(tb) => {
-                let mut head = header_row(t);
-                for c in &tb.columns {
-                    head = head.child(kit::text_cell(c.clone(), 1.0, t.text_dim));
-                }
-                let mut rows = col().w_full();
-                for (r, cells) in tb.rows.iter().enumerate() {
-                    let mut line = plain_row(format!("reports-impl-view-{i}-{r}"));
-                    for c in cells {
-                        line = line.child(kit::text_cell(c.clone(), 1.0, t.text));
-                    }
-                    rows = rows.child(line);
-                }
-                if tb.rows.is_empty() {
-                    rows = rows.child(plain_row(format!("reports-impl-view-{i}-none")).child(kit::text_cell("none", 1.0, t.text_dim)));
-                }
-                table(head, rows, t)
-            }
-        });
-        body = body.child(sec);
+    for (i, p) in crate::views::contract_views::all_reports(view).into_iter().enumerate() {
+        body = body.child(contract_panel(&p, format!("reports-impl-view-{i}"), t));
     }
     body
+}
+
+/// A small 7-series view contract for scene and page tests: utilization,
+/// power, clocks, control sets, timing and the DRC deck.
+#[cfg(test)]
+pub(crate) fn x7_test_view() -> helion_targets::view::ImplView {
+    use helion_targets::view::*;
+    let mut v = ImplView::empty(helion_targets::Family::Xilinx7, helion_targets::ZEDBOARD_PART, Stage::Routed);
+    v.resources = vec![
+        ResourceRow { name: "Slice LUTs".into(), depth: 0, used: 27.0, available: 53_200 },
+        ResourceRow { name: "Slice Registers".into(), depth: 0, used: 27.0, available: 106_400 },
+        ResourceRow { name: "Slice".into(), depth: 0, used: 7.0, available: 13_300 },
+    ];
+    v.power = Some(PowerEstimate { total_mw: 108.9, static_mw: 104.8, dynamic_mw: 4.1, toggle_rate: 0.125, blocks: vec![PowerBlock { block: "Registers".into(), used: 27, total_mw: 0.01 }], tiles: vec![], method: "vectorless".into() });
+    v.clocks = Some(ClockUtilization { clocks: vec![ClockNet { name: "clk".into(), period_ps: 10_000, loads: 27, regions: vec!["X0Y0".into()], buffer: Some("BUFGCTRL_X0Y0".into()) }], loads_by_region: Default::default(), bufgs_used: 1, bufgs_available: 32 });
+    v.control_sets = vec![ControlSet { key: ("clk".into(), String::new(), String::new(), String::new()), flops: vec!["q0".into()] }];
+    v.timing = Some(TimingSummary {
+        wns_ps: 6130,
+        tns_ps: 0,
+        whs_ps: Some(184),
+        ths_ps: Some(0),
+        failing_endpoints: 0,
+        total_endpoints: 1,
+        worst_path: None,
+        worst_hold_path: None,
+        endpoints: vec![EndpointSlack { endpoint: "q0.D".into(), slack_ps: 6130, clock: "clk".into(), site: None, x: None, y: None }],
+        fmax_mhz: None,
+    });
+    helion_targets::view_drc::fill(&mut v);
+    v
 }

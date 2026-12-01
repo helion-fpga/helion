@@ -300,6 +300,13 @@ pub fn format_util(used: u32, avail: u32) -> String {
     format!("{used} ({}%)", pct(used, avail))
 }
 
+/// The product family of the project's part (`Xilinx 7-Series` for
+/// xc7z020), not the IDE's default label; the stored label when no backend
+/// knows the part.
+fn product_family(p: &crate::state::ProjectState) -> String {
+    helion_targets::family_of(&p.part).map(|f| f.label().to_string()).unwrap_or_else(|| p.family.clone())
+}
+
 /// Settings card: full-width project identity rows.
 fn settings_card(s: &AppState, t: &VivadoTheme) -> El {
     let p = &s.project;
@@ -336,7 +343,7 @@ fn settings_card(s: &AppState, t: &VivadoTheme) -> El {
         ))
         .child(kv(
             "Product family:",
-            ui_label(&p.family, t).key("summary-family"),
+            ui_label(&product_family(p), t).key("summary-family"),
             t,
         ))
         .child(kv(
@@ -1396,4 +1403,18 @@ mod tests {
             "prompt has no confidence"
         );
     }
+
+    /// Guard (G86): the summary names the part's own family, not "Helion"
+    /// for every part.
+    #[test]
+    fn product_family_follows_the_part() {
+        let mut p = init().project;
+        p.part = "xc7z020".into();
+        assert_eq!(product_family(&p), "Xilinx 7-Series");
+        p.part = "ice40-hx8k".into();
+        assert_eq!(product_family(&p), "Lattice iCE40");
+        p.part = "no-such-part".into();
+        assert_eq!(product_family(&p), p.family);
+    }
+
 }

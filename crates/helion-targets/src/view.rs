@@ -263,7 +263,9 @@ pub struct ResourceRow {
 /// Distinct from the per-tile value on purpose (DECOMPILE_NOTES 14.2).
 #[derive(Clone, Debug, PartialEq)]
 pub struct CongestionWindow {
-    /// `"Horizontal"` (east/west wires) or `"Vertical"` (north/south).
+    /// `"North"`, `"East"`, `"South"` or `"West"` where the family's wires
+    /// name their direction (Vivado's four rows), else `"Horizontal"`
+    /// (east/west wires) or `"Vertical"` (north/south).
     pub direction: &'static str,
     pub level: u8,
     /// Window average use, percent; may exceed 100.
@@ -322,6 +324,32 @@ pub fn congestion_level(grid: &BTreeMap<(u32, u32), (u32, u32)>, threshold_pct: 
         }
     }
     Some(best)
+}
+
+/// The window threshold, percent of capacity, at which a family's
+/// congestion level counts a window as congested, and why that value.
+///
+/// Every family's usage is a per-track share of the same kind: the routed
+/// wires of a direction a tile drives (7-series PIP-driven wires, iCE40 and
+/// ECP5 span wires driven in the tile) or holds (HL10 tracks per direction
+/// pair), against the wires of that direction it can drive or hold. Only
+/// the 7-series has a vendor cut-point: the floor of Vivado's routed
+/// congestion table ("less than 85% congestion are not reported"). The
+/// other families have no vendor metric, so each takes the same 15% of
+/// headroom on its own per-track measure; their congested test designs
+/// (`family_congestion`, and HL10 in `helion-rune`) show each reaches it.
+pub fn congestion_threshold_pct(family: Family) -> f32 {
+    congestion_threshold(family).0
+}
+
+/// [`congestion_threshold_pct`] with the reason a view states.
+pub fn congestion_threshold(family: Family) -> (f32, &'static str) {
+    match family {
+        Family::Xilinx7 => (85.0, "the floor of Vivado's routed congestion table"),
+        Family::Ice40 => (85.0, "no vendor metric; Vivado's 85% floor on iCE40's own per-track measure (span wires driven in the tile against those it can drive)"),
+        Family::Ecp5 => (85.0, "no vendor metric; Vivado's 85% floor on ECP5's own per-track measure (span wires driven at the position against those its muxes can drive)"),
+        Family::Helion => (85.0, "Helion's own architecture; Vivado's 85% floor on HL10's per-track measure (tracks held per direction pair, a track carries one net)"),
+    }
 }
 
 /// Slack at one timing endpoint.
@@ -503,6 +531,59 @@ pub struct DrcRule {
     pub method: &'static str,
     /// Why the rule did not run on this view; `None` when it ran.
     pub not_run: Option<String>,
+    /// The rule is one of Vivado's `report_methodology` checks rather than
+    /// a `report_drc` rule: the Methodology report lists it.
+    pub methodology: bool,
+}
+
+/// What the run's timing constraints declare, for the checks that judge
+/// them (TIMING-17, TIMING-18, CFGBVS-1). Object names are kept as written,
+/// glob patterns included (`led[*]`); [`Constraints::matches`] applies them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Constraints {
+    /// Ports a `create_clock` names.
+    pub clock_ports: Vec<String>,
+    /// Pins or nets a `create_clock` or `create_generated_clock` names
+    /// (`ps7/FCLKCLK[0]`, `clk_half_reg/Q`).
+    pub clock_objects: Vec<String>,
+    /// Ports a `set_input_delay` or `set_output_delay` names.
+    pub io_delay_ports: Vec<String>,
+    /// `set_property <name> <value> [current_design]`, for example
+    /// `CFGBVS` and `CONFIG_VOLTAGE`.
+    pub design_props: BTreeMap<String, String>,
+}
+
+impl Constraints {
+    /// Whether any pattern names `name`: a pattern matches the name itself
+    /// or, for a bus bit `led[3]`, the bus `led` (Vivado's `get_ports led`
+    /// is the whole bus). `*` and `?` are globs.
+    pub fn matches(patterns: &[String], name: &str) -> bool {
+        let base = name.split('[').next().unwrap_or(name);
+        patterns.iter().any(|p| glob(p, name) || glob(p, base))
+    }
+}
+
+/// Tcl-style glob: `*` any run, `?` one character, everything else literal.
+fn glob(pat: &str, s: &str) -> bool {
+    let (p, s): (Vec<char>, Vec<char>) = (pat.chars().collect(), s.chars().collect());
+    let (mut i, mut j, mut star, mut mark) = (0, 0, None, 0);
+    while j < s.len() {
+        if i < p.len() && (p[i] == '?' || p[i] == s[j]) {
+            i += 1;
+            j += 1;
+        } else if i < p.len() && p[i] == '*' {
+            star = Some(i);
+            mark = j;
+            i += 1;
+        } else if let Some(st) = star {
+            i = st + 1;
+            mark += 1;
+            j = mark;
+        } else {
+            return false;
+        }
+    }
+    p[i..].iter().all(|c| *c == '*')
 }
 
 /// The board panel: every part of the board's own pin file, and what the
@@ -665,6 +746,12 @@ impl SchematicNetlist {
     /// separated) when it has one, else the net of the port's own name. A
     /// cell's `RANGE.<pin>` attributes give pin ranges, a net's `WIDTH` and
     /// `VALUE` attributes its width and constant value.
+    ///
+    /// A bus port is given one net per bit, as the vendor's netlist has: the
+    /// mapped netlist puts every output pad of a bus (cells with `PORT` and
+    /// `BIT`) on the one net named for the port, so each pad's pin there
+    /// moves to a net `port[bit]`; an input bus with no net of its own name
+    /// takes the front end's bit nets `port_<bit>`.
     pub fn from_ir(
         d: &helion_ir::Design,
         stage: NetlistStage,
@@ -672,50 +759,105 @@ impl SchematicNetlist {
         is_output: impl Fn(&helion_ir::Cell, &str) -> bool,
     ) -> Self {
         use helion_ir::resolve;
-        let cell_ix: std::collections::HashMap<&str, usize> = d.cells.iter().enumerate().map(|(i, c)| (resolve(c.name), i)).collect();
-        let mut pins: Vec<Vec<NetlistPin>> = vec![Vec::new(); d.cells.len()];
-        let mut nets: Vec<NetlistNet> = Vec::with_capacity(d.nets.len());
-        for n in &d.nets {
-            let name = resolve(n.name).to_string();
-            let mut net = NetlistNet {
-                name: name.clone(),
-                drivers: Vec::new(),
-                loads: Vec::new(),
-                width: n.attrs.get("WIDTH").and_then(|w| w.parse().ok()).unwrap_or(1),
-                value: n.attrs.get("VALUE").map(str::to_string),
+        use std::collections::HashMap;
+        let cell_ix: HashMap<&str, usize> = d.cells.iter().enumerate().map(|(i, c)| (resolve(c.name), i)).collect();
+        // (cell, pin) moved off a port's own net. The mapped netlist puts an
+        // output port's pads (cells with `PORT`, pin `PAD`) on the net named
+        // for the port, every pad of a bus on that one net, and a scalar
+        // port's internal net may take the port's name too: each bus pad
+        // gets `port[bit]`, and the logic sharing a scalar pad's net gets
+        // `port_OBUF` (Vivado's name for it).
+        let port_names: std::collections::HashSet<&str> = d.ports.iter().filter(|p| p.attrs.get("NET").is_none()).map(|p| resolve(p.name)).collect();
+        let mut split: HashMap<(&str, &str), String> = HashMap::new();
+        let mut bus_bits: HashMap<&str, Vec<((u32, u32), String)>> = HashMap::new();
+        for n in d.nets.iter().filter(|n| port_names.contains(resolve(n.name))) {
+            let port = resolve(n.name);
+            let pad = |cell: &str, pin: &str| -> Option<(u32, u32)> {
+                let c = &d.cells[*cell_ix.get(cell)?];
+                (pin == "PAD" && c.attrs.get("PORT") == Some(port)).then(|| (c.attrs.get("WORD").and_then(|w| w.parse().ok()).unwrap_or(0), c.attrs.get("BIT").and_then(|b| b.parse().ok()).unwrap_or(0)))
             };
+            let pads: Vec<(&str, &str, (u32, u32))> = n.endpoints.iter().filter_map(|e| Some((resolve(e.cell), resolve(e.pin), pad(resolve(e.cell), resolve(e.pin))?))).collect();
+            if pads.is_empty() {
+                continue;
+            }
             for e in &n.endpoints {
                 let (cell, pin) = (resolve(e.cell), resolve(e.pin));
+                if pad(cell, pin).is_none() {
+                    split.insert((cell, pin), format!("{port}_OBUF"));
+                }
+            }
+            if pads.len() > 1 {
+                for (cell, pin, (word, bit)) in pads {
+                    let has_word = d.cells[cell_ix[cell]].attrs.get("WORD").is_some();
+                    let net = if has_word { format!("{port}[{word}][{bit}]") } else { format!("{port}[{bit}]") };
+                    split.insert((cell, pin), net.clone());
+                    bus_bits.entry(port).or_default().push(((word, bit), net));
+                }
+            }
+        }
+        let mut pins: Vec<Vec<NetlistPin>> = vec![Vec::new(); d.cells.len()];
+        let mut nets: Vec<NetlistNet> = Vec::with_capacity(d.nets.len());
+        let mut net_ix: HashMap<String, usize> = HashMap::new();
+        let mut net_of = |nets: &mut Vec<NetlistNet>, name: &str, n: &helion_ir::Net| -> usize {
+            *net_ix.entry(name.to_string()).or_insert_with(|| {
+                let whole = name == resolve(n.name);
+                nets.push(NetlistNet {
+                    name: name.to_string(),
+                    drivers: Vec::new(),
+                    loads: Vec::new(),
+                    width: if whole { n.attrs.get("WIDTH").and_then(|w| w.parse().ok()).unwrap_or(1) } else { 1 },
+                    value: if whole { n.attrs.get("VALUE").map(str::to_string) } else { None },
+                });
+                nets.len() - 1
+            })
+        };
+        for n in &d.nets {
+            let base = resolve(n.name);
+            if n.endpoints.is_empty() {
+                net_of(&mut nets, base, n);
+            }
+            for e in &n.endpoints {
+                let (cell, pin) = (resolve(e.cell), resolve(e.pin));
+                let name = split.get(&(cell, pin)).map(String::as_str).unwrap_or(base);
+                let k = net_of(&mut nets, name, n);
                 let ix = cell_ix.get(cell).copied();
                 let output = ix.is_some_and(|i| is_output(&d.cells[i], pin));
                 let (pin_name, range) = match ix.and_then(|i| d.cells[i].attrs.get(&format!("RANGE.{pin}"))).and_then(PinRange::from_attr) {
                     Some((p, r)) => (p, Some(r)),
                     None => (pin.to_string(), None),
                 };
-                if output { &mut net.drivers } else { &mut net.loads }.push(format!("{cell}/{pin_name}"));
+                if output { &mut nets[k].drivers } else { &mut nets[k].loads }.push(format!("{cell}/{pin_name}"));
                 if let Some(i) = ix {
-                    pins[i].push(NetlistPin { name: pin_name, output, net: name.clone(), range });
+                    pins[i].push(NetlistPin { name: pin_name, output, net: name.to_string(), range });
                 }
             }
-            nets.push(net);
         }
         let ports: Vec<NetlistPort> = d
             .ports
             .iter()
-            .map(|p| NetlistPort {
-                name: resolve(p.name).to_string(),
-                direction: match p.dir {
-                    helion_ir::PortDir::In => "input",
-                    helion_ir::PortDir::Out => "output",
-                    helion_ir::PortDir::Inout => "inout",
-                },
-                nets: match p.attrs.get("NET") {
-                    Some(v) => v.split(',').filter(|s| !s.is_empty()).map(str::to_string).collect(),
-                    None => vec![resolve(p.name).to_string()],
-                },
+            .map(|p| {
+                let name = resolve(p.name);
+                let nets_of_port = match (p.attrs.get("NET"), bus_bits.get(name)) {
+                    (Some(v), _) => v.split(',').filter(|s| !s.is_empty()).map(str::to_string).collect(),
+                    (None, Some(bits)) => {
+                        let mut bits = bits.clone();
+                        bits.sort();
+                        bits.into_iter().map(|b| b.1).collect()
+                    }
+                    (None, None) => input_bus_bits(d, name).unwrap_or_else(|| vec![name.to_string()]),
+                };
+                NetlistPort {
+                    name: name.to_string(),
+                    direction: match p.dir {
+                        helion_ir::PortDir::In => "input",
+                        helion_ir::PortDir::Out => "output",
+                        helion_ir::PortDir::Inout => "inout",
+                    },
+                    nets: nets_of_port,
+                }
             })
             .collect();
-        let net_ix: std::collections::HashMap<String, usize> = nets.iter().enumerate().map(|(i, n)| (n.name.clone(), i)).collect();
+        let net_ix: HashMap<String, usize> = nets.iter().enumerate().map(|(i, n)| (n.name.clone(), i)).collect();
         for p in &ports {
             for n in &p.nets {
                 if let Some(&i) = net_ix.get(n) {
@@ -747,6 +889,26 @@ impl SchematicNetlist {
         }
         m
     }
+}
+
+/// The bit nets `port_<bit>` of an input bus whose own net does not exist
+/// (the front ends name each input bit so), in bit order; None for a port
+/// with a net of its own name or fewer than two bit nets.
+fn input_bus_bits(d: &helion_ir::Design, port: &str) -> Option<Vec<String>> {
+    use helion_ir::resolve;
+    let prefix = format!("{port}_");
+    let mut bits: Vec<u32> = Vec::new();
+    for n in &d.nets {
+        let name = resolve(n.name);
+        if name == port && !n.endpoints.is_empty() {
+            return None;
+        }
+        if let Some(b) = name.strip_prefix(&prefix).filter(|b| !b.is_empty() && b.chars().all(|c| c.is_ascii_digit())).and_then(|b| b.parse().ok()) {
+            bits.push(b);
+        }
+    }
+    let max = *bits.iter().max()?;
+    (bits.len() > 1).then(|| (0..=max).map(|b| format!("{port}_{b}")).collect())
 }
 
 /// Family-specific extra layers. A view enables these when present and never
@@ -800,6 +962,17 @@ pub struct ImplView {
     pub drc: Vec<DrcViolation>,
     /// The DRC deck: every rule, run or not.
     pub drc_rules: Vec<DrcRule>,
+    /// The run's timing constraints, when the filler read them; the reason
+    /// they are absent is under `"constraints"` in [`ImplView::missing`].
+    pub constraints: Option<Constraints>,
+    /// Packed cells the placer gave no site, `(cell, kind)`; `None` when
+    /// the filler cannot tell (reason under `"unplaced"`).
+    pub unplaced: Option<Vec<(String, String)>>,
+    /// Routed wire use and capacity per tile `(x, y)` in the four compass
+    /// directions, `[North, East, South, West]` as `(used, capacity)`, for a
+    /// family whose wires name their direction. Empty when the family splits
+    /// only H and V ([`TileUsage::overflow`]).
+    pub direction_usage: BTreeMap<(u32, u32), [(u32, u32); 4]>,
     /// Board panel, when the project pins a known board.
     pub board: Option<BoardPanel>,
     /// The design's netlist at each stage the run kept, in stage order.
@@ -839,6 +1012,9 @@ impl ImplView {
             high_fanout: Vec::new(),
             drc: Vec::new(),
             drc_rules: Vec::new(),
+            constraints: None,
+            unplaced: None,
+            direction_usage: BTreeMap::new(),
             board: None,
             schematic: Vec::new(),
             layers: Layers::default(),
@@ -1088,6 +1264,61 @@ mod tests {
         }
         assert_eq!(congestion_level(&g, 85.0, 6).unwrap().1, 130.0);
         assert_eq!(congestion_level(&BTreeMap::new(), 85.0, 6), None);
+    }
+
+    /// Guard (G119): a bus port has one net per bit in the contract's
+    /// netlist, so the pads of `led[7:0]` are not eight drivers of one net
+    /// (a false MDRV-1) and a port check can name `led[3]`.
+    #[test]
+    fn bus_ports_get_one_net_per_bit() {
+        use helion_ir::{CellKind, Design, PortDir};
+        let mut d = Design::new("t");
+        d.add_port("led", PortDir::Out);
+        d.add_port("sw", PortDir::In);
+        d.add_port("rst", PortDir::In);
+        for (bit, src) in [(1, "q1"), (0, "q0")] {
+            let name = format!("u_iob{bit}");
+            d.add_cell(&name, CellKind::IobOut);
+            let c = d.cells.last_mut().unwrap();
+            c.attrs.set("PORT", "led");
+            c.attrs.set("BIT", &bit.to_string());
+            d.connect(src, &name, "I");
+            d.connect("led", &name, "PAD");
+        }
+        d.add_cell("l", CellKind::Lut6 { init: 0 });
+        d.connect("sw_0", "l", "I0");
+        d.connect("sw_1", "l", "I1");
+        d.connect("rst", "l", "I2");
+        d.connect("q0", "l", "O");
+        let out = |_: &helion_ir::Cell, p: &str| p == "PAD" || p == "O";
+        let n = SchematicNetlist::from_ir(&d, NetlistStage::Synthesized, |_, _| "X".into(), out);
+        let port = |name: &str| n.ports.iter().find(|p| p.name == name).unwrap().nets.clone();
+        assert_eq!(port("led"), vec!["led[0]", "led[1]"]);
+        assert_eq!(port("sw"), vec!["sw_0", "sw_1"]);
+        assert_eq!(port("rst"), vec!["rst"]);
+        let net = |name: &str| n.nets.iter().find(|x| x.name == name).unwrap();
+        assert_eq!((net("led[1]").drivers.clone(), net("led[1]").loads.clone()), (vec!["u_iob1/PAD".to_string()], vec!["led".to_string()]));
+        assert!(n.nets.iter().all(|x| x.drivers.len() <= 1), "no net has two drivers: {:?}", n.nets);
+        assert!(!n.nets.iter().any(|x| x.name == "led"), "the bus net is split, not kept");
+        assert_eq!(net("sw_1").drivers, vec!["sw".to_string()]);
+        // A scalar port whose internal net took the port's name: the pad's
+        // input and its output are two nets, not a loop through the pad.
+        let mut d = Design::new("t");
+        d.add_port("dc", PortDir::Out);
+        d.add_cell("ff", CellKind::Hff);
+        d.connect("dc", "ff", "Q");
+        d.add_cell("u_iob", CellKind::IobOut);
+        let c = d.cells.last_mut().unwrap();
+        c.attrs.set("PORT", "dc");
+        c.attrs.set("BIT", "0");
+        d.connect("dc", "u_iob", "I");
+        d.connect("dc", "u_iob", "PAD");
+        let out = |_: &helion_ir::Cell, p: &str| p == "PAD" || p == "Q";
+        let n = SchematicNetlist::from_ir(&d, NetlistStage::Synthesized, |_, _| "X".into(), out);
+        let net = |name: &str| n.nets.iter().find(|x| x.name == name).unwrap().clone();
+        assert_eq!((net("dc").drivers, net("dc").loads), (vec!["u_iob/PAD".to_string()], vec!["dc".to_string()]));
+        assert_eq!((net("dc_OBUF").drivers, net("dc_OBUF").loads), (vec!["ff/Q".to_string()], vec!["u_iob/I".to_string()]));
+        assert_eq!(n.ports[0].nets, vec!["dc"]);
     }
 
     #[test]
