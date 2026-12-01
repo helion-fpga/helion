@@ -47,6 +47,32 @@ fn first_existing_dir(candidates: &[PathBuf]) -> Option<PathBuf> {
     candidates.iter().find(|p| p.is_dir()).cloned()
 }
 
+/// The alias type's name for a wire of an alias tile, e.g. a `LIOI3_SING`
+/// wire as `LIOI3` names it (G147). A `_SING` I/O tile is one half of its
+/// alias type: with `start_offset` 2 (the bottom tile of a clock region) the
+/// upper half, whose `ILOGIC0`/`OLOGIC0`/`IDELAY0`/`ODELAY0` wires keep
+/// their number and whose interconnect wires end in `_1`; with
+/// `start_offset` 0 the lower half, those site wires numbered 1 and
+/// interconnect wires ending in `_0`. `IOI_OCLK_0`/`IOI_OCLKM_0` follow the
+/// site, and the clock wires lose their `SING_`. Every SING pip this maps
+/// to a feature lands inside the tile's window of the alias tile
+/// (tests/usable_pips_rule.rs). Other alias types (`HCLK_*_BOT_UTURN`)
+/// already use their alias type's names.
+pub fn alias_base_wire(wire: &str, start_offset: u32) -> String {
+    let w = wire.replacen("IOI_SING_", "IOI_", 1);
+    let by_site = w == "IOI_OCLK_0" || w == "IOI_OCLKM_0";
+    if start_offset != 0 {
+        match w.strip_suffix("_0") {
+            Some(stem) if !by_site => format!("{stem}_1"),
+            _ => w,
+        }
+    } else if by_site {
+        format!("{}1", &w[..w.len() - 1])
+    } else {
+        ["ILOGIC", "OLOGIC", "IDELAY", "ODELAY"].iter().fold(w, |w, s| w.replace(&format!("{s}0"), &format!("{s}1")))
+    }
+}
+
 /// Pip classification used by the router and bitstream emitter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PipClass {
@@ -104,6 +130,10 @@ struct TileTypeData {
     segbits: HashMap<String, Vec<SegBit>>,
     mask: Vec<(u32, u32)>,
     ppips: Vec<Ppip>,
+    /// Some tile of this type has configuration frames.
+    has_frames: bool,
+    /// `(alias type, start_offset)` of every alias this type's tiles use.
+    aliases: Vec<(String, u32)>,
 }
 
 /// One site instance on a tile.
@@ -354,7 +384,15 @@ impl Device {
 
             let sites = Self::instantiate_sites(&dev.types[type_id as usize], &e.sites)?;
             let mut buses = Vec::new();
+            let td = &mut dev.types[type_id as usize];
             for (bname, b) in &e.bits {
+                td.has_frames = true;
+                if let Some(a) = &b.alias {
+                    let a = (a.tile_type.clone(), a.start_offset);
+                    if !td.aliases.contains(&a) {
+                        td.aliases.push(a);
+                    }
+                }
                 buses.push(BusData {
                     name: bname.clone(),
                     baseaddr: b.baseaddr_u32()?,
@@ -606,7 +644,6 @@ impl Device {
         Ok(())
     }
 
-    /// Decide, for every pip, whether the router may use it (see
     /// A DSP tile's `DSP_BYP*`/`DSP_FAN*` -> site-pin pip (G35).
     ///
     /// In `tile_type_DSP_R.json` a DSP input other than `A` has exactly one
@@ -642,39 +679,45 @@ impl Device {
             && (src_wire.starts_with("BRAM_CASCINBOT_ADDR") || src_wire.starts_with("BRAM_CASCINTOP_ADDR") || dst_wire.starts_with("BRAM_CASCOUT_ADDR"))
     }
 
-    /// [`Pip::usable`]). `_SING` tile types share their base type's bits.
+    /// Decide, for every pip, whether the router may use it ([`Pip::usable`]):
+    /// it has configuration bits, it is a pseudo-pip, or its tile type has
+    /// no configuration frames at all (G148). A type without a segbits file
+    /// whose tiles do have frames is not bit-less: its pips' bits are
+    /// unknown. An alias tile (`_SING`) has its bits in the alias type under
+    /// the alias type's wire names ([`alias_base_wire`], G147); the pip is
+    /// usable only if every alias the type's tiles use has it.
     fn mark_usable_pips(&mut self) {
         use crate::db::parse::PpipKind;
-        let names: Vec<String> = self.types.iter().map(|t| t.name.clone()).collect();
+        let bitless = |t: &TileTypeData, k: &str| t.ppips.iter().any(|pp| pp.name == k && !matches!(pp.kind, PpipKind::Hint));
         for ti in 0..self.types.len() {
-            let name = names[ti].clone();
-            let base = name.strip_suffix("_SING").map(str::to_string);
-            let base_id = base.as_ref().and_then(|b| self.type_ids.get(b).copied());
-            let mut flags = Vec::with_capacity(self.types[ti].pips.len());
-            for p in &self.types[ti].pips {
-                let td = &self.types[ti];
+            let td = &self.types[ti];
+            let name = &td.name;
+            let aliases: Vec<(&TileTypeData, u32)> = td
+                .aliases
+                .iter()
+                .filter_map(|(a, off)| Some((&self.types[*self.type_ids.get(a)? as usize], *off)))
+                .collect();
+            let mut flags = Vec::with_capacity(td.pips.len());
+            for p in &td.pips {
                 let (d, s) = (&td.wires[p.dst as usize], &td.wires[p.src as usize]);
                 let key = format!("{name}.{d}.{s}");
                 let listed = td.ppips.iter().find(|pp| pp.name == key).map(|pp| pp.kind);
                 let ok = match listed {
-                    _ if Self::bram_address_cascade_pip(&name, d, s) => false,
+                    _ if Self::bram_address_cascade_pip(name, d, s) => false,
                     // LUT route-through hints are not connections.
                     Some(PpipKind::Hint) => false,
                     // Bit-less always-on / default-selected connections.
                     Some(_) => true,
                     None => {
                         p.is_pseudo
-                            || td.segbits.is_empty()
-                            || Self::dsp_bitless_input_pip(&name, d, s)
+                            || !td.has_frames
+                            || Self::dsp_bitless_input_pip(name, d, s)
                             || td.segbits.contains_key(&key)
-                            || match (&base, base_id) {
-                                (Some(b), Some(bid)) => {
-                                    let bt = &self.types[bid as usize];
-                                    let bk = format!("{b}.{d}.{s}");
-                                    bt.segbits.contains_key(&bk) || bt.ppips.iter().any(|pp| pp.name == bk && !matches!(pp.kind, PpipKind::Hint))
-                                }
-                                _ => false,
-                            }
+                            || (!aliases.is_empty()
+                                && aliases.iter().all(|&(bt, off)| {
+                                    let bk = format!("{}.{}.{}", bt.name, alias_base_wire(d, off), alias_base_wire(s, off));
+                                    bt.segbits.contains_key(&bk) || bitless(bt, &bk)
+                                }))
                     }
                 };
                 flags.push(ok);
