@@ -129,15 +129,23 @@ fn headless(path: &Path, part: Option<&str>) -> i32 {
         eprintln!("{BIN}: {e}");
         return 1;
     }
-    // The implemented design's view contract first, then the timing lines
-    // the release gate reads. A design that synthesizes but does not
-    // implement still reports its synthesis timing; the reason is on stderr.
+    // One timing analysis per run (G121): the routed view's, as every other
+    // family prints it. Only a design that synthesizes but does not
+    // implement falls back to the synthesis estimate, and says so.
     let part = target.unwrap_or_else(|| s.project.part.clone());
     match crate::runs::run_blocking(crate::runs::RunKind::Impl, path, &part, &|l, _| eprintln!("{l}")).map(|a| a.view) {
-        Ok(Some(v)) => print_view(&v),
+        Ok(Some(v)) => {
+            print_view(&v);
+            if let Some(t) = &v.timing {
+                println!("WNS_PS={}", t.wns_ps);
+                return 0;
+            }
+            eprintln!("{BIN}: the routed view has no timing");
+        }
         Ok(None) => eprintln!("{BIN}: the implementation run produced no view"),
         Err(e) => eprintln!("{BIN}: no implementation view: {e}"),
     }
+    eprintln!("{BIN}: reporting the synthesis timing estimate instead");
     match crate::tcl::eval_batch(&mut s, "report_timing") {
         Ok(out) => {
             println!("{out}");

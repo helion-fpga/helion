@@ -48,6 +48,9 @@ fn headless_counter_is_the_release_gold() {
         let s = stdout(&out);
         assert!(out.status.success(), "{file}: {s}{}", String::from_utf8_lossy(&out.stderr));
         assert!(s.lines().any(|l| l == "WNS_PS=9640"), "{file}: {s}");
+        // G121: one timing analysis, the routed view's; not also the Tcl STA table.
+        assert_eq!(s.lines().filter(|l| l.starts_with("WNS_PS=")).count(), 1, "{file}: {s}");
+        assert!(!s.contains("Timing Report:"), "{file}: the synthesis-estimate table is printed too: {s}");
     }
 }
 
