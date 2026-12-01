@@ -839,17 +839,30 @@ pub fn route(placed: &Placed7, device: &dyn RouteQuery) -> Result<Routed7, Strin
                     "route: cascade net `{net}` must be exactly CO-driver plus CI-load"
                 ));
             }
-            // The cascade wire reaches only the next slice up the column.
-            // (Adder chains run SLICE_XxYy to SLICE_XxY(y+1); the older
-            // counter chains alternate the two slices of a tile.)
+            // The cascade wire reaches only the next slice up the column:
+            // SLICE_XxYy -> SLICE_XxY(y+1). Anything else is refused rather
+            // than accepted on the hope that a same-tile horizontal link
+            // cascades in silicon.
+            //
+            // G55: the router used to also accept a "paired" same-tile form
+            // (X0 of a CLB feeding X1 of the same tile, and X1 feeding X0 of
+            // the tile above). No build emits it: placement walks
+            // `slice_near` then `slice_above`, which steps within a tile
+            // only when the site names are X0/X1 of one CLB, and in the
+            // xc7z020 numbering that is not the same CLB (the two halves of
+            // a CLB are X2k and X2k+1 elsewhere in the name space). Every
+            // link observed on bram_fill, pico_soc, ibex, mmcm and the
+            // dsp_fill designs is the pure column form; zero paired links
+            // were emitted, so the form was never proven on silicon and is
+            // removed here. If a future placement rule needs it, it comes
+            // back with a board test, not an assumption.
             let drv = eps.iter().find(|e| e.is_driver).map(|e| e.site.as_str()).unwrap_or("");
             let ld = eps.iter().find(|e| !e.is_driver).map(|e| e.site.as_str()).unwrap_or("");
             if let (Some((dx, dy)), Some((lx, ly))) = (parse_site_xy(drv), parse_site_xy(ld)) {
                 let column = lx == dx && ly == dy + 1;
-                let paired = if dx % 2 == 0 { lx == dx + 1 && ly == dy } else { lx + 1 == dx && ly == dy + 1 };
-                if !column && !paired {
+                if !column {
                     return Err(format!(
-                        "route: carry cascade `{net}` ({drv} -> {ld}) violates column adjacency"
+                        "route: carry cascade `{net}` ({drv} -> {ld}) violates column adjacency                          (a CARRY4 chain must step one slice up the same column)"
                     ));
                 }
             }
@@ -1962,6 +1975,52 @@ mod tests {
         };
         let err = route(&bad_placed, &FakeRouter).unwrap_err();
         assert!(err.contains("column adjacency"), "got: {err}");
+    }
+
+    /// G55: the router used to accept a "paired" same-tile cascade link
+    /// (CARRY4 X0 of a CLB driving X1 of the same tile, or X1 driving X0 of
+    /// the tile above) on the never-verified belief that it cascades in
+    /// silicon. No build emits it, so the form is gone: a cascade net whose
+    /// load is beside its driver rather than one slice above is refused.
+    #[test]
+    fn paired_carry_cascade_is_refused() {
+        let mut packed = Packed7::default();
+        packed.carries.push(PackedCarry {
+            name: "c0".into(),
+            cyinit: Some(false),
+            co_net: Some("carry_chain".into()),
+            ..Default::default()
+        });
+        packed.carries.push(PackedCarry {
+            name: "c1".into(),
+            ci_net: "carry_chain".into(),
+            ..Default::default()
+        });
+        // The paired shapes: (driver, load) on the same name-row.
+        for (drv, ld) in [("SLICE_X0Y0", "SLICE_X1Y0"), ("SLICE_X1Y0", "SLICE_X0Y1")] {
+            let placed = Placed7 {
+                packed: packed.clone(),
+                carries: vec![
+                    PlacedCarry { name: "c0".into(), tile: "CLB_X0Y0".into(), site: drv.into() },
+                    PlacedCarry { name: "c1".into(), tile: "CLB_X1Y0".into(), site: ld.into() },
+                ],
+                ..Default::default()
+            };
+            let err = route(&placed, &FakeRouter)
+                .expect_err(&format!("paired cascade {drv} -> {ld} must be refused"));
+            assert!(err.contains("column adjacency"), "{drv} -> {ld}: got {err}");
+        }
+        // The pure column form still routes as a dedicated cascade.
+        let placed = Placed7 {
+            packed,
+            carries: vec![
+                PlacedCarry { name: "c0".into(), tile: "CLB_X0Y0".into(), site: "SLICE_X0Y0".into() },
+                PlacedCarry { name: "c1".into(), tile: "CLB_X0Y1".into(), site: "SLICE_X0Y1".into() },
+            ],
+            ..Default::default()
+        };
+        let r = route(&placed, &FakeRouter).unwrap();
+        assert_eq!(r.nets[0].kind, RouteKind::Cascade);
     }
 
     /// Two chained groups with co-placed FFs/S-LUTs: co net takes the
