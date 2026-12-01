@@ -201,7 +201,8 @@ def ctl_design(name, variants):
         elif var == "pwrdwn":
             pin["PWRDWN"] = "sw[1]"
         elif var == "clkin2":
-            pin["CLKIN2"] = "cb2"; pin["CLKINSEL"] = "sw[2]"; ps.append(".CLKIN2_PERIOD(10.0)")
+            # Vivado DRC REQP-126 (MMCM) / REQP-164 (PLL): a driven CLKINSEL needs RST connected.
+            pin["CLKIN2"] = "cb2"; pin["CLKINSEL"] = "sw[2]"; pin["RST"] = "sw[3]"; ps.append(".CLKIN2_PERIOD(10.0)")
         elif var == "bufgfb":
             post = f"  logic fbg{c}; BUFG ufb{c}(.I(fb{c}), .O(fbg{c}));"; fbin = f"fbg{c}"
         elif var == "drp":
