@@ -31,6 +31,13 @@ pub struct PlacedFf {
     pub d_net: String,
     pub q_net: String,
     pub clk_net: String,
+    /// As [`PackedFf`](crate::pack::PackedFf): tile `NegClk`, `cen`, `s_r`
+    /// nets and the cell's `AsyncSetReset` / `Set_NoReset` bits.
+    pub neg_clk: bool,
+    pub cen_net: Option<String>,
+    pub sr_net: Option<String>,
+    pub sr_async: bool,
+    pub sr_set: bool,
     pub x: u8,
     pub y: u8,
     pub lc: u8,
@@ -378,23 +385,28 @@ pub fn place(packed: &PackedIce) -> Result<PlacedIce, String> {
     }
 
     // 5. Greedy seed: place paired units and singletons near the anchor.
-    //    Clock domains get disjoint tile sets: lutff_global/clk is shared
-    //    per tile, so FFs on different clocks must not share a tile.
+    //    Control sets get disjoint tile sets: the clock, its polarity, the
+    //    enable and the set/reset net are shared by a tile's eight cells, so
+    //    FFs that differ in any of them must not share a tile.
     let (ax, ay) = anchor.unwrap_or((16, 16));
     let tiles = all_logic_tiles();
     let mut ordered: Vec<(u8, u8)> = tiles.clone();
     ordered.sort_by_key(|&(x, y)| {
         (x as i32 - ax as i32).abs() + (y as i32 - ay as i32).abs()
     });
-    // Distinct clocks across FFs, in first-seen order.
-    let mut clocks: Vec<String> = Vec::new();
+    // Distinct control sets across FFs, in first-seen order.
+    type CtlSet = (String, bool, Option<String>, Option<String>);
+    let ctl_set = |ff: &crate::pack::PackedFf| -> CtlSet {
+        (ff.clk_net.clone(), ff.neg_clk, ff.cen_net.clone(), ff.sr_net.clone())
+    };
+    let mut clocks: Vec<CtlSet> = Vec::new();
     for ff in &packed.ffs {
-        if !clocks.contains(&ff.clk_net) {
-            clocks.push(ff.clk_net.clone());
+        if !clocks.contains(&ctl_set(ff)) {
+            clocks.push(ctl_set(ff));
         }
     }
     if clocks.is_empty() {
-        clocks.push("$noclk".to_string());
+        clocks.push(("$noclk".to_string(), false, None, None));
     }
     // Partition the ordered tiles round-robin into per-clock chunks.
     let mut tile_clock: HashMap<(u8, u8), usize> = HashMap::new();
@@ -427,6 +439,7 @@ pub fn place(packed: &PackedIce) -> Result<PlacedIce, String> {
     }
     for (fi, ff) in packed.ffs.iter().enumerate() {
         let mut nets = vec![ff.d_net.clone(), ff.q_net.clone(), ff.clk_net.clone()];
+        nets.extend(ff.cen_net.iter().chain(&ff.sr_net).cloned());
         let mut luts = vec![];
         if let Some(li) = ff_driver_lut[fi] {
             let lut = &packed.luts[li];
@@ -457,8 +470,8 @@ pub fn place(packed: &PackedIce) -> Result<PlacedIce, String> {
     let mut unit_domain = vec![0usize; units.len()];
     for (ui, u) in units.iter().enumerate() {
         if let Some(&fi) = u.ffs.first() {
-            let clk = &packed.ffs[fi].clk_net;
-            unit_domain[ui] = clocks.iter().position(|c| c == clk).unwrap_or(0);
+            let set = ctl_set(&packed.ffs[fi]);
+            unit_domain[ui] = clocks.iter().position(|c| *c == set).unwrap_or(0);
         }
     }
     // Per-domain slot cursors over the partitioned tile list.
@@ -569,6 +582,26 @@ pub fn place(packed: &PackedIce) -> Result<PlacedIce, String> {
                 locked.insert(slot);
             }
         }
+    }
+
+    // A carry tile belongs to the control set of the FFs its chain holds,
+    // so the seeder fills its free cells from that set only.
+    let mut carry_tile_domain: HashMap<(u8, u8), usize> = HashMap::new();
+    for (&ui, s) in &carry_slot {
+        if units[ui].ffs.is_empty() {
+            continue;
+        }
+        let d = unit_domain[ui];
+        if *carry_tile_domain.entry((s.x, s.y)).or_insert(d) != d {
+            return Err(format!(
+                "place: carry chain in tile ({},{}) holds flip-flops of two control sets (clock, enable or set/reset differ)",
+                s.x, s.y
+            ));
+        }
+    }
+    domain_tiles.iter_mut().for_each(Vec::clear);
+    for &t in &ordered {
+        domain_tiles[carry_tile_domain.get(&t).copied().unwrap_or(tile_clock[&t])].push(t);
     }
 
     // Free slots per domain (locked carry slots excluded).
@@ -692,6 +725,11 @@ pub fn place(packed: &PackedIce) -> Result<PlacedIce, String> {
                 d_net: ff.d_net.clone(),
                 q_net: ff.q_net.clone(),
                 clk_net: ff.clk_net.clone(),
+                neg_clk: ff.neg_clk,
+                cen_net: ff.cen_net.clone(),
+                sr_net: ff.sr_net.clone(),
+                sr_async: ff.sr_async,
+                sr_set: ff.sr_set,
                 x: s.x,
                 y: s.y,
                 lc: s.lc,
@@ -721,6 +759,11 @@ mod tests {
                 d_net: "w".into(),
                 q_net: "q".into(),
                 clk_net: "clk".into(),
+                neg_clk: false,
+                cen_net: None,
+                sr_net: None,
+                sr_async: false,
+                sr_set: false,
             }],
             ios: vec![
                 PackedIo {

@@ -141,6 +141,16 @@ fn colbufctrl_bit(kind: TileKind, glb: u8) -> Result<(u8, u8), String> {
 }
 
 /// The `CarryInSet` bit (B1[50]).
+/// The logic tile's `NegClk` bit: its flip-flops take the falling edge.
+fn negclk_bit() -> Result<(u8, u8), String> {
+    tile_db(TileKind::Logic)
+        .iter()
+        .find(|e| matches!(&e.func, crate::db::DbFunc::Other(f) if f == "NegClk"))
+        .and_then(|e| e.bits.first())
+        .map(|b| (b.row, b.bit))
+        .ok_or_else(|| "ice40: no NegClk entry in the logic tile DB".to_string())
+}
+
 fn carry_in_set_bit() -> Result<(u8, u8), String> {
     tile_db(TileKind::Logic)
         .iter()
@@ -245,7 +255,8 @@ pub fn emit_asc(router: &Router, routed: &RoutedIce) -> Result<String, String> {
     // 2. LC config bits.
     // Map (x, y, lc) -> (lut init, has_ff).
     let mut lc_lut: HashMap<(u8, u8, u8), u16> = HashMap::new();
-    let mut lc_ff: HashSet<(u8, u8, u8)> = HashSet::new();
+    // (x, y, lc) -> (Set_NoReset, AsyncSetReset) of the cell's FF.
+    let mut lc_ff: HashMap<(u8, u8, u8), (bool, bool)> = HashMap::new();
     let mut lc_carry: HashSet<(u8, u8, u8)> = HashSet::new();
     for lut in &placed.luts {
         lc_lut.insert((lut.x, lut.y, lut.lc), lut.init);
@@ -253,17 +264,24 @@ pub fn emit_asc(router: &Router, routed: &RoutedIce) -> Result<String, String> {
             lc_carry.insert((lut.x, lut.y, lut.lc));
         }
     }
+    let negclk = negclk_bit()?;
     for ff in &placed.ffs {
-        lc_ff.insert((ff.x, ff.y, ff.lc));
+        lc_ff.insert((ff.x, ff.y, ff.lc), (ff.sr_set, ff.sr_async));
+        if ff.neg_clk {
+            if let Some(t) = tiles.get_mut(&(ff.x, ff.y)) {
+                t.set(negclk.0, negclk.1);
+            }
+        }
     }
     for (&(x, y, lc), &init) in &lc_lut {
         let mut bits = lut4_init_to_lc_bits(init);
-        // Bit 9: DffEnable. Bit 8: CarryEnable.
-        bits[9] = lc_ff.contains(&(x, y, lc));
+        // Bit 9: DffEnable. Bit 8: CarryEnable. Bit 18: Set_NoReset.
+        // Bit 19: AsyncSetReset.
+        let ff = lc_ff.get(&(x, y, lc));
+        bits[9] = ff.is_some();
         bits[8] = lc_carry.contains(&(x, y, lc));
-        // Bits 18, 19: set/reset config (v1: synchronous reset, off).
-        bits[18] = false;
-        bits[19] = false;
+        bits[18] = ff.is_some_and(|f| f.0);
+        bits[19] = ff.is_some_and(|f| f.1);
         if let Some(t) = tiles.get_mut(&(x, y)) {
             // LC_i[j] lives at bank 2i bit (36+j) for j<10, bank 2i+1 bit
             // (36+j-10) for j>=10 (IceStorm logic-tile documentation table).
