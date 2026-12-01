@@ -1638,6 +1638,7 @@ mod tests {
                     pio_col: 63,
                     pio_row: 0,
                     pio: "A".into(),
+                    io_type: None,
                 },
                 PackedEcp5Io {
                     name: "ob_led".into(),
@@ -1649,6 +1650,7 @@ mod tests {
                     pio_col: 76,
                     pio_row: 0,
                     pio: "A".into(),
+                    io_type: None,
                 },
             ],
             alu_chains: vec![PackedEcp5AluChain {

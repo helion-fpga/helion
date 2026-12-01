@@ -1540,9 +1540,8 @@ fn pic_tile_key(
         })
 }
 
-/// Build the IO payloads. Electrical intent is v1 defaults (the pack
-/// worker carries no IO-standard attributes): LVCMOS33, no pull, 8mA
-/// drive on outputs.
+/// Build the IO payloads: the port's IO type from the pack worker
+/// (LVCMOS33 when it has none), no pull, 8mA drive on outputs.
 fn build_ios(
     placed: &place::PlacedEcp5,
     device: &Device,
@@ -1568,7 +1567,7 @@ fn build_ios(
             pic_tile_key,
             pio,
             dir,
-            io_type: "LVCMOS33".to_string(),
+            io_type: placed.packed.ios.iter().find(|p| p.name == io.name).map(|p| p.io_type()).unwrap_or(crate::pack::DEFAULT_IO_TYPE).to_string(),
             pull: IoPull::None,
             drive_ma: 8,
         });
