@@ -175,3 +175,66 @@ v.append("endmodule")
 open(f"{out}/rtl/sweep_pwr4.sv", "w").write("\n".join(v) + "\n")
 open(f"{out}/rtl/sweep_pwr4.xdc", "w").write(open(f"{out}/rtl/sweep_pwr.xdc").read())
 
+
+# ---- control pins (G57): logic-driven RST/PWRDWN/CLKINSEL, CLKIN2, PLL BUFG feedback ----
+# Each CMT is the M=10/D=1, CLKOUT0/20 base; one thing differs. uc0 (MMCM) and
+# uc4 (PLL) are the unchanged base to diff against. sw[*]: Digilent's pins
+# (examples/zedboard_pico_soc.xdc), ci[0]: Pmod JB (above).
+SW = ["F22", "G22", "H22", "F21", "H19"]
+def ctl_design(name, variants):
+    v = [f"module {name}(input logic clk, input logic [0:0] ci, input logic [4:0] sw, output logic [7:0] led);",
+         "  logic cb, cb2; BUFG ubin(.I(clk), .O(cb)); BUFG ubin2(.I(ci[0]), .O(cb2));"]
+    tog = []; lks = []
+    for c, var in enumerate(variants):
+        mmcm = c < 4
+        prim = "MMCME2_ADV" if mmcm else "PLLE2_ADV"
+        ps = [".BANDWIDTH(\"OPTIMIZED\")", ".CLKIN1_PERIOD(10.0)", ".DIVCLK_DIVIDE(1)",
+              f".CLKFBOUT_MULT{'_F' if mmcm else ''}(10{'.0' if mmcm else ''})",
+              f".CLKOUT0_DIVIDE{'_F' if mmcm else ''}(20{'.0' if mmcm else ''})"]
+        pin = {"CLKIN2": "1'b0", "CLKINSEL": "1'b1", "RST": "1'b0", "PWRDWN": "1'b0", "DADDR": "7'd0", "DCLK": "1'b0",
+               "DEN": "1'b0", "DI": "16'd0", "DWE": "1'b0"}
+        if mmcm:
+            pin.update(PSCLK="1'b0", PSEN="1'b0", PSINCDEC="1'b0")
+        fbin = f"fb{c}"; post = None
+        if var == "rst":
+            pin["RST"] = "sw[0]"
+        elif var == "pwrdwn":
+            pin["PWRDWN"] = "sw[1]"
+        elif var == "clkin2":
+            pin["CLKIN2"] = "cb2"; pin["CLKINSEL"] = "sw[2]"; ps.append(".CLKIN2_PERIOD(10.0)")
+        elif var == "bufgfb":
+            post = f"  logic fbg{c}; BUFG ufb{c}(.I(fb{c}), .O(fbg{c}));"; fbin = f"fbg{c}"
+        elif var == "drp":
+            # DRP read/write walker: address and data from a counter, DO folded to an LED.
+            v.append(f"  logic [22:0] dc{c} = '0; logic [15:0] do{c}; logic rdy{c};")
+            v.append(f"  always_ff @(posedge cb) dc{c} <= dc{c} + 1'b1;")
+            pin.update(DCLK="cb", DEN=f"(dc{c}[5:0] == 6'd0)", DWE=f"dc{c}[22]", DADDR=f"dc{c}[12:6]", DI=f"dc{c}[21:6]")
+            ps_extra = f", .DO(do{c}), .DRDY(rdy{c})"
+        elif var == "fineps":
+            ps.append(".CLKOUT0_USE_FINE_PS(\"TRUE\")")
+            pin.update(PSCLK="cb", PSEN="sw[3]", PSINCDEC="sw[4]")
+        elif var == "fbphase":
+            ps.append(".CLKFBOUT_PHASE(90.0)")
+        v.append(f"  logic o{c}, g{c}, fb{c}, lk{c}; logic t{c} = 1'b0; BUFG ug{c}(.I(o{c}), .O(g{c})); always_ff @(posedge g{c}) t{c} <= ~t{c};")
+        if post:
+            v.append(post)
+        tog.append(f"t{c}"); lks.append(f"lk{c}")
+        extra = ps_extra if var == "drp" else ""
+        if var == "drp":
+            tog.append(f"(^do{c}) ^ rdy{c}")
+        if var == "fineps":
+            v.append(f"  logic psd{c};"); extra = f", .PSDONE(psd{c})"; tog.append(f"psd{c}")
+        pins = ", ".join(f".{k}({x})" for k, x in pin.items())
+        v.append(f"  {prim} #({', '.join(ps)}) uc{c}(.CLKIN1(cb), .CLKFBIN({fbin}), .CLKFBOUT(fb{c}), .LOCKED(lk{c}), .CLKOUT0(o{c}),")
+        v.append(f"     {pins}{extra});")
+    v.append(f"  assign led[0] = {' ^ '.join(tog)};")
+    v.append(f"  assign led[7:1] = {{{', '.join(lks[1:])}}} ^ {{6'd0, lk0}};")
+    v.append("endmodule")
+    open(f"{out}/rtl/{name}.sv", "w").write("\n".join(v) + "\n")
+    cx = [l for l in dx] + [l for l in xdc if "ci[0]" in l or "CLOCK_DEDICATED" in l]
+    cx += [f"set_property -dict {{PACKAGE_PIN {p} IOSTANDARD LVCMOS18}} [get_ports {{sw[{i}]}}]" for i, p in enumerate(SW)]
+    cx += ["create_clock -period 10.000 [get_ports {ci[0]}]"]
+    open(f"{out}/rtl/{name}.xdc", "w").write("\n".join(cx) + "\n")
+ctl_design("sweep_ctl", ["base", "rst", "pwrdwn", "clkin2", "base", "rst", "bufgfb", "clkin2"])
+ctl_design("sweep_ctl2", ["base", "drp", "fineps", "fbphase", "base", "drp", "pwrdwn", "base"])
+print("sweep_ctl sweep_ctl2")
