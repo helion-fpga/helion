@@ -555,8 +555,15 @@ mod tests {
     }
 
     #[test]
-    fn single_ff_through_lut_depth_one() {
-        // One passthrough LUT between domains: SINGLE_FF_SYNC depth 1.
+    fn single_ff_through_lut_depth_zero() {
+        // One passthrough LUT between domains is still one capture FF: the
+        // LUT is logic in front of the flop, not a synchronizer stage.
+        //
+        // Measured on Vivado 2017.3 `report_cdc -details` (xc7z020clg484-1):
+        // a buffer between the launch and capture flop reports
+        // `CDC-1 Critical "1-bit unknown CDC circuitry"`, Depth 0, and
+        // Vivado's netlist for it holds 2 FDREs and no LUT (the buffer is
+        // optimized away), the same answer as a direct Q->D capture.
         let mut d = Design::new("t");
         d.add_port("clk_a", PortDir::In);
         d.add_port("clk_b", PortDir::In);
@@ -568,12 +575,60 @@ mod tests {
         buf_lut(&mut d, "buf0", "launch_q", "cap_d");
         let clks = two_clocks();
         let xs = crossings_of(&d, &clks);
-        let single = of_class(&xs, CdcClass::SingleFfSync);
-        assert_eq!(single.len(), 1, "{xs:?}");
-        assert_eq!(single[0].severity, CdcSeverity::Critical);
-        assert_eq!(single[0].check, "CDC-10");
-        assert_eq!(single[0].sync_depth, 1);
-        assert!(of_class(&xs, CdcClass::UnsyncCrossing).is_empty());
+        let unsync = of_class(&xs, CdcClass::UnsyncCrossing);
+        assert_eq!(unsync.len(), 1, "{xs:?}");
+        assert_eq!(unsync[0].severity, CdcSeverity::Critical);
+        assert_eq!(unsync[0].check, "CDC-10");
+        assert_eq!(unsync[0].sync_depth, 0);
+        assert!(of_class(&xs, CdcClass::SingleFfSync).is_empty());
+    }
+
+    #[test]
+    fn direct_q_and_lut_on_d_agree() {
+        // The vendor's answer must not depend on the mapper's choice of
+        // putting a LUT on the capture flop's D path. Vivado 2017.3
+        // `report_cdc -details` on xc7z020clg484-1 reports both of these as
+        // `CDC-1 Critical "1-bit unknown CDC circuitry"`, Depth 0; for the
+        // LUT form its netlist held 2 FDREs and no LUT at all.
+        let mut shapes = Vec::new();
+        // Q -> D directly.
+        {
+            let mut d = Design::new("t");
+            d.add_port("clk_a", PortDir::In);
+            d.add_port("clk_b", PortDir::In);
+            ff(&mut d, "launch", "clk_a", "launch_d");
+            d.add_cell("cap", CellKind::Hff);
+            d.connect("clk_b", "cap", "CLK");
+            d.connect("launch_q", "cap", "D");
+            d.connect("cap_q", "cap", "Q");
+            shapes.push(("direct", d));
+        }
+        // Q -> buffer LUT -> D.
+        {
+            let mut d = Design::new("t");
+            d.add_port("clk_a", PortDir::In);
+            d.add_port("clk_b", PortDir::In);
+            ff(&mut d, "launch", "clk_a", "launch_d");
+            d.add_cell("cap", CellKind::Hff);
+            d.connect("clk_b", "cap", "CLK");
+            d.connect("cap_d", "cap", "D");
+            d.connect("cap_q", "cap", "Q");
+            buf_lut(&mut d, "buf0", "launch_q", "cap_d");
+            shapes.push(("lut", d));
+        }
+        let clks = two_clocks();
+        for (shape, d) in &shapes {
+            let xs = crossings_of(d, &clks);
+            let unsync = of_class(&xs, CdcClass::UnsyncCrossing);
+            assert_eq!(unsync.len(), 1, "{shape}: {xs:?}");
+            assert_eq!(unsync[0].severity, CdcSeverity::Critical, "{shape}");
+            assert_eq!(unsync[0].check, "CDC-10", "{shape}");
+            assert_eq!(unsync[0].sync_depth, 0, "{shape}");
+            assert!(
+                of_class(&xs, CdcClass::SingleFfSync).is_empty(),
+                "{shape}: a LUT on D must not make a synchronizer stage"
+            );
+        }
     }
 
     #[test]
