@@ -137,7 +137,8 @@ class Composer:
                 if not (x0 <= g["grid_x"] <= x1 and y0 <= g["grid_y"] <= y1):
                     continue
                 for dst, k in self.fwd(g["type"]).get(w, ()):
-                    if k == "bid":
+                    # BRAM cascade wires need CASCOUT_*_ACTIVE in the tile below; keep off them.
+                    if k == "bid" or "_CASC" in dst:
                         continue
                     m = self.fab.node(t, dst)
                     if m in prev or (m != target and not self.free(m)):
@@ -236,6 +237,11 @@ def vec(name: str, value: int, n: int) -> list[str]:
     return [f"{name}[{i}]" for i in range(n) if value >> i & 1]
 
 
+def zlatch(name: str, value: int) -> list[str]:
+    """INIT/SRVAL of an 18-bit port as X-Ray `Z` bits: inverted, field bit i = latch bit 17 - i."""
+    return [f"{name}[{i}]" for i in range(18) if not value >> (17 - i) & 1]
+
+
 def build(db: Db, base: str, out: str, cfg: dict) -> list[str]:
     """Compose one RAM design: returns its feature list (for negative edits)."""
     c = Composer(db, base)
@@ -244,8 +250,8 @@ def build(db: Db, base: str, out: str, cfg: dict) -> list[str]:
     wp = "BRAM_FIFO18_" if half == "RAMB18_Y0" else "BRAM_RAMB18_"
     pin = lambda p: c.node(tile, wp + p)
     F = {"IN_USE", *cfg["features"], *(f"ZINV_{p}" for p in cfg["zinv"])}
-    F |= set(vec("ZINIT_A", ~cfg.get("init_a", 0), 18)) | set(vec("ZINIT_B", ~cfg.get("init_b", 0), 18))
-    F |= set(vec("ZSRVAL_A", ~0, 18)) | set(vec("ZSRVAL_B", ~0, 18))
+    F |= set(zlatch("ZINIT_A", cfg.get("init_a", 0))) | set(zlatch("ZINIT_B", cfg.get("init_b", 0)))
+    F |= set(zlatch("ZSRVAL_A", 0)) | set(zlatch("ZSRVAL_B", 0))
     F |= {f"INIT_{i // 256:02X}[{i % 256:03d}]" for i in range(16384) if cfg["data"] >> i & 1}
     F |= {f"INITP_{i // 256:02X}[{i % 256:03d}]" for i in range(2048) if cfg["parity"] >> i & 1}
     c.active.setdefault(tile, set()).update(f"{half}.{f}" for f in F)
@@ -335,7 +341,7 @@ endmodule
     init_a, init_b = 0x0000A, 0x00005
     out["sdp36"] = dict(
         half="RAMB18_Y0", data=data, parity=par, init_a=init_a, init_b=init_b,
-        features=["SDP_READ_WIDTH_36", "SDP_WRITE_WIDTH_36"],
+        features=["SDP_READ_WIDTH_36", "SDP_WRITE_WIDTH_36", "READ_WIDTH_B_18", "WRITE_WIDTH_A_18", "WRITE_WIDTH_B_18"],
         zinv=["CLKARDCLK", "CLKBWRCLK", "ENARDEN", "ENBWREN", "RSTRAMARSTRAM", "RSTRAMB"],
         clocks=["CLKARDCLK", "CLKBWRCLK"],
         nets=[(f"ADDRARDADDR{5 + i}", sw[i]) for i in range(4)] + [(f"ADDRBWRADDR{5 + i}", sw[4 + i]) for i in range(4)]

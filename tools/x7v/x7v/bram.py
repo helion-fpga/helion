@@ -21,13 +21,23 @@ What the model rests on (no Helion code):
   and parity bits [a*p + p-1 : a*p] of the 2 Kb parity array (p = 0, 0, 0,
   1, 2, 4); INIT_xx holds data bits [256*xx + 255 : 256*xx], INITP_xx
   parity bits.
-* X-Ray feature naming: `Z` features are stored inverted (ZINIT_A[i] set
-  means INIT_A[i] = 0), `ZINV_<pin>` set means the pin is not inverted.
+* X-Ray feature naming: `Z` features are stored inverted, `ZINV_<pin>` set
+  means the pin is not inverted. `ZINIT_x` / `ZSRVAL_x` are also bit-reversed:
+  field bit i set means latch bit 17 - i is 0, and a 9-bit port's parity
+  (INIT bit 8) is latch bit 16 (measured on Vivado 2017.3 builds,
+  tools/x7v/tests/ramb36_gen.py ramb18_probe: 16 of 16 values).
 
 Reported as errors rather than guessed (none is needed for a plain RAM or
 ROM): FIFO mode, ECC, RAMB36 cascade, RAMB36 1-bit width mode (the halves'
-address-LSB select), per-byte write enables, WRITE_FIRST with different
-read and write widths on one port, and SDP with DOA_REG != DOB_REG.
+address-LSB select), WRITE_FIRST with different read and write widths on
+one port, and SDP with DOA_REG != DOB_REG.
+
+Write enables: each site lane (`WEA0..3`, `WEBWE0..7`) gates one nibble of
+the half's row (bits 4l..4l+3 of a 16-bit row, of a 32-bit row for the
+36-bit SDP write), and parity bit j of half h is gated by lane 2j + h. This
+is the one rule that fits every wiring Vivado 2017.3 chose
+(tools/x7v/tests/ramb36_gen.py): RAMB18 x18 WE[k] -> lanes 2k, 2k+1;
+RAMB36 x36 WE[k] -> lane k of both halves; RAMB36 x18 WE[0] -> lanes 0, 2.
 """
 from __future__ import annotations
 
@@ -80,8 +90,13 @@ def _width(F: set, key: str) -> int:
     return ws[0] if len(ws) == 1 else 1
 
 
-def _vec(F: set, name: str, n: int) -> int:
-    return sum(1 << i for i in range(n) if f"{name}[{i}]" in F)
+def latch(F: set, name: str, width: int) -> int:
+    """`ZINIT_x` / `ZSRVAL_x` bits -> the port's INIT / SRVAL (module doc)."""
+    v = sum(1 << (17 - i) for i in range(18) if f"{name}[{i}]" not in F)
+    if width == 9:
+        b8, b16 = v >> 8 & 1, v >> 16 & 1
+        v = v & ~(1 << 8 | 1 << 16) | b8 << 16 | b16 << 8
+    return v
 
 
 def decode_half(F: set) -> Half:
@@ -96,18 +111,19 @@ def decode_half(F: set) -> Half:
             else:
                 data |= 1 << bit
     wm = lambda p: next((m for m in WRITE_MODES[1:] if f"WRITE_MODE_{p}_{m}" in F), "WRITE_FIRST")
-    full = (1 << 18) - 1
+    ra = 36 if "SDP_READ_WIDTH_36" in F else _width(F, "READ_WIDTH_A")
+    rb = _width(F, "READ_WIDTH_B")
     return Half(
         in_use="IN_USE" in F,
-        ra=36 if "SDP_READ_WIDTH_36" in F else _width(F, "READ_WIDTH_A"),
-        rb=_width(F, "READ_WIDTH_B"),
+        ra=ra,
+        rb=rb,
         wa=_width(F, "WRITE_WIDTH_A"),
         wb=36 if "SDP_WRITE_WIDTH_36" in F else _width(F, "WRITE_WIDTH_B"),
         wmode_a=wm("A"), wmode_b=wm("B"),
         doa_reg="DOA_REG" in F, dob_reg="DOB_REG" in F,
         regce_pri_a="RSTREG_PRIORITY_A_REGCE" in F, regce_pri_b="RSTREG_PRIORITY_B_REGCE" in F,
-        init_a=full ^ _vec(F, "ZINIT_A", 18), init_b=full ^ _vec(F, "ZINIT_B", 18),
-        srval_a=full ^ _vec(F, "ZSRVAL_A", 18), srval_b=full ^ _vec(F, "ZSRVAL_B", 18),
+        init_a=latch(F, "ZINIT_A", ra), init_b=latch(F, "ZINIT_B", rb),
+        srval_a=latch(F, "ZSRVAL_A", ra), srval_b=latch(F, "ZSRVAL_B", rb),
         data=data, parity=par, fifo="FIFO_MODE" in F,
         zinv=frozenset(f[5:] for f in F if f.startswith("ZINV_")))
 
@@ -153,14 +169,6 @@ def model_ramb36(x, s, nl):
     bad = sorted(f"RAMB36.{f}" for f in s.features if f"RAMB36.{f}" in UNMODELLED_TILE)
     if bad:
         x.errors.append(f"{s.name}: RAMB36 mode not modelled: {bad}")
-
-
-def _net(x, d: tuple) -> tuple:
-    """A slice's xMUX output set to O6 is the LUT's O6 net itself (Vivado
-    feeds one write enable to WEA0..3 from both pins)."""
-    if d[0] == "site" and d[2] in ("AMUX", "BMUX", "CMUX", "DMUX") and f"{d[2][0]}OUTMUX.O6" in x.sites[d[1]].features:
-        return ("site", d[1], d[2][0])
-    return d
 
 
 def model_ramb18(x, s, nl):
@@ -210,6 +218,13 @@ def model_ramb18(x, s, nl):
         return "{" + ",".join(inp(f"{pin}{i}", what) if i < used else "1'b0" for i in reversed(range(n))) + "}"
 
     sdp_r, sdp_w = h.ra == 36, h.wb == 36
+    # Vivado's 36-bit SDP sides (ramb18_probe s36, ramb36_probe sdp72): the read
+    # also sets READ_WIDTH_B_18, the write WRITE_WIDTH_A_18 and _B_18. Without
+    # them the half is in a mode no Vivado build uses.
+    for on, need in ((sdp_r, ("READ_WIDTH_B_18",)), (sdp_w, ("WRITE_WIDTH_A_18", "WRITE_WIDTH_B_18"))):
+        missing = [f for f in need if on and f not in s.features]
+        if missing:
+            err(f"36-bit SDP without {missing} (Vivado always sets them)")
     if sdp_r and h.doa_reg != h.dob_reg:
         err("SDP read with DOA_REG != DOB_REG not modelled")
     shift = {1: 0, 2: 1, 4: 2, 9: 3, 18: 4, 36: 5}
@@ -224,24 +239,20 @@ def model_ramb18(x, s, nl):
         # SDP: port A only reads (all 36 bits), port B only writes.
         reads = not (p == "B" and (sdp_r or sdp_w))
         writes = not (p == "A" and (sdp_r or sdp_w))
-        c = dict(CLK="1'b0", EN="1'b0", WE="1'b0", RSTRAM="1'b0", REGCLK="1'b0", REGCE="1'b0", RSTREG="1'b0",
+        c = dict(CLK="1'b0", EN="1'b0", WE="8'b0", RSTRAM="1'b0", REGCLK="1'b0", REGCE="1'b0", RSTREG="1'b0",
                  ADDR="14'b0")
         clk = clock(clk_p)
         en = inp(en_p, "enable", True) if clk else "1'b0"
         if en not in ("1'b0", "(~1'b1)"):
             c.update(CLK=clk, EN=en, RSTRAM=inp(rstram_p, "output latch reset", True))
             if writes:
+                # One enable per site lane (nibble of the row; see the Verilog model).
                 wes = [inp(f"{we_p}{i}", "write enable") for i in range(8 if sdp_w else 4)]
-                if len({_net(x, x.driver(x.fab.node(s.tile, f"{wp}{we_p}{i}"))) for i in range(len(wes))}) > 1:
-                    err(f"per-byte write enables not modelled ({we_p}0..{len(wes) - 1} = {wes})")
-                writes = wes[0] != "1'b0"
-                c["WE"] = wes[0] if writes else "1'b0"
+                writes = any(w != "1'b0" for w in wes)
+                c["WE"] = "{" + ",".join(reversed(wes + ["1'b0"] * (8 - len(wes)))) + "}" if writes else "8'b0"
             used_w = [w for w, on in ((rw, reads), (ww, writes)) if on]
             lo = min(shift[w] for w in used_w) if used_w else 14
             c["ADDR"] = "{" + ",".join(inp(f"{addr_p}{i}", "address") if i >= lo else "1'b0" for i in reversed(range(14))) + "}"
-            wmode = h.wmode_a if p == "A" else h.wmode_b
-            if reads and writes and wmode == "WRITE_FIRST" and rw != ww:
-                err(f"port {p} WRITE_FIRST with read width {rw} != write width {ww} not modelled")
             if reads and (h.doa_reg if p == "A" else h.dob_reg):
                 regclk = clock(regclk_p)
                 if regclk:
@@ -267,7 +278,7 @@ def model_ramb18(x, s, nl):
             bits.append(o)
         outs[port] = "{" + ",".join(bits) + "}"
     wmi = {m: i for i, m in enumerate(WRITE_MODES)}
-    params = dict(RA=h.ra, RB=h.rb, WA=h.wa, WB=h.wb, WMA=wmi[h.wmode_a], WMB=wmi[h.wmode_b],
+    params = dict(HALF=int(half == "RAMB18_Y1"), RA=h.ra, RB=h.rb, WA=h.wa, WB=h.wb, WMA=wmi[h.wmode_a], WMB=wmi[h.wmode_b],
                   DOA_REG=int(h.doa_reg), DOB_REG=int(h.dob_reg), PRIA=int(h.regce_pri_a), PRIB=int(h.regce_pri_b),
                   INIT_A=f"18'h{h.init_a:05x}", INIT_B=f"18'h{h.init_b:05x}",
                   SRVAL_A=f"18'h{h.srval_a:05x}", SRVAL_B=f"18'h{h.srval_b:05x}",
@@ -288,14 +299,15 @@ VERILOG_MODEL = r"""
 // 2 NO_CHANGE. Memory is written with nonblocking assignments, so a read on
 // the other port in the same instant sees the old word.
 module x7v_ramb18 #(
+  parameter integer HALF = 0,
   parameter integer RA = 1, RB = 1, WA = 1, WB = 1, WMA = 0, WMB = 0,
   parameter integer DOA_REG = 0, DOB_REG = 0, PRIA = 0, PRIB = 0,
   parameter [17:0] INIT_A = 0, INIT_B = 0, SRVAL_A = 0, SRVAL_B = 0,
   parameter [16383:0] DATA = 0,
   parameter [2047:0] PAR = 0
 )(
-  input CLKA, ENA, WEA, RSTRAMA, REGCLKA, REGCEA, RSTREGA, input [13:0] ADDRA, input [15:0] DIA, input [1:0] DIPA,
-  input CLKB, ENB, WEB, RSTRAMB, REGCLKB, REGCEB, RSTREGB, input [13:0] ADDRB, input [15:0] DIB, input [1:0] DIPB,
+  input CLKA, ENA, RSTRAMA, REGCLKA, REGCEA, RSTREGA, input [7:0] WEA, input [13:0] ADDRA, input [15:0] DIA, input [1:0] DIPA,
+  input CLKB, ENB, RSTRAMB, REGCLKB, REGCEB, RSTREGB, input [7:0] WEB, input [13:0] ADDRB, input [15:0] DIB, input [1:0] DIPB,
   output [15:0] DOA, output [1:0] DOPA, output [15:0] DOB, output [1:0] DOPB
 );
   function integer dw(input integer w); dw = w == 36 ? 32 : w == 18 ? 16 : w == 9 ? 8 : w; endfunction
@@ -325,8 +337,31 @@ module x7v_ramb18 #(
   function [35:0] val(input integer w, input [17:0] va, input [17:0] vb);
     val = w == 36 ? {vb[17:16], va[17:16], vb[15:0], va[15:0]} : word(w, va, va >> dw(w));
   endfunction
-  wire [31:0] wdA = WB == 36 ? {DIB, DIA} : DIA;
-  wire [3:0] wpA = WB == 36 ? {DIPB, DIPA} : DIPA;
+  // Write-enable lane of data bit m / parity bit m of the array for width w:
+  // the nibble of its row, and lane 2j + HALF for the row's parity bit j.
+  function integer dl(input integer w, input integer m); dl = w == 36 ? (m % 32) / 4 : (m % 16) / 4; endfunction
+  function integer pl(input integer w, input integer m); pl = 2 * (w == 36 ? m % 4 : m % 2) + HALF; endfunction
+  // The read-width (rw) word at a after a write-width (ww) write of d/p under
+  // lane enables we: what WRITE_FIRST shows (unisim RAMB18E1, mixed widths too).
+  function [35:0] merged(input integer rw, input integer ww, input [13:0] a, input [31:0] d, input [3:0] p, input [7:0] we);
+    integer i, kr, kw, m;
+    begin
+      merged = rd(rw, a);
+      kr = a >> sh(rw);
+      kw = a >> sh(ww);
+      for (i = 0; i < dw(ww); i = i + 1) begin
+        m = kw * dw(ww) + i - kr * dw(rw);
+        if (we[dl(ww, kw * dw(ww) + i)] && m >= 0 && m < dw(rw)) merged[m] = d[i];
+      end
+      for (i = 0; i < pw(ww); i = i + 1) begin
+        m = kw * pw(ww) + i - kr * pw(rw);
+        if (we[pl(ww, kw * pw(ww) + i)] && m >= 0 && m < pw(rw)) merged[32 + m] = p[i];
+      end
+    end
+  endfunction
+  // Port B's write word: DIB (TDP), or {DIB, DIA} for the 36-bit SDP write.
+  wire [31:0] wdB = WB == 36 ? {DIB, DIA} : DIB;
+  wire [3:0] wpB = WB == 36 ? {DIPB, DIPA} : DIPB;
   reg [35:0] la, lb, qa, qb;
   integer i, ka, kb;
   initial begin
@@ -334,24 +369,25 @@ module x7v_ramb18 #(
     la = val(RA, INIT_A, INIT_B); qa = la;
     lb = val(RB, INIT_B, INIT_B); qb = lb;
   end
+  wire wa = |WEA, wb = |WEB;
   always @(posedge CLKA) if (ENA) begin
     if (RSTRAMA) la <= val(RA, SRVAL_A, SRVAL_B);
-    else if (!(WEA && WMA == 2)) la <= (WEA && WMA == 0) ? word(WA, DIA, DIPA) : rd(RA, ADDRA);
-    if (WEA) begin
+    else if (!(wa && WMA == 2)) la <= (wa && WMA == 0) ? merged(RA, WA, ADDRA, DIA, DIPA, WEA) : rd(RA, ADDRA);
+    if (wa) begin
       ka = ADDRA >> sh(WA);
-      for (i = 0; i < dw(WA); i = i + 1) mem[ka * dw(WA) + i] <= DIA[i];
-      for (i = 0; i < pw(WA); i = i + 1) par[ka * pw(WA) + i] <= DIPA[i];
+      for (i = 0; i < dw(WA); i = i + 1) if (WEA[dl(WA, ka * dw(WA) + i)]) mem[ka * dw(WA) + i] <= DIA[i];
+      for (i = 0; i < pw(WA); i = i + 1) if (WEA[pl(WA, ka * pw(WA) + i)]) par[ka * pw(WA) + i] <= DIPA[i];
     end
   end
   always @(posedge CLKB) if (ENB) begin
     // In SDP mode port B only writes; its output latch is not a read port.
     if (RA == 36 || WB == 36) ;
     else if (RSTRAMB) lb <= val(RB, SRVAL_B, SRVAL_B);
-    else if (!(WEB && WMB == 2)) lb <= (WEB && WMB == 0) ? word(WB, DIB, DIPB) : rd(RB, ADDRB);
-    if (WEB) begin
+    else if (!(wb && WMB == 2)) lb <= (wb && WMB == 0) ? merged(RB, WB, ADDRB, DIB, DIPB, WEB) : rd(RB, ADDRB);
+    if (wb) begin
       kb = ADDRB >> sh(WB);
-      for (i = 0; i < dw(WB); i = i + 1) mem[kb * dw(WB) + i] <= wdA[i];
-      for (i = 0; i < pw(WB); i = i + 1) par[kb * pw(WB) + i] <= wpA[i];
+      for (i = 0; i < dw(WB); i = i + 1) if (WEB[dl(WB, kb * dw(WB) + i)]) mem[kb * dw(WB) + i] <= wdB[i];
+      for (i = 0; i < pw(WB); i = i + 1) if (WEB[pl(WB, kb * pw(WB) + i)]) par[kb * pw(WB) + i] <= wpB[i];
     end
   end
   always @(posedge REGCLKA) if (RSTREGA && (PRIA == 0 || REGCEA)) qa <= val(RA, SRVAL_A, SRVAL_B); else if (REGCEA) qa <= la;
