@@ -217,7 +217,7 @@ pub fn from_routed(design: &Design, routed: &Routed, dev: &Device, rep: &Hl10Rep
         ),
     );
     if tr.active {
-        view_fill::fill_congestion(&mut v, "helion-route tracks", crate::view_xilinx7::CONGESTION_THRESHOLD_PCT);
+        view_fill::fill_congestion(&mut v, "helion-route tracks", crate::view::congestion_threshold_pct(crate::Family::Helion));
     }
 
     // Utilization rows.

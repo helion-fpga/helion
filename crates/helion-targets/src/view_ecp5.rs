@@ -259,7 +259,7 @@ pub fn from_routed(part: &str, design: &Design, dev: &Device, p: &PlacedEcp5, ro
         "usage",
         Provenance::new("helion-ecp5 route", "occupied sites per grid position; H and V span wires a routed arc drives there, apart, against the H and V wires the position's routing muxes can drive (tile-internal H00/V00 stubs left out)", SCOPE),
     );
-    view_fill::fill_congestion(&mut v, "helion-ecp5 route", crate::view_xilinx7::CONGESTION_THRESHOLD_PCT);
+    view_fill::fill_congestion(&mut v, "helion-ecp5 route", crate::view::congestion_threshold_pct(crate::Family::Ecp5));
 
     // Utilization rows.
     let c = dev.counts();

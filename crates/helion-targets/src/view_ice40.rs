@@ -264,7 +264,7 @@ pub fn from_routed(part: &str, design: &Design, routed: &RoutedIce, router: &Rou
             SCOPE,
         ),
     );
-    view_fill::fill_congestion(&mut v, "helion-ice40 route", crate::view_xilinx7::CONGESTION_THRESHOLD_PCT);
+    view_fill::fill_congestion(&mut v, "helion-ice40 route", crate::view::congestion_threshold_pct(crate::Family::Ice40));
 
     // Utilization rows against the HX8K capacities.
     let used = [k.luts.len(), k.ffs.len(), k.rams.len(), k.ios.len(), k.plls.len(), k.clks.len()];
