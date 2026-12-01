@@ -73,6 +73,22 @@ pub fn fill_schematic(
     view.schematic.push(imp);
 }
 
+/// Put a run's elaborated netlist in the RTL stage (replacing the reason
+/// [`fill_schematic`] recorded), or name why the run has none. `engine` is
+/// the front end that elaborated it.
+pub fn set_rtl(view: &mut ImplView, rtl: Result<&Design, &str>, engine: &str) {
+    view.schematic.retain(|n| n.stage != NetlistStage::Rtl);
+    view.missing.remove(NetlistStage::Rtl.section());
+    match rtl {
+        Ok(r) => {
+            let kind = |c: &helion_ir::Cell, pins: &[NetlistPin]| primitive_name(c, pins, ["RTL_REG", "IBUF", "OBUF", "BUFG", "RTL_RAM", "RTL_MULT", "RTL_ADD"]);
+            view.schematic.insert(0, SchematicNetlist::from_ir(r, NetlistStage::Rtl, kind, is_output_pin));
+            view.set_provenance(NetlistStage::Rtl.section(), Provenance::new(engine, "elaborated word-level netlist before bit blasting: one cell per operator, register and constant", "this run's sources"));
+        }
+        Err(why) => view.mark_missing(NetlistStage::Rtl.section(), why),
+    }
+}
+
 /// Whether a pin of a Helion IR cell drives its net: the cell's `OUT_PINS`
 /// list when it has one, else the usual output pin names.
 // shortcut: name-based for primitives without OUT_PINS; a new primitive with other output names reads as all inputs until it is listed here.

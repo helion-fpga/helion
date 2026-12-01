@@ -367,7 +367,7 @@ pub fn from_routed(part: &str, design: &Design, routed: &RoutedIce, router: &Rou
     v.mark_missing("board", "Helion's board table (boards/*.xdc) has no iCE40 board");
     view_fill::fill_schematic(
         &mut v,
-        Err("the helion-sv front end that builds iCE40 designs bit-blasts while it elaborates and keeps no word-level netlist"),
+        Err("this run was handed only the synthesized netlist, so it has no elaborated netlist"),
         design,
         |c, pins| view_fill::primitive_name(c, pins, ["SB_DFF", "SB_IO", "SB_IO", "SB_GB", "SB_RAM40_4K", "SB_MAC16", "SB_CARRY"]),
         view_fill::is_output_pin,
