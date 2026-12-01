@@ -10,6 +10,7 @@
 //! - `Mac27` and `Ila` are loud errors: HX8K has no DSP blocks and no ILA.
 
 use helion_ir::{intern, resolve, CellKind, Design};
+use std::collections::HashSet;
 
 /// A packed iCE40 LUT4 (one logic cell, combinational).
 #[derive(Clone, Debug)]
@@ -51,12 +52,26 @@ pub struct CarryChain {
 }
 
 /// A packed iCE40 flip-flop (one logic cell, sequential).
+///
+/// The clock, its polarity, the enable and the set/reset net are shared by
+/// the eight cells of a logic tile (`lutff_global/*`, `NegClk`); whether the
+/// set/reset is asynchronous and which value it loads are per cell.
 #[derive(Clone, Debug)]
 pub struct PackedFf {
     pub name: String,
     pub d_net: String,
     pub q_net: String,
     pub clk_net: String,
+    /// Falling-edge clock (`CLK_INV`): the tile's `NegClk` bit.
+    pub neg_clk: bool,
+    /// Active-high clock enable on `lutff_global/cen`; `None` loads every edge.
+    pub cen_net: Option<String>,
+    /// Active-high set/reset on `lutff_global/s_r`.
+    pub sr_net: Option<String>,
+    /// The set/reset acts at once (`AsyncSetReset`), not at the clock edge.
+    pub sr_async: bool,
+    /// The set/reset loads 1 (`Set_NoReset`), else 0.
+    pub sr_set: bool,
 }
 
 /// A packed SB_IO block.
@@ -505,9 +520,29 @@ fn decompose_lut6(name: &str, init: u64, inputs: &[Option<String>; 6]) -> Result
 }
 
 /// Pack a [`Design`] into iCE40 primitives.
+/// LUT4 truth table of `!in_0`.
+const LUT_NOT_IN0: u16 = 0x5555;
+/// LUT4 truth table of `in_0 | in_1`.
+const LUT_OR_IN01: u16 = 0xEEEE;
+
+/// Output net of a flip-flop control LUT computing `init` over `ins`
+/// (`in_0`, `in_1`, ...); one LUT per distinct function and inputs.
+fn ctl_lut(luts: &mut Vec<PackedLut>, made: &mut HashSet<String>, init: u16, ins: &[&str]) -> String {
+    let net = format!("$ffctl_{init:04x}${}", ins.join("$"));
+    if made.insert(net.clone()) {
+        let mut input_nets: [Option<String>; 4] = Default::default();
+        for (slot, n) in input_nets.iter_mut().zip(ins) {
+            *slot = Some(n.to_string());
+        }
+        luts.push(PackedLut { name: net.clone(), init, input_nets, output_net: net.clone(), carry: None });
+    }
+    net
+}
+
 pub fn pack(netlist: &Design) -> Result<PackedIce, String> {
     let pins = netlist.pin_index();
     let mut out = PackedIce::default();
+    let mut ctl_made: HashSet<String> = HashSet::new();
     // Carry4 cells are collected first: chains reference each other via
     // CI/CO[3] regardless of cell order; emission happens after the loop.
     let mut carry_cells: Vec<Carry4Data> = Vec::new();
@@ -536,49 +571,64 @@ pub fn pack(netlist: &Design) -> Result<PackedIce, String> {
                 out.luts.append(&mut luts);
             }
             CellKind::Hff => {
-                let need = |pin: &str| {
-                    pins.net_on(resolve(cell.name), pin)
-                        .map(|s| resolve(s).to_string())
-                        .ok_or_else(|| format!("pack: FF {} has no {pin} net", resolve(cell.name)))
+                let name = resolve(cell.name);
+                let net = |pin: &str| pins.net_on(name, pin).map(|s| resolve(s).to_string());
+                let need = |pin: &str| net(pin).ok_or_else(|| format!("pack: FF {name} has no {pin} net"));
+                let attr = |k: &str| cell.attrs.get(k);
+                let (sr_net, sr_async, sr_set) = match (net("ARST"), net("SR")) {
+                    (Some(_), Some(_)) => {
+                        return Err(format!(
+                            "pack: FF {name} has an asynchronous (ARST) and a synchronous (SR) reset; an iCE40 logic cell has one set/reset"
+                        ))
+                    }
+                    (Some(a), None) => {
+                        let a = match attr("ARST_LEVEL") {
+                            Some("0") => ctl_lut(&mut out.luts, &mut ctl_made, LUT_NOT_IN0, &[&a]),
+                            _ => a,
+                        };
+                        (Some(a), true, attr("ARST_VAL") == Some("1"))
+                    }
+                    (None, Some(s)) => (Some(s), false, attr("SRVAL") == Some("1")),
+                    (None, None) => (None, false, false),
+                };
+                // The IR's synchronous SR wins over CE; iCE40's only acts
+                // while the enable is high, so the enable becomes CE | SR.
+                let cen_net = match (net("CE"), &sr_net) {
+                    (Some(ce), Some(sr)) if !sr_async => Some(ctl_lut(&mut out.luts, &mut ctl_made, LUT_OR_IN01, &[&ce, sr])),
+                    (ce, _) => ce,
                 };
                 out.ffs.push(PackedFf {
-                    name: resolve(cell.name).to_string(),
+                    name: name.to_string(),
                     d_net: need("D")?,
                     q_net: need("Q")?,
                     clk_net: need("CLK")?,
+                    neg_clk: attr("CLK_INV") == Some("1"),
+                    cen_net,
+                    sr_net,
+                    sr_async,
+                    sr_set,
                 });
             }
-            CellKind::IobOut => {
+            CellKind::IobOut | CellKind::IobIn => {
+                let cname = resolve(cell.name);
+                let out_dir = matches!(cell.kind, CellKind::IobOut);
+                let (fabric_pin, what) = if out_dir { ("I", "OBUF") } else { ("O", "IBUF") };
                 let net = resolve(pins
-                    .net_on(resolve(cell.name), "I")
-                    .ok_or_else(|| format!("pack: OBUF {} has no I net", resolve(cell.name)))?)
+                    .net_on(cname, fabric_pin)
+                    .ok_or_else(|| format!("pack: {what} {cname} has no {fabric_pin} net"))?)
                 .to_string();
-                let port = resolve(pins
-                    .net_on(resolve(cell.name), "PAD")
-                    .unwrap_or(cell.name))
-                .to_string();
+                let port = crate::io::io_port_name(netlist, cname).unwrap_or_else(|| cname.to_string());
+                // A LOC on the IO cell (set from a PCF by io::bind_pcf) wins
+                // over the port's LOC and the breakout-board naming.
+                let pin = match cell.attrs.get("LOC") {
+                    Some(loc) => loc.to_string(),
+                    None => resolve_pin(netlist, &port)?,
+                };
                 out.ios.push(PackedIo {
-                    name: resolve(cell.name).to_string(),
-                    pin: resolve_pin(netlist, &port)?,
+                    name: cname.to_string(),
+                    pin,
                     port,
-                    dir: IoDir::Out,
-                    net,
-                });
-            }
-            CellKind::IobIn => {
-                let net = resolve(pins
-                    .net_on(resolve(cell.name), "O")
-                    .ok_or_else(|| format!("pack: IBUF {} has no O net", resolve(cell.name)))?)
-                .to_string();
-                let port = resolve(pins
-                    .net_on(resolve(cell.name), "PAD")
-                    .unwrap_or(cell.name))
-                .to_string();
-                out.ios.push(PackedIo {
-                    name: resolve(cell.name).to_string(),
-                    pin: resolve_pin(netlist, &port)?,
-                    port,
-                    dir: IoDir::In,
+                    dir: if out_dir { IoDir::Out } else { IoDir::In },
                     net,
                 });
             }
