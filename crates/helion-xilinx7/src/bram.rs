@@ -167,8 +167,10 @@ pub fn tie_lines(placed: &Placed7, nets: &[crate::route::RoutedNet7], device: &D
                 continue;
             }
             for sp in site_pins(&pb.site, pin)? {
-                // Routed as a tie-off net (`tie0_endpoints`).
-                if !*value && placed.tie_eps.iter().any(|(_, s, p, drv)| !drv && *s == pb.site && *p == sp) {
+                // Routed as a tie-off net (`tie0_endpoints` for 0,
+                // `tie1_endpoints` for 1): the net carries the value, so
+                // there is no implicit default left to hold.
+                if placed.tie_eps.iter().any(|(_, s, p, drv)| !drv && *s == pb.site && *p == sp) {
                     continue;
                 }
                 lines.extend(tie(device, rq, &routed, &pb.site, &sp, *value, pin)?);
@@ -218,14 +220,32 @@ pub fn cascade_out_lines(fasm: &[String]) -> Vec<String> {
 /// DSP pins with their own tile mux use it. A pin with no INT path found is
 /// left to [`tie_lines`], which reports it.
 pub fn tie0_endpoints(placed: &Placed7, device: &Device, rq: &dyn RouteQuery) -> Vec<(String, String, String, bool)> {
+    tie_endpoints(placed, device, rq, false)
+}
+
+/// The same for the pins held at 1: `tie1_<INT tile>` driven by that tile's
+/// TIEOFF `HARD1` (`VCC_WIRE`).
+///
+/// A pin tied to 1 used to be left unrouted on the INT tile's default VCC
+/// select. That is FASM-only: nothing in the netlist holds the wire, so the
+/// router is free to send a signal through the same `IMUX`/`BYP` wire the
+/// BRAM pin sits behind, and an always-on pip then also drives the pin. Ties
+/// to 0 were moved onto a routed tie net for exactly this reason (G43); a
+/// tie to 1 now gets the same treatment, so both values are carried by a
+/// net the router owns and [`tie_lines`] has nothing left to leave implicit.
+pub fn tie1_endpoints(placed: &Placed7, device: &Device, rq: &dyn RouteQuery) -> Vec<(String, String, String, bool)> {
+    tie_endpoints(placed, device, rq, true)
+}
+
+fn tie_endpoints(placed: &Placed7, device: &Device, rq: &dyn RouteQuery, value: bool) -> Vec<(String, String, String, bool)> {
     let mut pins: Vec<(String, String)> = Vec::new();
     for b in &placed.packed.brams {
         let Some(pb) = placed.brams.iter().find(|p| p.name == b.name) else { continue };
         if b.kind == BramKind::Ramb36e1 {
             continue;
         }
-        for (pin, value) in &b.ties {
-            if *value || pin.starts_with("CLK") || pin.starts_with("REGCLK") {
+        for (pin, v) in &b.ties {
+            if *v != value || pin.starts_with("CLK") || pin.starts_with("REGCLK") {
                 continue;
             }
             for sp in site_pins(&pb.site, pin).unwrap_or_default() {
@@ -235,12 +255,13 @@ pub fn tie0_endpoints(placed: &Placed7, device: &Device, rq: &dyn RouteQuery) ->
     }
     for d in &placed.packed.dsps {
         let Some(pd) = placed.dsps.iter().find(|p| p.name == d.name) else { continue };
-        for (pin, value) in &d.ties {
-            if crate::dsp::fabric_value(pin, *value) == Some(false) {
+        for (pin, v) in &d.ties {
+            if crate::dsp::fabric_value(pin, *v) == Some(value) {
                 pins.push((pd.site.clone(), pin.clone()));
             }
         }
     }
+    let (net_prefix, hard) = if value { ("tie1_", "HARD1") } else { ("tie0_", "HARD0") };
     let mut out = Vec::new();
     let mut driven: HashSet<String> = HashSet::new();
     for (site, sp) in pins {
@@ -256,9 +277,9 @@ pub fn tie0_endpoints(placed: &Placed7, device: &Device, rq: &dyn RouteQuery) ->
         else {
             continue;
         };
-        let net = format!("tie0_{int}");
+        let net = format!("{net_prefix}{int}");
         if driven.insert(net.clone()) {
-            out.push((net.clone(), tieoff, "HARD0".to_string(), true));
+            out.push((net.clone(), tieoff, hard.to_string(), true));
         }
         out.push((net, site, sp, false));
     }
@@ -407,6 +428,7 @@ fn to_int(device: &Device, rq: &dyn RouteQuery, tile: &str, wire: &str) -> Optio
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::place::PlacedBram;
 
     #[test]
     fn lower_half_uses_fifo_pin_names() {
@@ -426,6 +448,74 @@ mod tests {
             "BRAM_L_X6Y45.BRAM_ADDRARDADDRL5.BRAM_IMUX_ADDRARDADDRL5".to_string(),
         ];
         assert_eq!(cascade_out_lines(&fasm), vec!["BRAM_L_X6Y40.CASCOUT_ARD_ACTIVE", "BRAM_L_X6Y40.CASCOUT_BWR_ACTIVE"]);
+    }
+
+    /// G43: a BRAM input tied to 1 is driven by a routed tie net from the
+    /// INT tile's TIEOFF `HARD1`, exactly as a tie to 0 uses `HARD0`. Before,
+    /// ties to 1 were left on the INT tile's default VCC select, which is
+    /// FASM-only: nothing held the wire, so an always-on pip could let a
+    /// routed signal drive the BRAM pin behind its IMUX as well.
+    #[test]
+    fn tie_to_one_gets_a_routed_net_like_tie_to_zero() {
+        let mut dev = match Device::load_xc7z020(&crate::device::default_db_root()) {
+            Ok(d) => d,
+            Err(_) => return, // no X-Ray DB in this checkout: the guard cannot run.
+        };
+        let maps = crate::xdevice::build_node_map(&mut dev);
+        let xdev = crate::xdevice::XDevice::new(&dev, maps);
+        // An upper-half RAMB18E1 site (the lower half is a FIFO18E1 whose
+        // pins carry FIFO names).
+        // `(tile, site)`: the upper half (Y1) of the first BRAM tile.
+        let all = dev.bram18_sites();
+        let (mut tile, mut site) = all.first().cloned().expect("the xc7z020 DB has RAMB18 sites");
+        if let Some((t, s)) = all.iter().find(|(_, s)| *s == format!("{site}Y1")) {
+            tile = t.clone();
+            site = s.clone();
+        }
+        let mut placed = Placed7::default();
+        placed.brams.push(PlacedBram {
+            name: "mem".into(),
+            tile: tile.clone(),
+            site: site.clone(),
+            read_width_a: 18,
+            read_width_b: 18,
+            write_width_a: 18,
+            write_width_b: 18,
+        });
+        // WEBWE is a write-enable: tying it to 0 disables that lane, tying it
+        // to 1 arrives at the same site pin, so both are good probes.
+        for value in [true, false] {
+            placed.packed.brams.clear();
+            placed.packed.brams.push(crate::pack::PackedBram {
+                name: "mem".into(),
+                ties: vec![("WEBWE0".into(), value)],
+                ..Default::default()
+            });
+            let eps = if value {
+                tie1_endpoints(&placed, &dev, &xdev)
+            } else {
+                tie0_endpoints(&placed, &dev, &xdev)
+            };
+            if eps.is_empty() {
+                let (ti, si) = dev.site_by_name(&site).expect("site");
+                eprintln!("PROBE site={site} tile={tile} ti={ti} si={si}");
+                let w = dev.site_pins(ti, si).and_then(|ps| ps.iter().find(|(n,_)| n=="WEBWE0").map(|(_,w)| w.clone()));
+                eprintln!("PROBE wire={w:?}");
+                if let Some(w) = &w { eprintln!("PROBE to_int={:?}", to_int(&dev, &xdev, &tile, w)); }
+            }
+            assert!(!eps.is_empty(), "a tie to {value} must produce a tie net");
+            let (net, drv_site, drv_pin, is_drv) = eps[0].clone();
+            assert!(is_drv, "the first endpoint is the tie net's driver");
+            assert_eq!(drv_pin, if value { "HARD1" } else { "HARD0" });
+            assert!(drv_site.contains("TIEOFF"), "driven by the INT tile's TIEOFF site, got {drv_site}");
+            let prefix = format!("tie{}_INT_", value as u8);
+            assert!(net.starts_with(&prefix), "net {net} must be named {prefix}<INT tile>");
+            // The BRAM pin is a load of its own tie net.
+            assert!(
+                eps.iter().any(|(n, s, p, drv)| n == &net && *s == site && p == "WEBWE0" && !drv),
+                "the BRAM pin must be a load of {net}: {eps:?}"
+            );
+        }
     }
 
     #[test]
