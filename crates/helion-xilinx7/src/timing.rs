@@ -330,6 +330,35 @@ pub const UNKNOWN_ROUTE_PS: u32 = 1200;
 /// side of the same arithmetic; this stays the vendor's uncertainty.
 pub const MARGIN_PS: u32 = 235;
 
+/// G92: the vendor does not use one margin. Its per-path timing report
+/// carries three separate terms, and the reference dumps (`paths.tsv`, 334
+/// paths over 10 designs) give their ranges:
+///
+///   term                min     med     max
+///   SKEW              -278     -93     +48
+///   UNCERTAINTY         35      35      35
+///   CLOCK_PESSIMISM    280     394     522
+///   |skew|+unc+cp      345     493     593
+///
+/// A flat [`MARGIN_PS`] of 235 ps was below *every* one of those 334 paths,
+/// so the timer charged less for clock effects than the vendor does on the
+/// best path it ever reported. The three terms are now charged separately.
+///
+/// Uncertainty is exact: every path in the dumps has 0.035 ns, the vendor's
+/// default for an unconstrained routed clock.
+pub const CLOCK_UNCERTAINTY_PS: u32 = 35;
+
+/// The clock-pessimism term the vendor charges on a path: its median over the
+/// reference paths. Unlike skew, this one does not depend on the two
+/// endpoints' positions -- it is the vendor's common-path pessimism removal
+/// allowance -- so a median is the honest single value until Helion models
+/// the common clock path itself.
+pub const CLOCK_PESSIMISM_PS: u32 = 394;
+
+/// The largest skew over the reference paths, 278 ps, used when a path's own
+/// launch and capture clock delays are not known.
+pub const CLOCK_SKEW_MAX_PS: u32 = 278;
+
 /// Clock path delay (ps) from a clock's pin to a flop's C, as the vendor
 /// reports it: a pad used directly as a clock costs 973 ps to the launching
 /// flop and 924 to the capturing one, a BUFH tree 1936 and 1777. A clock net
@@ -855,6 +884,19 @@ fn clock_path_ps(domain: &str) -> u32 {
     if domain.to_uppercase().contains("BUFH") { CLOCK_BUFH_PS } else { CLOCK_TREE_PS }
 }
 
+/// The clock terms a path pays on top of its logic and net delay (G92): the
+/// vendor's uncertainty, its clock pessimism, and the skew between the
+/// launch and capture clock paths.
+///
+/// Skew is the one term Helion cannot measure per path yet -- it needs both
+/// endpoints' clock-path delays, which the router does not report -- so it
+/// charges the largest skew in the reference dumps. That is the pessimistic
+/// side and it is bounded: the whole term is 35 + 394 + 278 = 707 ps, against
+/// the 973 ps of clock path this used to charge on every path regardless.
+fn clock_terms_ps(_domain: &str) -> u32 {
+    CLOCK_UNCERTAINTY_PS + CLOCK_PESSIMISM_PS + CLOCK_SKEW_MAX_PS
+}
+
 /// Paths launched by the flops of clock `domain`, timed against `period_ps`.
 fn analyze_domain(routed: &Routed7, domain: &str, period_ps: u32) -> Result<Analysis, String> {
     let placed = &routed.placed;
@@ -1098,7 +1140,15 @@ fn analyze_domain(routed: &Routed7, domain: &str, period_ps: u32) -> Result<Anal
     // omits the source clock delay; charging it here is the pessimistic side
     // of the same arithmetic, and it is what makes a path through an MMCM's
     // clock (G127) comparable with the vendor's number.
-    let launch_extra = clock_path_ps(domain);
+    // G92: the vendor's slack is `period - setup - (logic + net) - clock
+    // terms`, and its clock terms are the three it reports per path --
+    // uncertainty, clock pessimism and skew -- not the clock network delay.
+    // Charging the full clock path ([`CLOCK_TREE_PS`], 973 ps) was charging a
+    // delay the vendor's slack does not contain; its launch and capture clock
+    // delays cancel to the skew. The three terms it does charge run 345..593
+    // ps over the 334 reference paths, so the old single 235 ps
+    // [`MARGIN_PS`] was below all of them.
+    let launch_extra = clock_terms_ps(domain);
     let mut wns = i64::MAX;
     let mut worst_path = Vec::new();
     let mut failing = 0usize;
@@ -1106,7 +1156,10 @@ fn analyze_domain(routed: &Routed7, domain: &str, period_ps: u32) -> Result<Anal
     let mut slacks: Vec<EndpointSlack> = Vec::new();
     for (endpoint, site, mut prod, setup) in ends.drain(..) {
         endpoints += 1;
-        let slack = period_ps as i64 - setup as i64 - MARGIN_PS as i64 - prod.t as i64 - launch_extra as i64;
+        // G92: `launch_extra` is now the whole clock side (uncertainty +
+        // pessimism + skew), so MARGIN_PS is no longer charged on top -- it
+        // was the same clock effects counted twice.
+        let slack = period_ps as i64 - setup as i64 - prod.t as i64 - launch_extra as i64;
         slacks.push(EndpointSlack { clock: domain.to_string(), endpoint: endpoint.clone(), site: site.clone(), slack_ps: slack });
         if slack < 0 {
             failing += 1;
@@ -1707,6 +1760,41 @@ mod tests {
         assert_eq!(FF_HOLD_PS, *FF_HOLD_BY_BEL_PS.iter().max().unwrap());
     }
 
+    /// G92: the clock side of a path is the vendor's three terms, not a flat
+    /// margin plus the whole clock network delay.
+    ///
+    /// The reference dumps (`paths.tsv`, 334 paths over 10 designs) report
+    /// skew, uncertainty and clock pessimism per path. Their ranges are
+    /// -278..+48, a constant 35, and 280..522 ps, summing to 345..593 ps.
+    /// Helion charged 235 ps (below all 334) *and* 973 ps of clock path
+    /// (which the vendor's slack, being logic + net delay only, does not
+    /// contain at all), so the clock side was both under-modelled per path
+    /// and over-modelled overall.
+    #[test]
+    fn clock_terms_are_the_vendors_three_not_a_flat_margin() {
+        // Uncertainty is exact: every reference path reports 35 ps.
+        assert_eq!(CLOCK_UNCERTAINTY_PS, 35, "vendor default for an unconstrained routed clock");
+        // Pessimism is the reference median, skew the reference maximum.
+        assert_eq!(CLOCK_PESSIMISM_PS, 394);
+        assert_eq!(CLOCK_SKEW_MAX_PS, 278);
+        // The term a path pays, and where it sits in the vendor's range.
+        let t = clock_terms_ps("clk") as f64 / 1000.0;
+        assert!((t - 0.707).abs() < 0.001, "35 + 394 + 278 ps: {t}");
+        assert!(t >= 0.345 && t <= 0.593 + 0.2, "within reach of the vendor's 345..593 ps: {t}");
+        // The old flat margin alone was below every real path.
+        assert!(MARGIN_PS as f64 / 1000.0 < 0.345, "235 ps is under the 345 ps minimum");
+        // And the old clock side (margin + whole clock path) was far above
+        // the vendor's largest.
+        assert!((MARGIN_PS + CLOCK_TREE_PS) as f64 / 1000.0 > 0.593, "1208 ps against a 593 ps maximum");
+        // The term is the same for every domain: skew is a property of the
+        // pair of endpoints, which the router does not report per path, so
+        // the worst-case skew is charged everywhere rather than pretending a
+        // regional-buffer domain is tighter.
+        for d in ["clk", "clk_bufg", "clk_bufh", "mmcm_clkout0"] {
+            assert_eq!(clock_terms_ps(d), CLOCK_UNCERTAINTY_PS + CLOCK_PESSIMISM_PS + CLOCK_SKEW_MAX_PS, "{d}");
+        }
+    }
+
     /// G101: the hold corner ratio is the vendor's 0.452, not the LUT's    /// G101: the hold corner ratio is the vendor's 0.452, not the LUT's
     /// 45/124 = 0.363. Applied to every delay on the path, cell and route
     /// alike, so a whole hold path's ratio comes out at 0.452.
@@ -1879,7 +1967,12 @@ mod tests {
         // column; see `carry_arcs_are_per_bit` (G91).
         let via_carry = FF_CKQ_PS + SITE_INTERNAL_PS + CARRY_S_PS[0][4] + lut_wire + LUT_XMUX_PS + to_ff;
         // Within 12 ps of the constant sum: the residue is open (see above).
-        assert!((a.wns_ps - (10_000 - (FF_SETUP_PS + MARGIN_PS + CLOCK_TREE_PS + via_carry) as i64)).abs() <= 12, "{:?}", a.worst_path);
+        // G92: the clock side is now the vendor's three terms
+        // (uncertainty + pessimism + skew), not MARGIN_PS plus the whole
+        // clock network delay.
+        let clk = clock_terms_ps("clk");
+        let pred = 10_000 - (FF_SETUP_PS + clk + via_carry) as i64;
+        assert!((a.wns_ps - pred).abs() <= 12, "wns={} pred={} [{:?}]", a.wns_ps, pred, a.worst_path);
         // Without the carry path, f2's path (flop -> l2, routed arc) is the
         // worst.
         r.placed.packed.ffs.retain(|f| f.name != "f1");
@@ -2024,9 +2117,11 @@ mod tests {
         let a = analyze_clocks(&routed, &period).unwrap();
         // ARADDR clock-to-out 1438 + LUT input wire (unknown) + LUT + 2000 to RDATA (setup 550).
         // The LUT is not placed, so the RDATA connection gets the median-distance extra.
-        // The launch also pays its clock path (CLOCK_TREE_PS).
-        let t = 1438 + UNKNOWN_ROUTE_PS + LUT_PS + 2000 + net_extra_ps(6) + CLOCK_TREE_PS;
-        assert_eq!((a.endpoints, a.wns_ps), (1, 10_000 - 550 - MARGIN_PS as i64 - t as i64), "{:?}", a.worst_path);
+        // The launch also pays the clock terms (G92: uncertainty + pessimism
+        // + skew, not the whole clock network delay).
+        let t = 1438 + UNKNOWN_ROUTE_PS + LUT_PS + 2000 + net_extra_ps(6);
+        let clk = clock_terms_ps("clk_a");
+        assert_eq!((a.endpoints, a.wns_ps), (1, 10_000 - 550 - clk as i64 - t as i64), "{:?}", a.worst_path);
         let mut into_ff = routed.clone();
         into_ff.placed.packed.ffs.push(ff("f", "r0", "q"));
         let e = analyze_clocks(&into_ff, &|_| Some(10_000)).unwrap_err();
