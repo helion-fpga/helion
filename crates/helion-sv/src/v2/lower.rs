@@ -285,6 +285,9 @@ pub struct Port {
     pub w: u32,
     /// Output: the value.
     pub node: Option<N>,
+    /// Inout: the drive-enable for `node`. The pad is driven while this
+    /// node is 1; `None` with `node` means the port is never driven.
+    pub oe: Option<N>,
     pub sig: Option<u32>,
 }
 
@@ -2523,6 +2526,21 @@ pub fn lower(flat: &Flat) -> Result<(Design, Stats, Vec<String>), String> {
             }
         }
     }
+    // Inout ports: the driven data and output-enable per bit, for the
+    // IOBUF cells below. A port that is never driven has no entry and
+    // stays tristated.
+    let mut inout_bits: Vec<(usize, u32, Lit, Lit)> = Vec::new();
+    for (pi, p) in flat.ports.iter().enumerate() {
+        if p.dir != PortDir::Inout {
+            continue;
+        }
+        let (Some(data), Some(oe)) = (p.node, p.oe) else { continue };
+        let ol = bl.bit(oe, 0)?;
+        for i in 0..p.w {
+            let dl = bl.bit(data, i)?;
+            inout_bits.push((pi, i, dl, ol));
+        }
+    }
     // Signals marked for debugging are roots too: each bit keeps a net.
     let mut debug_bits: Vec<(u32, u32, Lit)> = Vec::new();
     for (si, sg) in flat.sigs.iter().enumerate() {
@@ -2677,7 +2695,7 @@ pub fn lower(flat: &Flat) -> Result<(Design, Stats, Vec<String>), String> {
     let (aig, pi_name, hints) = if !super::dag::carry_arith() {
         (aig, pi_name, hints)
     } else {
-        let mut roots: Vec<Lit> = out_bits.iter().map(|o| o.2).chain(debug_bits.iter().map(|o| o.2)).collect();
+        let mut roots: Vec<Lit> = out_bits.iter().map(|o| o.2).chain(debug_bits.iter().map(|o| o.2)).chain(inout_bits.iter().flat_map(|o| [o.2, o.3])).collect();
         for rb in &reg_bits {
             roots.extend([rb.d, rb.clk]);
             roots.extend(rb.arst.map(|a| a.0));
@@ -2706,6 +2724,10 @@ pub fn lower(flat: &Flat) -> Result<(Design, Stats, Vec<String>), String> {
         let m = |l: Lit| memo.get(&(l / 2)).map(|&n| n ^ (l & 1));
         for o in &mut out_bits {
             o.2 = m(o.2).unwrap();
+        }
+        for o in &mut inout_bits {
+            o.2 = m(o.2).unwrap();
+            o.3 = m(o.3).unwrap();
         }
         for o in &mut debug_bits {
             o.2 = m(o.2).unwrap();
@@ -2784,6 +2806,10 @@ pub fn lower(flat: &Flat) -> Result<(Design, Stats, Vec<String>), String> {
     for o in &debug_bits {
         roots.push(o.2 / 2);
     }
+    for o in &inout_bits {
+        roots.push(o.2 / 2);
+        roots.push(o.3 / 2);
+    }
     for rb in &reg_bits {
         roots.push(rb.d / 2);
         roots.push(rb.clk / 2);
@@ -2828,9 +2854,16 @@ pub fn lower(flat: &Flat) -> Result<(Design, Stats, Vec<String>), String> {
     // Net name of every literal that exists as a net.
     let mut net_of: HashMap<Lit, String> = HashMap::new();
     let mut taken: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // Signals of inout ports: their pad-input literals are the IOBUF O
+    // outputs, named after the pad bit, while the pad itself keeps the
+    // port name (see the IOBUF loop below).
+    let inout_sigs: std::collections::HashSet<u32> = flat.ports.iter().filter(|p| p.dir == PortDir::Inout).filter_map(|p| p.sig).collect();
     for &(l, sig, bit) in &pi_name {
         let s = &flat.sigs[sig as usize];
         let mut n = bit_name(&s.name, s.w, bit);
+        if inout_sigs.contains(&sig) {
+            n.push_str("_ibuf");
+        }
         if matches!(s.drv[bit as usize], Drv::Reg(_)) && s.init[bit as usize] {
             // This flop stores the complement; do not call that net by the signal's name.
             n.push_str("_n");
@@ -2839,9 +2872,19 @@ pub fn lower(flat: &Flat) -> Result<(Design, Stats, Vec<String>), String> {
         net_of.insert(l, n);
     }
     for p in &flat.ports {
-        if p.dir != PortDir::Out {
-            for i in 0..p.w {
-                taken.insert(bit_name(&p.name, p.w, i));
+        match p.dir {
+            PortDir::Out => {}
+            PortDir::Inout => {
+                // The IOBUF O pin drives `{bit}_ibuf`; the pad keeps the port name.
+                for i in 0..p.w {
+                    taken.insert(format!("{}_ibuf", bit_name(&p.name, p.w, i)));
+                }
+                taken.insert(p.name.clone());
+            }
+            PortDir::In => {
+                for i in 0..p.w {
+                    taken.insert(bit_name(&p.name, p.w, i));
+                }
             }
         }
         if p.w > 1 {
@@ -3176,6 +3219,40 @@ pub fn lower(flat: &Flat) -> Result<(Design, Stats, Vec<String>), String> {
         d.connect(&src, &cell, "I");
         d.connect(&p.name, &cell, "PAD");
     }
+    // Bidirectional pads: one IOBUF per bit, Xilinx pinout. I is the
+    // data the design drives, T tristates it (1 = high-Z), O is the
+    // buffered pad value the fabric reads, IO is the pad itself. A
+    // port that is never driven stays tristated (I = 0, T = 1). The
+    // packer owns the IOBUF from here: the IR has no IobInout cell
+    // kind, so this is a BlackBox like the other device primitives.
+    let mut n_iobuf = 0usize;
+    for (pi, p) in flat.ports.iter().enumerate() {
+        if p.dir != PortDir::Inout {
+            continue;
+        }
+        for bit in 0..p.w {
+            // (data, output-enable); a never-driven bit drives nothing.
+            let (dl, ol) = match inout_bits.iter().find(|&&(q, b, _, _)| q == pi && b == bit) {
+                Some(&(_, _, d, o)) => (d, o),
+                None => (FALSE, FALSE),
+            };
+            depth = depth.max(map.depth[(dl / 2) as usize]);
+            depth = depth.max(map.depth[(ol / 2) as usize]);
+            let src = emit(dl, &aig, &map, &mut d, &mut net_of, &mut hint, &mut taken, &mut n_lut);
+            let t = emit(ol ^ 1, &aig, &map, &mut d, &mut net_of, &mut hint, &mut taken, &mut n_lut);
+            let cell = if n_iobuf == 0 { "u_iobuf".to_string() } else { format!("u_iobuf{n_iobuf}") };
+            n_iobuf += 1;
+            d.add_cell(&cell, CellKind::BlackBox { module: helion_ir::intern("IOBUF") });
+            if let Some(c) = d.cells.last_mut() {
+                c.attrs.set("PORT", &p.name);
+                c.attrs.set("BIT", &bit.to_string());
+            }
+            d.connect(&src, &cell, "I");
+            d.connect(&t, &cell, "T");
+            d.connect(&format!("{}_ibuf", bit_name(&p.name, p.w, bit)), &cell, "O");
+            d.connect(&p.name, &cell, "IO");
+        }
+    }
     let stats = Stats { regmap, luts: n_lut, ffs: reg_bits.len(), depth, ands: aig.nodes.iter().filter(|n| n.0 != u32::MAX).count() };
     Ok((d, stats, undriven))
 }
@@ -3217,9 +3294,9 @@ mod tests {
                 SigInfo { name: "b".into(), hier: "b".into(), index: None, w: 3, drv: vec![Drv::Input; 3], init: vec![false; 3], debug: false },
             ],
             ports: vec![
-                Port { name: "a".into(), dir: PortDir::In, w: 3, node: None, sig: Some(0) },
-                Port { name: "b".into(), dir: PortDir::In, w: 3, node: None, sig: Some(1) },
-                Port { name: "s".into(), dir: PortDir::Out, w: 3, node: Some(s), sig: None },
+                Port { name: "a".into(), dir: PortDir::In, w: 3, node: None, oe: None, sig: Some(0) },
+                Port { name: "b".into(), dir: PortDir::In, w: 3, node: None, oe: None, sig: Some(1) },
+                Port { name: "s".into(), dir: PortDir::Out, w: 3, node: Some(s), oe: None, sig: None },
             ],
             regs: vec![],
             latches: vec![],
