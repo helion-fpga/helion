@@ -243,25 +243,103 @@ fn view_controls(s: &AppState, t: &VivadoTheme) -> El {
         .child(cad::tab("device-view-board", "Board", s.device.view_board, t, |s: &mut AppState| s.device.view_board = !s.device.view_board))
 }
 
-/// Where each board group sits on the board picture, as fractions of the
-/// board outline (x, y, w, h), and its items per row.
-// shortcut: one ZedBoard-like arrangement for every board; a board with another layout draws its groups in the same places.
-fn board_slot(kind: &str) -> ([f32; 4], usize) {
-    match kind {
-        "Clock" => ([0.03, 0.42, 0.12, 0.12], 1),
-        "HDMI" => ([0.03, 0.04, 0.30, 0.22], 5),
-        "VGA" => ([0.35, 0.04, 0.22, 0.22], 4),
-        "Audio" => ([0.59, 0.04, 0.16, 0.22], 2),
-        "OLED" => ([0.30, 0.32, 0.26, 0.16], 3),
-        "LED" => ([0.20, 0.62, 0.46, 0.10], 8),
-        "Switch" => ([0.20, 0.80, 0.46, 0.12], 8),
-        "Button" => ([0.70, 0.62, 0.11, 0.30], 1),
-        "Pmod JA" => ([0.84, 0.04, 0.13, 0.20], 4),
-        "Pmod JB" => ([0.84, 0.27, 0.13, 0.20], 4),
-        "Pmod JC" => ([0.84, 0.50, 0.13, 0.20], 4),
-        "Pmod JD" => ([0.84, 0.73, 0.13, 0.20], 4),
-        _ => ([0.03, 0.60, 0.14, 0.32], 2),
-    }
+/// One board group's place on the board picture: its kind, its box as
+/// fractions of the board outline (x, y, w, h), and its items per row. The
+/// kind `""` marks the free area shared by groups the table does not name.
+type Slot = (&'static str, [f32; 4], usize);
+
+/// Rough top views of the boards in `helion_xilinx7::parts::BOARDS`, keyed
+/// by board title. Every group a board's pin file makes has its own box, and
+/// no two boxes overlap (`every_board_group_gets_its_own_box`).
+const BOARD_LAYOUTS: &[(&str, &[Slot])] = &[
+    (
+        "Avnet/Digilent ZedBoard",
+        &[
+            ("HDMI", [0.03, 0.03, 0.30, 0.22], 5),
+            ("VGA", [0.35, 0.03, 0.22, 0.22], 4),
+            ("Audio", [0.59, 0.03, 0.22, 0.22], 3),
+            ("Pmod JA", [0.84, 0.04, 0.13, 0.20], 4),
+            ("Pmod JB", [0.84, 0.27, 0.13, 0.20], 4),
+            ("Pmod JC", [0.84, 0.50, 0.13, 0.20], 4),
+            ("Pmod JD", [0.84, 0.73, 0.13, 0.20], 4),
+            ("Clock", [0.03, 0.28, 0.08, 0.12], 1),
+            ("OTG", [0.03, 0.42, 0.08, 0.14], 1),
+            ("XADC", [0.13, 0.28, 0.15, 0.14], 4),
+            ("PUDC", [0.13, 0.44, 0.15, 0.12], 1),
+            ("OLED", [0.30, 0.28, 0.25, 0.16], 3),
+            ("FMC", [0.57, 0.27, 0.25, 0.32], 8),
+            ("LED", [0.20, 0.62, 0.46, 0.10], 8),
+            ("Switch", [0.20, 0.80, 0.46, 0.12], 8),
+            ("Button", [0.70, 0.62, 0.11, 0.30], 1),
+            ("", [0.03, 0.60, 0.15, 0.36], 2),
+        ],
+    ),
+    (
+        "Digilent Arty A7-35T",
+        &[
+            ("Pmod JA", [0.04, 0.04, 0.20, 0.18], 4),
+            ("Pmod JB", [0.27, 0.04, 0.20, 0.18], 4),
+            ("Clock", [0.04, 0.28, 0.10, 0.14], 1),
+            ("RGB", [0.04, 0.48, 0.40, 0.16], 6),
+            ("LED", [0.04, 0.67, 0.40, 0.10], 4),
+            ("Switch", [0.04, 0.80, 0.40, 0.14], 4),
+            ("Button", [0.50, 0.80, 0.40, 0.14], 4),
+            ("", [0.52, 0.28, 0.44, 0.48], 2),
+        ],
+    ),
+    (
+        "Digilent Basys 3",
+        &[
+            ("Pmod JA", [0.84, 0.08, 0.13, 0.20], 4),
+            ("Pmod JB", [0.84, 0.32, 0.13, 0.20], 4),
+            ("Clock", [0.04, 0.08, 0.10, 0.14], 1),
+            ("Button", [0.62, 0.30, 0.18, 0.28], 3),
+            ("LED", [0.04, 0.66, 0.92, 0.10], 16),
+            ("Switch", [0.04, 0.80, 0.92, 0.14], 16),
+            ("", [0.18, 0.08, 0.40, 0.50], 2),
+        ],
+    ),
+    (
+        "Digilent Nexys A7-100T",
+        &[
+            ("Pmod JA", [0.84, 0.08, 0.13, 0.20], 4),
+            ("Pmod JB", [0.84, 0.32, 0.13, 0.20], 4),
+            ("Clock", [0.04, 0.08, 0.10, 0.14], 1),
+            ("Button", [0.62, 0.30, 0.18, 0.28], 3),
+            ("LED", [0.04, 0.66, 0.92, 0.10], 16),
+            ("Switch", [0.04, 0.80, 0.46, 0.14], 8),
+            ("", [0.18, 0.08, 0.40, 0.50], 2),
+        ],
+    ),
+];
+
+/// Where each of `groups` sits on `board`'s picture: its box (fractions of
+/// the outline) and items per row, in the order of `groups`. Groups the
+/// board's table does not name, and every group of a board with no table,
+/// share an even grid over the free area (the whole outline when there is no
+/// table), so no two boxes overlap.
+fn board_slots(board: &str, groups: &[helion_targets::view::BoardGroup]) -> Vec<([f32; 4], usize)> {
+    let table: &[Slot] = BOARD_LAYOUTS.iter().find(|(b, _)| *b == board).map_or(&[], |(_, t)| *t);
+    let named = |kind: &str| table.iter().find(|(k, ..)| !k.is_empty() && *k == kind);
+    let spare: Vec<usize> = (0..groups.len()).filter(|&i| named(&groups[i].kind).is_none()).collect();
+    let [ax, ay, aw, ah] = table.iter().find(|(k, ..)| k.is_empty()).map_or([0.03, 0.03, 0.94, 0.94], |(_, r, _)| *r);
+    let cols = (spare.len() as f32).sqrt().ceil().max(1.0) as usize;
+    let rows = spare.len().div_ceil(cols).max(1);
+    let (cw, ch) = (aw / cols as f32, ah / rows as f32);
+    groups
+        .iter()
+        .enumerate()
+        .map(|(i, g)| {
+            if let Some((_, r, per_row)) = named(&g.kind) {
+                return (*r, *per_row);
+            }
+            let k = spare.iter().position(|&s| s == i).unwrap_or(0);
+            let r = [ax + (k % cols) as f32 * cw, ay + (k / cols) as f32 * ch, cw - 0.01, ch - 0.01];
+            // Items per row that keep cells near square (the picture is 0.6 as tall as wide).
+            let per_row = ((g.items.len() as f32 * r[2] / (r[3] * 0.6)).sqrt().round() as usize).clamp(1, g.items.len().max(1));
+            (r, per_row)
+        })
+        .collect()
 }
 
 /// The board panel: a picture of the board with each part the run's XDC
@@ -283,8 +361,7 @@ fn board_body(v: &ImplView, s: &AppState, t: &VivadoTheme) -> El {
         .h(bh)
         .fill(t.die_bg)
         .border(1.5, t.border);
-    for g in &b.groups {
-        let ([fx, fy, fw, fh], per_row) = board_slot(&g.kind);
+    for (g, ([fx, fy, fw, fh], per_row)) in b.groups.iter().zip(board_slots(&b.board, &b.groups)) {
         let (x, y, w, h) = (fx * bw, fy * bh, fw * bw, fh * bh);
         let used = g.items.iter().filter(|i| i.port.is_some()).count();
         let rows = g.items.len().div_ceil(per_row).max(1);
@@ -601,5 +678,42 @@ mod view_tests {
         assert_eq!(shared_prefix(&leds, 46.0), 0, "labels that fit stay whole");
         assert_eq!(shared_prefix(&["GCLK"], 4.0), 0, "a lone label has no shared prefix");
         assert_eq!(shared_prefix(&["AB", "ABC"], 4.0), 1, "the shortest label keeps a character");
+    }
+
+    /// G108: each board draws its own picture. Every group of every board's
+    /// pin file gets a box from that board's table (none fall through to the
+    /// shared area), inside the outline, and no two boxes overlap. A board
+    /// with no table still gets non-overlapping boxes.
+    #[test]
+    fn every_board_group_gets_its_own_box() {
+        use helion_targets::view::{BoardGroup, BoardItem};
+        let overlap = |a: [f32; 4], b: [f32; 4]| a[0] < b[0] + b[2] && b[0] < a[0] + a[2] && a[1] < b[1] + b[3] && b[1] < a[1] + a[3];
+        let check = |name: &str, groups: &[BoardGroup]| {
+            let slots = board_slots(name, groups);
+            for (i, (a, per_row)) in slots.iter().enumerate() {
+                assert!(*per_row >= 1, "{name} {}", groups[i].kind);
+                assert!(a[0] >= 0.0 && a[1] >= 0.0 && a[0] + a[2] <= 1.0 && a[1] + a[3] <= 1.0, "{name} {} outside the board: {a:?}", groups[i].kind);
+                for (j, (b, _)) in slots.iter().enumerate().skip(i + 1) {
+                    assert!(!overlap(*a, *b), "{name}: {} {a:?} overlaps {} {b:?}", groups[i].kind, groups[j].kind);
+                }
+            }
+        };
+        for board in helion_xilinx7::parts::BOARDS {
+            let mut v = ImplView::empty(helion_targets::view_xilinx7::FAMILY, board.part, helion_targets::view_xilinx7::ROUTED_STAGE);
+            helion_targets::view_xilinx7::fill_board(&mut v);
+            let panel = v.board.unwrap_or_else(|| panic!("{} has no board panel", board.name));
+            let table = BOARD_LAYOUTS.iter().find(|(t, _)| *t == panel.board).unwrap_or_else(|| panic!("no picture layout for {}", panel.board)).1;
+            for g in &panel.groups {
+                assert!(table.iter().any(|(k, ..)| *k == g.kind), "{}: group {} has no box of its own", panel.board, g.kind);
+            }
+            check(&panel.board, &panel.groups);
+        }
+        let item = |l: &str| BoardItem { label: l.into(), pin: "A1".into(), port: None };
+        let odd: Vec<BoardGroup> = ["Fan", "Relay", "Seven-seg", "LED", "Buzzer"]
+            .iter()
+            .map(|k| BoardGroup { kind: k.to_string(), items: (0..6).map(|n| item(&format!("{k}{n}"))).collect() })
+            .collect();
+        check("Some Other Board", &odd);
+        check("Avnet/Digilent ZedBoard", &odd);
     }
 }

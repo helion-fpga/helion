@@ -52,3 +52,7 @@ serde_json = "1"
 helion-hls = { path = "../helion-hls" }
 helion-targets = { path = "../helion-targets" }
 helion-update = { workspace = true }
+
+[dev-dependencies]
+# The board list, for the board-picture guard (helion-targets already builds it).
+helion-xilinx7 = { path = "../helion-xilinx7" }
