@@ -659,7 +659,8 @@ pub struct Packed7 {
     pub serdes: Vec<PackedSerdes>,
     pub iodelays: Vec<PackedIodelay>,
     pub srls: Vec<PackedSrl>,
-    /// LUT RAM primitives, one SLICEM each (see [`crate::lutram`]).
+    /// LUT RAM primitives, one SLICEM each, except a `RAM32X1D` pair
+    /// sharing a write port, which shares one (see [`crate::lutram`]).
     pub lutrams: Vec<crate::lutram::PackedLutRam>,
     pub muxfs: Vec<PackedMuxf>,
     pub gtp_channels: Vec<PackedGtpChannel>,
@@ -948,6 +949,10 @@ pub fn pack(netlist: &Design) -> Result<Packed7, String> {
         }
     }
 
+    // G61: pair RAM32X1D primitives sharing a write port into one
+    // SLICEM (the second moves to B/A); runs before the clock spine,
+    // which renames the clock net the same way for both members.
+    crate::lutram::co_pack_shared_write_ports(&mut out.lutrams);
     validate_iodelay_groups(&out)?;
     split_shared_carry_s_luts(&mut out);
     fracture_adder_luts(&mut out)?;
