@@ -934,6 +934,7 @@ pub fn pack(netlist: &Design) -> Result<Packed7, String> {
     }
 
     validate_iodelay_groups(&out)?;
+    split_shared_carry_s_luts(&mut out);
     fracture_adder_luts(&mut out)?;
     prepare_prim_carries(&mut out);
     insert_clock_spine(netlist, &mut out)?;
@@ -3041,6 +3042,161 @@ fn pack_muxf(cell_name: &str, kind: MuxfKind, pins: &PinIndex) -> Result<PackedM
         s_net: need("S")?,
         o_net: need("O")?,
     })
+}
+
+/// Give every carry S input a LUT that lives in that carry's own slice.
+///
+/// S is site-internal: it has no fabric wire, so the LUT driving an S net
+/// must sit in the same slice as the carry it feeds. Two shapes break
+/// that, and both route-fail with `route: no wire for load SLICE_*.S{j}`:
+///
+/// 1. One LUT output feeds S pins on two carries. The resynthesis 4-cut
+///    sharing merges identical S LUTs of two chains into one net (OLED:
+///    `cc5_s7` feeds S3 of both `u_cc5_c1` and `u_cc8_c1`, `cc5_s8` both
+///    `u_cc5_c2` and `u_cc8_c2`, `cc4_s0` both `u_cc4_c0` and `u_cc7_c0`);
+///    place can co-locate the survivor with only one carry (its `s_slot`
+///    map is keyed by net, last writer wins).
+/// 2. The S LUT is claimed by an earlier place phase. A LUT that also
+///    drives an FF D is claimed by the FF loop and placed in the FF's
+///    slice, and a LUT feeding a MUXF input is claimed by the MUXF loop
+///    (OLED: the shared const-0 LUT `u_const0` drives S3 of `u_cc6_c1`
+///    and the D of three FFs, so it lands in an FF slice, not the
+///    carry's).
+///
+/// Split such drivers per carry before the fracture: a carry keeps the
+/// original LUT only when it is the sole S user and no earlier place
+/// phase claims the LUT; every other carry gets a clone (same init, same
+/// inputs, fresh output net) that the s_slot branch co-places with it.
+/// A clone feeds only its carry's S pins, so it can never be stolen or
+/// shared again. Runs before `fracture_adder_luts`, which then fractures
+/// each clone like any S LUT. S nets with no LUT driver are left alone;
+/// `prepare_prim_carries` adds their pass-through LUTs.
+fn split_shared_carry_s_luts(packed: &mut Packed7) {
+    use std::collections::{HashMap, HashSet};
+    // Nets an earlier place phase claims a LUT for: FF D nets (FF loop)
+    // and MUXF data-input nets (MUXF loop claims the LUTs feeding I0/I1,
+    // not the select). A LUT driving one of these lands in the FF/mux
+    // slice, not in any carry slice.
+    let mut claimed: HashSet<&str> = HashSet::new();
+    for f in &packed.ffs {
+        claimed.insert(f.d_net.as_str());
+    }
+    for m in &packed.muxfs {
+        claimed.insert(m.i0_net.as_str());
+        claimed.insert(m.i1_net.as_str());
+    }
+    // S net -> (carry index, bit) uses, in carry order.
+    let mut uses: HashMap<&str, Vec<(usize, usize)>> = HashMap::new();
+    for (ci, c) in packed.carries.iter().enumerate() {
+        for j in 0..4 {
+            if let Some(s) = &c.s_nets[j] {
+                uses.entry(s.as_str()).or_default().push((ci, j));
+            }
+        }
+    }
+    let lut_by_out: HashMap<String, usize> = packed
+        .luts
+        .iter()
+        .enumerate()
+        .map(|(i, l)| (l.output_net.clone(), i))
+        .collect();
+    // Names already taken, so clones never collide. Sorted S-net order
+    // keeps the split deterministic run to run.
+    let mut lut_names: HashSet<String> = packed.luts.iter().map(|l| l.name.clone()).collect();
+    let mut net_names: HashSet<String> = HashSet::new();
+    for l in &packed.luts {
+        net_names.insert(l.output_net.clone());
+        net_names.extend(l.input_nets.iter().flatten().cloned());
+    }
+    for c in &packed.carries {
+        for n in c
+            .s_nets
+            .iter()
+            .flatten()
+            .chain(c.di_nets.iter().flatten())
+            .chain(c.o_nets.iter().flatten())
+            .chain(c.co_nets.iter().flatten())
+            .chain(std::iter::once(&c.ci_net))
+            .chain(c.co_net.iter())
+            .chain(c.cyinit_net.iter())
+        {
+            net_names.insert(n.clone());
+        }
+    }
+    for f in &packed.ffs {
+        net_names.insert(f.d_net.clone());
+        net_names.insert(f.q_net.clone());
+        net_names.insert(f.clk_net.clone());
+        if let Some(n) = &f.ce_net {
+            net_names.insert(n.clone());
+        }
+        if let Some(n) = &f.sr_net {
+            net_names.insert(n.clone());
+        }
+    }
+    for m in &packed.muxfs {
+        net_names.insert(m.i0_net.clone());
+        net_names.insert(m.i1_net.clone());
+        net_names.insert(m.s_net.clone());
+        net_names.insert(m.o_net.clone());
+    }
+    let mut nets: Vec<&str> = uses.keys().copied().collect();
+    nets.sort_unstable();
+    let mut clones: Vec<PackedLut> = Vec::new();
+    let mut rewires: Vec<(usize, usize, String)> = Vec::new();
+    let mut rep: usize = 0;
+    for s in nets {
+        let Some(&li) = lut_by_out.get(s) else {
+            continue;
+        };
+        let stolen = claimed.contains(s);
+        let use_list = &uses[s];
+        // Group this net's uses by carry, in carry order. Sharing one
+        // LUT across bits of the SAME carry is legal (one slice), so a
+        // sole carry with an unclaimed LUT needs no clone at all.
+        let mut by_carry: Vec<(usize, Vec<usize>)> = Vec::new();
+        for &(ci, j) in use_list {
+            match by_carry.last_mut() {
+                Some((c, js)) if *c == ci => js.push(j),
+                _ => by_carry.push((ci, vec![j])),
+            }
+        }
+        for (cpos, (ci, js)) in by_carry.iter().enumerate() {
+            if by_carry.len() == 1 && !stolen {
+                continue;
+            }
+            if cpos == 0 && !stolen {
+                continue;
+            }
+            let orig = &packed.luts[li];
+            rep += 1;
+            let mut name = format!("{}__srep{rep}", orig.name);
+            while lut_names.contains(&name) {
+                rep += 1;
+                name = format!("{}__srep{rep}", orig.name);
+            }
+            let mut net = format!("{s}__srep{rep}");
+            while net_names.contains(&net) {
+                rep += 1;
+                net = format!("{s}__srep{rep}");
+            }
+            lut_names.insert(name.clone());
+            net_names.insert(net.clone());
+            clones.push(PackedLut {
+                name,
+                init: orig.init,
+                input_nets: orig.input_nets.clone(),
+                output_net: net.clone(),
+            });
+            for &j in js {
+                rewires.push((*ci, j, net.clone()));
+            }
+        }
+    }
+    for (ci, j, net) in rewires {
+        packed.carries[ci].s_nets[j] = Some(net);
+    }
+    packed.luts.extend(clones);
 }
 
 /// Give every adder carry bit its generate input from the O5 output of its

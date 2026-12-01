@@ -161,19 +161,26 @@ fn muxf_flow() {
     // everywhere; ibex and the other eight designs do not move.
     // Vivado LUTs for the moved designs: h_rot_mm 199 (ABC-table
     // figure, not in vivado.json), pico 877, ibex 3532.
+    // OLED S3 lane (Nov 30, 2026): the packer splits S drivers shared
+    // across two carries, or claimed by the FF/MUXF loops, into a
+    // dedicated clone per carry (`split_shared_carry_s_luts`); those
+    // LUTs are legality, not savings (a shared S net cannot route:
+    // pre-fix iir fails route on `cc0_s23` S3, OLED on `cc5_s7`).
+    // Moved packed counts: iir 174 to 176, dsp_wide_regs 1110 to
+    // 1130, dsp_comb 82 to 83, pico 1371 to 1405, ibex 5334 to 5336.
     let cases: &[(&str, &str, &str, (usize, usize, usize, usize))] = &[
         ("rot_mm", "ip/h_rot_mm/h_rot_mm.v", "h_rot_mm", (135, 135, 2, 192)),
         ("carry", "tools/x7v/tests/micro_vhdl/carry_add_sub_cmp.vhd", "top", (42, 42, 1, 0)),
         ("mmcm", "examples/zedboard_mmcm.sv", "zedboard_mmcm", (155, 39, 3, 0)),
         ("hamming", "ip/h_hamming/h_hamming.v", "h_hamming", (84, 84, 8, 0)),
-        ("iir", "ip/h_iir_biquad/h_iir_biquad.v", "h_iir_biquad", (174, 174, 1, 0)),
-        ("dsp_wide_regs", "tools/svcheck/tests_hard/dsp_wide_regs.sv", "dsp_wide_regs", (1110, 1110, 1, 0)),
+        ("iir", "ip/h_iir_biquad/h_iir_biquad.v", "h_iir_biquad", (176, 176, 1, 0)),
+        ("dsp_wide_regs", "tools/svcheck/tests_hard/dsp_wide_regs.sv", "dsp_wide_regs", (1130, 1130, 1, 0)),
         ("popcount", "ip/h_popcount/h_popcount.v", "h_popcount", (63, 63, 8, 0)),
         ("serv", "examples/serv/serv_aligner.v", "serv_aligner", (98, 67, 1, 0)),
-        ("dsp_comb", "tools/svcheck/tests_hard/dsp_comb.sv", "dsp_comb", (82, 70, 2, 0)),
+        ("dsp_comb", "tools/svcheck/tests_hard/dsp_comb.sv", "dsp_comb", (83, 71, 2, 0)),
         ("mask_gen", "ip/h_mask_gen/h_mask_gen.v", "h_mask_gen", (95, 95, 4, 107)),
-        ("pico", "examples/zedboard_pico_soc.sv,third_party/picorv32/picorv32.v", "zedboard_pico_soc", (1371, 1341, 6, 31)),
-        ("ibex", "examples/ysyx_ibex.sv,examples/ibex_obs_wrap.sv", "ibex_obs_wrap", (5334, 5081, 17, 447)),
+        ("pico", "examples/zedboard_pico_soc.sv,third_party/picorv32/picorv32.v", "zedboard_pico_soc", (1405, 1375, 6, 31)),
+        ("ibex", "examples/ysyx_ibex.sv,examples/ibex_obs_wrap.sv", "ibex_obs_wrap", (5336, 5083, 17, 447)),
     ];
     for (name, paths, top, expect) in cases {
         let got = flow_one(name, paths, top);
