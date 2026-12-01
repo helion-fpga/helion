@@ -3453,6 +3453,32 @@ fn insert_input_buffers(netlist: &Design, packed: &mut Packed7) -> Result<(), St
     for c in &packed.cmts {
         read.extend(c.clkin1_net.iter().chain(c.clkin2_net.iter()).filter(|n| !matches!(n.as_str(), "0" | "const0" | "$false" | "GND" | "gnd")).cloned());
     }
+    // A CMT reset, power-down, or feedback input straight from a port
+    // gets its IBUF here too (G135 widened: a port read only by an MMCM
+    // RST pin had no input pad on zedboard_cmt_ctl).
+    for c in &packed.cmts {
+        read.extend(
+            c.rst_net
+                .iter()
+                .chain(c.pwrdwn_net.iter())
+                .chain(c.clkfbin_net.iter())
+                .filter(|n| {
+                    !matches!(
+                        n.as_str(),
+                        "0" | "1"
+                            | "const0"
+                            | "const1"
+                            | "$false"
+                            | "$true"
+                            | "GND"
+                            | "VCC"
+                            | "gnd"
+                            | "vcc"
+                    )
+                })
+                .cloned(),
+        );
+    }
     // A BUFG input straight from a port gets its IBUF here too (G135: a
     // user BUFG fed straight from a port had no input pad, because only
     // CMT clock inputs were counted as read nets).
@@ -4068,6 +4094,28 @@ mod tests {
         assert_eq!(packed.bufgs.len(), 1);
         assert_eq!(packed.bufgs[0].in_net, "clk");
         assert!(packed.iobs.iter().any(|i| i.dir == IobDir::In && i.net == "clk"), "iobs: {:?}", packed.iobs.iter().map(|i| &i.net).collect::<Vec<_>>());
+    }
+
+    /// G135 widened: a port read only by a CMT RST pin gets its input
+    /// pad. Before the fix, only CMT clock inputs counted as read nets,
+    /// so on zedboard_cmt_ctl only the 8 output pads were packed and
+    /// `rst` had none.
+    #[test]
+    fn pack_gives_a_port_read_only_by_a_cmt_rst_its_input_pad() {
+        let mut d = Design::new("cmt_rst");
+        d.add_port("rst", PortDir::In);
+        d.add_cell("u_mmcm", CellKind::BlackBox { module: intern("MMCME2_ADV") });
+        d.set_cell_attr("u_mmcm", "CLKIN1_PERIOD", "10.0").unwrap();
+        d.set_cell_attr("u_mmcm", "CLKFBOUT_MULT_F", "10.0").unwrap();
+        d.set_cell_attr("u_mmcm", "DIVCLK_DIVIDE", "1").unwrap();
+        d.set_cell_attr("u_mmcm", "CLKOUT0_DIVIDE_F", "5.0").unwrap();
+        d.connect("clk_in", "u_mmcm", "CLKIN1");
+        d.connect("clk_out0", "u_mmcm", "CLKOUT0");
+        d.connect("rst", "u_mmcm", "RST");
+        let packed = pack(&d).unwrap();
+        assert_eq!(packed.cmts.len(), 1);
+        assert_eq!(packed.cmts[0].rst_net.as_deref(), Some("rst"));
+        assert!(packed.iobs.iter().any(|i| i.dir == IobDir::In && i.net == "rst"), "iobs: {:?}", packed.iobs.iter().map(|i| &i.net).collect::<Vec<_>>());
     }
 
     #[test]
