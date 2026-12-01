@@ -3853,10 +3853,22 @@ fn insert_clock_spine(netlist: &Design, packed: &mut Packed7) -> Result<(), Stri
         if buffered.contains(clk_net.as_str()) {
             continue;
         }
-        // A clock made in the fabric (a flop's output, such as a divider)
-        // reaches the flops it clocks through a global buffer, as Vivado
-        // builds it. Any other non-port clock is an error.
-        if packed.ffs.iter().any(|f| f.q_net == clk_net) {
+        // A clock made in the fabric -- a flop's output (a divider) or a
+        // LUT's output (a gated or gated-and-inverted clock, an enable
+        // latch) -- reaches the flops it clocks through a global buffer, as
+        // Vivado builds it. Any other non-port clock is an error.
+        //
+        // G129: a LUT-driven clock used to be refused outright ("has no
+        // matching top-level input port") because the net is neither a port
+        // nor a flop output. A LUT output is a perfectly legal clock source
+        // (it is what a BUFGCE-free gated clock looks like after mapping),
+        // so it takes the same BUFG path a divider flop takes. Its period
+        // is derived from the LUT's own input clock by
+        // `clock_periods`/`resolve_clock_periods`: an AND with an enable
+        // keeps the source period, an inverter of a source-clock LUT
+        // doubles nothing, and an unrecognised combination falls back to
+        // the source period rather than an invented one.
+        if packed.ffs.iter().any(|f| f.q_net == clk_net) || packed.luts.iter().any(|l| l.output_net == clk_net) {
             let bufg_out = format!("{clk_net}_bufg");
             rewire(packed, &clk_net, &bufg_out);
             packed.bufgs.push(PackedBufg {
@@ -4052,6 +4064,52 @@ mod tests {
         d.connect("q", "u_obuf", "I");
         d.connect("led", "u_obuf", "PAD");
         d
+    }
+
+    /// G129: a LUT output used as a clock is packed onto a BUFG instead of
+    /// being refused. Before, only a flop output or a top-level input port
+    /// could source a clock, so a gated clock (`clk & en` in a LUT, the
+    /// shape a BUFGCE-free gated clock takes after mapping) failed packing
+    /// with "clock net `n0` has no matching top-level input port".
+    fn lut_clock_design() -> Design {
+        let mut d = Design::new("lutclk");
+        d.add_port("clk", PortDir::In);
+        d.add_port("en", PortDir::In);
+        d.add_port("d", PortDir::In);
+        d.add_port("q", PortDir::Out);
+        // gclk = clk & en: a LUT whose output clocks a flop.
+        d.add_cell("u_and", CellKind::Lut6 { init: 0x8888_8888_8888_8888 });
+        d.add_cell("u_ff", CellKind::Hff);
+        d.add_cell("u_obuf", CellKind::IobOut);
+        d.connect("clk", "u_and", "I0");
+        d.connect("en", "u_and", "I1");
+        d.connect("gclk", "u_and", "O");
+        d.connect("gclk", "u_ff", "CLK");
+        d.connect("d", "u_ff", "D");
+        d.connect("q_raw", "u_ff", "Q");
+        d.connect("q_raw", "u_obuf", "I");
+        d.connect("q", "u_obuf", "PAD");
+        d
+    }
+
+    #[test]
+    fn pack_lut_driven_clock_goes_on_a_bufg() {
+        let d = lut_clock_design();
+        let packed = pack(&d).expect("a LUT-driven clock must pack, not be refused");
+        // The flop is clocked by the buffered LUT output.
+        assert_eq!(packed.ffs.len(), 1);
+        assert!(packed.ffs[0].clk_net.ends_with("_bufg"), "clocked by a BUFG output, got {}", packed.ffs[0].clk_net);
+        let b = packed
+            .bufgs
+            .iter()
+            .find(|b| b.out_net == packed.ffs[0].clk_net)
+            .expect("the flop's clock comes from a BUFG");
+        // That BUFG's input is the LUT's output net, not a pad.
+        assert!(
+            packed.luts.iter().any(|l| l.output_net == b.in_net),
+            "BUFG input {} must be the LUT output",
+            b.in_net
+        );
     }
 
     #[test]
