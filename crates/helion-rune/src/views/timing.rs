@@ -708,7 +708,16 @@ fn report_content(s: &AppState, t: &VivadoTheme) -> El {
             content = content.child(clock_table(s, t));
         }
         TimingNav::ClockInteraction => {
-            content = content.child(clocks::interaction_page(s, t));
+            // A family run's timer emits no clock-pair matrix; its view
+            // contract gives each clock against itself (G86).
+            content = match crate::views::reports::panels::contract_view(s).filter(|_| s.timing.clock_interaction.is_empty()) {
+                Some(v) => content.child(crate::views::reports::panels::contract_panel(
+                    &crate::views::contract_views::report(v, crate::views::contract_views::Report::ClockInteraction),
+                    "timing-ci-contract".into(),
+                    t,
+                )),
+                None => content.child(clocks::interaction_page(s, t)),
+            };
         }
         TimingNav::GeneralInfo => {
             let design = if s.timing.design.is_empty() {
@@ -1357,6 +1366,21 @@ mod tests {
         rt.frame(0.3);
         tap(&mut rt, "timing-paths-clear-filter");
         assert!(rt.state.timing_view.path_filter.text.is_empty());
+    }
+
+    /// Guard (G86): on a 7-series run (no clock-pair matrix from its
+    /// timer) Clock Interaction shows each clock from the view contract.
+    #[test]
+    fn seven_series_clock_interaction_reads_the_view_contract() {
+        let mut s = fig9_state();
+        s.timing.clock_interaction.clear();
+        s.project.part = "xc7z020".into();
+        s.runs.impl_view = Some(crate::views::reports::panels::x7_test_view());
+        s.timing_view.selected = TimingNav::ClockInteraction;
+        let mut rt = harness_with(s);
+        rt.frame(0.0);
+        assert!(rt.find("timing-ci-contract").is_some() && rt.find("timing-ci-contract-0").is_some(), "clk -> clk row");
+        assert!(rt.find("timing-ci-empty").is_none());
     }
 
     #[test]
