@@ -669,6 +669,10 @@ pub fn place_with_pools(
         .filter_map(|(n, s)| parse_site_xy(s).map(|xy| (n.clone(), xy)))
         .collect();
     let mut replicated = packed.clone();
+    // G42: a control flop with wide fabric fanout is first split into copies
+    // with bounded load counts, before the hard-block grouping runs (which
+    // only moves sinks belonging to a block group).
+    crate::pack::replicate_wide_fabric_fanout(&mut replicated);
     crate::pack::replicate_hard_block_drivers(&mut replicated, &|n| site_xy.get(n).copied());
     out.packed = replicated.clone();
     let packed = &replicated;
@@ -1851,6 +1855,8 @@ fn place_muxf_trees(
         .collect();
     let mut f7_placed: HashSet<usize> = HashSet::new();
     let mut placed_muxf_map: HashMap<usize, PlacedMuxf> = HashMap::new();
+    // Which mux took each LUT, so a conflict can name both muxes.
+    let mut lut_owner: HashMap<String, String> = HashMap::new();
 
     // Place MUXF8 trees (each MUXF8 needs F7AMUX + F7BMUX in the same slice).
     for (m8_idx, m8) in packed.muxfs.iter().enumerate() {
@@ -1864,7 +1870,14 @@ fn place_muxf_trees(
         site_tile.insert(site.clone(), tile.clone());
         let bels = site_bels.entry(site.clone()).or_default();
 
-        if let Some(&f7a) = f7_by_out.get(m8.i0_net.as_str()) {
+        let Some(&f7a) = f7_by_out.get(m8.i0_net.as_str()) else {
+            return Err(format!(
+                "place: {} selects from `{}`, which is not the output of a MUXF7; \
+                 a MUXF8 combines the two F7 muxes of its own slice",
+                m8.name, m8.i0_net
+            ));
+        };
+        {
             f7_placed.insert(f7a);
             let f7 = &packed.muxfs[f7a];
             place_f7_inputs(
@@ -1877,7 +1890,8 @@ fn place_muxf_trees(
                 lut_placed,
                 bels,
                 out_luts,
-            );
+                &mut lut_owner,
+            )?;
             placed_muxf_map.insert(
                 f7a,
                 PlacedMuxf {
@@ -1889,7 +1903,14 @@ fn place_muxf_trees(
                 },
             );
         }
-        if let Some(&f7b) = f7_by_out.get(m8.i1_net.as_str()) {
+        let Some(&f7b) = f7_by_out.get(m8.i1_net.as_str()) else {
+            return Err(format!(
+                "place: {} selects from `{}`, which is not the output of a MUXF7; \
+                 a MUXF8 combines the two F7 muxes of its own slice",
+                m8.name, m8.i1_net
+            ));
+        };
+        {
             f7_placed.insert(f7b);
             let f7 = &packed.muxfs[f7b];
             place_f7_inputs(
@@ -1902,7 +1923,8 @@ fn place_muxf_trees(
                 lut_placed,
                 bels,
                 out_luts,
-            );
+                &mut lut_owner,
+            )?;
             placed_muxf_map.insert(
                 f7b,
                 PlacedMuxf {
@@ -1947,7 +1969,8 @@ fn place_muxf_trees(
             lut_placed,
             bels,
             out_luts,
-        );
+            &mut lut_owner,
+        )?;
         placed_muxf_map.insert(
             m7_idx,
             PlacedMuxf {
@@ -1969,6 +1992,14 @@ fn place_muxf_trees(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Put the two LUTs a MUXF7 selects from onto the slice the mux landed in.
+///
+/// G139: this used to skip an input silently in two cases -- the net was not
+/// the output of a LUT at all, or that LUT had already been placed on another
+/// slice -- leaving the mux in a slice without its LUTs. Vivado then refused
+/// the placement (`Place 30-505`: a MUXF in a slice with no LUT in the slot it
+/// selects from) and the router failed with `no wire for load
+/// SLICE_X110Y43.F7F8_I1`. Both are now errors naming the mux and the LUT.
 fn place_f7_inputs(
     f7: &crate::pack::PackedMuxf,
     letters: (char, char),
@@ -1979,22 +2010,50 @@ fn place_f7_inputs(
     lut_placed: &mut HashSet<usize>,
     bels: &mut HashSet<char>,
     out_luts: &mut Vec<PlacedLut>,
-) {
+    lut_owner: &mut HashMap<String, String>,
+) -> Result<(), String> {
     for (net, letter) in [(&f7.i0_net, letters.0), (&f7.i1_net, letters.1)] {
-        if let Some(&li) = lut_by_output.get(net.as_str()) {
-            if lut_placed.insert(li) {
-                bels.insert(letter);
-                let lut = &packed.luts[li];
-                out_luts.push(PlacedLut {
-                    name: lut.name.clone(),
-                    init: lut.init,
-                    tile: tile.to_string(),
-                    site: site.to_string(),
-                    bel: format!("{letter}6LUT"),
-                });
-            }
+        let Some(&li) = lut_by_output.get(net.as_str()) else {
+            return Err(format!(
+                "place: {} {site} selects from `{net}`, which is not the output of any LUT; \
+                 a MUXF can only select from a LUT in its own slice",
+                f7.name
+            ));
+        };
+        let lut = &packed.luts[li];
+        if !lut_placed.insert(li) {
+            // The LUT is already on another slice: the mux cannot reach it,
+            // and two muxes sharing one LUT is exactly this case.
+                let other = out_luts
+                .iter()
+                .find(|l| l.name == lut.name)
+                .map(|l| format!("{}.{}", l.site, l.bel))
+                .unwrap_or_else(|| "another slice".into());
+            // Name the mux that already holds the LUT, so both sides of the
+            // conflict are in the message.
+            let holder = out_luts
+                .iter()
+                .position(|l| l.name == lut.name)
+                .and_then(|_| lut_owner.get(lut.name.as_str()).cloned())
+                .map(|m| format!("{m} has it"))
+                .unwrap_or_else(|| "it is placed for another mux".into());
+            return Err(format!(
+                "place: {} needs LUT {} on {site} but it is already placed at {other} ({holder}); \
+                 a LUT can only drive the MUXF in its own slice",
+                f7.name, lut.name
+            ));
         }
+        bels.insert(letter);
+        lut_owner.insert(lut.name.clone(), f7.name.clone());
+        out_luts.push(PlacedLut {
+            name: lut.name.clone(),
+            init: lut.init,
+            tile: tile.to_string(),
+            site: site.to_string(),
+            bel: format!("{letter}6LUT"),
+        });
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2002,7 +2061,93 @@ mod tests {
     use super::*;
     use crate::pack::{PackedBufg, PackedCarry, PackedDsp, PackedFf, PackedIob, PackedLut};
 
-    /// G47: two flops on one slice position must be refused, with both names.
+    /// G139: two MUXF7s that select from the same LUT cannot both be placed,
+    /// because a LUT can only drive the MUXF in its own slice. This used to
+    /// skip the second silently, leaving a mux in a slice with no LUT for it
+    /// to select from -- Vivado refuses that (Place 30-505) and the router
+    /// then fails on the missing F7/F8 input wire.
+    #[test]
+    fn two_muxf7s_sharing_a_lut_are_refused() {
+        let lut = |name: &str, out: &str| PackedLut {
+            name: name.into(),
+            init: 0xAAAA_AAAA_AAAA_AAAA,
+            input_nets: [Some("a".into()), None, None, None, None, None],
+            output_net: out.into(),
+        };
+        let m7 = |name: &str, i0: &str, i1: &str, o: &str| crate::pack::PackedMuxf {
+            name: name.into(),
+            kind: MuxfKind::Muxf7,
+            i0_net: i0.into(),
+            i1_net: i1.into(),
+            s_net: "s".into(),
+            o_net: o.into(),
+        };
+        // Both muxes select from the same LUT output `shared`.
+        let packed = Packed7 {
+            luts: vec![lut("shared_lut", "shared"), lut("other_lut", "other")],
+            muxfs: vec![m7("mux0", "shared", "other", "o0"), m7("mux1", "shared", "other", "o1")],
+            ..Default::default()
+        };
+        let lut_by_output: HashMap<&str, usize> =
+            packed.luts.iter().enumerate().map(|(i, l)| (l.output_net.as_str(), i)).collect();
+        let mut lut_placed = HashSet::new();
+        let mut used_sites = HashSet::new();
+        let mut site_bels: HashMap<String, HashSet<char>> = HashMap::new();
+        let mut site_tile: HashMap<String, String> = HashMap::new();
+        let mut out_luts = Vec::new();
+        let mut out_muxfs = Vec::new();
+        let err = place_muxf_trees(
+            &packed,
+            &FakeDevice,
+            (0, 0),
+            &lut_by_output,
+            &mut lut_placed,
+            &mut used_sites,
+            &mut site_bels,
+            &mut site_tile,
+            &mut out_luts,
+            &mut out_muxfs,
+        )
+        .expect_err("two MUXF7s cannot both select from one LUT");
+        // Names both muxes and the LUT they fight over.
+        assert!(err.contains("mux0") && err.contains("mux1"), "must name both muxes: {err}");
+        assert!(err.contains("shared_lut"), "must name the LUT: {err}");
+    }
+
+    /// G139: a MUXF whose input is not a LUT at all must be refused, not
+    /// skipped -- the mux would land in a slice with nothing to select from.
+    #[test]
+    fn muxf_selecting_from_a_non_lut_is_refused() {
+        let packed = Packed7 {
+            luts: vec![],
+            muxfs: vec![crate::pack::PackedMuxf {
+                name: "mux0".into(),
+                kind: MuxfKind::Muxf7,
+                i0_net: "not_a_lut".into(),
+                i1_net: "also_not".into(),
+                s_net: "s".into(),
+                o_net: "o0".into(),
+            }],
+            ..Default::default()
+        };
+        let lut_by_output: HashMap<&str, usize> = HashMap::new();
+        let err = place_muxf_trees(
+            &packed,
+            &FakeDevice,
+            (0, 0),
+            &lut_by_output,
+            &mut HashSet::new(),
+            &mut HashSet::new(),
+            &mut HashMap::new(),
+            &mut HashMap::new(),
+            &mut Vec::new(),
+            &mut Vec::new(),
+        )
+        .expect_err("a MUXF input that is not a LUT must be refused");
+        assert!(err.contains("mux0") && err.contains("not_a_lut"), "must name mux and net: {err}");
+    }
+
+    /// G47: two flops on one slice position must be refused, with both names.    /// G47: two flops on one slice position must be refused, with both names.
     #[test]
     fn two_cells_on_one_slice_position_are_refused() {
         let ff = |name: &str, bel: &str| PlacedFf { name: name.into(), tile: "CLBLM_L_X26Y32".into(), site: "SLICE_X37Y32".into(), bel: bel.into() };
