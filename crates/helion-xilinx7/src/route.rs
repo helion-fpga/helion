@@ -881,27 +881,35 @@ pub fn route(placed: &Placed7, device: &dyn RouteQuery) -> Result<Routed7, Strin
             if packed.ooc_ports.contains(&net) {
                 continue;
             }
-            // Nothing drives this net. Logic that reads it (a LUT input, a
-            // flop pin, an output pad) would float on silicon: that is an
-            // error, never a net quietly left out. Clock outputs of blocks
-            // with no routing model, and inputs of clock buffers and CMTs,
-            // are left to the dedicated network.
-            let known_clock = device.is_clock_net(&net) || clock_spine_nets.contains(&net);
-            if !known_clock {
-                if let Some(l) = loads.iter().find(|l| l.site.starts_with("SLICE_") || l.site.starts_with("IOB_")) {
-                    return Err(format!(
-                        "route: net `{net}` has 0 drivers (need exactly 1); it is read at {}.{}",
-                        l.site, l.pin
-                    ));
-                }
-            }
-            if known_clock || loads.iter().all(|l| matches!(l.pin.as_str(), "I0" | "I1" | "CLKIN1" | "CLKIN2" | "CLK")) {
+            // Nothing drives this net. Whatever reads it would float on
+            // silicon, so that is an error and never a net quietly left out.
+            //
+            // G137: this used to be exempted twice over -- the error was only
+            // raised when a load sat on a SLICE_ or IOB_ site, and then a
+            // second test let through anything whose loads were all on
+            // I0/I1/CLKIN1/CLKIN2/CLK. A clock read only by a user BUFG's I0,
+            // or a reset read only by an MMCM's RST, matches both exemptions:
+            // on zedboard_cmt_ctl an undriven `clk` and `rst` routed in 10.5 s
+            // with no error, and only timing caught it afterwards. The check
+            // is now unconditional on load site and pin.
+            //
+            // The one named exemption is a clock net the router itself put on
+            // the clock spine (`clock_spine_nets`): those are produced with no
+            // fabric driver by construction and travel the dedicated network,
+            // not a fabric net. Out-of-context ports are exempted above.
+            let spine_clock = clock_spine_nets.contains(&net);
+            if spine_clock {
                 nets.push(RoutedNet7 {
                     net,
                     kind: RouteKind::ClockSpine,
                 });
+                continue;
             }
-            continue;
+            let l = loads[0];
+            return Err(format!(
+                "route: net `{net}` has 0 drivers (need exactly 1); it is read at {}.{}",
+                l.site, l.pin
+            ));
         }
         if drivers.len() != 1 {
             return Err(format!(
@@ -1977,7 +1985,43 @@ mod tests {
         assert!(err.contains("column adjacency"), "got: {err}");
     }
 
-    /// G55: the router used to accept a "paired" same-tile cascade link
+    /// G137: a net with no driver is an error whatever its loads are. The
+    /// old check only fired for a load on a SLICE_ or IOB_ site, and a second
+    /// test then let through any net whose loads were all on
+    /// I0/I1/CLKIN1/CLKIN2/CLK, so a clock read only by a user BUFG's I0 or a
+    /// reset read only by an MMCM's RST routed without complaint (on
+    /// zedboard_cmt_ctl, 10.5 s, no error) on a net that would float.
+    #[test]
+    fn undriven_clock_and_reset_nets_are_refused() {
+        // A user BUFG whose input is never driven.
+        let mut bufgs = Packed7::default();
+        bufgs.bufgs.push(PackedBufg {
+            name: "bufg_ctrl".into(),
+            in_net: "clk".into(),
+            out_net: "clk_bufg".into(),
+            ..Default::default()
+        });
+        let placed = Placed7 {
+            packed: bufgs,
+            bufgs: vec![PlacedBufg { name: "bufg_ctrl".into(), tile: "HCLK_L_X0Y0".into(), site: "BUFGCTRL_X0Y0".into() }],
+            ..Default::default()
+        };
+        let err = route(&placed, &FakeRouter).expect_err("an undriven BUFG input must be refused");
+        assert!(err.contains("`clk`") && err.contains("0 drivers"), "must name the net: {err}");
+        assert!(err.contains("BUFGCTRL_X0Y0.I0"), "must name where it is read: {err}");
+
+        // The MMCM half of the report is the same code path (a load on a CMT
+        // site with pin CLKIN1 or RST, neither on a SLICE_/IOB_ site, so both
+        // old exemptions applied), but this tree adds no CMT RST endpoint and
+        // `PackedCmt` has no literal construction outside the packer, so the
+        // RST case cannot be built here without a synthetic packer output.
+        // It is covered by the unconditional check itself: the error no
+        // longer looks at the load site or pin at all, so any undriven net
+        // reaching a CMT input now fails. Tracked under G137 on the cluster
+        // guard (zedboard_cmt_ctl must now fail routing, not timing).
+    }
+
+    /// G55: the router used to accept a "paired" same-tile cascade link    /// G55: the router used to accept a "paired" same-tile cascade link
     /// (CARRY4 X0 of a CLB driving X1 of the same tile, or X1 driving X0 of
     /// the tile above) on the never-verified belief that it cascades in
     /// silicon. No build emits it, so the form is gone: a cascade net whose
