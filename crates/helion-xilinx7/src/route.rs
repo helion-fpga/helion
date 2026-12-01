@@ -1310,7 +1310,38 @@ fn check_dedicated_cascade(net: &str, driver: &Endpoint, loads: &[&Endpoint]) ->
         return Ok(true);
     }
 
+    // G145: a dedicated cascade *input* has no fabric wire into it. Only the
+    // block immediately below in the column drives it, through that wire, so
+    // if the driver here is not a cascade output the net cannot reach the pin
+    // at all -- whatever the router's graph says. Report that, instead of
+    // failing later with "unroutable to <site>.<pin>", which reads like a
+    // routing failure rather than an impossible connection.
+    for l in loads {
+        if let Some(expected) = cascade_input_source(&l.pin) {
+            return Err(format!(
+                "route: net `{net}` drives {} of {} but is driven by {}.{}; \
+                 a {expected} input takes no fabric route and can only be driven by the \
+                 block directly below it in the column (a {} output)",
+                l.pin, l.site, driver.site, driver.pin, expected
+            ));
+        }
+    }
+
     Ok(false)
+}
+
+/// The output pin that is the only legal source of a dedicated cascade input,
+/// or `None` if `pin` is not such an input.
+fn cascade_input_source(pin: &str) -> Option<&'static str> {
+    Some(match pin {
+        "PCIN" | "PCIN0" => "PCOUT",
+        "ACIN" | "ACIN0" => "ACOUT",
+        "BCIN" | "BCIN0" => "BCOUT",
+        "CARRYCASCIN" => "CARRYCASCOUT",
+        "CIN" => "COUT",
+        "CASCIN" => "CASC_OUT",
+        _ => return None,
+    })
 }
 
 /// Validate every placed BUFGCTRL's tie-off path, but emit no fabric
@@ -2086,7 +2117,33 @@ mod tests {
         }
     }
 
-    /// G55: the router used to accept a "paired" same-tile cascade link    /// G55: the router used to accept a "paired" same-tile cascade link
+    /// G145: a fabric net cannot reach a dedicated cascade input. `dsp_prims`
+    /// failed with "route: net `cc2_s12` unroutable to DSP48_X0Y0.CARRYCASCIN
+    /// (src CLBLM_R_X43Y45.CLBLM_L_D)": a CLB output driving a DSP cascade
+    /// input, which has no fabric wire into it. The check now names the real
+    /// problem rather than reporting an unroutable net.
+    #[test]
+    fn fabric_net_into_a_cascade_input_is_refused() {
+        let ep = |site: &str, pin: &str, drv: bool| Endpoint { site: site.into(), pin: pin.into(), is_driver: drv };
+        // A CLB drives a DSP's cascade carry input.
+        let drv = ep("CLBLM_R_X43Y45", "CLBLM_L_D", true);
+        let ld = ep("DSP48_X0Y0", "CARRYCASCIN", false);
+        let err = check_dedicated_cascade("cc2_s12", &drv, &[&ld]).expect_err("fabric into CASCIN must be refused");
+        assert!(err.contains("`cc2_s12`") && err.contains("CARRYCASCIN"), "must name net and pin: {err}");
+        assert!(err.contains("CARRYCASCOUT"), "must name the only legal source: {err}");
+
+        // PCIN from a fabric driver is the same mistake.
+        let ld = ep("DSP48_X1Y4", "PCIN", false);
+        let err = check_dedicated_cascade("p", &drv, &[&ld]).expect_err("fabric into PCIN must be refused");
+        assert!(err.contains("PCOUT"), "must name the legal source: {err}");
+
+        // The legal form -- the DSP below driving it -- is still a cascade.
+        let drv = ep("DSP48_X0Y3", "CARRYCASCOUT", true);
+        let ld = ep("DSP48_X0Y4", "CARRYCASCIN", false);
+        assert!(check_dedicated_cascade("c", &drv, &[&ld]).expect("column cascade is legal"));
+    }
+
+    /// G55: the router used to accept a "paired" same-tile cascade link    /// G55: the router used to accept a "paired" same-tile cascade link    /// G55: the router used to accept a "paired" same-tile cascade link
     /// (CARRY4 X0 of a CLB driving X1 of the same tile, or X1 driving X0 of
     /// the tile above) on the never-verified belief that it cascades in
     /// silicon. No build emits it, so the form is gone: a cascade net whose
