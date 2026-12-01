@@ -28,12 +28,15 @@ from the RTL, read by yosys and simulated by Icarus Verilog.
              clock edge: an RTL register with no initial value is x at
              power-on, and its reset value is as legal a power-on value as
              0). Skipped with --formal off, or when the design has block RAM.
+  io-enable  every pad the RTL reads has its input buffer on (IE=1 on the
+             8K, as nextpnr writes it; the extract does not model IE).
   timing     icetime -d hx8k -P ct256: Fmax must be at least --fmax MHz.
 
 `golden` builds the same RTL with yosys synth_ice40 + nextpnr-ice40 +
 icepack and runs `check` on that bitstream: a check of the checker. With
 --compare-io it also compares the IO tile configuration (PINTYPE, input
-enable) of every constrained pin between the two bitstreams.
+enable, pull-up) of every constrained pin between the two bitstreams; only
+the clock pin's PINTYPE may differ (Helion takes the clock through fabric).
 
 `mutate` corrupts a good .asc (flip one LUT truth-table bit of a used logic
 cell, drop a tile's clock enable, invert a tile's clock, make an async reset
@@ -242,9 +245,41 @@ def fix_port_decls(text):
     return text.replace(m.group(0), f"module {m.group(1)} ({head.lstrip()});", 1)
 
 
+def carry_driven(asc, pcf, names):
+    """icebox_vlog -D counts lutff_*/out, lout, io D_IN and ram RDATA as
+    drivers, not the carry logic: a net from lutff_N/cout to the next cell's
+    in_3, or a tile's carry_in_mux with no cout reaching it (a constant
+    carry-in), reads as undriven. Of the undriven `names`, the nets whose one
+    driver is carry logic."""
+    _, out, _ = run([tool("icebox_vlog"), "-p", pcf, "-d", "ct256", "-c", "-D", asc])
+    segs, cur = {}, None
+    for line in out.splitlines():
+        m = re.match(r"(?:wire|reg) (\S+)(?: = 0)?;$", line)
+        if m:
+            cur = segs.setdefault(m.group(1), [])
+            continue
+        m = re.match(r"// \((\d+), (\d+), '(.*)'\)$", line)
+        if m and cur is not None:
+            cur.append(m.group(3))
+        elif not line.strip():
+            cur = None
+    ok = set()
+    for n in names:
+        couts = [x for x in segs.get(n, []) if re.fullmatch(r"lutff_\d/cout", x)]
+        if len(couts) == 1 or (not couts and "carry_in_mux" in segs.get(n, [])):
+            ok.add(n)
+    return ok
+
+
 def extract(rep, asc, pcf, work):
     net_v = os.path.join(work, "net.v")
     rc, _, err = run([tool("icebox_vlog"), "-p", pcf, "-d", "ct256", "-c", "-s", "-D", asc], stdout_path=net_v)
+    carry = 0
+    if rc and "Single-driver-check failed" in err:
+        undriven = set(re.findall(r"^\s*(\S+) has 0 drivers: \[\]$", err, re.M))
+        others = re.findall(r"^\s*\S+ has [1-9]\d* drivers: ", err, re.M)
+        if undriven and not others and carry_driven(asc, pcf, undriven) == undriven:
+            rc, err, carry = 0, "", len(undriven)
     if rc or not os.path.getsize(net_v):
         rep.add("extract", False, f"icebox_vlog failed: {err.strip()[-400:]}")
         return None
@@ -254,7 +289,8 @@ def extract(rep, asc, pcf, work):
     nffs = len(re.findall(r"always @", text))
     nluts = len(re.findall(r"^assign .*\?", text, re.M))
     warn = err.strip()
-    rep.add("extract", not warn, f"icebox_vlog netlist: {nffs} flip-flops, about {nluts} LUT expressions" + (f"; icebox_vlog: {warn[:300]}" if warn else ""))
+    note = f"; {carry} carry net(s) driven by lutff cout or a constant carry-in, which the -D check does not count" if carry else ""
+    rep.add("extract", not warn, f"icebox_vlog netlist: {nffs} flip-flops, about {nluts} LUT expressions{note}" + (f"; icebox_vlog: {warn[:300]}" if warn else ""))
     return net_v
 
 
@@ -532,6 +568,7 @@ def check(args, asc, label):
             raise SystemExit(f"i40v: --reset {name} is not a port of {args.top}")
         resets.append((name, int(lvl or "1")))
     net_v = extract(rep, asc, args.pcf, work)
+    io_enable(rep, asc, args.pcf, rtl_ports)
     if net_v:
         gate_v, missing = gate_wrapper(rtl_ports, netlist_ports(net_v, work), work)
         if missing:
@@ -578,7 +615,8 @@ def io_config(asc, pcf):
         if f and f[0] == "set_io":
             args = [a for a in f[1:] if not a.startswith("-")]
             cons.append((args[-2], args[-1]))
-    ieren = {(r[3], r[4], r[5]): (r[0], r[1], r[2]) for r in ic.ieren_db()}
+    # ieren_db rows: IO cell (x, y, z), then where its IE/REN bits live.
+    ieren = {(r[0], r[1], r[2]): (r[3], r[4], r[5]) for r in ic.ieren_db()}
     out = {}
     for port, pin in cons:
         x, y, z = pins[pin]
@@ -598,13 +636,23 @@ def io_config(asc, pcf):
     return out
 
 
+def io_enable(rep, asc, pcf, rtl_ports):
+    """Every pad the RTL reads has its input buffer on. On the 8K that is
+    IE = 1 (nextpnr writes it so; the 1K has the opposite polarity, which is
+    what icebox_vlog -R assumes). The extracted netlist does not model IE,
+    so co-simulation cannot see a dead input."""
+    ins = {p: v for p, v in io_config(asc, pcf).items() if rtl_ports.get(p.split("[")[0], ("",))[0] == "input"}
+    off = [f"{port}@{pin} ({ie})" for port, (pin, _, ie) in ins.items() if "IE=1" not in ie.split()]
+    rep.add("io-enable", not off, f"{len(ins)} input pad(s) with the input buffer on (IE=1, 8K polarity)" if not off else "input buffer off: " + "; ".join(off[:6]))
+
+
 def compare_io(rep, ours, golden, pcf, clock):
     a, b = io_config(ours, pcf), io_config(golden, pcf)
     bad, clk_note = [], ""
     for port, (pin, pt, ie) in a.items():
         gpin, gpt, gie = b[port]
         if (pt, ie) != (gpt, gie):
-            if port == clock:
+            if port == clock and ie == gie:
                 clk_note = f"; clock pin {pin} differs as expected (Helion takes it through fabric to a global buffer, nextpnr uses the pad's direct global input): ours PINTYPE {pt} {ie}, nextpnr {gpt} {gie}"
             else:
                 bad.append(f"{port}@{pin}: ours PINTYPE {pt} {ie}, nextpnr {gpt} {gie}")
