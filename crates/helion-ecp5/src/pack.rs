@@ -127,6 +127,19 @@ pub struct PackedEcp5Io {
     pub pio_row: u32,
     /// Which PIO in the tile: `"A"`, `"B"`, `"C"`, or `"D"`.
     pub pio: String,
+    /// The port's `IO_TYPE` (or `IOSTANDARD`) attribute; `None` takes
+    /// [`DEFAULT_IO_TYPE`].
+    pub io_type: Option<String>,
+}
+
+/// The IO type a pad without an `IO_TYPE` attribute is programmed with.
+pub const DEFAULT_IO_TYPE: &str = "LVCMOS33";
+
+impl PackedEcp5Io {
+    /// The IO type the bitstream programs on this pad.
+    pub fn io_type(&self) -> &str {
+        self.io_type.as_deref().unwrap_or(DEFAULT_IO_TYPE)
+    }
 }
 
 /// A packed global clock: the net driven onto the global clock network.
@@ -435,6 +448,21 @@ pub fn pack(netlist: &NetlistIr) -> Result<PackedEcp5, String> {
                 out.luts.append(&mut luts);
             }
             CellKind::Hff => {
+                // The slice's LSR, CE and clock polarity are not programmed:
+                // refuse a flop that needs them instead of dropping it (G140).
+                let ff = resolve(cell.name);
+                for (pin, what) in [("ARST", "an asynchronous reset"), ("SR", "a synchronous reset pin"), ("CE", "a clock enable pin")] {
+                    if pins.net_on(ff, pin).is_some() {
+                        return Err(format!(
+                            "ecp5 pack: FF {ff} has {what} ({pin}): the ECP5 flow does not program the slice's LSR or CE yet, so the bitstream would lose it"
+                        ));
+                    }
+                }
+                if cell.attrs.get("CLK_INV") == Some("1") {
+                    return Err(format!(
+                        "ecp5 pack: FF {ff} is clocked on the falling edge (CLK_INV): the ECP5 flow does not program the slice's CLKMUX inversion yet, so the bitstream would clock it on the rising edge"
+                    ));
+                }
                 let need = |pin: &str| {
                     pins.net_on(resolve(cell.name), pin)
                         .map(|s| resolve(s).to_string())
@@ -707,6 +735,7 @@ fn pack_io(
         pio_col: pp.col,
         pio_row: pp.row,
         pio: pp.pio.clone(),
+        io_type: pdef.attrs.get("IO_TYPE").or_else(|| pdef.attrs.get("IOSTANDARD")).map(|t| t.to_ascii_uppercase()),
     })
 }
 
@@ -2200,6 +2229,41 @@ mod tests {
         // The FF pairs with the inverter LUT.
         assert_eq!(p.ffs[0].packed_lut, Some(0));
         assert_eq!(p.luts[0].paired_ff, Some(0));
+    }
+
+    /// Guard (G117): a port's IO type reaches the packed pad; a pad
+    /// without one reports the default the bitstream programs.
+    #[test]
+    fn io_type_is_kept_per_port() {
+        let mut d = io_design("led0", PortDir::Out, Some("A10"), CellKind::IobOut);
+        assert_eq!((pack(&d).unwrap().ios[0].io_type.clone(), pack(&d).unwrap().ios[0].io_type()), (None, DEFAULT_IO_TYPE));
+        d.set_port_attr("led0", "IOSTANDARD", "lvcmos25").unwrap();
+        assert_eq!(pack(&d).unwrap().ios[0].io_type(), "LVCMOS25");
+        d.set_port_attr("led0", "IO_TYPE", "LVCMOS18").unwrap();
+        assert_eq!(pack(&d).unwrap().ios[0].io_type(), "LVCMOS18", "IO_TYPE wins over IOSTANDARD");
+    }
+
+    /// Guard (G140): a flop with an asynchronous reset, a reset or enable
+    /// pin, or a falling-edge clock is refused by name, never packed as a
+    /// plain rising-edge D flop.
+    #[test]
+    fn flop_controls_the_flow_cannot_program_are_refused() {
+        let ff = |extra: &dyn Fn(&mut Design)| {
+            let mut d = Design::new("t");
+            d.add_cell("ff", CellKind::Hff);
+            d.connect("d", "ff", "D");
+            d.connect("q", "ff", "Q");
+            d.connect("clk", "ff", "CLK");
+            extra(&mut d);
+            pack(&d)
+        };
+        assert!(ff(&|_| {}).is_ok());
+        for (pin, what) in [("ARST", "asynchronous reset"), ("SR", "synchronous reset"), ("CE", "clock enable")] {
+            let e = ff(&|d| d.connect("ctl", "ff", pin)).unwrap_err();
+            assert!(e.contains("FF ff") && e.contains(what) && e.contains(pin), "{pin}: {e}");
+        }
+        let e = ff(&|d| d.cells.iter_mut().for_each(|c| c.attrs.set("CLK_INV", "1"))).unwrap_err();
+        assert!(e.contains("falling edge") && e.contains("CLK_INV"), "{e}");
     }
 
     #[test]

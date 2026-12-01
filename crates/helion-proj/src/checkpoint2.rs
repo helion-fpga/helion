@@ -37,6 +37,7 @@ use helion_device::{Device, Site, SiteKind};
 use helion_ir::Design;
 use helion_pack::{ClockDom, ClockSrc, Connectivity, NetSrc, Packed, PackedBram, PackedInput, PackedIob, PackedLutFf, PackedMac, PinConn};
 use helion_place::Placed;
+use helion_route::tracks::NetWire;
 use helion_route::{ImuxRoute, IobInput, IobRoute, IobTrack, Routed, SbRoute, TrackRoutes};
 use helion_sta::Constraints;
 use std::collections::BTreeMap;
@@ -712,6 +713,15 @@ fn enc_tracks(w: &mut Writer, t: &TrackRoutes) {
         w.u32(h.1);
         w.u32(h.2);
     }
+    // Per-net wires (G115): a reopened design keeps its routing layer.
+    w.u32(t.net_wires.len() as u32);
+    for nw in &t.net_wires {
+        w.u32(nw.x);
+        w.u32(nw.y);
+        w.u8(nw.dir);
+        w.u8(nw.track);
+        enc_src(w, nw.src);
+    }
 }
 
 fn dec_tracks(r: &mut Reader) -> Result<TrackRoutes, String> {
@@ -741,6 +751,12 @@ fn dec_tracks(r: &mut Reader) -> Result<TrackRoutes, String> {
         }
         for _ in 0..r.u32()? {
             t.pad_hops.push((r.u32()?, r.u32()?, r.u32()?));
+        }
+    }
+    // Checkpoints written before the per-net wires end here.
+    if r.pos < r.buf.len() {
+        for _ in 0..r.u32()? {
+            t.net_wires.push(NetWire { x: r.u32()?, y: r.u32()?, dir: r.u8()?, track: r.u8()?, src: dec_src(r)? });
         }
     }
     Ok(t)
@@ -1657,6 +1673,7 @@ mod tests {
         // The restored design still knows its wiring: generating the
         // bitstream again from it gives the same frames.
         assert!(r1.tracks.active && r1.tracks.sb == r0.tracks.sb);
+        assert_eq!(r1.tracks.net_wires, r0.tracks.net_wires);
         assert_eq!(r1.placed.packed.conn.pins, r0.placed.packed.conn.pins);
         assert_eq!(helion_bits::bitgen(&dev, &r1).expect("bitgen restored").frames, b0.frames);
 
@@ -1667,6 +1684,26 @@ mod tests {
 
         delete_checkpoint(&path).expect("delete");
         assert!(list_checkpoints(&dir).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Guard (G115): a routed design's per-net wires survive a checkpoint,
+    /// so a reopened design keeps its routing layer.
+    #[test]
+    fn post_route_checkpoint_keeps_each_nets_wires() {
+        let dev = test_dev();
+        let mut s = Session::new(Mode::Project);
+        let sv = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/board_counter.sv");
+        s.synth_design(helion_sv::synth_sv_path(&sv).expect("synth board_counter.sv"));
+        s.place_design(&dev).expect("place");
+        s.route_design_with(&dev, Default::default()).expect("route");
+        let r0 = s.routed.clone().unwrap();
+        assert!(!r0.tracks.net_wires.is_empty(), "its pads reach the logic over interconnect wires");
+        let dir = std::env::temp_dir().join(format!("hck2-test-net-wires-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = save_checkpoint(&s, &Constraints::default(), "wires", &dir, &CheckpointSummary { wns_ps: 0, tns_ps: 0 }).expect("save");
+        let r1 = load_checkpoint(&path, &dev).expect("load").session.routed.unwrap();
+        assert_eq!(r1.tracks.net_wires, r0.tracks.net_wires);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
