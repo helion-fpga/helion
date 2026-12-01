@@ -41,7 +41,7 @@ use helion_xilinx7::xdc_flow::Built;
 
 use crate::Family;
 use crate::view::{
-    BoardGroup, BoardItem, BoardPanel, CellPlacement, ClockNet, ClockUtilization, CongestionWindow, ControlSet, EndpointSlack, HighFanoutNet, ImplView, IoPin, IoPlan, NetlistPin, Overflow,
+    BoardGroup, BoardItem, BoardPanel, CellPlacement, ClockNet, ClockUtilization, CongestionWindow, Constraints, ControlSet, EndpointSlack, HighFanoutNet, ImplView, IoPin, IoPlan, NetlistPin, Overflow,
     PowerBlock, PowerEstimate, Provenance, ResourceRow, RoutedNet, Stage, TileClass, TilePower, TileUsage, TimingPath, TimingSummary, ViewTile, WireHop,
 };
 
@@ -97,6 +97,16 @@ pub fn clock_region_of(x: u32, y: u32, region_cols: u32, region_rows: u32) -> St
 /// letter is in `E`/`W`, vertical when it is in `N`/`S`. A name with no
 /// direction (`VCC`, `GND`, site pins) counts as neither.
 pub fn wire_direction(name: &str) -> Option<char> {
+    match compass_direction(name)? {
+        1 | 3 => Some('H'),
+        _ => Some('V'),
+    }
+}
+
+/// The compass direction a 7-series wire leaves in, from the first letter
+/// of its name: `0` North, `1` East, `2` South, `3` West (Vivado's four
+/// congestion rows). `NE2` leaves north, `EL1` east.
+pub fn compass_direction(name: &str) -> Option<usize> {
     // Global and site wires never count as routing direction, whatever their
     // first letter: `VCC` starts with V but is a constant.
     if matches!(name, "VCC" | "GND" | "VDD" | "VSS") {
@@ -107,16 +117,8 @@ pub fn wire_direction(name: &str) -> Option<char> {
     if letters == 0 || letters == name.len() {
         return None;
     }
-    name[letters..]
-        .chars()
-        .next()
-        .filter(|c| c.is_ascii_digit())?;
-    let first = name.chars().next()?;
-    match first {
-        'E' | 'W' => Some('H'),
-        'N' | 'S' => Some('V'),
-        _ => None,
-    }
+    name[letters..].chars().next().filter(|c| c.is_ascii_digit())?;
+    "NESW".find(name.chars().next()?)
 }
 
 /// Build the tile list, the die extent, clock regions and IO banks from the
@@ -323,26 +325,40 @@ pub fn fill_nets(view: &mut ImplView, routed: &Routed7) {
 ///
 /// Occupancy counts **every routed wire that a PIP drives in the tile**: a
 /// tile a net merely passes through still occupies its wire. Capacity is the
-/// number of wires of that direction the tile type declares, so
+/// number of wires of that direction a PIP of the tile type can drive (the
+/// tracks that start in the tile), the same kind of wire occupancy counts,
+/// so a tile reads 100% when every track it can drive that way is used and
 /// `used > capacity` is real overuse.
 pub fn fill_usage(view: &mut ImplView, routed: &Routed7, dev: &Device) {
     let origin = device_origin(dev);
-    let mut used_h: HashMap<&str, u32> = HashMap::new();
-    let mut used_v: HashMap<&str, u32> = HashMap::new();
+    let mut used: HashMap<&str, [u32; 4]> = HashMap::new();
     for n in &routed.nets {
         if let RouteKind::Pips(pips) = &n.kind {
-            for p in pips {
-                if p.is_pseudo {
-                    continue;
-                }
-                match wire_direction(&p.dst_wire) {
-                    Some('H') => *used_h.entry(p.tile.as_str()).or_insert(0) += 1,
-                    Some('V') => *used_v.entry(p.tile.as_str()).or_insert(0) += 1,
-                    _ => {}
+            for p in pips.iter().filter(|p| !p.is_pseudo) {
+                if let Some(d) = compass_direction(&p.dst_wire) {
+                    used.entry(p.tile.as_str()).or_insert([0; 4])[d] += 1;
                 }
             }
         }
     }
+    // Drivable directional wires per tile type: the destinations of its
+    // fabric PIPs (pseudo PIPs are site pins and bounces, not tracks).
+    let mut cap_of_type: HashMap<String, [u32; 4]> = HashMap::new();
+    let mut capacity = |idx: usize| -> [u32; 4] {
+        let ty = dev.tile_type_name(idx).unwrap_or_default().to_string();
+        *cap_of_type.entry(ty).or_insert_with(|| {
+            let wires = dev.wires(idx).unwrap_or(&[]);
+            let mut dst: HashSet<u32> = HashSet::new();
+            for w in wires {
+                dst.extend(dev.pips_from(idx, w).into_iter().filter(|p| !p.is_pseudo).map(|p| p.dst));
+            }
+            let mut c = [0u32; 4];
+            for d in dst.into_iter().filter_map(|i| compass_direction(wires.get(i as usize)?)) {
+                c[d] += 1;
+            }
+            c
+        })
+    };
     // Distinct occupied sites per tile: a slice holding 8 LUTs is one site.
     let mut sites_used: HashMap<String, HashSet<&str>> = HashMap::new();
     for c in &view.cells {
@@ -351,48 +367,44 @@ pub fn fill_usage(view: &mut ImplView, routed: &Routed7, dev: &Device) {
         }
     }
     let mut usage: Vec<TileUsage> = Vec::new();
+    let mut compass: BTreeMap<(u32, u32), [(u32, u32); 4]> = BTreeMap::new();
     for idx in 0..dev.tile_count() {
         let Some(t) = dev.tile(idx) else { continue };
-        let (mut ch, mut cv) = (0u32, 0u32);
-        for name in dev.wires(idx).unwrap_or(&[]) {
-            match wire_direction(name) {
-                Some('H') => ch += 1,
-                Some('V') => cv += 1,
-                _ => {}
-            }
-        }
-        if ch == 0 && cv == 0 && t.sites.is_empty() {
+        let cap = capacity(idx);
+        let has_wires = cap.iter().any(|&c| c > 0);
+        if !has_wires && t.sites.is_empty() {
             continue;
         }
-        let (uh, uv) = (
-            used_h.get(t.name.as_str()).copied().unwrap_or(0),
-            used_v.get(t.name.as_str()).copied().unwrap_or(0),
-        );
+        let u = used.get(t.name.as_str()).copied().unwrap_or([0; 4]);
+        let (x, y) = ((t.grid_x - origin.x).max(0) as u32, (t.grid_y - origin.y).max(0) as u32);
+        if has_wires {
+            compass.insert((x, y), [0, 1, 2, 3].map(|d| (u[d], cap[d])));
+        }
         usage.push(TileUsage {
-            x: (t.grid_x - origin.x).max(0) as u32,
-            y: (t.grid_y - origin.y).max(0) as u32,
+            x,
+            y,
             sites_used: sites_used.get(&t.name).map(|s| s.len() as u32).unwrap_or(0),
             sites_capacity: t.sites.len() as u32,
-            overflow: (ch > 0 || cv > 0).then_some(Overflow { h_used: uh, h_capacity: ch, v_used: uv, v_capacity: cv }),
+            overflow: has_wires.then_some(Overflow { h_used: u[1] + u[3], h_capacity: cap[1] + cap[3], v_used: u[0] + u[2], v_capacity: cap[0] + cap[2] }),
         });
     }
     view.usage = usage;
+    view.direction_usage = compass;
     view.set_provenance(
         "usage",
         Provenance::new(
             "helion-xilinx7 route",
-            "occupied sites per tile; PIP-driven wires per tile counted by direction (E/W horizontal, N/S vertical) against the tile type's wires of that direction, not clamped",
+            "occupied sites per tile; PIP-driven wires per tile counted by the direction they leave in (N, E, S, W by the wire name's first letter; H = E + W, V = N + S) against the wires of that direction a fabric PIP of the tile type can drive, not clamped",
             SCOPE,
         ),
     );
 }
 
-/// Window threshold for the congestion level. shortcut: Vivado's placed
-/// threshold is not recovered (DECOMPILE_NOTES 3.3, 9); 85% is the floor the
-/// routed table of the hotspot capture states ("less than 85% congestion are
-/// not reported"), and that capture's levels (0 at 71-85% single tiles, 3
-/// at 88%, 4 at 98%) are consistent with it. Upgrade when the cut-point is
-/// recovered.
+/// Window threshold for the 7-series congestion level: the floor Vivado's
+/// routed table states ("less than 85% congestion are not reported"); the
+/// hotspot capture's levels (0 at 71-85% single tiles, 3 at 88%, 4 at 98%)
+/// are consistent with it. Same value as
+/// [`crate::view::congestion_threshold_pct`] for [`Family::Xilinx7`].
 pub const CONGESTION_THRESHOLD_PCT: f32 = 85.0;
 
 /// `X`/`Y` of a 7-series tile name (`INT_L_X26Y0` -> `(26, 0)`).
@@ -407,21 +419,23 @@ fn tile_index(name: &str) -> Option<(u32, u32)> {
 /// Vivado's windows use).
 pub fn fill_congestion(view: &mut ImplView) {
     let name_at: HashMap<(u32, u32), &str> = view.tiles.iter().map(|t| ((t.x, t.y), t.name.as_str())).collect();
-    let mut h: BTreeMap<(u32, u32), (u32, u32)> = BTreeMap::new();
-    let mut v: BTreeMap<(u32, u32), (u32, u32)> = BTreeMap::new();
+    let mut grids: [BTreeMap<(u32, u32), (u32, u32)>; 4] = Default::default();
     let mut int_name: HashMap<(u32, u32), &str> = HashMap::new();
-    for u in &view.usage {
-        let (Some(o), Some(name)) = (u.overflow, name_at.get(&(u.x, u.y))) else { continue };
-        let Some(xy) = name.starts_with("INT_").then(|| tile_index(name)).flatten() else { continue };
-        h.insert(xy, (o.h_used, o.h_capacity));
-        v.insert(xy, (o.v_used, o.v_capacity));
-        int_name.insert(xy, name);
+    for (xy, dirs) in &view.direction_usage {
+        let Some(name) = name_at.get(xy) else { continue };
+        let Some(ixy) = name.starts_with("INT_").then(|| tile_index(name)).flatten() else { continue };
+        for (g, d) in grids.iter_mut().zip(dirs) {
+            g.insert(ixy, *d);
+        }
+        int_name.insert(ixy, name);
     }
+    let threshold = crate::view::congestion_threshold_pct(FAMILY);
     let corner = |x: u32, y: u32| int_name.get(&(x, y)).map(|s| s.to_string()).unwrap_or_else(|| format!("INT_X{x}Y{y}"));
-    view.congestion = [("Horizontal", &h), ("Vertical", &v)]
+    view.congestion = ["North", "East", "South", "West"]
         .into_iter()
+        .zip(&grids)
         .filter_map(|(dir, g)| {
-            let (level, percent, (x0, y0, x1, y1)) = crate::view::congestion_level(g, CONGESTION_THRESHOLD_PCT, 7)?;
+            let (level, percent, (x0, y0, x1, y1)) = crate::view::congestion_level(g, threshold, 7)?;
             Some(CongestionWindow { direction: dir, level, percent, from_tile: corner(x0, y0), to_tile: corner(x1, y1), overlap: percent > 100.0 })
         })
         .collect();
@@ -429,7 +443,7 @@ pub fn fill_congestion(view: &mut ImplView) {
         "congestion",
         Provenance::new(
             "helion-xilinx7 route",
-            format!("routed wires per interconnect tile by direction against the tile's wires of that direction; level = largest 2^l x 2^l tile window (l <= 7) whose summed use over summed capacity reaches {CONGESTION_THRESHOLD_PCT}% (threshold from the hotspot capture's routed-table floor; Vivado's own cut-point is not recovered), level 0 reports the hottest single tile; H covers East/West and V North/South, Vivado splits them four ways"),
+            format!("per compass direction (Vivado's North, East, South, West rows): routed wires leaving each interconnect tile that way against the wires of that direction its PIPs can drive; level = largest 2^l x 2^l window of INT tiles (l <= 7) whose summed use over summed capacity reaches {threshold}% (the floor of Vivado's routed table, \"less than 85% congestion are not reported\"), level 0 reports the hottest single tile; Vivado lists only the directions at or above the floor"),
             SCOPE,
         ),
     );
@@ -507,26 +521,34 @@ pub fn fill_resources(view: &mut ImplView, routed: &Routed7, dev: &Device) {
 }
 
 /// Helion's 7-series (xc7z020 -1, commercial, 25 C ambient) power
-/// coefficients, mW per unit at 100 MHz and a 12.5% data toggle rate
-/// (Vivado's vectorless default). Fitted by least squares per resource
-/// class against vendor power reports of six reference designs; only the
-/// fitted values live here. See [`POWER_FIT`] for the fit error.
+/// coefficients. A data class is in mW per unit of toggle activity (one
+/// transition per 10 ns, so 1.0 is a 100% toggle rate at 100 MHz): a LUT
+/// and a register per output transition, a carry cell per output
+/// transition, a routed wire per transition of its net, an IO buffer per
+/// transition of its pad. A clocked class is in mW per cell at 100 MHz.
+/// Each is fitted to the class row of Vivado's report on the reference
+/// design where that class dominates; see [`POWER_FIT`].
 pub mod power_coeffs {
-    /// Per LUT (logic, distributed RAM or shift register).
-    pub const LUT: f64 = 0.01057;
-    pub const FF: f64 = 0.0003750;
-    pub const CARRY4: f64 = 0.03121;
-    /// Per block RAM tile (a RAMB18 is half).
+    /// Bounded by oled (322 LUTs, 132 units of activity, Vivado under 1 mW).
+    pub const LUT: f64 = 0.0076;
+    /// Carried from the per-class fit that included dsp_prims (8,097 flops).
+    pub const FF: f64 = 0.003;
+    /// Bounded by blinky and oled (Vivado under 1 mW each).
+    pub const CARRY4: f64 = 0.1;
+    /// Per block RAM tile (a RAMB18 is half), at its clock: bram, 9 mW.
     pub const BRAM: f64 = 0.07502;
+    /// dsp_prims, 185 mW for 192 DSPs.
     pub const DSP: f64 = 0.9635;
-    /// Per bonded IO buffer.
-    pub const IO: f64 = 0.1919;
-    /// Per routed fabric wire (non-pseudo PIP) of a data net.
-    pub const WIRE: f64 = 0.0003253;
-    /// Clock tree: per global buffer and per clocked load (100 MHz, the
-    /// clock toggles every cycle whatever the data rate).
+    /// blinky, 6 mW for eight counter LEDs.
+    pub const IO: f64 = 0.75;
+    /// Per routed fabric wire (non-pseudo PIP) of a data net: bram, 2 mW.
+    pub const WIRE: f64 = 0.00184;
+    /// Clock tree: per global buffer, per flop, shift register, LUT RAM or
+    /// DSP clock pin (oled 2 mW, dsp_prims 34 mW), and per block RAM clock
+    /// pin (bram 14 mW).
     pub const BUFG: f64 = 1.778;
     pub const CLOCK_LOAD: f64 = 0.004013;
+    pub const CLOCK_LOAD_BRAM: f64 = 0.0127;
     /// Device static: base, per block RAM tile, and the leakage rise per mW
     /// of dynamic power (junction heating).
     pub const STATIC: f64 = 104.7;
@@ -534,90 +556,131 @@ pub mod power_coeffs {
     pub const STATIC_PER_DYNAMIC: f64 = 0.01793;
 }
 
-/// The fit's error, stated in the power report's method note.
-pub const POWER_FIT: &str = "fit error on the six reference designs' totals (Helion's own counts): RMS 16.8 mW, worst +36.4 mW (+26%, a block RAM design whose routed wire count the model over-weights); Vivado propagates activity through the logic, this model applies one rate to every data net";
+/// The fit, stated in the power report's method note.
+pub const POWER_FIT: &str = "fit error against Vivado 2017.3's report_power on the xc7z020 reference designs Helion routes: counter, blinky, oled and bram totals within 10% (golden_reports); pico and dsp_prims do not route on this tree, so the flop, clock-load and DSP coefficients are carried from the earlier per-class fit that included dsp_prims";
 
 /// Vectorless toggle rate (Vivado's default for data nets).
 pub const DEFAULT_TOGGLE_RATE: f64 = 0.125;
 
-/// Fill the power estimate: static + dynamic per resource class, scaled by
-/// the dominant clock's frequency and the toggle rate, and attributed to
-/// tiles. `toggle` is the design's own default toggle rate, if it sets one.
-pub fn fill_power(view: &mut ImplView, routed: &Routed7, periods: &HashMap<String, u32>, toggle: Option<f64>) {
+/// Fill the power estimate: static + dynamic per resource class, attributed
+/// to tiles. Data power follows each net's own toggle activity from
+/// vectorless propagation through the logic ([`activity::propagate`]);
+/// clocked power follows each cell's clock. A clock no timing clock reaches
+/// (`timing_clocks`, when the constraints are known) has no frequency, as
+/// in Vivado. `toggle` is the design's own default toggle rate, if it sets
+/// one.
+pub fn fill_power(view: &mut ImplView, routed: &Routed7, periods: &HashMap<String, u32>, toggle: Option<f64>, timing_clocks: Option<&HashSet<String>>) {
     use power_coeffs as k;
     let p = &routed.placed;
     let alpha = toggle.unwrap_or(DEFAULT_TOGGLE_RATE);
-    // The clock with the most clocked loads sets the data rate.
-    let (clk_name, f_mhz) = view
-        .clocks
-        .as_ref()
-        .and_then(|c| c.clocks.iter().max_by_key(|n| n.loads).map(|n| (n.name.clone(), 1.0e6 / n.period_ps.max(1) as f64)))
-        .unwrap_or_else(|| (String::new(), 0.0));
-    let data = f_mhz / 100.0 * alpha / DEFAULT_TOGGLE_RATE;
-    let clk = f_mhz / 100.0;
+    let mhz = |net: &str| -> f64 {
+        if timing_clocks.is_some_and(|t| !t.contains(net)) {
+            return 0.0;
+        }
+        periods.get(net).map_or(0.0, |ps| 1.0e6 / (*ps).max(1) as f64)
+    };
+    let act = activity::propagate(&p.packed, &mhz, alpha);
+    // Activity in units of 100% at 100 MHz.
+    let unit = |net: &str| act.get(net).map_or(0.0, |a| a.rate / 100.0);
     let tile_xy: HashMap<&str, (u32, u32)> = view.tiles.iter().map(|t| (t.name.as_str(), (t.x, t.y))).collect();
     let mut tiles: HashMap<(u32, u32), f64> = HashMap::new();
     let mut blocks: Vec<PowerBlock> = Vec::new();
-    let mut class = |name: &str, cells: Vec<(&str, f64)>, mw_each: f64, tiles: &mut HashMap<(u32, u32), f64>| {
-        let mut used = 0.0;
+    // `cells`: (tile, weight); the class power is the weights' sum times `k`.
+    let mut class = |name: &str, used: usize, cells: Vec<(&str, f64)>, k: f64, tiles: &mut HashMap<(u32, u32), f64>| {
+        let mut sum = 0.0;
         for (tile, w) in &cells {
-            used += w;
+            sum += w;
             if let Some(xy) = tile_xy.get(tile) {
-                *tiles.entry(*xy).or_insert(0.0) += w * mw_each;
+                *tiles.entry(*xy).or_insert(0.0) += w * k;
             }
         }
-        blocks.push(PowerBlock { block: name.to_string(), used: used.round() as usize, total_mw: used * mw_each });
+        blocks.push(PowerBlock { block: name.to_string(), used, total_mw: sum * k });
     };
+    let k7 = &p.packed;
+    let tile_of = |pairs: &mut dyn Iterator<Item = (&str, &str)>| -> HashMap<String, String> { pairs.map(|(n, t)| (n.to_string(), t.to_string())).collect() };
+    let lut_tile = tile_of(&mut p.luts.iter().map(|c| (c.name.as_str(), c.tile.as_str())));
     // Physical LUTs: one per (site, letter); LUT RAM by its LUT count.
-    let mut luts: BTreeMap<(&str, char), &str> = BTreeMap::new();
-    for l in &p.luts {
-        luts.insert((l.site.as_str(), l.bel.chars().next().unwrap_or('A')), l.tile.as_str());
-    }
-    let ram_luts: HashMap<&str, u32> = p.packed.lutrams.iter().map(|r| (r.name.as_str(), lutram_luts(&r.module))).collect();
-    let mut lut_cells: Vec<(&str, f64)> = luts.values().map(|t| (*t, 1.0)).collect();
-    lut_cells.extend(p.srls.iter().map(|c| (c.tile.as_str(), 1.0)));
-    lut_cells.extend(p.lutrams.iter().map(|c| (c.tile.as_str(), ram_luts.get(c.name.as_str()).copied().unwrap_or(1) as f64)));
-    class("LUTs (logic and memory)", lut_cells, k::LUT * data, &mut tiles);
-    class("Registers", p.ffs.iter().map(|c| (c.tile.as_str(), 1.0)).collect(), k::FF * data, &mut tiles);
-    class("CARRY4", p.carries.iter().map(|c| (c.tile.as_str(), 1.0)).collect(), k::CARRY4 * data, &mut tiles);
-    let bram: Vec<(&str, f64)> = p.brams.iter().map(|b| (b.tile.as_str(), if b.site.starts_with("RAMB36") { 1.0 } else { 0.5 })).collect();
-    let bram_tiles: f64 = bram.iter().map(|b| b.1).sum();
-    class("Block RAM", bram, k::BRAM * data, &mut tiles);
-    class("DSPs", p.dsps.iter().map(|c| (c.tile.as_str(), 1.0)).collect(), k::DSP * data, &mut tiles);
-    class("I/O", p.iobs.iter().map(|c| (c.tile.as_str(), 1.0)).collect(), k::IO * data, &mut tiles);
-    // Signals: every fabric wire a data net's PIPs drive, in that PIP's tile.
+    let phys: HashSet<(&str, char)> = p.luts.iter().map(|l| (l.site.as_str(), l.bel.chars().next().unwrap_or('A'))).collect();
+    let ram_luts: u32 = k7.lutrams.iter().map(|r| lutram_luts(&r.module)).sum();
+    let mut lut_cells: Vec<(&str, f64)> = k7.luts.iter().map(|l| (lut_tile.get(&l.name).map_or("", String::as_str), unit(&l.output_net))).collect();
+    let srl_tile = tile_of(&mut p.srls.iter().map(|c| (c.name.as_str(), c.tile.as_str())));
+    lut_cells.extend(k7.srls.iter().map(|s| (srl_tile.get(&s.name).map_or("", String::as_str), unit(&s.q_net))));
+    let ram_tile = tile_of(&mut p.lutrams.iter().map(|c| (c.name.as_str(), c.tile.as_str())));
+    lut_cells.extend(k7.lutrams.iter().flat_map(|r| r.outs.iter().map(|o| (ram_tile.get(&r.name).map_or("", String::as_str), unit(&o.1)))));
+    class("LUTs (logic and memory)", phys.len() + k7.srls.len() + ram_luts as usize, lut_cells, k::LUT, &mut tiles);
+    let ff_tile = tile_of(&mut p.ffs.iter().map(|c| (c.name.as_str(), c.tile.as_str())));
+    class("Registers", k7.ffs.len(), k7.ffs.iter().map(|f| (ff_tile.get(&f.name).map_or("", String::as_str), unit(&f.q_net))).collect(), k::FF, &mut tiles);
+    let carry_tile = tile_of(&mut p.carries.iter().map(|c| (c.name.as_str(), c.tile.as_str())));
+    let carry_act = |c: &helion_xilinx7::pack::PackedCarry| c.o_nets.iter().chain(&c.co_nets).flatten().map(|n| unit(n)).sum::<f64>() / 8.0;
+    class("CARRY4", k7.carries.len(), k7.carries.iter().map(|c| (carry_tile.get(&c.name).map_or("", String::as_str), carry_act(c))).collect(), k::CARRY4, &mut tiles);
+    let clk_of_bram = |b: &helion_xilinx7::place::PlacedBram| k7.brams.iter().find(|x| x.name == b.name).and_then(|x| x.clka_net.clone().or_else(|| x.clkb_net.clone())).map_or(0.0, |c| mhz(&c) / 100.0);
+    let bram: Vec<(&str, f64)> = p.brams.iter().map(|b| (b.tile.as_str(), if b.site.starts_with("RAMB36") { 1.0 } else { 0.5 } * clk_of_bram(b))).collect();
+    let bram_tiles: f64 = p.brams.iter().map(|b| if b.site.starts_with("RAMB36") { 1.0 } else { 0.5 }).sum();
+    class("Block RAM", bram_tiles.round() as usize, bram, k::BRAM, &mut tiles);
+    let dsp_clk: HashMap<&str, f64> = k7.dsps.iter().map(|d| (d.name.as_str(), d.clk_net.as_deref().map_or(0.0, |c| mhz(c) / 100.0))).collect();
+    class("DSPs", p.dsps.len(), p.dsps.iter().map(|c| (c.tile.as_str(), dsp_clk.get(c.name.as_str()).copied().unwrap_or(0.0))).collect(), k::DSP, &mut tiles);
+    let iob_tile = tile_of(&mut p.iobs.iter().map(|c| (c.name.as_str(), c.tile.as_str())));
     let clock_nets: HashSet<&str> = periods.keys().map(String::as_str).collect();
+    let io: Vec<(&str, f64)> = k7.iobs.iter().filter(|i| !clock_nets.contains(i.net.as_str()) && !k7.bufgs.iter().any(|b| b.in_net == i.net)).map(|i| (iob_tile.get(&i.name).map_or("", String::as_str), unit(&i.net))).collect();
+    class("I/O", p.iobs.len(), io, k::IO, &mut tiles);
+    // Signals: every fabric wire a data net's PIPs drive, in that PIP's tile,
+    // at that net's activity.
     let mut wires: Vec<(&str, f64)> = Vec::new();
+    let mut n_wires = 0usize;
     for n in &routed.nets {
         if let RouteKind::Pips(pips) = &n.kind {
             if !clock_nets.contains(n.net.as_str()) {
-                wires.extend(pips.iter().filter(|q| !q.is_pseudo).map(|q| (q.tile.as_str(), 1.0)));
+                let u = unit(&n.net);
+                for q in pips.iter().filter(|q| !q.is_pseudo) {
+                    n_wires += 1;
+                    wires.push((q.tile.as_str(), u));
+                }
             }
         }
     }
-    class("Signals (routed wires)", wires, k::WIRE * data, &mut tiles);
-    // Clock tree: buffers plus every clocked primitive's clock pin.
-    let mut clocked: Vec<(&str, f64)> = p.ffs.iter().map(|c| (c.tile.as_str(), 1.0)).collect();
-    clocked.extend(p.srls.iter().map(|c| (c.tile.as_str(), 1.0)));
-    clocked.extend(p.lutrams.iter().map(|c| (c.tile.as_str(), 1.0)));
-    clocked.extend(p.brams.iter().map(|c| (c.tile.as_str(), 1.0)));
-    clocked.extend(p.dsps.iter().map(|c| (c.tile.as_str(), 1.0)));
-    class("Clock loads", clocked, k::CLOCK_LOAD * clk, &mut tiles);
-    let bufg: Vec<(&str, f64)> = p.bufgs.iter().filter(|g| g.site.starts_with("BUFGCTRL")).map(|g| (g.tile.as_str(), 1.0)).collect();
-    class("Clock buffers", bufg, k::BUFG * clk, &mut tiles);
+    class("Signals (routed wires)", n_wires, wires, k::WIRE, &mut tiles);
+    // Clock tree: buffers plus every clocked primitive's clock pin, each at
+    // its own clock. (Per clocked cell, not per slice: fitted that way, the
+    // reference designs' clock rows from 150 to 8,289 flops agree.)
+    let mut clocked: Vec<(&str, f64)> = k7.ffs.iter().map(|f| (ff_tile.get(&f.name).map_or("", String::as_str), mhz(&f.clk_net) / 100.0)).collect();
+    clocked.extend(k7.srls.iter().map(|s| (srl_tile.get(&s.name).map_or("", String::as_str), mhz(&s.clk_net) / 100.0)));
+    clocked.extend(k7.lutrams.iter().map(|r| (ram_tile.get(&r.name).map_or("", String::as_str), mhz(&r.clk) / 100.0)));
+    clocked.extend(p.dsps.iter().map(|c| (c.tile.as_str(), dsp_clk.get(c.name.as_str()).copied().unwrap_or(0.0))));
+    class("Clock loads", clocked.len(), clocked, k::CLOCK_LOAD, &mut tiles);
+    let bram_pins: Vec<(&str, f64)> = p
+        .brams
+        .iter()
+        .flat_map(|b| {
+            let x = k7.brams.iter().find(|x| x.name == b.name);
+            [x.and_then(|x| x.clka_net.clone()), x.and_then(|x| x.clkb_net.clone())].into_iter().flatten().map(|c| (b.tile.as_str(), mhz(&c) / 100.0))
+        })
+        .collect();
+    class("Block RAM clock pins", bram_pins.len(), bram_pins, k::CLOCK_LOAD_BRAM, &mut tiles);
+    let bufg: Vec<(&str, f64)> = p
+        .bufgs
+        .iter()
+        .filter(|g| g.site.starts_with("BUFGCTRL"))
+        .map(|g| (g.tile.as_str(), k7.bufgs.iter().find(|b| b.name == g.name).map_or(0.0, |b| mhz(&b.out_net) / 100.0)))
+        .collect();
+    class("Clock buffers", bufg.len(), bufg, k::BUFG, &mut tiles);
     let dynamic: f64 = blocks.iter().map(|b| b.total_mw).sum();
     let static_mw = k::STATIC + k::STATIC_PER_BRAM * bram_tiles + k::STATIC_PER_DYNAMIC * dynamic;
     blocks.push(PowerBlock { block: "Device static".into(), used: 0, total_mw: static_mw });
     let mut tiles: Vec<TilePower> = tiles.into_iter().map(|((x, y), mw)| TilePower { x, y, mw }).collect();
     tiles.sort_by(|a, b| b.mw.total_cmp(&a.mw).then((a.x, a.y).cmp(&(b.x, b.y))));
+    let untimed = periods.keys().filter(|c| mhz(c) == 0.0).cloned().collect::<Vec<_>>();
     let method = format!(
-        "vectorless estimate: static + dynamic per resource class with Helion's fitted coefficients, data toggle rate {:.1}% ({}), data and clock tree at {clk_name} ({f_mhz:.1} MHz, the clock with the most loads), linear in frequency; {POWER_FIT}",
+        "vectorless estimate: static + dynamic per resource class; data inputs and flops start at a {:.1}% toggle rate ({}) and activity propagates through LUT truth tables, carry chains, muxes, flop enables and resets to a fixed point; each net's power at its own activity, each clocked cell at its own clock{}; {POWER_FIT}",
         alpha * 100.0,
-        if toggle.is_some() { "set by the design" } else { "Vivado's vectorless default" }
+        if toggle.is_some() { "set by the design" } else { "Vivado's vectorless default" },
+        if untimed.is_empty() { String::new() } else { format!("; no timing clock reaches {}, so their logic has no switching power (Vivado: no frequency)", untimed.join(", ")) }
     );
     view.power = Some(PowerEstimate { total_mw: dynamic + static_mw, static_mw, dynamic_mw: dynamic, toggle_rate: alpha, blocks, tiles, method });
-    view.set_provenance("power", Provenance::new("helion-targets view_xilinx7 power", "per-class counts from the placed and routed design", SCOPE));
+    view.set_provenance("power", Provenance::new("helion-targets view_xilinx7 power", "per-net activity and per-class coefficients from the placed and routed design", SCOPE));
 }
+
+#[path = "view_xilinx7_activity.rs"]
+pub mod activity;
 
 /// Fill the timing summary and per-endpoint slack from the run's setup
 /// analysis.
@@ -871,8 +934,22 @@ pub fn clock_nets(view: &ImplView, routed: &Routed7, periods: &HashMap<String, u
     (clocks, by_region)
 }
 
-/// The whole view of a routed 7-series run.
+/// The whole view of a routed 7-series run. Without its XDC the checks
+/// that judge the constraints are not run and power counts every clock
+/// Helion timed; [`from_built_with_xdc`] has both.
 pub fn from_built(b: &Built) -> ImplView {
+    build_view(b, None)
+}
+
+/// The view of a routed run together with the XDC it was built from, so
+/// the checks that judge the constraints (TIMING-17, TIMING-18, CFGBVS-1,
+/// NSTD-1) run and power gives a clock no timing clock reaches no
+/// frequency, as Vivado does.
+pub fn from_built_with_xdc(b: &Built, xdc: &str) -> ImplView {
+    build_view(b, Some(xdc))
+}
+
+fn build_view(b: &Built, xdc: Option<&str>) -> ImplView {
     let dev = b.backend.device();
     let mut v = ImplView::empty(FAMILY, b.backend.part(), ROUTED_STAGE);
     fill_die(&mut v, dev);
@@ -889,14 +966,163 @@ pub fn from_built(b: &Built) -> ImplView {
     fill_control_sets(&mut v, &control_set_groups(&b.routed));
     let clock_names: HashSet<&str> = b.periods.keys().map(String::as_str).collect();
     fill_high_fanout(&mut v, &net_fanouts(&b.routed, &clock_names), 10);
-    let toggle = b.design.attrs.get("DEFAULT_TOGGLE_RATE").and_then(|t| t.trim().trim_end_matches('%').parse::<f64>().ok()).map(|t| if t > 1.0 { t / 100.0 } else { t });
-    fill_power(&mut v, &b.routed, &b.periods, toggle);
     fill_schematic(&mut v, b.rtl.as_ref(), &b.design);
     fill_board(&mut v);
+    fill_unplaced(&mut v, &b.routed);
+    match xdc {
+        Some(x) => record_constraints(&mut v, x),
+        None => {
+            v.mark_missing("constraints", "the routed design does not carry the XDC; view_xilinx7::from_built_with_xdc reads it");
+            // The flow gives every padded port a standard, so only the XDC
+            // tells which ones the constraints set.
+            v.mark_missing("io-standard-default", "the routed design does not record which IOSTANDARD the XDC set; view_xilinx7::from_built_with_xdc reads it");
+        }
+    }
+    let toggle = b.design.attrs.get("DEFAULT_TOGGLE_RATE").and_then(|t| t.trim().trim_end_matches('%').parse::<f64>().ok()).map(|t| if t > 1.0 { t / 100.0 } else { t });
+    let timed = v.constraints.as_ref().map(|c| timing_clock_nets(&b.routed.placed.packed, c, b.periods.keys()));
+    fill_power(&mut v, &b.routed, &b.periods, toggle, timed.as_ref());
     // The flow itself stops on packer overflow and unresolved routing
     // overuse, so a finished run passed those; the deck checks the rest.
     crate::view_drc::fill(&mut v);
     v
+}
+
+/// The packed clock nets a timing clock reaches: back through clock
+/// buffers, gating LUTs and PLL/MMCM inputs to a `create_clock` port, or to
+/// a pin or net a `create_clock` or `create_generated_clock` names (a flop
+/// divider's `Q`, a PS7 `FCLKCLK`). A clock Helion times by itself (a flop
+/// divider with no generated clock) is not one, as in Vivado.
+pub fn timing_clock_nets<'a>(k: &helion_xilinx7::pack::Packed7, c: &Constraints, clocks: impl Iterator<Item = &'a String>) -> HashSet<String> {
+    fn reaches(k: &helion_xilinx7::pack::Packed7, c: &Constraints, net: &str, depth: u32) -> bool {
+        if depth > 16 {
+            return false;
+        }
+        let up = |n: &str| reaches(k, c, n, depth + 1);
+        Constraints::matches(&c.clock_objects, net)
+            || k.iobs.iter().any(|i| i.dir == IobDir::In && i.net == net && Constraints::matches(&c.clock_ports, &i.port))
+            || k.bufgs.iter().any(|b| b.out_net == net && up(&b.in_net))
+            || k.cmts.iter().any(|m| m.clkout_nets.iter().flatten().any(|o| o == net) && [&m.clkin1_net, &m.clkin2_net].into_iter().flatten().any(|i| up(i)))
+            || k.luts.iter().any(|l| l.output_net == net && l.input_nets.iter().flatten().any(|i| up(i)))
+            || k.ffs.iter().any(|f| f.q_net == net && Constraints::matches(&c.clock_objects, &format!("{}/Q", f.name)))
+            || k.ps7s.iter().any(|p| p.pins.iter().any(|(pin, n, out)| *out && n == net && Constraints::matches(&c.clock_objects, &format!("{}/{pin}", p.name))))
+    }
+    clocks.filter(|n| reaches(k, c, n, 0)).cloned().collect()
+}
+
+/// Packed cells with no placed cell of the same name (the placer keeps
+/// each packed cell's name).
+pub fn fill_unplaced(view: &mut ImplView, routed: &Routed7) {
+    let k = &routed.placed.packed;
+    let placed: HashSet<&str> = view.cells.iter().map(|c| c.cell.as_str()).collect();
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut check = |kind: &str, names: &mut dyn Iterator<Item = &String>| {
+        out.extend(names.filter(|n| !placed.contains(n.as_str())).map(|n| (n.clone(), kind.to_string())));
+    };
+    check("LUT", &mut k.luts.iter().map(|c| &c.name));
+    check("FF", &mut k.ffs.iter().map(|c| &c.name));
+    check("SRL", &mut k.srls.iter().map(|c| &c.name));
+    check("MUXF", &mut k.muxfs.iter().map(|c| &c.name));
+    check("CARRY4", &mut k.carries.iter().map(|c| &c.name));
+    check("LUTRAM", &mut k.lutrams.iter().map(|c| &c.name));
+    check("IOB", &mut k.iobs.iter().map(|c| &c.name));
+    check("BUFG", &mut k.bufgs.iter().map(|c| &c.name));
+    check("RAMB", &mut k.brams.iter().map(|c| &c.name));
+    check("DSP48E1", &mut k.dsps.iter().map(|c| &c.name));
+    check("CMT", &mut k.cmts.iter().map(|c| &c.name));
+    check("PS7", &mut k.ps7s.iter().map(|c| &c.name));
+    view.unplaced = Some(out);
+}
+
+/// Record the run's timing constraints from its XDC text and re-run the
+/// DRC deck, whose TIMING-17, TIMING-18 and CFGBVS-1 checks read them.
+pub fn fill_constraints(view: &mut ImplView, xdc: &str) {
+    record_constraints(view, xdc);
+    crate::view_drc::fill(view);
+}
+
+/// The constraints and which IO standards the XDC set, without the deck.
+fn record_constraints(view: &mut ImplView, xdc: &str) {
+    view.constraints = Some(parse_constraints(xdc));
+    view.missing.remove("constraints");
+    let standards: Vec<String> = helion_xilinx7::xdc_flow::parse_xdc(xdc).into_iter().filter(|(k, _, _)| k.eq_ignore_ascii_case("IOSTANDARD")).map(|(_, _, p)| p).collect();
+    // `[get_ports -of_objects [get_iobanks 13]]` sets every port in bank 13.
+    let banks: Vec<u32> = xdc
+        .lines()
+        .flat_map(|l| l.split(';'))
+        .filter(|c| c.contains("IOSTANDARD") && !c.trim_start().starts_with('#'))
+        .filter_map(|c| c.split("get_iobanks").nth(1)?.trim_start().split(|ch: char| !ch.is_ascii_digit()).next()?.parse().ok())
+        .collect();
+    if let Some(io) = view.io.as_mut() {
+        for p in io.pins.iter_mut() {
+            p.iostandard_default = !Constraints::matches(&standards, &p.port) && !p.bank.is_some_and(|b| banks.contains(&b));
+        }
+        view.missing.remove("io-standard-default");
+    }
+    view.set_provenance("constraints", Provenance::new("helion-targets view_xilinx7", "create_clock and create_generated_clock targets, set_input_delay and set_output_delay ports and current_design properties, as the XDC writes them", "this run's XDC"));
+}
+
+/// The XDC facts [`Constraints`] records.
+pub fn parse_constraints(xdc: &str) -> Constraints {
+    let mut c = Constraints::default();
+    let text = xdc.replace("\\\r\n", " ").replace("\\\n", " ");
+    for cmd in text.lines().flat_map(|l| l.split(';')).map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+        let word = cmd.split_whitespace().next().unwrap_or("");
+        match word {
+            "create_clock" | "create_generated_clock" => match last_objects(cmd) {
+                Some(("get_ports", names)) => c.clock_ports.extend(names),
+                Some((_, names)) => c.clock_objects.extend(names),
+                None => {}
+            },
+            "set_input_delay" | "set_output_delay" => {
+                if let Some(("get_ports", names)) = last_objects(cmd) {
+                    c.io_delay_ports.extend(names);
+                }
+            }
+            "set_property" if cmd.contains("[current_design]") => {
+                let mut w = cmd.split_whitespace().skip(1);
+                if let (Some(k), Some(v)) = (w.next(), w.next()) {
+                    c.design_props.insert(k.to_string(), v.trim_matches(|ch| ch == '{' || ch == '}').to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    c
+}
+
+/// The last `[get_ports ...]`, `[get_pins ...]` or `[get_nets ...]` of a
+/// command: the object a constraint applies to (an earlier one is a
+/// `-source` or `-clock` argument). Names come from a `{...}` list or one
+/// bare word; options (`-hierarchical`) are skipped.
+fn last_objects(cmd: &str) -> Option<(&'static str, Vec<String>)> {
+    let (at, kind) = ["get_ports", "get_pins", "get_nets"].into_iter().filter_map(|k| Some((cmd.rfind(&format!("[{k}"))?, k))).max_by_key(|x| x.0)?;
+    let mut rest = cmd[at + kind.len() + 1..].trim_start();
+    while rest.starts_with('-') {
+        rest = rest.split_once(char::is_whitespace).map(|x| x.1.trim_start()).unwrap_or("");
+    }
+    let names = if let Some(body) = rest.strip_prefix('{') {
+        body.split('}').next()?.split_whitespace().map(str::to_string).collect()
+    } else {
+        // A bare word ends at the bracket that closes the get_* call.
+        let (mut depth, mut end) = (0i32, rest.len());
+        for (i, ch) in rest.char_indices() {
+            match ch {
+                '[' => depth += 1,
+                ']' if depth == 0 => {
+                    end = i;
+                    break;
+                }
+                ']' => depth -= 1,
+                ch if ch.is_whitespace() && depth == 0 => {
+                    end = i;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        vec![rest[..end].to_string()]
+    };
+    Some((kind, names.into_iter().filter(|n: &String| !n.is_empty()).collect()))
 }
 
 /// Xilinx primitive name of a synthesized cell, from its kind and pins.
@@ -1034,6 +1260,99 @@ mod tests {
     }
 
     #[test]
+    fn compass_direction_reads_the_first_letter() {
+        assert_eq!(compass_direction("NN6BEG1"), Some(0));
+        assert_eq!(compass_direction("NE2BEG0"), Some(0), "NE leaves north");
+        assert_eq!(compass_direction("EL1BEG_N3"), Some(1));
+        assert_eq!(compass_direction("SR1BEG_S0"), Some(2));
+        assert_eq!(compass_direction("WW4BEG2"), Some(3));
+        assert_eq!(compass_direction("LH12"), None, "a long line has no compass letter");
+        assert_eq!(compass_direction("IMUX_L12"), None);
+        assert_eq!(wire_direction("NE2BEG0"), Some('V'));
+    }
+
+    /// Guard (G104): the 7-series congestion levels are computed per compass
+    /// direction, as Vivado's table rows are, over the INT tile grid.
+    #[test]
+    fn congestion_is_split_four_ways_like_vivado() {
+        let mut v = ImplView::empty(FAMILY, "xc7z020clg484-1", ROUTED_STAGE);
+        for x in 0..8u32 {
+            for y in 0..8u32 {
+                v.tiles.push(ViewTile { x, y, class: TileClass::Other, name: format!("INT_L_X{x}Y{y}"), clock_region: String::new(), sites: vec![], io_bank: None });
+                // East is hot in a 4x4 block; the rest are cool.
+                let east = if (2..6).contains(&x) && (2..6).contains(&y) { 90 } else { 10 };
+                v.direction_usage.insert((x, y), [(20, 100), (east, 100), (5, 100), (30, 100)]);
+            }
+        }
+        fill_congestion(&mut v);
+        let dirs: Vec<(&str, u8)> = v.congestion.iter().map(|c| (c.direction, c.level)).collect();
+        assert_eq!(dirs, vec![("North", 0), ("East", 2), ("South", 0), ("West", 0)]);
+        let east = &v.congestion[1];
+        assert_eq!((east.percent, east.from_tile.as_str(), east.to_tile.as_str()), (90.0, "INT_L_X2Y2", "INT_L_X5Y5"));
+        assert!(v.congestion[0].percent < CONGESTION_THRESHOLD_PCT, "a cool direction stays under Vivado's reporting floor");
+        assert!(v.provenance["congestion"].method.contains("North, East, South, West"));
+    }
+
+    /// Guard (G119): the XDC facts the methodology checks read.
+    #[test]
+    fn constraints_come_from_the_xdc_text() {
+        let c = parse_constraints(
+            "# board\ncreate_clock -period 10.000 -name sys_clk [get_ports {clk}]\n\
+             create_generated_clock -name half -source [get_ports clk] -divide_by 2 [get_pins div_reg/Q]\n\
+             create_clock -period 10 -name fclk0 [get_pins ps7/FCLKCLK[0]]\n\
+             set_input_delay -clock [get_clocks sys_clk] 2.0 [get_ports {sw[*] rst}]\n\
+             set_output_delay -clock sys_clk -max 1 \\\n  [get_ports led[0]]\n\
+             set_property CFGBVS VCCO [current_design]; set_property CONFIG_VOLTAGE 3.3 [current_design]\n\
+             set_property PACKAGE_PIN Y9 [get_ports clk]\n\
+             create_clock -name virt -period 4\n",
+        );
+        assert_eq!(c.clock_ports, vec!["clk"]);
+        assert_eq!(c.clock_objects, vec!["div_reg/Q", "ps7/FCLKCLK[0]"]);
+        assert_eq!(c.io_delay_ports, vec!["sw[*]", "rst", "led[0]"]);
+        assert_eq!(c.design_props.get("CFGBVS").map(String::as_str), Some("VCCO"));
+        assert_eq!(c.design_props.get("CONFIG_VOLTAGE").map(String::as_str), Some("3.3"));
+        // The view's deck runs the constraint checks once they are filled.
+        let mut v = ImplView::empty(FAMILY, "xc7a35tcpg236-1", ROUTED_STAGE);
+        v.mark_missing("constraints", "not read");
+        crate::view_drc::fill(&mut v);
+        assert!(v.drc_rules.iter().find(|r| r.id == "CFGBVS-1").unwrap().not_run.is_some());
+        fill_constraints(&mut v, "set_property CFGBVS VCCO [current_design]\n");
+        assert!(v.drc.iter().any(|d| d.rule == "CFGBVS-1" && d.message == "CONFIG_VOLTAGE is not set on current_design"), "{:?}", v.drc);
+        assert!(!v.missing.contains_key("constraints"));
+        // NSTD-1 reads which standards the XDC set: a bus set by its name is
+        // set for every bit; a port it never names is defaulted.
+        let pin = |port: &str| IoPin { port: port.into(), package_pin: "A1".into(), bank: None, iostandard: "LVCMOS33".into(), direction: "output", iostandard_default: true, pin_default: false, clock_capable: None };
+        v.io = Some(IoPlan { pins: vec![pin("led[3]"), pin("clk")], package_pins: 0 });
+        v.mark_missing("io-standard-default", "not read");
+        fill_constraints(&mut v, "set_property IOSTANDARD LVCMOS33 [get_ports {led}]\n");
+        let nstd: Vec<&str> = v.drc.iter().filter(|d| d.rule == "NSTD-1").map(|d| d.message.as_str()).collect();
+        assert_eq!(nstd, vec!["1 port(s) have no IOSTANDARD and use the default LVCMOS33: clk"]);
+        // A standard set for a whole bank covers the ports placed in it.
+        v.io.as_mut().unwrap().pins[1].bank = Some(13);
+        fill_constraints(&mut v, "set_property IOSTANDARD LVCMOS33 [get_ports {led}]\nset_property IOSTANDARD LVCMOS33 [get_ports -of_objects [get_iobanks 13]];\n");
+        assert!(!v.drc.iter().any(|d| d.rule == "NSTD-1"), "{:?}", v.drc);
+    }
+
+    /// Guard (G102): a clock a flop divides is a timing clock for power
+    /// only when a generated clock names it, as in Vivado (the pico design:
+    /// Vivado reports 3 mW dynamic for logic on an undeclared divided clock).
+    #[test]
+    fn timing_clocks_follow_the_constraints_through_buffers() {
+        use helion_xilinx7::pack::{PackedBufg, PackedFf, PackedIob};
+        let mut k = helion_xilinx7::pack::Packed7::default();
+        k.iobs.push(PackedIob { name: "ib".into(), port: "clk".into(), dir: IobDir::In, net: "clk_i".into(), loc: None, iostandard: String::new(), drive: None, slew: None });
+        k.bufgs.push(PackedBufg { name: "bg".into(), in_net: "clk_i".into(), out_net: "clk_g".into(), ..Default::default() });
+        k.ffs.push(PackedFf { name: "div".into(), d_net: "n".into(), q_net: "half".into(), clk_net: "clk_g".into(), ce_net: None, sr_net: None, init: false, srval: false, sr_async: false });
+        k.bufgs.push(PackedBufg { name: "bg2".into(), in_net: "half".into(), out_net: "half_g".into(), ..Default::default() });
+        let clocks = ["clk_g".to_string(), "half_g".to_string()];
+        let mut c = parse_constraints("create_clock -period 10 [get_ports clk]\n");
+        assert_eq!(timing_clock_nets(&k, &c, clocks.iter()), HashSet::from(["clk_g".to_string()]));
+        c.clock_objects.push("div/Q".into());
+        assert_eq!(timing_clock_nets(&k, &c, clocks.iter()).len(), 2);
+        assert!(timing_clock_nets(&k, &Constraints::default(), clocks.iter()).is_empty());
+    }
+
+    #[test]
     fn clock_region_is_derived_from_the_extent_not_assumed() {
         // 60 rows per region on a full die.
         assert_eq!(clock_region_of(0, 0, 5, 60), "X0Y0");
@@ -1053,42 +1372,64 @@ mod tests {
         assert_eq!(clock_region_of(0, 130, 5, 60), "X0Y2");
     }
 
+    /// Guard (G102): power follows the propagated activity and each cell's
+    /// own clock: twice the clock doubles the dynamic power, twice the
+    /// default toggle rate doubles the data part and leaves the clock tree,
+    /// an enable that is rarely on quiets the flop behind it, and a clock no
+    /// timing clock reaches has no switching power.
     #[test]
     fn power_scales_with_frequency_and_toggle_and_lands_on_tiles() {
-        use helion_xilinx7::place::PlacedFf;
+        use helion_xilinx7::pack::{PackedFf, PackedIob, PackedLut};
+        use helion_xilinx7::place::{PlacedFf, PlacedIob, PlacedLut};
         let mut v = ImplView::empty(FAMILY, "xc7z020clg484-1", ROUTED_STAGE);
         v.tiles.push(ViewTile { x: 3, y: 4, class: TileClass::Logic, name: "CLBLL_L_X0Y0".into(), clock_region: "X0Y0".into(), sites: vec![], io_bank: None });
-        let clock = |period_ps| ClockUtilization {
-            clocks: vec![ClockNet { name: "clk".into(), period_ps, loads: 2, regions: vec![], buffer: None }],
-            loads_by_region: BTreeMap::new(),
-            bufgs_used: 0,
-            bufgs_available: 32,
-        };
         let mut r = Routed7::default();
+        let t = || "CLBLL_L_X0Y0".to_string();
+        r.placed.packed.iobs.push(PackedIob { name: "ib".into(), port: "d".into(), dir: IobDir::In, net: "d".into(), loc: None, iostandard: "LVCMOS33".into(), drive: None, slew: None });
+        r.placed.iobs.push(PlacedIob { name: "ib".into(), port: "d".into(), dir: IobDir::In, tile: t(), site: "IOB_X0Y0".into() });
+        let ff = |name: &str, d: &str, q: &str, ce: Option<&str>| PackedFf { name: name.into(), d_net: d.into(), q_net: q.into(), clk_net: "clk".into(), ce_net: ce.map(str::to_string), sr_net: None, init: false, srval: false, sr_async: false };
+        // a <= d; b <= a; c <= a when en, en = a & b & d (rarely 1 if inputs were rare).
+        r.placed.packed.ffs = vec![ff("a", "d", "qa", None), ff("b", "qa", "qb", None)];
         for n in ["a", "b"] {
-            r.placed.ffs.push(PlacedFf { name: n.into(), tile: "CLBLL_L_X0Y0".into(), site: "SLICE_X0Y0".into(), bel: "AFF".into() });
+            r.placed.ffs.push(PlacedFf { name: n.into(), tile: t(), site: "SLICE_X0Y0".into(), bel: "AFF".into() });
         }
-        let run = |v: &mut ImplView, period, toggle| {
-            v.clocks = Some(clock(period));
-            fill_power(v, &r, &HashMap::new(), toggle);
+        let mut inputs: [Option<String>; 6] = Default::default();
+        inputs[0] = Some("qa".into());
+        inputs[1] = Some("qb".into());
+        r.placed.packed.luts.push(PackedLut { name: "x".into(), init: 0b0110, input_nets: inputs, output_net: "x".into() });
+        r.placed.luts.push(PlacedLut { name: "x".into(), init: 0b0110, tile: t(), site: "SLICE_X0Y0".into(), bel: "A6LUT".into() });
+        let periods = |ps: u32| HashMap::from([("clk".to_string(), ps)]);
+        let run = |v: &mut ImplView, r: &Routed7, ps, toggle, timed: Option<&HashSet<String>>| {
+            fill_power(v, r, &periods(ps), toggle, timed);
             v.power.clone().unwrap()
         };
         let block = |p: &PowerEstimate, name: &str| p.blocks.iter().find(|b| b.block == name).unwrap().total_mw;
-        let p = run(&mut v, 10_000, None);
+        let p = run(&mut v, &r, 10_000, None, None);
         assert_eq!(p.toggle_rate, DEFAULT_TOGGLE_RATE);
-        assert!((block(&p, "Registers") - 2.0 * power_coeffs::FF).abs() < 1e-12);
+        // The input toggles 12.5% at 100 MHz; both flops follow it; the XOR
+        // of the two flops toggles at the sum.
+        assert!((block(&p, "Registers") - 2.0 * 0.125 * power_coeffs::FF).abs() < 1e-12, "{:?}", p.blocks);
+        assert!((block(&p, "LUTs (logic and memory)") - 0.25 * power_coeffs::LUT).abs() < 1e-12);
         assert!((block(&p, "Clock loads") - 2.0 * power_coeffs::CLOCK_LOAD).abs() < 1e-12);
         let tile_sum: f64 = p.tiles.iter().map(|t| t.mw).sum();
         assert!((tile_sum - p.dynamic_mw).abs() < 1e-9 && p.tiles.iter().all(|t| (t.x, t.y) == (3, 4)));
         assert!((p.total_mw - p.static_mw - p.dynamic_mw).abs() < 1e-9);
-        // Twice the clock: twice the dynamic power. Twice the toggle rate:
-        // twice the data part, the clock tree unchanged.
-        let fast = run(&mut v, 5_000, None);
+        let fast = run(&mut v, &r, 5_000, None, None);
         assert!((fast.dynamic_mw - 2.0 * p.dynamic_mw).abs() < 1e-9);
-        let busy = run(&mut v, 10_000, Some(0.25));
+        let busy = run(&mut v, &r, 10_000, Some(0.25), None);
         assert!((block(&busy, "Registers") - 2.0 * block(&p, "Registers")).abs() < 1e-12);
         assert_eq!(block(&busy, "Clock loads"), block(&p, "Clock loads"));
         assert!(busy.method.contains("25.0%") && busy.method.contains("set by the design"), "{}", busy.method);
+        // An enable that is 1 only when both flops and the input are 1 (p =
+        // 1/8) passes an eighth of the activity.
+        r.placed.packed.luts.push(PackedLut { name: "en".into(), init: 0x80, input_nets: [Some("qa".into()), Some("qb".into()), Some("d".into()), None, None, None], output_net: "en".into() });
+        r.placed.packed.ffs.push(ff("c", "qa", "qc", Some("en")));
+        let gated = run(&mut v, &r, 10_000, None, None);
+        assert!((block(&gated, "Registers") - (2.0 * 0.125 + 0.125 / 8.0) * power_coeffs::FF).abs() < 1e-12, "{:?}", gated.blocks);
+        // No timing clock reaches clk: no switching power anywhere.
+        let none = run(&mut v, &r, 10_000, None, Some(&HashSet::new()));
+        assert_eq!(none.dynamic_mw, 0.0);
+        assert!(none.method.contains("no timing clock reaches clk"), "{}", none.method);
     }
 
     #[test]
