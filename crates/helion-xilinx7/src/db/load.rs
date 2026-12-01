@@ -27,6 +27,18 @@ pub struct BusInfo {
     pub frames: u32,
     pub offset: u32,
     pub words: u32,
+    /// `_SING`-style tiles: their bits are the `alias` type's.
+    #[serde(default)]
+    pub alias: Option<BusAlias>,
+}
+
+/// A tile encoded with another type's segbits, shifted down by
+/// `start_offset` words (`tilegrid.json` `bits.<bus>.alias`).
+#[derive(Clone, Debug, Deserialize)]
+pub struct BusAlias {
+    #[serde(rename = "type")]
+    pub tile_type: String,
+    pub start_offset: u32,
 }
 
 impl BusInfo {
@@ -245,9 +257,10 @@ mod tests {
             frames: 28,
             offset: 0,
             words: 2,
+            alias: None,
         };
         assert_eq!(b.baseaddr_u32().unwrap(), 0x0040_0000);
-        let bad = BusInfo { baseaddr: "xyz".into(), frames: 0, offset: 0, words: 0 };
+        let bad = BusInfo { baseaddr: "xyz".into(), frames: 0, offset: 0, words: 0, alias: None };
         assert!(bad.baseaddr_u32().is_err());
     }
 

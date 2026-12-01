@@ -541,7 +541,19 @@ pub fn place_with_pools(
 
     // 1. IOBs to package pins.
     let mut anchor: Option<(i32, i32)> = None;
-    if packed.iobs.is_empty() {
+    // G146: a Zynq's PS7 is a fixed block, and its AXI outputs are the widest
+    // immovable source in the design -- on zedboard_ps7_axi one PS7 output
+    // reached a register 8.05 ns of wire away and the design went from
+    // +4.254 ns to -0.752 ns. Placement only anchored on the first input pad,
+    // which is where the PS7 is not, so the logic that receives the PS sat
+    // wherever the pad put it. The PS7 site is known before any logic is
+    // placed, so anchor on it first; pads still anchor a design with no PS.
+    if !packed.ps7s.is_empty() {
+        if let Some((tile, _)) = device.site_tile(crate::ps7::SITE) {
+            anchor = device.tile_xy(&tile);
+        }
+    }
+    if anchor.is_none() && packed.iobs.is_empty() {
         // An out-of-context build has no pad to anchor on: start the logic in
         // the middle of the slice grid, so it has room on every side.
         anchor = device.slice_near(30, 60, &HashSet::new()).and_then(|(t, _)| device.tile_xy(&t));
