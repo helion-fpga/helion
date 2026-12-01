@@ -1468,7 +1468,7 @@ mod tests {
             let t: Vec<String> = [37usize, 101, 53, 211, 13].iter().zip([1usize, 7, 3, 5, 11]).map(|(m, a)| format!("r[{}]", (i * m + a) % n)).collect();
             s.push_str(&format!("            r[{i}] <= {} ^ {} ^ {} ^ ({} & {});\n", t[0], t[1], t[2], t[3], t[4])); // all-ones is no fixed point: no constant folding
         }
-        s.push_str("        end\n    end\n    reg p;\n    always @(posedge clk) p <= ^r;\n    assign q = p;\nendmodule\n");
+        s.push_str("        end\n    end\n    assign q = r[0];\nendmodule\n");
         s
     }
 
