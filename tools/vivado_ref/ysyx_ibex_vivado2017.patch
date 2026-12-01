@@ -1,0 +1,88 @@
+--- ysyx_ibex.sv
++++ ysyx_ibex.sv
+@@ -5652,7 +5652,7 @@
+ 
+ module simulator_ctrl #(
+   // passed to simulator via log_name of output_char DPI call
+-  parameter string LogName = "ibex_out.log",
++  parameter LogName = "ibex_out.log",  // viv: untyped (Synth 8-27 string type)
+   // If set flush on every char (useful for monitoring output whilst
+   // simulation is running).
+   parameter bit    FlushOnChar = 1
+@@ -5678,6 +5678,7 @@
+ 
+   integer log_fd;
+ 
++`ifndef SYNTHESIS  // viv: sim-only log file
+   initial begin
+     log_fd = $fopen(LogName, "w");
+   end
+@@ -5685,6 +5686,7 @@
+   final begin
+     $fclose(log_fd);
+   end
++`endif
+ 
+   assign ctrl_addr = addr_i[9:2];
+ 
+@@ -5720,12 +5722,14 @@
+       end
+     end
+ 
++`ifndef SYNTHESIS  // viv: statements after the reset if/else (Synth 8-91 ambiguous clock)
+     if (sim_finish != 'b0) begin
+       sim_finish <= sim_finish + 1;
+     end
+     if (sim_finish >= 3'b010) begin
+       $finish;
+     end
++`endif
+   end
+ 
+   assign rdata_o = '0;
+@@ -6247,7 +6251,7 @@
+   // a unique keystream is generated for the full data width.
+   parameter  bit ReplicateKeyStream  = 1'b0,
+   // Derived parameters
+-  localparam int AddrWidth           = prim_util_pkg::vbits(Depth),
++  localparam int AddrWidth           = (((Depth) == 1) ? 1 : $clog2(Depth)),
+   // Depending on the data width, we need to instantiate multiple parallel cipher primitives to
+   // create a keystream that is wide enough (PRINCE has a block size of 64bit)
+   localparam int NumParScr           = (ReplicateKeyStream) ? 1 : (Width + 63) / 64,
+@@ -11314,7 +11318,7 @@
+   // since this results in a more compact and faster implementation.
+   parameter bit HammingECC            = 0,
+ 
+-  localparam int Aw                   = prim_util_pkg::vbits(Depth)
++  localparam int Aw                   = (((Depth) == 1) ? 1 : $clog2(Depth))
+ ) (
+   input clk_i,
+   input rst_ni,
+@@ -14957,7 +14961,7 @@
+   parameter bit                 BranchPredictor          = 1'b0;
+   parameter                     SRAMInitFile             = "";
+ 
+-  logic clk_sys = 1'b0, rst_sys_n;
++  logic clk_sys, rst_sys_n;  // viv: no initializer (Synth 8-2853 with the assign below)
+ 
+   typedef enum logic {
+     CoreD
+@@ -15269,11 +15273,13 @@
+       .rst_ni         (rst_sys_n)
+     );
+ 
+-  export "DPI-C" function mhpmcounter_get;
+-
+-  function automatic longint unsigned mhpmcounter_get(int index);
+-    return u_top.u_ibex_top.u_ibex_core.cs_registers_i.mhpmcounter[index];
+-  endfunction
++`ifndef SYNTHESIS  // viv: sim-only DPI hook (Synth 8-27)
++// viv: DPI export unsupported by synth (Synth 8-27) //   export "DPI-C" function mhpmcounter_get;
++// viv: DPI export unsupported by synth (Synth 8-27) // 
++// viv: DPI export unsupported by synth (Synth 8-27) //   function automatic longint unsigned mhpmcounter_get(int index);
++// viv: DPI export unsupported by synth (Synth 8-27) //     return u_top.u_ibex_top.u_ibex_core.cs_registers_i.mhpmcounter[index];
++// viv: DPI export unsupported by synth (Synth 8-27) //   endfunction
++`endif
+ 
+ endmodule
+ // Copyright lowRISC contributors.
