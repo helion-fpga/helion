@@ -11,7 +11,8 @@
 //! cells take their parameters from the packed cell and their pins from the
 //! source netlist, since Helion's packed form does not hold their data pins.
 //!
-//! Routes are not exported: Vivado routes Helion's placement itself.
+//! `tcl` lets Vivado route Helion's placement itself; `tcl_fixed` loads
+//! Helion's own routes (`fixed_routes`) as FIXED_ROUTE first (G20).
 
 use crate::pack::{
     BramKind, CascadeOrder, ClockBufKind, CmtKind, IobDir, MuxfKind, PackedLut, RamMode,
@@ -729,12 +730,12 @@ pub fn export(
             t.push_str(VIVADO_ROUTE_TCL);
             let _ = writeln!(t, "source $d/{base}_routes.tcl");
             t.push_str(
-                "set fixed 0; set failed 0\n\
+                "set fixed 0; set failed 0; set want [dict create]\n\
                  foreach r $helion_routes {\n\
                  \x20 lassign $r name pips\n\
                  \x20 set n [get_nets -quiet $name]\n\
                  \x20 if {$n eq \"\"} { incr failed; if {$failed <= 20} { puts \"helion: no net $name\" }; continue }\n\
-                 \x20 if {[catch {set_property FIXED_ROUTE [helion_route_string $pips] $n} e]} { incr failed; if {$failed <= 20} { puts \"helion: FIXED_ROUTE $name: $e\" } } else { incr fixed }\n\
+                 \x20 if {[catch {set s [helion_route_string $pips]; set_property FIXED_ROUTE $s $n} e]} { incr failed; if {$failed <= 20} { puts \"helion: FIXED_ROUTE $name: $e\" } } else { incr fixed; dict set want $n [helion_route_edges $s] }\n\
                  }\n\
                  puts \"helion: $fixed nets on Helion's routes, $failed not (must be 0)\"\n",
             );
@@ -742,6 +743,26 @@ pub fn export(
         if route {
             t.push_str("route_design\n");
             let _ = writeln!(t, "report_route_status -file $d/{base}_{tag}_route_status.rpt");
+        }
+        if mode == 2 {
+            // The verdict tools/vivado_ref/fixed_route.sh reads: Helion's routes
+            // survive route_design edge for edge, and nothing is left unrouted.
+            t.push_str(
+                "set changed 0\n\
+                 dict for {name e} $want {\n\
+                 \x20 set n [get_nets $name]\n\
+                 \x20 if {![get_property IS_ROUTE_FIXED $n] || [helion_route_edges [get_property ROUTE $n]] ne $e} { incr changed; if {$changed <= 20} { puts \"helion: route of $name changed: [get_property ROUTE $n]\" } }\n\
+                 }\n\
+                 set errors -1\n\
+                 regexp {# of nets with routing errors[. ]*:\\s*(\\d+)} [report_route_status -return_string] -> errors\n\
+                 set own [dict create]\n\
+                 foreach n [get_nets -quiet -hierarchical -filter {ROUTE_STATUS == ROUTED}] {\n\
+                 \x20 if {[dict exists $want $n]} continue\n\
+                 \x20 dict incr own [get_property TYPE $n]\n\
+                 \x20 if {[get_property TYPE $n] eq \"SIGNAL\" && [dict get $own SIGNAL] <= 20} { puts \"helion: Vivado routed signal net $n\" }\n\
+                 }\n\
+                 puts \"helion: fixed-route check: noloc $noloc moved $moved fixed $fixed failed $failed changed $changed route_errors $errors vivado_routed {$own}\"\n",
+            );
         }
         let _ = writeln!(t, "report_timing_summary -max_paths 10 -file $d/{base}_{tag}_timing_summary.rpt");
         let _ = writeln!(t, "report_timing -max_paths 50 -nworst 1 -sort_by slack -file $d/{base}_{tag}_timing.rpt");
@@ -1012,6 +1033,10 @@ mod tests {
         let fx = &f.tcl_fixed;
         let (at_fix, at_route) = (fx.find("set_property FIXED_ROUTE").unwrap(), fx.find("route_design").unwrap());
         assert!(fx.contains("proc helion_route_string") && fx.contains("source $d/t_routes.tcl") && at_fix < at_route, "{fx}");
+        // The guard's verdict (tools/vivado_ref/fixed_route.sh) is read after routing, from Vivado's own counts.
+        let at_check = fx.find("helion: fixed-route check: noloc $noloc moved $moved fixed $fixed failed $failed changed $changed route_errors $errors").unwrap();
+        assert!(at_route < at_check && fx.contains("IS_ROUTE_FIXED") && fx.contains("# of nets with routing errors"), "{fx}");
+        assert!(!f.tcl.contains("fixed-route check"), "only the fixed script checks Helion's routes");
         use crate::route::{RouteKind, RoutedNet7, RoutedPip, Routed7};
         let pip = |t: &str, a: &str, b: &str| RoutedPip { tile: t.into(), src_wire: a.into(), dst_wire: b.into(), is_pseudo: false };
         let routed = Routed7 {
