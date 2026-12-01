@@ -147,19 +147,36 @@ def tile_halves(dec) -> dict[str, dict[str, Half]]:
     return out
 
 
+def ramb36_site(dec, tile: str) -> bool:
+    """The tile's RAMB36 site has bits of its own (1-bit mode, ECC, cascade).
+    Only then do the bits show a RAMB36E1: in every other mode one is two
+    RAMB18 halves (module doc), so both halves in use is no evidence (G52)."""
+    return any(f.startswith("RAMB36.") for f in dec.tiles[tile].features)
+
+
+def usage(dec) -> tuple[int, int, int]:
+    """(RAMB18 halves in use, BRAM tiles with one in use, tiles whose RAMB36 site is configured)."""
+    th = tile_halves(dec)
+    used = {t: sum(h.in_use for h in hs.values()) for t, hs in th.items()}
+    return sum(used.values()), sum(u > 0 for u in used.values()), sum(ramb36_site(dec, t) for t in th)
+
+
 def summary(dec) -> list[str]:
-    """One line per configured BRAM half (the `x7v bram` report)."""
+    """One line per configured BRAM half (the `x7v bram` report), then the totals."""
     lines = []
     for t, hs in sorted(tile_halves(dec).items()):
-        both = len([h for h in hs.values() if h.in_use]) == 2
+        r36 = ramb36_site(dec, t)
         for half, h in sorted(hs.items()):
             rows = len({i // 256 for i in range(16384) if h.data >> i & 1})
             lines.append(
-                f"{t}.{half}{' (RAMB36 half)' if both else ''}: {'in use' if h.in_use else 'NOT IN_USE'} {h.mode} "
+                f"{t}.{half}{' (RAMB36 half)' if r36 else ''}: {'in use' if h.in_use else 'NOT IN_USE'} {h.mode} "
                 f"A r{h.ra}/w{h.wa} {h.wmode_a}{' DOA_REG' if h.doa_reg else ''} "
                 f"B r{h.rb}/w{h.wb} {h.wmode_b}{' DOB_REG' if h.dob_reg else ''} "
                 f"INIT_A={h.init_a:05x} INIT_B={h.init_b:05x} SRVAL_A={h.srval_a:05x} SRVAL_B={h.srval_b:05x} "
                 f"data rows {rows}/64, data sum32 {_sum32(h.data, 16384):08x}, parity sum32 {_sum32(h.parity, 2048):08x}")
+    if lines:
+        halves, tiles, r36 = usage(dec)
+        lines.append(f"{halves} RAMB18 halves in use in {tiles} BRAM tiles; {r36} tiles with the RAMB36 site configured")
     return lines
 
 
