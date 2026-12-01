@@ -1985,6 +1985,36 @@ mod tests {
         assert!(err.contains("column adjacency"), "got: {err}");
     }
 
+    /// A `PackedCmt` with every field spelled out (the struct has no
+    /// `Default` and no constructor outside the packer), so an undriven CMT
+    /// input can be tested without synthesising a design.
+    fn cmt_base(kind: crate::pack::CmtKind) -> crate::pack::PackedCmt {
+        crate::pack::PackedCmt {
+            name: "mmcm".into(),
+            kind,
+            bandwidth: "OPTIMIZED".into(),
+            compensation: "ZHOLD".into(),
+            clkin1_period_ns: 10.0,
+            clkin2_period_ns: 10.0,
+            divclk_divide: 1,
+            clkfbout_mult_f: 10.0,
+            clkfbout_phase: 0.0,
+            vco_freq_mhz: 1000.0,
+            clkout0_divide_f: 10.0,
+            clkout_divide: [0; 7],
+            clkout_phase: [0.0; 7],
+            clkout_duty: [0.5; 7],
+            clkin1_net: None,
+            clkin2_net: None,
+            clkfbin_net: None,
+            clkfbout_net: None,
+            clkout_nets: Default::default(),
+            locked_net: None,
+            rst_net: None,
+            pwrdwn_net: None,
+        }
+    }
+
     /// G137: a net with no driver is an error whatever its loads are. The
     /// old check only fired for a load on a SLICE_ or IOB_ site, and a second
     /// test then let through any net whose loads were all on
@@ -2010,15 +2040,50 @@ mod tests {
         assert!(err.contains("`clk`") && err.contains("0 drivers"), "must name the net: {err}");
         assert!(err.contains("BUFGCTRL_X0Y0.I0"), "must name where it is read: {err}");
 
-        // The MMCM half of the report is the same code path (a load on a CMT
-        // site with pin CLKIN1 or RST, neither on a SLICE_/IOB_ site, so both
-        // old exemptions applied), but this tree adds no CMT RST endpoint and
-        // `PackedCmt` has no literal construction outside the packer, so the
-        // RST case cannot be built here without a synthetic packer output.
-        // It is covered by the unconditional check itself: the error no
-        // longer looks at the load site or pin at all, so any undriven net
-        // reaching a CMT input now fails. Tracked under G137 on the cluster
-        // guard (zedboard_cmt_ctl must now fail routing, not timing).
+        // An MMCM whose RST is undriven. RST is a CMT input, so the load is
+        // on a CMT site with a clock/reset pin -- the shape both old
+        // exemptions let through.
+        let mut cmts = Packed7::default();
+        cmts.cmts.push(crate::pack::PackedCmt {
+            name: "mmcm".into(),
+            kind: crate::pack::CmtKind::MmcmE2Adv,
+            rst_net: Some("rst".into()),
+            ..cmt_base(crate::pack::CmtKind::MmcmE2Adv)
+        });
+        let placed = Placed7 {
+            packed: cmts,
+            cmts: vec![crate::place::PlacedCmt {
+                name: "mmcm".into(),
+                kind: crate::pack::CmtKind::MmcmE2Adv,
+                tile: "CMT_L_X0Y0".into(),
+                site: "MMCME2_ADV_X0Y0".into(),
+            }],
+            ..Default::default()
+        };
+        match route(&placed, &FakeRouter) {
+            // RST is a routed load: an undriven one must be refused, naming
+            // the net and the pin.
+            Err(e) => assert!(
+                e.contains("`rst`") && e.contains("0 drivers"),
+                "if RST is a load it must be refused by name: {e}"
+            ),
+            // This build has no CMT RST endpoint yet (Muse's G135 adds it in
+            // `cmt::endpoints`), so the net reaches no load and routing has
+            // nothing to say about it. That is the only acceptable silence,
+            // and it goes away when the endpoint lands.
+            // This build does not turn CMT RST into a route load yet: Muse's
+            // G135 adds it to `cmt::endpoints`, and until that lands here the
+            // net reaches no load and routing has nothing to say. The
+            // assertion below pins that down, so the test cannot quietly pass
+            // for the wrong reason -- if an RST endpoint appears without this
+            // case being refused, the `Err` arm above takes over and checks
+            // the message, and if the endpoint appears at all this fails.
+            Ok(_) => assert!(
+                !crate::cmt::endpoints(&placed).iter().any(|e| e.2 == "RST"),
+                "MMCM RST is a route load now, so an undriven RST must be refused; \
+                 this arm is stale -- the Err arm above checks it"
+            ),
+        }
     }
 
     /// G55: the router used to accept a "paired" same-tile cascade link    /// G55: the router used to accept a "paired" same-tile cascade link
