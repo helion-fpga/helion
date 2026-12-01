@@ -4218,3 +4218,154 @@ the legality correction.
 - Disk quota was hit mid-lane (Nov 30, 2026): freed 43G by deleting
   the target/ build cache of three completed, pushed lanes
   (resynth, pico-mux, area-recov); source untouched.
+
+## G72 status: general LUT6_2 pairing in pack.rs (this lane, Dec 1, 2026)
+
+Branch `fm/muse-gaps-g72`, base `6563d8ab` (fm/muse-gaps with G135
+widened `b5bf1e6f` and G138 `6563d8ab`; rebased cleanly, no
+conflicts). Code commit `cc225877`, guard-test commit `8d91cc66`.
+Scope: `crates/helion-xilinx7/src/pack.rs` only (plus its unit tests
+in the same file and this doc). No timing, place, route, emit, or
+front-end code touched.
+
+### What it does
+
+Greedy pairing of two LUTs into one physical LUT6_2 site
+(`pair_lut62`, runs last in `pack()`), behind the environment
+switch `HELION_PACK_LUT62=1`, off by default. With the switch off,
+packed counts are byte-identical to the base (muxf_flow 2/0, exact
+FLOW match). With it on, PicoRV32 and Ibex both drop under 1.5x vs
+Vivado (see table below). End-to-end use needs place/route O5
+driver-net support (DeepSeek) and emit.rs plus the x7v O5 model
+(Claude); neither exists yet, so x7v verification of paired
+designs is NOT runnable from this lane and is not claimed.
+
+### The physical rule (corrects the brief and the Nov 28 estimate)
+
+A LUT6_2 has ONE shared 64-bit INIT: O6 is INIT[{I5..I0}], O5 is
+INIT[{I4..I0}] (the low 32 bits). Verified against
+`vivado_export.rs::lut_function` (O5 half forces bit 5 to 0, O6 half
+forces it to 1) and `lutram.rs` ("O5 is INIT[31:0]"). Consequence:
+O6 with I5 low must equal O5. Neither the brief's starting
+hypothesis (B's inputs a subset of A's) nor the Nov 28 cone-dump
+rule (union of inputs at most 6, min at most 5) states this
+constraint, so the 221 Pico / 713 Ibex bounds are optimistic upper
+bounds, not achievable counts. Implemented rule, in `lut62_try_pair`:
+
+- B's inputs are a subset of A's, at most 5; neither drives the
+  other; neither is already dual; neither feeds a carry pin.
+- If A has at most 5 distinct inputs, any subset pair works: I5
+  stays unconnected (reads 1) and O6 is the high INIT half.
+- If A has 6 distinct inputs, the I5 input must be one whose low
+  half equals B's table; otherwise the pair is refused. Guard test
+  `pack_lut62_refuses_pair_when_o5_differs_from_o6_with_i5_low`
+  pins this: 6-input parity cannot carry 3-input AND on O5.
+
+Greedy order is deterministic: O5 candidates hardest first (most
+distinct inputs, then lowest index); each takes the unpaired O6
+host with the fewest distinct inputs that can carry it (lowest
+index on ties). LUTs feeding a carry S/DI/CI/CYINIT pin never pair,
+so a carry's S LUT stays co-locatable with its carry (OLED S3
+lesson). Carry-feeding LUTs are the reason the `carry` design
+moves 0.
+
+### Packed form spec (for Claude emit.rs / x7v, DeepSeek place/route)
+
+- Membership: the O6 LUT name is in `dual_luts` (fracture duals
+  and paired LUTs alike).
+- O5 net: `Packed7::lut62_o5[name]` (new `BTreeMap<String,
+  String>`). For Carry4 DI absorption it is `{name}__o5`
+  (populated by `fracture_adder_luts`, so the map is the single
+  source of truth for O5 nets); for a general pair it is the
+  absorbed LUT's original output net, so no consumer is rewired.
+- O5 init: `init[31:0]`, over inputs I0..I4 in
+  `input_nets[0..5]` order.
+- O6 init: `init[63:32]`, over I0..I4 plus I5 when connected.
+  `input_nets[5]` (I5) feeds O6 only; `None` means unconnected
+  (reads 1).
+- O5 input selection: implicit, O5 reads exactly
+  `input_nets[0..5]`. Pair construction puts B's inputs first, so
+  all of B's inputs land on I0..I4.
+- Consumers that must change (other owners): `vivado_export.rs`
+  derives `{name}__o5` from `dual_luts` and its `lut_function`
+  forces I5 to 1 for the O6 half, both wrong for paired LUTs (O5
+  net is B's net, I5 may be connected). `emit.rs` and the x7v O5
+  model need the same treatment. With the switch off none of this
+  triggers.
+
+### Guards
+
+- Guard tests (in `pack.rs`, all pass post-fix;
+  `g72-guard-final2.log`): `pack_lut62_pairs_two_luts_sharing_inputs`
+  (6-input parity carries 5-input parity on O5; switch off stays
+  two LUTs, switch on is one LUT with `dual_luts`, `lut62_o5`,
+  pin order, INIT, and both outputs evaluated over all input
+  assignments), `pack_lut62_pairs_small_luts_without_sixth_input`
+  (at-most-5 path, I5 unconnected),
+  `pack_lut62_refuses_pair_when_o5_differs_from_o6_with_i5_low`
+  (shared-INIT refusal). The main guard was proven to FAIL before
+  the fix (`g72-guard-prefix.log`: switch-on assertion, 2 LUTs vs
+  expected 1, on the rebased tree) and PASS after.
+- helion-xilinx7 lib, switch off: 184 passed, 4 failed, 2 ignored
+  (`g72-lib-switchoff.log`, 1451.91s). The 4 failures are exactly
+  the known environmental ones (ps7 clocked_ports, ps7
+  sdf_takes_slow_corner, timing ps7_ends, xdevice exact_search).
+  Note: the brief's 171/4 expectation predates base growth; the
+  base at `6563d8ab` has 187 lib tests, this lane adds 3.
+- muxf_flow, switch off: 2/0 (`g72-muxf-switchoff.log`, 393.49s),
+  FLOW byte-identical to the base.
+- No new clippy warnings in this lane's code: the 3 clippy
+  findings in the new code (collapsible if, unnecessary cast,
+  type complexity) were fixed; the remaining 108 lib warnings are
+  pre-existing (`g72-clippy2.log`). One fmt nit in the new code
+  was fixed; the other fmt diffs in pack.rs are pre-existing.
+- The guard tests toggle `HELION_PACK_LUT62` with
+  `std::env::set_var` around a single tiny `pack()` call each and
+  remove it right after; a parallel test run could in principle
+  observe the switch during that window, so guard runs here used
+  `--test-threads=1`.
+
+### Measurement (switch on vs off, 12-design FLOW probe)
+
+Probe was a temporary test file (copy of the muxf_flow counting
+logic), run with `HELION_PACK_LUT62=1` and with it unset, then
+deleted before commit. Logs: `g72-measure-switchon.log`,
+`g72-measure-switchoff.log`. Depth and `lut_rt` unchanged on every
+design. Pairs found: 474 total (Pico 93, Ibex 320).
+
+| design | packed off | packed on | effective off | effective on | pairs |
+|--------|-----------:|----------:|--------------:|-------------:|------:|
+| rot_mm | 135 | 133 | 135 | 133 | 2 |
+| carry | 42 | 42 | 42 | 42 | 0 |
+| mmcm | 155 | 153 | 39 | 37 | 2 |
+| hamming | 84 | 62 | 84 | 62 | 22 |
+| iir | 176 | 172 | 176 | 172 | 4 |
+| dsp_wide_regs | 1130 | 1129 | 1130 | 1129 | 1 |
+| popcount | 63 | 51 | 63 | 51 | 12 |
+| serv | 98 | 97 | 67 | 66 | 1 |
+| dsp_comb | 83 | 82 | 71 | 70 | 1 |
+| mask_gen | 95 | 79 | 95 | 79 | 16 |
+| pico | 1405 | 1312 | 1375 | 1282 | 93 |
+| ibex | 5336 | 5016 | 5083 | 4763 | 320 |
+
+Pico: 1312 packed vs Vivado 877 is 1.4960x (base 1.6021x), under
+1.5x with 3.5 LUTs of margin (1.5x is 1315.5). Ibex: 5016 vs
+Vivado 3532 is 1.4202x (base 1.5108x). Effective: Pico 1282
+(1.4618x), Ibex 4763 (1.3485x). The 1.2x CPU targets are still not
+met; pairing alone does not close them. dsp_wide_regs moves only 1
+because 1128 of its 1130 LUTs are already fracture duals from the
+wide-multiplier adder trees. The `carry` design moves 0 because
+every candidate LUT feeds a carry pin and is excluded by design.
+
+### Residuals
+
+- Place/route O5 driver-net support is DeepSeek's; emit.rs and
+  the x7v O5 model (plus the `vivado_export.rs` O5 net and I5
+  handling noted above) are Claude's. Until all three land, the
+  switch stays off and the packed savings above are not usable
+  end to end.
+- The greedy is not maximum-cardinality matching: a better
+  matcher could find more pairs (the physical-rule upper bound is
+  below the Nov 28 221/713, exact count unmeasured). Pico's 1.5x
+  margin is thin (3.5 LUTs); a matcher improvement or one more
+  pairing-friendly change would widen it.
