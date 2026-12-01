@@ -329,7 +329,10 @@ pub fn scene_fill(s: &mut AppState) {
     let vcd = helion_sim::vcd::dump_vcd(&d, 64, 10_000);
     let dir = std::env::temp_dir().join("helion-rune-scenes");
     let _ = std::fs::create_dir_all(&dir);
-    let path = dir.join("counter_power.vcd");
+    // One file per call: scenes build in parallel (snap.rs disk_backed_scenes_build_in_parallel).
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let path = dir.join(format!("counter_power-{}-{seq}.vcd", std::process::id()));
     if std::fs::write(&path, vcd).is_ok() {
         s.reports_view.vpower.result = Some(compute(&d, "HL10T-C32-1", 10_000, &path));
         s.reports_view.vpower.selected_net = Some(0);
