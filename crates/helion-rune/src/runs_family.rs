@@ -419,7 +419,9 @@ pub fn run_xdc_flow(source: &Path, part: &str, out_dir: &Path, send: &dyn Fn(Str
     let mut log = |l: &str| send(l.to_string(), MsgSev::Info);
     let b = helion_targets::xdc_flow::run(&design_arg, &xdc.display().to_string(), &bit.display().to_string(), top.as_deref(), false, "auto", part, None, &mut log)?
         .ok_or("xdc_flow stopped before routing")?;
-    let view = helion_targets::view_xilinx7::from_built(&b);
+    let mut view = helion_targets::view_xilinx7::from_built(&b);
+    // The synthesized and implemented schematics are the packed netlist (G107).
+    crate::views::schematic::packed::fill(&mut view, &b);
     let dev = b.backend.device();
     let p = &b.routed.placed.packed;
     let util = x7_util(p, dev, &stem);
@@ -716,7 +718,7 @@ mod tests {
             assert!(v.cells.iter().any(|p| p.cell == c.name && p.site == site), "{} site from the run", c.name);
         }
         assert!(n.cells.iter().filter(|c| c.kind.starts_with("LUT")).all(|c| c.site.is_some()), "every LUT placed");
-        assert!(v.provenance[NetlistStage::Implemented.section()].method.contains("placed under their own name"));
+        assert!(v.provenance[NetlistStage::Implemented.section()].method.contains("packed netlist with the placement's site and BEL"));
     }
 
     /// Guard: the board panel puts the OLED demo's ports on the right

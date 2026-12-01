@@ -70,8 +70,8 @@ pub struct TrackRoutes {
     /// The same for wire-fed output pads: (x, y, wires).
     pub pad_hops: Vec<(u32, u32, u32)>,
     /// Every wire a routed net occupies, with the net's driver. Unlike `sb`
-    /// this includes the wires an input pad drives itself. Not stored in
-    /// checkpoints: empty on a reopened design.
+    /// this includes the wires an input pad drives itself. Stored in
+    /// checkpoints (helion-proj checkpoint2).
     pub net_wires: Vec<NetWire>,
 }
 
