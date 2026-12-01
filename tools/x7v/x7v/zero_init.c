@@ -31,7 +31,13 @@ static void zero_scope(vpiHandle scope) {
     }
     it = vpi_iterate(vpiInternalScope, scope);
     vpiHandle s;
-    while (it && (s = vpi_scan(it))) zero_scope(s);
+    while (it && (s = vpi_scan(it))) {
+        /* Task and function variables are not flops, and an automatic
+         * one has no storage before a call: reading it crashes Icarus. */
+        PLI_INT32 t = vpi_get(vpiType, s);
+        if (t == vpiTask || t == vpiFunction || vpi_get(vpiAutomatic, s)) continue;
+        zero_scope(s);
+    }
 }
 
 static PLI_INT32 start(p_cb_data cb) {
