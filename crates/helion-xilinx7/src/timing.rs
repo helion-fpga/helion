@@ -887,7 +887,7 @@ fn analyze_domain(routed: &Routed7, domain: &str, period_ps: u32) -> Result<Anal
             if *is_out {
                 bram_out.insert(net.as_str(), (b.name.as_str(), clk.as_deref().unwrap_or("")));
             } else if clk.as_deref() == Some(domain) {
-                for sp in crate::bram::site_pins(&pb.site, pin)? {
+                for sp in crate::bram::block_site_pins(&pb.site, pin, b)? {
                     bram_in.push((net.as_str(), pb.site.as_str(), sp));
                 }
             }
