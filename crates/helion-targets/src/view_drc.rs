@@ -359,8 +359,8 @@ mod tests {
     }
 
     fn cell(name: &str, kind: &str, ins: &[&str], out: &str) -> NetlistCell {
-        let mut pins: Vec<NetlistPin> = ins.iter().enumerate().map(|(i, n)| NetlistPin { name: format!("I{i}"), output: false, net: n.to_string() }).collect();
-        pins.push(NetlistPin { name: "O".into(), output: true, net: out.into() });
+        let mut pins: Vec<NetlistPin> = ins.iter().enumerate().map(|(i, n)| NetlistPin { name: format!("I{i}"), output: false, net: n.to_string(), range: None }).collect();
+        pins.push(NetlistPin { name: "O".into(), output: true, net: out.into(), range: None });
         NetlistCell { name: name.into(), kind: kind.into(), pins, site: None, bel: None }
     }
 
@@ -368,7 +368,7 @@ mod tests {
     fn clean() -> ImplView {
         let mut v = ImplView::empty(Family::Xilinx7, "xc7z020clg484-1", Stage::Routed);
         v.io = Some(IoPlan { pins: vec![pin("clk", "Y9", 13, "LVCMOS33"), pin("d", "T22", 33, "LVCMOS33")], package_pins: 484 });
-        let net = |name: &str, drivers: &[&str], loads: &[&str]| NetlistNet { name: name.into(), drivers: drivers.iter().map(|s| s.to_string()).collect(), loads: loads.iter().map(|s| s.to_string()).collect() };
+        let net = |name: &str, drivers: &[&str], loads: &[&str]| NetlistNet { name: name.into(), drivers: drivers.iter().map(|s| s.to_string()).collect(), loads: loads.iter().map(|s| s.to_string()).collect(), width: 1, value: None };
         v.schematic.push(SchematicNetlist {
             stage: NetlistStage::Synthesized,
             top: "t".into(),
@@ -457,7 +457,7 @@ mod tests {
         assert!(!v.drc_rules.iter().find(|r| r.id == "HLN-NDRV").unwrap().vivado, "a Helion rule does not borrow a Vivado id");
         // A net nothing reads is not an undriven-net violation.
         let mut v = clean();
-        syn(&mut v).nets.push(NetlistNet { name: "spare".into(), drivers: vec![], loads: vec![] });
+        syn(&mut v).nets.push(NetlistNet { name: "spare".into(), drivers: vec![], loads: vec![], width: 1, value: None });
         assert_eq!(run(&mut v), vec![]);
     }
 
