@@ -338,7 +338,12 @@ pub fn tcl_verb(s: &mut AppState, name: &str, args: &[String]) -> Result<String,
 
 /// Scene fixture: two modules, one OOC with a real cached run.
 pub fn scene_fill(s: &mut AppState) {
-    let dir = std::env::temp_dir().join("helion-rune-scenes").join("ooc");
+    // One dir per call: parallel builds of this scene rewrote top.v and the
+    // OOC cache under each other, and a later build hit an earlier one's cache (G26).
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join("helion-rune-scenes").join(format!("ooc-{}-{seq}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::create_dir_all(&dir);
     let top = dir.join("top.v");
     let _ = std::fs::write(&top, "module top(input clk, input [1:0] sel, output [3:0] led);\n  wire [3:0] q;\n  child u_c (.clk(clk), .sel(sel), .q(q));\n  assign led = q ^ 4'b0101;\nendmodule\nmodule child(input clk, input [1:0] sel, output reg [3:0] q);\n  always @(posedge clk) q <= q + {2'b0, sel};\nendmodule\n");
