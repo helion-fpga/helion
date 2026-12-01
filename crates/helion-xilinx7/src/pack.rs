@@ -683,8 +683,23 @@ pub struct Packed7 {
     /// inverter is per slice, so it is part of the control set.
     pub negedge_ffs: std::collections::HashSet<String>,
     /// LUTs used with both outputs: INIT bits 63..32 are O6 and bits 31..0
-    /// are O5, both over inputs I0..I4. I5 stays unconnected and reads 1.
+    /// are O5, both over inputs I0..I4, with I5 unconnected (reads 1)
+    /// for Carry4 DI absorption; general LUT6_2 pairs
+    /// (`pair_lut62`) may also connect I5, which feeds O6 only, so
+    /// O6 is then a 6-input function and O5 stays the 5-input
+    /// function of I0..I4. The O5 net of every dual LUT is in
+    /// `lut62_o5`.
     pub dual_luts: std::collections::HashSet<String>,
+    /// O5 net of every dual-output LUT, by O6 LUT name. Carry4 DI
+    /// absorption (`fracture_adder_luts`) records `{name}__o5`;
+    /// general LUT6_2 pairing (`pair_lut62`) records the absorbed
+    /// LUT's original output net, so no consumer is rewired. O5 is
+    /// INIT bits 31..0 over `input_nets[0..5]`; O6 is INIT bits
+    /// 63..32 over `input_nets[0..6]`. Consumers (emit.rs, x7v,
+    /// vivado_export.rs) must read this map: deriving `{name}__o5`
+    /// is correct only for Carry4 duals, and the O6 half must not
+    /// assume I5 unconnected for paired LUTs.
+    pub lut62_o5: std::collections::BTreeMap<String, String>,
 }
 /// Pack a [`Design`] into 7-series packable units.
 ///
@@ -939,6 +954,10 @@ pub fn pack(netlist: &Design) -> Result<Packed7, String> {
     prepare_prim_carries(&mut out);
     insert_clock_spine(netlist, &mut out)?;
     insert_input_buffers(netlist, &mut out)?;
+    // Last: general LUT6_2 pairing, behind HELION_PACK_LUT62=1 (off
+    // by default). It sees the final LUT list, including the
+    // pass-through LUTs `prepare_prim_carries` adds.
+    pair_lut62(&mut out);
 
     Ok(out)
 }
@@ -3345,6 +3364,11 @@ fn fracture_adder_luts(packed: &mut Packed7) -> Result<(), String> {
         l.init = init;
         l.input_nets = ins;
         packed.dual_luts.insert(l.name.clone());
+        // Record the O5 net in the same map general pairing uses,
+        // so consumers have one place to look.
+        packed
+            .lut62_o5
+            .insert(l.name.clone(), format!("{}__o5", l.name));
     }
     // Absorbed generate LUTs with no reader left are gone.
     let mut read: HashSet<&str> = HashSet::new();
@@ -3382,6 +3406,247 @@ fn fracture_adder_luts(packed: &mut Packed7) -> Result<(), String> {
         });
     }
     Ok(())
+}
+
+/// G72: general LUT6_2 pairing is off by default. Enable with
+/// HELION_PACK_LUT62=1. It must stay off until place/route O5
+/// driver-net support (DeepSeek) and emit.rs/x7v O5 support (Claude)
+/// land; with it off, `pack` output is byte-identical to the base.
+fn lut62_enabled() -> bool {
+    std::env::var("HELION_PACK_LUT62")
+        .map(|v| v == "1")
+        .unwrap_or(false)
+}
+
+/// Distinct live input nets of a LUT, in pin order.
+fn lut62_inputs(lut: &PackedLut) -> Vec<String> {
+    let mut v: Vec<String> = Vec::new();
+    for n in lut.input_nets.iter().flatten() {
+        if !v.contains(n) {
+            v.push(n.clone());
+        }
+    }
+    v
+}
+
+/// Truth table of `lut` over `vars` (at most 5), indexed by
+/// {vars[4]..vars[0]}. Unconnected pins read 0 here: `pack` already
+/// folded them out of the table, so the bit value cannot matter.
+fn lut62_table5(lut: &PackedLut, vars: &[String]) -> u32 {
+    let mut tt = 0u32;
+    for a in 0..32u32 {
+        let mut addr = 0u64;
+        for (i, n) in lut.input_nets.iter().enumerate() {
+            let Some(n) = n else { continue };
+            let Some(k) = vars.iter().position(|v| v == n) else { continue };
+            addr |= (((a >> k) & 1) as u64) << i;
+        }
+        tt |= (((lut.init >> addr) & 1) as u32) << a;
+    }
+    tt
+}
+
+/// Truth table of `lut` over 5 `vars` plus the I5 net `p`, indexed by
+/// {p, vars[4]..vars[0]}. Unconnected pins read 0, as in
+/// `lut62_table5`.
+fn lut62_table6(lut: &PackedLut, vars: &[String], p: &str) -> u64 {
+    let mut tt = 0u64;
+    for a in 0..64u64 {
+        let mut addr = 0u64;
+        for (i, n) in lut.input_nets.iter().enumerate() {
+            if let Some(n) = n {
+                if n == p {
+                    addr |= ((a >> 5) & 1) << i;
+                } else if let Some(k) = vars.iter().position(|v| v == n) {
+                    addr |= ((a >> k) & 1) << i;
+                }
+            }
+        }
+        tt |= ((lut.init >> addr) & 1) << a;
+    }
+    tt
+}
+
+/// If LUT `a` can carry LUT `b` on its O5 output in one LUT6_2,
+/// return the merged (init, input_nets). The physical rule, verified
+/// against the LUT6_2 primitive (one shared 64-bit INIT, O5 is
+/// INIT[31:0] over I0..I4, O6 is INIT[63:0] over I0..I5): b's inputs
+/// are a subset of a's (at most 5), and O6 with I5 low must equal O5.
+/// With at most 5 distinct inputs I5 stays unconnected (reads 1) and
+/// any subset pair works; with 6, the I5 input must be one whose low
+/// half equals b's table. This is stricter than the Nov 28 cone-dump
+/// rule (union of inputs at most 6, min at most 5), which ignores the
+/// shared-INIT constraint, so its 221 Pico / 713 Ibex bounds are
+/// optimistic upper bounds, not achievable counts.
+fn lut62_try_pair(a: &PackedLut, b: &PackedLut) -> Option<(u64, [Option<String>; 6])> {
+    let a_ins = lut62_inputs(a);
+    let b_ins = lut62_inputs(b);
+    if b_ins.len() > 5 || !b_ins.iter().all(|n| a_ins.contains(n)) {
+        return None;
+    }
+    if a_ins.len() <= 5 {
+        // B's inputs first on I0..I4, then a's remaining inputs; I5
+        // unconnected.
+        let mut order = b_ins;
+        for n in &a_ins {
+            if !order.contains(n) {
+                order.push(n.clone());
+            }
+        }
+        let a32 = lut62_table5(a, &order);
+        let b32 = lut62_table5(b, &order);
+        let mut ins: [Option<String>; 6] = Default::default();
+        for (k, n) in order.iter().enumerate() {
+            ins[k] = Some(n.clone());
+        }
+        return Some((((a32 as u64) << 32) | b32 as u64, ins));
+    }
+    // Six distinct inputs: try each a-only input on I5. The low half
+    // of a's table over that pin order must equal b's table.
+    for p in a_ins.iter().filter(|n| !b_ins.contains(n)) {
+        let mut order = b_ins.clone();
+        for n in &a_ins {
+            if n != p && !order.contains(n) {
+                order.push(n.clone());
+            }
+        }
+        debug_assert_eq!(order.len(), 5);
+        let a64 = lut62_table6(a, &order, p);
+        if (a64 as u32) == lut62_table5(b, &order) {
+            let mut ins: [Option<String>; 6] = Default::default();
+            for (k, n) in order.iter().enumerate() {
+                ins[k] = Some(n.clone());
+            }
+            ins[5] = Some(p.clone());
+            return Some((a64, ins));
+        }
+    }
+    None
+}
+
+/// Pair LUTs into LUT6_2 sites behind HELION_PACK_LUT62=1 (off by
+/// default). Greedy and deterministic: O5 candidates hardest first
+/// (most distinct inputs, then lowest index); each takes the
+/// unpaired O6 host with the fewest distinct inputs that can carry
+/// it (lowest index on ties). A LUT that feeds a carry pin never
+/// pairs, so a carry's S LUT stays co-locatable with its carry
+/// (OLED S3 lesson); a pair that drives each other is refused (an O5
+/// output feeding back into the same slice is not routable). The
+/// absorbed LUT's output net becomes the host's O5 net in `lut62_o5`;
+/// no consumer is rewired.
+fn pair_lut62(packed: &mut Packed7) {
+    if !lut62_enabled() {
+        return;
+    }
+    use std::cmp::Reverse;
+    use std::collections::HashMap;
+    // Nets a carry reads: LUTs driving them stay single.
+    let mut carry_nets: HashSet<&str> = HashSet::new();
+    for c in &packed.carries {
+        for n in c.s_nets.iter().flatten().chain(c.di_nets.iter().flatten()) {
+            carry_nets.insert(n.as_str());
+        }
+        carry_nets.insert(c.ci_net.as_str());
+        if let Some(n) = &c.cyinit_net {
+            carry_nets.insert(n.as_str());
+        }
+    }
+    let n = packed.luts.len();
+    let inputs: Vec<Vec<String>> = packed.luts.iter().map(lut62_inputs).collect();
+    let eligible: Vec<bool> = (0..n)
+        .map(|i| {
+            !packed.dual_luts.contains(&packed.luts[i].name)
+                && !carry_nets.contains(packed.luts[i].output_net.as_str())
+        })
+        .collect();
+    // Inverted index: net -> LUT indices with that input net.
+    let mut by_net: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (i, ins) in inputs.iter().enumerate() {
+        if !eligible[i] {
+            continue;
+        }
+        for net in ins {
+            by_net.entry(net.as_str()).or_default().push(i);
+        }
+    }
+    let mut paired = vec![false; n];
+    // Hardest O5 candidates first.
+    let mut b_order: Vec<usize> = (0..n).filter(|&i| eligible[i]).collect();
+    b_order.sort_by_key(|&i| (Reverse(inputs[i].len()), i));
+    let mut absorbed: HashSet<usize> = HashSet::new();
+    for &bi in &b_order {
+        if paired[bi] {
+            continue;
+        }
+        let b_out = packed.luts[bi].output_net.clone();
+        let b_ins = inputs[bi].clone();
+        // Host candidates: unpaired eligible LUTs containing every b
+        // input. Seed with the shortest posting list; a constant LUT
+        // (no inputs) fits any host.
+        let seeds: Vec<usize> = match b_ins
+            .iter()
+            .filter_map(|net| by_net.get(net.as_str()))
+            .min_by_key(|v| v.len())
+        {
+            Some(v) => v.clone(),
+            None => (0..n).collect(),
+        };
+        let mut best_key: Option<(usize, usize)> = None;
+        let mut best_merged: Option<(u64, [Option<String>; 6])> = None;
+        let mut best_ai: usize = 0;
+        for &ai in &seeds {
+            if ai == bi || paired[ai] || !eligible[ai] {
+                continue;
+            }
+            if !b_ins.iter().all(|net| inputs[ai].contains(net)) {
+                continue;
+            }
+            if packed.luts[ai]
+                .input_nets
+                .iter()
+                .flatten()
+                .any(|net| net == &b_out)
+            {
+                continue;
+            }
+            let a_out = packed.luts[ai].output_net.clone();
+            if packed.luts[bi]
+                .input_nets
+                .iter()
+                .flatten()
+                .any(|net| net == &a_out)
+            {
+                continue;
+            }
+            if let Some(merged) = lut62_try_pair(&packed.luts[ai], &packed.luts[bi]) {
+                let key = (inputs[ai].len(), ai);
+                if best_key.is_none_or(|bk| key < bk) {
+                    best_key = Some(key);
+                    best_merged = Some(merged);
+                    best_ai = ai;
+                }
+            }
+        }
+        if let Some((init, ins)) = best_merged {
+            let ai = best_ai;
+            let a_name = packed.luts[ai].name.clone();
+            packed.luts[ai].init = init;
+            packed.luts[ai].input_nets = ins;
+            packed.dual_luts.insert(a_name.clone());
+            packed.lut62_o5.insert(a_name, b_out);
+            paired[ai] = true;
+            paired[bi] = true;
+            absorbed.insert(bi);
+        }
+    }
+    if !absorbed.is_empty() {
+        let mut i = 0usize;
+        packed.luts.retain(|_| {
+            let keep = !absorbed.contains(&i);
+            i += 1;
+            keep
+        });
+    }
 }
 
 /// Every net that some cell reads but nothing drives must be a top-level
@@ -4432,6 +4697,169 @@ mod tests {
         assert_eq!(s0.init & 0xFFFF_FFFF, 0x5555_5555, "!VAR5[0]");
         assert!(packed.luts.iter().all(|l| l.name != "u_di0"));
         assert_eq!(packed.luts.len(), 5, "u_s0, u_apos, u_s1..u_s3");
+    }
+
+    /// G72: two LUTs that fit one LUT6_2 site pair into one physical
+    /// LUT with HELION_PACK_LUT62=1, and stay two LUTs with the
+    /// switch off (the default). The O6 LUT is the 6-input parity of
+    /// a..f; the O5 LUT is the 5-input parity of a..e, which is exactly
+    /// the O6 function with the sixth input (f, on I5) low, so the
+    /// pair is physically realizable in one shared 64-bit INIT.
+    #[test]
+    fn pack_lut62_pairs_two_luts_sharing_inputs() {
+        fn tt6(f: impl Fn([bool; 6]) -> bool) -> u64 {
+            let mut t = 0u64;
+            for a in 0..64u64 {
+                let bits = [0, 1, 2, 3, 4, 5].map(|i| (a >> i) & 1 == 1);
+                if f(bits) {
+                    t |= 1 << a;
+                }
+            }
+            t
+        }
+        let parity6 = tt6(|b| b.iter().fold(false, |x, y| x ^ y));
+        let parity5 = tt6(|b| b[..5].iter().fold(false, |x, y| x ^ y));
+        let design = || {
+            let mut d = Design::new("lut62_pair");
+            for n in ["a", "b", "c", "d", "e", "f"] {
+                d.add_port(n, PortDir::In);
+            }
+            d.add_cell("u_a", CellKind::Lut6 { init: parity6 });
+            for (i, n) in ["a", "b", "c", "d", "e", "f"].iter().enumerate() {
+                d.connect(n, "u_a", &format!("I{i}"));
+            }
+            d.connect("oa", "u_a", "O");
+            d.add_cell("u_b", CellKind::Lut6 { init: parity5 });
+            for (i, n) in ["a", "b", "c", "d", "e"].iter().enumerate() {
+                d.connect(n, "u_b", &format!("I{i}"));
+            }
+            d.connect("ob", "u_b", "O");
+            d
+        };
+        // Switch off (default): two LUTs, byte-identical to the base.
+        unsafe { std::env::remove_var("HELION_PACK_LUT62") };
+        let packed = pack(&design()).unwrap();
+        assert_eq!(packed.luts.len(), 2, "switch off must not pair");
+        // Switch on: one physical LUT.
+        unsafe { std::env::set_var("HELION_PACK_LUT62", "1") };
+        let packed = pack(&design()).unwrap();
+        unsafe { std::env::remove_var("HELION_PACK_LUT62") };
+        assert_eq!(packed.luts.len(), 1, "switch on must pair into one LUT6_2");
+        let lut = &packed.luts[0];
+        assert_eq!(lut.name, "u_a");
+        assert!(packed.dual_luts.contains("u_a"));
+        assert_eq!(
+            packed.lut62_o5.get("u_a").map(String::as_str),
+            Some("ob"),
+            "O5 net is the absorbed LUT's output net"
+        );
+        // Pin order is unchanged (a..e on I0..I4, f on I5), so the
+        // merged INIT is exactly the parity6 table.
+        let want_ins: [Option<String>; 6] =
+            ["a", "b", "c", "d", "e", "f"].map(|s| Some(s.to_string()));
+        assert_eq!(lut.input_nets, want_ins);
+        assert_eq!(lut.init, parity6);
+        // Both outputs evaluate correctly: O6 reads the full 64-bit
+        // table, O5 the low 32 bits.
+        for a in 0..64u64 {
+            let bits = [0, 1, 2, 3, 4, 5].map(|i| (a >> i) & 1 == 1);
+            let o6 = (lut.init >> a) & 1 == 1;
+            assert_eq!(o6, bits.iter().fold(false, |x, y| x ^ y), "O6 addr {a}");
+            let o5 = (lut.init >> (a & 31)) & 1 == 1;
+            assert_eq!(
+                o5,
+                bits[..5].iter().fold(false, |x, y| x ^ y),
+                "O5 addr {a}"
+            );
+        }
+    }
+
+    /// G72: the at-most-5-inputs path needs no shared-INIT check:
+    /// I5 stays unconnected (reads 1), so any subset pair works.
+    #[test]
+    fn pack_lut62_pairs_small_luts_without_sixth_input() {
+        fn tt6(f: impl Fn([bool; 6]) -> bool) -> u64 {
+            let mut t = 0u64;
+            for a in 0..64u64 {
+                let bits = [0, 1, 2, 3, 4, 5].map(|i| (a >> i) & 1 == 1);
+                if f(bits) {
+                    t |= 1 << a;
+                }
+            }
+            t
+        }
+        let mut d = Design::new("lut62_small");
+        for n in ["a", "b", "c", "d"] {
+            d.add_port(n, PortDir::In);
+        }
+        d.add_cell("u_a", CellKind::Lut6 { init: tt6(|b| b[..4].iter().fold(false, |x, y| x ^ y)) });
+        for (i, n) in ["a", "b", "c", "d"].iter().enumerate() {
+            d.connect(n, "u_a", &format!("I{i}"));
+        }
+        d.connect("oa", "u_a", "O");
+        d.add_cell("u_b", CellKind::Lut6 { init: tt6(|b| b[0] ^ b[1]) });
+        d.connect("a", "u_b", "I0");
+        d.connect("b", "u_b", "I1");
+        d.connect("ob", "u_b", "O");
+        unsafe { std::env::set_var("HELION_PACK_LUT62", "1") };
+        let packed = pack(&d).unwrap();
+        unsafe { std::env::remove_var("HELION_PACK_LUT62") };
+        assert_eq!(packed.luts.len(), 1, "small subset pair must pack");
+        let lut = &packed.luts[0];
+        assert!(packed.dual_luts.contains("u_a"));
+        assert_eq!(
+            packed.lut62_o5.get("u_a").map(String::as_str),
+            Some("ob")
+        );
+        // B's inputs first, then a's remaining inputs; I5 unconnected.
+        let want_ins: [Option<String>; 6] = ["a", "b", "c", "d", "", ""]
+            .map(|s| if s.is_empty() { None } else { Some(s.to_string()) });
+        assert_eq!(lut.input_nets, want_ins);
+        for a in 0..32u64 {
+            let bits = [0, 1, 2, 3].map(|i| (a >> i) & 1 == 1);
+            let o6 = (lut.init >> (32 + a)) & 1 == 1;
+            assert_eq!(o6, bits.iter().fold(false, |x, y| x ^ y), "O6 addr {a}");
+            let o5 = (lut.init >> a) & 1 == 1;
+            assert_eq!(o5, bits[0] ^ bits[1], "O5 addr {a}");
+        }
+    }
+
+    /// G72: the shared-INIT constraint is real. A 6-input parity
+    /// LUT cannot carry a 3-input AND LUT on O5: no sixth input p
+    /// makes the parity with p low equal the AND, so the pair must
+    /// stay two LUTs even with the switch on.
+    #[test]
+    fn pack_lut62_refuses_pair_when_o5_differs_from_o6_with_i5_low() {
+        fn tt6(f: impl Fn([bool; 6]) -> bool) -> u64 {
+            let mut t = 0u64;
+            for a in 0..64u64 {
+                let bits = [0, 1, 2, 3, 4, 5].map(|i| (a >> i) & 1 == 1);
+                if f(bits) {
+                    t |= 1 << a;
+                }
+            }
+            t
+        }
+        let mut d = Design::new("lut62_refuse");
+        for n in ["a", "b", "c", "d", "e", "f"] {
+            d.add_port(n, PortDir::In);
+        }
+        d.add_cell("u_a", CellKind::Lut6 { init: tt6(|b| b.iter().fold(false, |x, y| x ^ y)) });
+        for (i, n) in ["a", "b", "c", "d", "e", "f"].iter().enumerate() {
+            d.connect(n, "u_a", &format!("I{i}"));
+        }
+        d.connect("oa", "u_a", "O");
+        d.add_cell("u_b", CellKind::Lut6 { init: tt6(|b| b[0] && b[1] && b[2]) });
+        d.connect("a", "u_b", "I0");
+        d.connect("b", "u_b", "I1");
+        d.connect("c", "u_b", "I2");
+        d.connect("ob", "u_b", "O");
+        unsafe { std::env::set_var("HELION_PACK_LUT62", "1") };
+        let packed = pack(&d).unwrap();
+        unsafe { std::env::remove_var("HELION_PACK_LUT62") };
+        assert_eq!(packed.luts.len(), 2, "unpairable pair must stay two LUTs");
+        assert!(packed.dual_luts.is_empty());
+        assert!(packed.lut62_o5.is_empty());
     }
 
     #[test]
