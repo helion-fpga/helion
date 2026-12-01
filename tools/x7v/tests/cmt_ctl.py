@@ -36,6 +36,7 @@ def main() -> int:
     ap.add_argument("--work", default=None)
     a = ap.parse_args()
     work = a.work or tempfile.mkdtemp(prefix="x7v_cmt_ctl_")
+    os.makedirs(work, exist_ok=True)
     bitf = a.bit or os.path.join(work, "cmt_ctl.bit")
     if not a.bit:
         subprocess.run([ZEDBIT, SV, XDC, bitf, "zedboard_cmt_ctl"], cwd=work, check=True)
