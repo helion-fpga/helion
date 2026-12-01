@@ -356,11 +356,26 @@ pub const CARRY_MIN_PS: u32 = 60;
 pub const FF_HOLD_PS: u32 = 181;
 pub const BRAM_HOLD_PS: u32 = 360;
 
-/// A slow-corner delay at the fast corner. shortcut: route, block RAM, DSP
-/// and LUT RAM delays have no fast-corner table in Helion, so they are scaled
-/// by the LUT's fast/slow ratio (45/124); upgrade with per-arc fast values.
+/// The fast/slow delay ratio the vendor's hold analysis uses: every delay on
+/// a hold path, cell or route, is multiplied by this.
+///
+/// G101: Helion used the LUT's own fast/slow ratio (45/124 = 0.363) for
+/// everything instead, which is wrong in both directions. A LUT really does
+/// shrink to 0.363 (X-Ray `LUT6` A1->O6: 45 ps fast, 124 ps slow), and a
+/// flip-flop further still (`FF_INIT` CLK->Q: 151/462), but a hold path is
+/// mostly routing, and the vendor covers the mix with one factor of 0.452.
+/// Using 0.363 understated every hold delay by about a fifth, which is what
+/// produced the false hold margin on the block RAM designs: the timer's
+/// corner ratio was 0.363 against Vivado's 0.452.
+///
+/// `fast_ps(x) = x * FAST_RATIO_NUM / FAST_RATIO_DEN`, rounded down.
+pub const FAST_RATIO_NUM: u32 = 452;
+pub const FAST_RATIO_DEN: u32 = 1000;
+
+/// A slow-corner delay at the fast corner, by the vendor's ratio (see
+/// [`FAST_RATIO_NUM`]).
 pub fn fast_ps(slow_ps: u32) -> u32 {
-    slow_ps * LUT_MIN_PS / LUT_PS
+    slow_ps * FAST_RATIO_NUM / FAST_RATIO_DEN
 }
 
 // DSP48E1, slow corner from X-Ray's `timings/DSP_L.sdf` (zynq7). Unlike the
@@ -1615,7 +1630,28 @@ mod tests {
     /// G72: O5 arcs. A dual LUT's second output is slower than O6 and its
     /// arc depends on the input pin, so it must not be timed as a plain LUT.
     /// Values are X-Ray `slicel.sdf`, cell LUT5, slow max.
-    /// G65: a path that crosses clock domains *through* a LUT RAM must be
+    /// G101: the hold corner ratio is the vendor's 0.452, not the LUT's
+    /// 45/124 = 0.363. Applied to every delay on the path, cell and route
+    /// alike, so a whole hold path's ratio comes out at 0.452.
+    #[test]
+    fn hold_corner_ratio_matches_the_vendor() {
+        assert_eq!(fast_ps(1000), 452, "the corner ratio is the vendor's");
+        // A hold path is a cell arc plus a route: both shrink by 0.452.
+        for (cell, wire) in [(FF_CKQ_PS, 473u32), (LUT_PS, 130), (CARRY_S_PS[0][0], 1365)] {
+            let slow = (cell + wire) as f64;
+            let fast = (fast_ps(cell) + fast_ps(wire)) as f64;
+            let ratio = fast / slow;
+            assert!((ratio - FAST_RATIO_NUM as f64 / FAST_RATIO_DEN as f64).abs() < 0.01, "ratio {ratio:.3} for a {cell}+{wire} path (whole-ps rounding)");
+            // The old LUT-ratio behaviour would have been visibly lower, so
+            // this test would have caught it.
+            let old = (cell + wire) * LUT_MIN_PS / LUT_PS;
+            assert!(fast_ps(cell) + fast_ps(wire) > old, "0.452 is above the LUT ratio");
+        }
+        // Rounding is downward, the safe side for hold.
+        assert_eq!(fast_ps(3), 1, "3 * 0.452 rounds down to 1");
+    }
+
+    /// G65: a path that crosses clock domains *through* a LUT RAM must be    /// G65: a path that crosses clock domains *through* a LUT RAM must be
     /// refused like any other crossing. The LUT RAM's output is launched by
     /// the RAM's own clock, so reading it from another clock's flop is a
     /// domain crossing, not a same-clock path.
@@ -1852,9 +1888,11 @@ mod tests {
         let h = &a.hold;
         assert_eq!(h.endpoints, 2, "pa is a pad: a's D is not timed");
         // A routed connection one site long at the fast corner: the router's
-        // delay plus the measured wire correction, both scaled 45/124.
+        // delay plus the measured wire correction, both scaled by the
+        // vendor's 0.452 corner ratio (G101; this used to be the LUT's
+        // 45/124, which understated every hold delay).
         let wire = |routed_ps: u32| fast_ps(routed_ps + net_extra_ps(1)) as i64;
-        // a -> b: 99 + (248 + 225)*45/124 = 270 against 181.
+        // a -> b: 99 + (248 + 225)*452/1000 = 313 against 181.
         assert_eq!(h.whs_ps, FF_CKQ_MIN_PS as i64 + wire(248) - FF_HOLD_PS as i64, "{:?}", h.worst_path);
         assert!(h.worst_path.first().unwrap().what.starts_with("a (flop Q"), "{:?}", h.worst_path);
         assert_eq!((h.failing_endpoints, h.ths_ps), (0, 0));
@@ -1862,9 +1900,13 @@ mod tests {
         let mut slow = routed.clone();
         slow.load_delays.insert(("qa".into(), "SLICE_X1Y0".into(), "AX".into()), 0);
         let h = analyze(&slow, 10_000).unwrap().hold;
-        // With no pip delay only the correction is left: 99 + 81 = 180, 1 ps short.
+        // With no pip delay only the correction is left: 99 + 225*452/1000
+        // = 200 -- still above 181, so the path holds. Against the old
+        // 45/124 this came out at 99 + 81 = 180 and reported a violation
+        // 1 ps short, which is the false hold failure G101 is about.
         assert_eq!(h.whs_ps, FF_CKQ_MIN_PS as i64 + wire(0) - FF_HOLD_PS as i64);
-        assert_eq!((h.failing_endpoints, h.ths_ps), (1, h.whs_ps));
+        assert!(h.whs_ps > 0, "the vendor corner ratio keeps this path legal: {}", h.whs_ps);
+        assert_eq!((h.failing_endpoints, h.ths_ps), (0, 0));
         // c's D: 99 + 45 + 45 + 45 = 234 - 181.
         let c_path = 99 + 45 + LUT_MIN_PS as i64 + 45 - FF_HOLD_PS as i64;
         assert!(c_path > 0);
