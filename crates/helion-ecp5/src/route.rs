@@ -563,6 +563,12 @@ static TYPE_GRAPHS: LazyLock<Vec<(String, TypeGraph)>> = LazyLock::new(|| {
     v
 });
 
+fn sorted(s: HashSet<(i32, i32)>) -> Vec<(i32, i32)> {
+    let mut v: Vec<_> = s.into_iter().collect();
+    v.sort();
+    v
+}
+
 fn type_graphs() -> &'static Vec<(String, TypeGraph)> {
     &TYPE_GRAPHS
 }
@@ -686,8 +692,10 @@ impl<'a> Router<'a> {
             entry_tgraph,
             entry_key,
             pos_index,
-            prefix_offsets: offs.into_iter().collect(),
-            fixed_offsets: fixed_offs.into_iter().collect(),
+            // Sorted: the expansion order sets node ids and A* tie-breaks,
+            // so a set's per-process order would make routing differ run to run.
+            prefix_offsets: sorted(offs),
+            fixed_offsets: sorted(fixed_offs),
             node_ids: HashMap::new(),
             nodes: Vec::new(),
             adj: Vec::new(),
