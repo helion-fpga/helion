@@ -10,6 +10,13 @@
 //! else, including a read with no register in front of it, is built from
 //! flops as before: elaboration is rerun with that memory excluded.
 //!
+//! A read register may also carry a synchronous reset (`RSTRAM`, with the
+//! reset value in `SRVAL_A`/`SRVAL_B`), and a second register stage loading
+//! the first folds into the output register (`DOx_REG`). Element bits past
+//! a port's data width ride the parity pins (`DIP`/`DOP`, contents in
+//! `INITP_xx`), and a 72-bit simple-dual-port memory is one `RAMB36E1` in
+//! `SDP` mode (read on A, write on B).
+//!
 //! Semantics kept exactly: a registered read sees the contents before the
 //! clock edge (`READ_FIRST`); a read through an address register sees the
 //! write of the same edge when it shares the write's address
@@ -90,9 +97,25 @@ struct LPort {
     write_first: bool,
 }
 
+/// A synchronous reset: (reset node, reset value bits).
+type SyncRst = (N, Vec<bool>);
+
+/// A second register stage that can fold into the RAM's output register
+/// (`DOx_REG`): it loads the first stage whole.
+struct Pipe {
+    /// The second-stage register signal.
+    q: u32,
+    /// Its load enable.
+    en: N,
+    /// Its synchronous reset, if any.
+    rst: Option<SyncRst>,
+}
+
 enum Out {
     /// Registered read into register signal `q`, loading when `en`.
-    Reg { q: u32, en: N },
+    /// `rst` is a synchronous reset on the output latch (`RSTRAM`);
+    /// `pipe` is a second register stage folded into the output register.
+    Reg { q: u32, en: N, rst: Option<SyncRst>, pipe: Option<Pipe> },
     /// Read through an address register: hidden signal `r` shows the data.
     Direct { r: u32, init_addr: u64 },
 }
@@ -479,6 +502,7 @@ impl Elab {
             return Ok(()); // nothing reads it: no hardware
         }
         let (ew, depth) = (mem.ew, mem.depth);
+        let partial = mem.partial;
         if depth * ew < MIN_BITS {
             return self.build_lutram(m, users, "it is too small for block RAM");
         }
@@ -492,9 +516,9 @@ impl Elab {
             match proc {
                 Some((_, clk, neg)) => {
                     let us = users.get(&r).cloned().unwrap_or_default();
-                    let (q, en) = match us.as_slice() {
+                    let (ri, q, en, rst) = match us.as_slice() {
                         [Some(ri)] => match self.load_of(*ri, r, ew) {
-                            Some(x) => x,
+                            Some((q, en, rst)) => (*ri, q, en, rst),
                             None => return self.build_lutram(m, users, "a value read is not loaded straight into a whole register"),
                         },
                         [] => continue,
@@ -503,11 +527,13 @@ impl Elab {
                     if neg {
                         return self.build_lutram(m, users, "it is read on a falling clock edge");
                     }
+                    let pipe = self.pipe_of(ri, q, ew, clk, &rst);
                     let one = self.dag.as_const(en) == Some(&[true]);
                     let shared = ports.iter().position(|p| p.write.is_some() && p.read.is_none() && one && p.clk == clk && p.addr == addr);
+                    let out = Out::Reg { q, en, rst, pipe };
                     match shared {
-                        Some(k) => ports[k].read = Some(Out::Reg { q, en }),
-                        None => ports.push(LPort { clk, addr, write: None, read: Some(Out::Reg { q, en }), write_first: false }),
+                        Some(k) => ports[k].read = Some(out),
+                        None => ports.push(LPort { clk, addr, write: None, read: Some(out), write_first: false }),
                     }
                 }
                 None => {
@@ -553,35 +579,64 @@ impl Elab {
         if !ports.iter().any(|p| p.read.is_some()) {
             return Ok(());
         }
-        // Shape: data width per RAM (no parity bits) and primitive.
-        let mut best: Option<(u32, u32, bool, u32)> = None; // (cost, cells, ramb36, width)
-        for (big, widths) in [(false, &[1u32, 2, 4, 8, 16][..]), (true, &[1u32, 2, 4, 8, 16, 32][..])] {
-            for &w in widths {
-                let words = if big { 32768 } else { 16384 } / w;
-                let cells = ew.div_ceil(w) * depth.div_ceil(words);
-                let cost = cells * if big { 2 } else { 1 };
-                if best.map(|b| (cost, cells) < (b.0, b.1)).unwrap_or(true) {
-                    best = Some((cost, cells, big, w));
+        // Simple dual port: one write-only port and one read-only port.
+        // A 72-bit word in that shape can use the SDP 72-bit mode of one
+        // RAMB36E1 (read on A, write on B); the ports are reordered for it
+        // only once that mode is the one selected, below.
+        let sdp_shape = ports.len() == 2
+            && ((ports[0].write.is_some() && ports[0].read.is_none() && ports[1].write.is_none() && ports[1].read.is_some())
+                || (ports[0].write.is_none() && ports[0].read.is_some() && ports[1].write.is_some() && ports[1].read.is_none()));
+        // Shape: (total width, data width) per RAM. A column carries the
+        // data bits on DI/DO and, where the element has bits past them,
+        // the rest on the parity pins DIP/DOP; a partial write would
+        // rewrite a parity bit through its lane's shared enable, so the
+        // parity form is only used for whole-element writes.
+        let mut best: Option<(u32, u32, bool, u32, u32, bool)> = None; // (cost, cells, ramb36, tw, dw, parity)
+        // (ramb36, total width, data width, parity) in the order the old
+        // code tried them, so ties keep the old shape.
+        let mut cands: Vec<(bool, u32, u32, bool)> = Vec::new();
+        for (big, widths) in [(false, &[(1, 1), (2, 2), (4, 4), (9, 8), (18, 16)][..]), (true, &[(1, 1), (2, 2), (4, 4), (9, 8), (18, 16), (36, 32)][..])] {
+            for &(tw, dw) in widths {
+                cands.push((big, tw, dw, false));
+                if tw != dw && !partial {
+                    cands.push((big, tw, dw, true));
                 }
             }
         }
-        let (_, _, big, bw) = best.unwrap();
-        let words = if big { 32768 } else { 16384 } / bw;
+        if sdp_shape && ew == 72 {
+            cands.push((true, 72, 64, true));
+        }
+        for (big, tw, dw, parity) in cands {
+            let words = if big { 32768 } else { 16384 } / dw;
+            let colw = if parity { tw } else { dw };
+            let cells = ew.div_ceil(colw) * depth.div_ceil(words);
+            let cost = cells * if big { 2 } else { 1 };
+            if best.map(|b| (cost, cells) < (b.0, b.1)).unwrap_or(true) {
+                best = Some((cost, cells, big, tw, dw, parity));
+            }
+        }
+        let (_, _, big, tw, dw, parity) = best.unwrap();
+        let sdp72 = sdp_shape && big && tw == 72;
+        if sdp72 && ports[0].write.is_some() {
+            ports.swap(0, 1);
+        }
+        let words = if big { 32768 } else { 16384 } / dw;
         let lw = clog2(words as u64);
-        let ncol = ew.div_ceil(bw);
+        // Element bits per column: the data width, or the total width
+        // where the parity pins carry element bits.
+        let colw = if parity { tw } else { dw };
+        let pw = if parity { tw - dw } else { 0 };
+        let ncol = ew.div_ceil(colw);
         let nrow = depth.div_ceil(words);
         let abits = clog2(depth as u64).max(1);
         let rbits = clog2(nrow as u64);
         let module = if big { "RAMB36E1" } else { "RAMB18E1" };
-        let wcode = match bw {
-            8 => 9,
-            16 => 18,
-            32 => 36,
-            w => w,
-        };
         let (n_addr, n_we, init_w) = if big { (16, 4, 36) } else { (14, 2, 18) };
         // The word address sits at pins [low + lw - 1 : low].
-        let low = clog2(bw as u64);
+        let low = clog2(dw as u64);
+        // A read whose second stage folds into the output register: only
+        // with a single row, where no row select needs pipelining too.
+        let do_reg = |p: &LPort| matches!(&p.read, Some(Out::Reg { pipe: Some(_), .. })) && nrow == 1;
         let mem = &self.mem.mems[m];
         let (msig, mname) = (mem.sig, self.sigs[mem.sig as usize].name.clone());
         let wps: Vec<(N, u32, u32)> = mem.w.iter().map(|w| (w.addr, w.wd, w.we)).collect();
@@ -601,24 +656,34 @@ impl Elab {
         for row in 0..nrow {
             for col in 0..ncol {
                 let name = format!("{mname}_bram{}", row * ncol + col);
-                let mut attrs = vec![("RAM_MODE".to_string(), "TDP".to_string())];
-                for x in ["READ_WIDTH_A", "READ_WIDTH_B", "WRITE_WIDTH_A", "WRITE_WIDTH_B"] {
-                    attrs.push((x.into(), wcode.to_string()));
+                let mut attrs = vec![("RAM_MODE".to_string(), if sdp72 { "SDP" } else { "TDP" }.to_string())];
+                // Port widths: a 72-bit SDP word reads on A and writes on B.
+                let (rwa, rwb, wwa, wwb) = if sdp72 { (72, 0, 0, 72) } else { (tw, tw, tw, tw) };
+                for (x, w) in [("READ_WIDTH_A", rwa), ("READ_WIDTH_B", rwb), ("WRITE_WIDTH_A", wwa), ("WRITE_WIDTH_B", wwb)] {
+                    attrs.push((x.into(), w.to_string()));
                 }
-                attrs.push(("DOA_REG".into(), "0".into()));
-                attrs.push(("DOB_REG".into(), "0".into()));
+                attrs.push(("DOA_REG".into(), if ports.first().is_some_and(do_reg) { "1" } else { "0" }.into()));
+                attrs.push(("DOB_REG".into(), if ports.get(1).is_some_and(do_reg) { "1" } else { "0" }.into()));
                 // Contents: word `a` of this RAM is element `row * words + a`.
-                let mut data = vec![false; (words * bw) as usize];
+                // Data bits go to INIT_xx, parity bits to INITP_xx.
+                let mut data = vec![false; (words * dw) as usize];
+                let mut parity = vec![false; (words * pw) as usize];
                 for a in 0..words {
                     let e = (row * words + a) as u64;
                     if e >= depth as u64 {
                         break;
                     }
                     let bits = elem_init(self, e);
-                    for k in 0..bw {
-                        let eb = col * bw + k;
+                    for k in 0..dw {
+                        let eb = col * colw + k;
                         if eb < ew {
-                            data[(a * bw + k) as usize] = bits[eb as usize];
+                            data[(a * dw + k) as usize] = bits[eb as usize];
+                        }
+                    }
+                    for j in 0..pw {
+                        let eb = col * colw + dw + j;
+                        if eb < ew {
+                            parity[(a * pw + j) as usize] = bits[eb as usize];
                         }
                     }
                 }
@@ -627,24 +692,53 @@ impl Elab {
                         attrs.push((format!("INIT_{r:02X}"), hex(chunk)));
                     }
                 }
+                for (r, chunk) in parity.chunks(256).enumerate() {
+                    if chunk.iter().any(|b| *b) {
+                        attrs.push((format!("INITP_{r:02X}"), hex(chunk)));
+                    }
+                }
                 let mut ins: Vec<(String, N, u32)> = Vec::new();
                 let mut hout: Vec<(String, u32, u32)> = Vec::new();
                 for (pi, p) in ports.iter().enumerate() {
-                    let (s, ab, en_pin, clk_pin, di, dout, we_pin) = if pi == 0 {
-                        ("A", "ADDRARDADDR", "ENARDEN", "CLKARDCLK", "DIADI", "DOADO", "WEA")
+                    let (s, ab, en_pin, clk_pin, di, dout, dop, we_pin) = if pi == 0 {
+                        ("A", "ADDRARDADDR", "ENARDEN", "CLKARDCLK", "DIADI", "DOADO", "DOPADOP", "WEA")
                     } else {
-                        ("B", "ADDRBWRADDR", "ENBWREN", "CLKBWRCLK", "DIBDI", "DOBDO", "WEBWE")
+                        ("B", "ADDRBWRADDR", "ENBWREN", "CLKBWRCLK", "DIBDI", "DOBDO", "DOPBDOP", "WEBWE")
                     };
                     attrs.push((format!("WRITE_MODE_{s}"), if p.write_first { "WRITE_FIRST" } else { "READ_FIRST" }.into()));
                     ins.push((clk_pin.into(), p.clk, 0));
+                    // The enable also carries a latch reset: RSTRAM only
+                    // acts while the port is enabled, and the write side is
+                    // gated by the byte enables, not by this pin.
                     let en = match &p.read {
+                        Some(Out::Reg { en, rst: Some((rn, _)), .. }) => self.dag.or(*en, *rn),
                         Some(Out::Reg { en, .. }) => *en,
                         _ => one,
                     };
                     ins.push((en_pin.into(), en, 0));
-                    let ctl: [&str; 3] = if pi == 0 { ["RSTRAMARSTRAM", "RSTREGARSTREG", "REGCEAREGCE"] } else { ["RSTRAMB", "RSTREGB", "REGCEB"] };
-                    for x in ctl {
-                        ins.push((x.into(), zero, 0));
+                    // Output-latch reset, output-register reset and enable:
+                    // the register pins only where a stage folds in.
+                    let (rst_node, regce_node, rstreg_node) = match &p.read {
+                        Some(Out::Reg { rst, pipe, .. }) => {
+                            let rn = rst.as_ref().map(|(n, _)| *n).unwrap_or(zero);
+                            if do_reg(p) {
+                                match pipe {
+                                    Some(pp) => (rn, pp.en, pp.rst.as_ref().map(|(n, _)| *n).unwrap_or(zero)),
+                                    None => (rn, zero, zero),
+                                }
+                            } else {
+                                (rn, zero, zero)
+                            }
+                        }
+                        _ => (zero, zero, zero),
+                    };
+                    let ctl: [(&str, N); 3] = if pi == 0 {
+                        [("RSTRAMARSTRAM", rst_node), ("RSTREGARSTREG", rstreg_node), ("REGCEAREGCE", regce_node)]
+                    } else {
+                        [("RSTRAMB", rst_node), ("RSTREGB", rstreg_node), ("REGCEB", regce_node)]
+                    };
+                    for (x, n) in ctl {
+                        ins.push((x.into(), n, 0));
                     }
                     // Address: word address at bits [lw + low - 1 : low]; the rest 1.
                     let aw = self.dag.w(p.addr);
@@ -676,19 +770,57 @@ impl Elab {
                         }
                         let wdn = self.dag.read(wd, ew);
                         let wen = self.dag.read(we, nb);
-                        for k in 0..bw {
-                            let eb = col * bw + k;
-                            if eb < ew {
-                                ins.push((format!("{di}{k}"), wdn, eb));
-                            } else {
-                                ins.push((format!("{di}{k}"), zero, 0));
+                        if sdp72 {
+                            // The 72-bit write word rides both ports' data
+                            // pins: low half on A, high half on B, parity
+                            // on the DIP pins.
+                            for k in 0..32 {
+                                ins.push((format!("DIADI{k}"), wdn, k));
+                            }
+                            for k in 0..32 {
+                                ins.push((format!("DIBDI{k}"), wdn, 32 + k));
+                            }
+                            for k in 0..4 {
+                                ins.push((format!("DIPADIP{k}"), wdn, 64 + k));
+                            }
+                            for k in 0..4 {
+                                ins.push((format!("DIPBDIP{k}"), wdn, 68 + k));
+                            }
+                        } else {
+                            for k in 0..dw {
+                                let eb = col * colw + k;
+                                if eb < ew {
+                                    ins.push((format!("{di}{k}"), wdn, eb));
+                                } else {
+                                    ins.push((format!("{di}{k}"), zero, 0));
+                                }
+                            }
+                            // Parity bits ride the DIP pins.
+                            let dip = if pi == 0 { "DIPADIP" } else { "DIPBDIP" };
+                            for j in 0..pw {
+                                let eb = col * colw + dw + j;
+                                if eb < ew {
+                                    ins.push((format!("{dip}{j}"), wdn, eb));
+                                } else {
+                                    ins.push((format!("{dip}{j}"), zero, 0));
+                                }
                             }
                         }
-                        for k in 0..n_we {
-                            // Byte lane `k` of this RAM is element byte `col * bw / 8 + k`;
-                            // a narrower RAM uses every enable for its one byte.
-                            let byte = if bw >= 16 { (col * bw) / 8 + k } else { (col * bw) / 8 };
-                            let lane = if bw >= 16 && k >= bw / 8 { zero } else if byte < nb {
+                        // The 72-bit SDP write has eight byte enables; the
+                        // other ports one per byte lane of this RAM.
+                        let n_we_p = if sdp72 { 8 } else { n_we };
+                        for k in 0..n_we_p {
+                            // Byte lane `k` of this RAM is element byte
+                            // `col * colw / 8 + k`; a narrower RAM uses
+                            // every enable for its one byte.
+                            let byte = if sdp72 {
+                                k
+                            } else if dw >= 16 {
+                                (col * colw) / 8 + k
+                            } else {
+                                (col * colw) / 8
+                            };
+                            let lane = if !sdp72 && dw >= 16 && k >= dw / 8 { zero } else if byte < nb {
                                 let b = self.dag.slice(wen, byte, 1);
                                 self.dag.and(b, ok)
                             } else {
@@ -702,10 +834,26 @@ impl Elab {
                         }
                     }
                     if p.read.is_some() {
-                        let w = bw.min(ew - col * bw);
+                        // This column's bits of the element: data first,
+                        // parity after, on the DO and DOP pins. A 72-bit
+                        // SDP read word rides both ports' output pins: low
+                        // half on A, high half on B, parity on the DOP pins.
+                        let w = colw.min(ew - col * colw);
                         let o = self.hidden_sig(format!("{name}_do{s}"), w);
                         for k in 0..w {
-                            hout.push((format!("{dout}{k}"), o, k));
+                            let pin = if sdp72 {
+                                match k {
+                                    0..=31 => format!("DOADO{k}"),
+                                    32..=63 => format!("DOBDO{}", k - 32),
+                                    64..=67 => format!("DOPADOP{}", k - 64),
+                                    _ => format!("DOPBDOP{}", k - 68),
+                                }
+                            } else if k < dw {
+                                format!("{dout}{k}")
+                            } else {
+                                format!("{dop}{}", k - dw)
+                            };
+                            hout.push((pin, o, k));
                             self.sigs[o as usize].drv[k as usize] = Drv::Hard(self.hard.len() as u32 + hard.len() as u32);
                         }
                         while outs.len() <= pi {
@@ -716,16 +864,56 @@ impl Elab {
                         }
                         outs[pi][row as usize].push(o);
                         // Output latch at power-up: what the RTL shows before the first edge.
+                        // The visible register is the second stage where it
+                        // folds into the output register.
                         let init_bits = match &p.read {
-                            Some(Out::Reg { q, .. }) => self.sigs[*q as usize].init.clone(),
+                            Some(Out::Reg { q, pipe, .. }) => {
+                                let vis = if do_reg(p) { pipe.as_ref().map(|pp| pp.q).unwrap_or(*q) } else { *q };
+                                self.sigs[vis as usize].init.clone()
+                            }
                             Some(Out::Direct { init_addr, .. }) => elem_init(self, *init_addr),
                             None => unreachable!(),
                         };
-                        let mut ib = vec![false; init_w];
-                        for k in 0..w {
-                            ib[k as usize] = init_bits[(col * bw + k) as usize];
-                        }
+                        // The reset value, if the read resets: the latch
+                        // reset, else the folded stage's (they agree where
+                        // both are present).
+                        let reset_val: Option<Vec<bool>> = match &p.read {
+                            Some(Out::Reg { rst: Some((_, v)), .. }) => Some(v.clone()),
+                            Some(Out::Reg { pipe: Some(pp), .. }) if do_reg(p) => pp.rst.as_ref().map(|(_, v)| v.clone()),
+                            _ => None,
+                        };
+                        // Latch values are `{parity, data}`: one attr per
+                        // port, except the 72-bit SDP word, whose low and
+                        // high 36 bits are INIT_A and INIT_B.
+                        let latch = |v: &[bool]| -> (Vec<bool>, Option<Vec<bool>>) {
+                            if sdp72 {
+                                let mut a = vec![false; 36];
+                                let mut b = vec![false; 36];
+                                a[..32].copy_from_slice(&v[..32]);
+                                b[..32].copy_from_slice(&v[32..64]);
+                                a[32..36].copy_from_slice(&v[64..68]);
+                                b[32..36].copy_from_slice(&v[68..72]);
+                                (a, Some(b))
+                            } else {
+                                let mut ib = vec![false; init_w];
+                                for k in 0..w {
+                                    ib[k as usize] = v[(col * colw + k) as usize];
+                                }
+                                (ib, None)
+                            }
+                        };
+                        let (ib, ib2) = latch(&init_bits);
                         attrs.push((format!("INIT_{s}"), hex(&ib)));
+                        if let Some(b) = ib2 {
+                            attrs.push((format!("INIT_{}", if s == "A" { "B" } else { "A" }), hex(&b)));
+                        }
+                        if let Some(v) = reset_val {
+                            let (sb, sb2) = latch(&v);
+                            attrs.push((format!("SRVAL_{s}"), hex(&sb)));
+                            if let Some(b) = sb2 {
+                                attrs.push((format!("SRVAL_{}", if s == "A" { "B" } else { "A" }), hex(&b)));
+                            }
+                        }
                     }
                 }
                 if ports.len() == 1 {
@@ -747,8 +935,8 @@ impl Elab {
                 .collect();
             let aw = self.dag.w(p.addr);
             let addr = if aw < abits { self.dag.zext(p.addr, abits) } else { p.addr };
-            let (target, v) = match out {
-                Out::Reg { q, en } => {
+            let (target, v, piped, first) = match out {
+                Out::Reg { q, en, pipe, .. } => {
                     let v = if nrow > 1 {
                         let rsel = self.dag.slice(addr, lw, rbits.min(abits - lw));
                         let sw = self.dag.w(rsel);
@@ -764,7 +952,11 @@ impl Elab {
                     } else {
                         rows[0]
                     };
-                    (*q, v)
+                    // The visible register: the second stage where it folds
+                    // into the RAM's output register; the first stage then
+                    // has no driver (it is the RAM's output latch).
+                    let piped = pipe.is_some() && nrow == 1;
+                    (if piped { pipe.as_ref().unwrap().q } else { *q }, v, piped, *q)
                 }
                 Out::Direct { r, .. } => {
                     // `p.addr` is the next address; the data belongs to the registered one.
@@ -776,11 +968,18 @@ impl Elab {
                     } else {
                         rows[0]
                     };
-                    (*r, v)
+                    (*r, v, false, *r)
                 }
             };
             for b in 0..ew {
                 self.sigs[target as usize].drv[b as usize] = Drv::Comb(v, b);
+            }
+            if piped {
+                // The first stage is the RAM latch now: undriven in the
+                // netlist, so no flop is built for it.
+                for b in 0..ew {
+                    self.sigs[first as usize].drv[b as usize] = Drv::None;
+                }
             }
         }
         self.hard.extend(hard);
@@ -788,32 +987,138 @@ impl Elab {
     }
 
     /// Register `ri` loads hidden read value `r` whole, or holds: returns
-    /// (register signal, load enable).
-    fn load_of(&mut self, ri: usize, r: u32, ew: u32) -> Option<(u32, N)> {
+    /// (register signal, load enable, synchronous reset). The reset is
+    /// `Some((node, value))` when a constant side of a mux in the next
+    /// value dominates the load: the register takes `value` while `node`
+    /// is true. An asynchronous reset still declines.
+    fn load_of(&mut self, ri: usize, r: u32, ew: u32) -> Option<(u32, N, Option<SyncRst>)> {
         let reg = &self.regs[ri];
         let q = reg.sig;
         if reg.arst.is_some() || !reg.mask.iter().all(|m| *m) || self.sigs[q as usize].ty.w() != ew || self.is_hidden(q) {
             return None;
         }
         let d = reg.d;
-        let mut memo: HashMap<N, Option<N>> = HashMap::new();
-        fn en(e: &mut Elab, n: N, r: u32, q: u32, memo: &mut HashMap<N, Option<N>>) -> Option<N> {
+        // (load enable, reset) of a node: it loads `r` when the enable is
+        // true and the reset is inactive, holds `q` otherwise, and takes
+        // the reset value while the reset node is true.
+        type Load = (N, Option<SyncRst>);
+        fn en(e: &mut Elab, n: N, r: u32, q: u32, ew: u32, memo: &mut HashMap<N, Option<Load>>) -> Option<Load> {
             if let Some(x) = memo.get(&n) {
-                return *x;
+                return x.clone();
             }
             let x = match e.dag.op(n).clone() {
-                Op::Read(s) if s == r => Some(e.dag.bit(true)),
-                Op::Read(s) if s == q => Some(e.dag.bit(false)),
-                Op::Mux(c, a, b) => match (en(e, a, r, q, memo), en(e, b, r, q, memo)) {
-                    (Some(x), Some(y)) => Some(e.dag.mux(c, x, y)),
-                    _ => None,
-                },
+                Op::Read(s) if s == r => Some((e.dag.bit(true), None)),
+                Op::Read(s) if s == q => Some((e.dag.bit(false), None)),
+                Op::Mux(c, a, b) => {
+                    // A constant side is a reset value for that branch.
+                    let ca = e.dag.as_const(a).filter(|bits| bits.len() == ew as usize).map(|bits| bits.to_vec());
+                    let cb = e.dag.as_const(b).filter(|bits| bits.len() == ew as usize).map(|bits| bits.to_vec());
+                    match (ca, cb) {
+                        (Some(_), Some(_)) => None, // never loads `r`
+                        (Some(va), None) => {
+                            let (eb, rb) = en(e, b, r, q, ew, memo)?;
+                            if rb.is_some() {
+                                None // two resets on one output
+                            } else {
+                                Some((eb, Some((c, va))))
+                            }
+                        }
+                        (None, Some(vb)) => {
+                            let (ea, ra) = en(e, a, r, q, ew, memo)?;
+                            if ra.is_some() {
+                                None // two resets on one output
+                            } else {
+                                Some((ea, Some((e.dag.not(c), vb))))
+                            }
+                        }
+                        (None, None) => {
+                            let (ea, ra) = en(e, a, r, q, ew, memo)?;
+                            let (eb, rb) = en(e, b, r, q, ew, memo)?;
+                            let nc = e.dag.not(c);
+                            let enm = e.dag.mux(c, ea, eb);
+                            // A reset nested in a branch is gated by the
+                            // branch condition; both branches may reset
+                            // only to the same value.
+                            match (ra, rb) {
+                                (None, None) => Some((enm, None)),
+                                (Some((na, va)), None) => Some((enm, Some((e.dag.and(c, na), va)))),
+                                (None, Some((nb, vb))) => Some((enm, Some((e.dag.and(nc, nb), vb)))),
+                                (Some((na, va)), Some((nb, vb))) if va == vb => {
+                                    let left = e.dag.and(c, na);
+                                    let right = e.dag.and(nc, nb);
+                                    Some((enm, Some((e.dag.or(left, right), va))))
+                                }
+                                (Some(_), Some(_)) => None,
+                            }
+                        }
+                    }
+                }
                 _ => None,
             };
-            memo.insert(n, x);
+            memo.insert(n, x.clone());
             x
         }
-        en(self, d, r, q, &mut memo).map(|e| (q, e))
+        let mut memo: HashMap<N, Option<Load>> = HashMap::new();
+        en(self, d, r, q, ew, &mut memo).map(|(e, rst)| (q, e, rst))
+    }
+
+    /// Whether each DAG node depends on a read of signal `sig` (nodes are
+    /// built after their operands, so one pass in order covers the graph).
+    fn mentions(&self, sig: u32) -> Vec<bool> {
+        let mut m = vec![false; self.dag.nodes.len()];
+        for n in 0..self.dag.nodes.len() as N {
+            m[n as usize] = matches!(self.dag.op(n), Op::Read(s) if *s == sig) || self.dag.kids(n).iter().any(|&k| m[k as usize]);
+        }
+        m
+    }
+
+    /// A second register stage loading `q1` whole, if it can fold into the
+    /// RAM's output register: same clock, no asynchronous reset, the only
+    /// loader of `q1`, and `q1` used nowhere else. `rst1` is the first
+    /// stage's reset: where both stages reset, the values must agree (one
+    /// `SRVAL_A`), and the stages must power up alike (one `INIT_A`).
+    fn pipe_of(&mut self, ri1: usize, q1: u32, ew: u32, clk: N, rst1: &Option<SyncRst>) -> Option<Pipe> {
+        if self.sigs[q1 as usize].debug {
+            return None;
+        }
+        let mentions = self.mentions(q1);
+        let mut found: Option<(usize, u32, N, Option<SyncRst>)> = None;
+        for ri2 in 0..self.regs.len() {
+            if ri2 == ri1 {
+                continue;
+            }
+            let (clk2, neg2, d2) = (self.regs[ri2].clk, self.regs[ri2].negedge, self.regs[ri2].d);
+            if clk2 != clk || neg2 || !mentions[d2 as usize] {
+                continue;
+            }
+            let Some((q2, en2, rst2)) = self.load_of(ri2, q1, ew) else { continue };
+            if found.is_some() {
+                return None; // two loaders: ambiguous
+            }
+            found = Some((ri2, q2, en2, rst2));
+        }
+        let (ri2, q2, en2, rst2) = found?;
+        // Both stages reset: the values must agree (one SRVAL_A).
+        if matches!((rst1, &rst2), (Some((_, v1)), Some((_, v2))) if v1 != v2) {
+            return None;
+        }
+        if self.sigs[q1 as usize].init != self.sigs[q2 as usize].init {
+            return None;
+        }
+        // `q1` must be used nowhere but the two stages' next values.
+        let mut reach = HashSet::new();
+        let mut stack = vec![self.regs[ri1].d, self.regs[ri2].d];
+        while let Some(n) = stack.pop() {
+            if reach.insert(n) {
+                stack.extend(self.dag.kids(n));
+            }
+        }
+        for n in 0..self.dag.nodes.len() as N {
+            if matches!(self.dag.op(n), Op::Read(s) if *s == q1) && !reach.contains(&n) {
+                return None;
+            }
+        }
+        Some(Pipe { q: q2, en: en2, rst: rst2 })
     }
 
     /// The register whose output an address is built from: (register, signal).
