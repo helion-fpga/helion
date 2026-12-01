@@ -64,3 +64,35 @@ x = ["set_property -dict {PACKAGE_PIN Y9 IOSTANDARD LVCMOS33} [get_ports clk]", 
 x += [f"set_property -dict {{PACKAGE_PIN {p} IOSTANDARD LVCMOS33}} [get_ports {{led[{i}]}}]" for i, p in enumerate(LED)]
 open(f"{out}/rtl/ramb36_probe.xdc", "w").write("\n".join(x) + "\n")
 print("ramb36_probe")
+
+# ---- RAMB18E1 control: the same INIT_A/B and SRVAL_A/B check on single halves
+# (does X-Ray's ZINIT_A[k] mean INIT_A bit k, or bit 17-k?), and SDP 36 with
+# WRITE_FIRST (Vivado wrote NO_CHANGE for the RAMB36 SDP 72).
+r18 = [("t18", 18, "TDP", "WRITE_FIRST"), ("t9", 9, "TDP", "READ_FIRST"), ("s36", 36, "SDP", "WRITE_FIRST"), ("t4", 4, "TDP", "WRITE_FIRST")]
+v = ["module ramb18_probe(input logic clk, output logic [7:0] led);",
+     "  logic cb; BUFG ubin(.I(clk), .O(cb));",
+     "  logic [63:0] c = '0; always_ff @(posedge cb) c <= c + 64'h9E3779B97F4A7C15;"]
+for k, (n, w, mode, wm) in enumerate(r18):
+    s = 5 * k
+    ps = [f'.RAM_MODE("{mode}")', f'.WRITE_MODE_A("{wm}")', f'.WRITE_MODE_B("{wm}")']
+    if mode == "SDP":
+        ps += [".READ_WIDTH_A(36)", ".WRITE_WIDTH_B(36)", ".READ_WIDTH_B(0)", ".WRITE_WIDTH_A(0)"]
+    else:
+        ps += [f".READ_WIDTH_A({w})", f".WRITE_WIDTH_A({w})", f".READ_WIDTH_B({w})", f".WRITE_WIDTH_B({w})"]
+    for i in range(2):
+        ps.append(f".INIT_{i:02X}(256'h{hexpat(1000 + 10 * k + i, 256):064X})")
+    for j, p in enumerate(("INIT_A", "INIT_B", "SRVAL_A", "SRVAL_B")):
+        ps.append(f".{p}(18'h{hexpat(2000 + 10 * k + j, 18):05X})")
+    v.append(f"  logic [15:0] doa{k}, dob{k}; logic [1:0] dopa{k}, dopb{k};")
+    v.append(f"  RAMB18E1 #({', '.join(ps)}) q{k}(")
+    v.append(f"    .CLKARDCLK(cb), .CLKBWRCLK(cb), .ENARDEN(c[{s}]), .ENBWREN(c[{s + 1}]), .REGCEAREGCE(1'b0), .REGCEB(1'b0),")
+    v.append(f"    .RSTRAMARSTRAM(c[{s + 2}] & c[{s + 3}]), .RSTRAMB(c[{s + 3}] & c[{s + 4}]), .RSTREGARSTREG(1'b0), .RSTREGB(1'b0),")
+    v.append(f"    .ADDRARDADDR(c[{s + 20}:{s + 7}]), .ADDRBWRADDR(c[{s + 35}:{s + 22}]), .WEA(c[{s + 6}:{s + 5}]), .WEBWE(c[{s + 12}:{s + 9}]),")
+    v.append(f"    .DIADI(c[{s + 30}:{s + 15}]), .DIBDI(c[{s + 45}:{s + 30}]), .DIPADIP(c[{s + 2}:{s + 1}]), .DIPBDIP(c[{s + 4}:{s + 3}]),")
+    v.append(f"    .DOADO(doa{k}), .DOBDO(dob{k}), .DOPADOP(dopa{k}), .DOPBDOP(dopb{k}));")
+    v.append(f"  assign led[{k}] = ^{{doa{k}, dob{k}, dopa{k}, dopb{k}}};")
+v.append("  assign led[7:4] = 4'b0;")
+v.append("endmodule")
+open(f"{out}/rtl/ramb18_probe.sv", "w").write("\n".join(v) + "\n")
+open(f"{out}/rtl/ramb18_probe.xdc", "w").write("\n".join(x) + "\n")
+print("ramb18_probe")

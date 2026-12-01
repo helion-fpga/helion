@@ -93,4 +93,27 @@ if ref:
     flip = mutate(drop=[lk0]) if lk0 in dec.tiles[tile].features else mutate(add=[lk0])
     errs, _ = run(flip, "LKTABLE bit flipped")
     assert any("lock/filter" in e for e in errs), errs[:3]
+
+# With X7V_CTL_REF (a directory holding Vivado's sweep_ctl.bit from
+# tests/cmt_sweep_gen.py): every CMT extracts except the two whose CLKINSEL is
+# driven (CLKIN2 is not modelled): driven RST/PWRDWN, and PLL feedback
+# through a BUFG (COMPENSATION.Z_ZHOLD_OR_CLKIN_BUF), are accepted.
+ctl = os.environ.get("X7V_CTL_REF")
+if ctl:
+    from x7v import bit, decode, netlist
+    from x7v.db import Db
+    db = Db()
+    nl = netlist.extract(db, decode.decode(db, bit.parse(os.path.join(ctl, "sweep_ctl.bit"), db.part).frames))
+    left = [e for e in nl.errors if "CLKINSEL" not in e]
+    print(f"cmt: sweep_ctl: {len(nl.errors)} extract errors, {len(nl.errors) - len(left)} of them driven CLKINSEL")
+    assert not left, left[:3]
+    assert sum("CLKINSEL" in e for e in nl.errors) == 2, nl.errors
+    # Negative control: an internal-feedback MMCM written COMP.ZHOLD (the BUFG word).
+    d = decode.decode(db, bit.parse(os.path.join(ctl, "sweep_ctl.bit"), db.part).frames)
+    t = next(t for t, td in d.tiles.items() if "MMCME2_ADV.COMP.Z_ZHOLD" in td.features)
+    d.tiles[t].features.remove("MMCME2_ADV.COMP.Z_ZHOLD")
+    d.tiles[t].features.append("MMCME2_ADV.COMP.ZHOLD")
+    bad = [e for e in netlist.extract(db, d).errors if "COMP.ZHOLD" in e]
+    print(f"cmt: sweep_ctl with COMP.ZHOLD on internal feedback: {bad[:1]}")
+    assert bad, "a compensation word that disagrees with the feedback path must be an error"
 print("cmt: ok")

@@ -21,10 +21,15 @@
 //! * `POWER_REG`: see [`power_reg`].
 //! * Internal feedback (CLKFBOUT wired straight to CLKFBIN, routed through
 //!   the tile's `CLKFBOUT2IN` pip): MMCM `COMP.Z_ZHOLD`, PLL
-//!   `COMPENSATION.Z_ZHOLD_OR_CLKIN_BUF`. MMCM feedback through a BUFG:
-//!   `COMP.ZHOLD`.
+//!   `COMPENSATION.Z_ZHOLD_OR_CLKIN_BUF`. Feedback through a BUFG: MMCM
+//!   `COMP.ZHOLD`; PLL the same `COMPENSATION.Z_ZHOLD_OR_CLKIN_BUF` (Vivado
+//!   sweep_ctl, tools/x7v/tests/cmt_sweep_gen.py, 2026-11-30: only the
+//!   CLKFBIN pip differs).
 //! * RST, PWRDWN (and the MMCM's PSEN, PSINCDEC) tied low stay on the INT
-//!   tile's default VCC and the site inverts them (`ZINV_*` set); CLKINSEL
+//!   tile's default VCC and the site inverts them (`ZINV_*` set); driven by
+//!   logic, RST and PWRDWN are routed like any fabric load and `ZINV_*` is
+//!   clear (sweep_ctl/sweep_ctl2: every driven RST or PWRDWN, MMCM and PLL,
+//!   had its bit clear, every tied one set). CLKINSEL
 //!   stays on VCC (CLKIN1); the DRP and phase-shift clocks and data
 //!   (DCLK, DEN, DWE, DADDR, DI, PSCLK) and an unused CLKIN2 are tied to
 //!   ground through the INT tile's `GFAN`.
@@ -34,8 +39,13 @@
 //! per build against MULT_F 10.0 and every divide 10).
 //!
 //! Refused: a phase off Vivado's 45/DIVIDE grid (fine phase shift is not
-//! supported), PLL feedback through a BUFG and every other feedback path
-//! (unmeasured), logic-driven RST/PWRDWN/CLKINSEL/DRP/phase-shift pins.
+//! supported), feedback other than internal or one BUFG (unmeasured), a
+//! connected CLKIN2. Not seen at all (the packer records no net for them):
+//! CLKINSEL, the DRP and phase-shift pins; they are tied as above.
+//! Measured but not built yet: a driven CLKINSEL has no bit (Vivado DRC
+//! REQP-126/164 requires RST connected with it), DRP has no static bit,
+//! fine phase shift on CLKOUT0 sets `CLKOUT0_CLKOUT2_MX` and POWER_REG
+//! 0x0199 (sweep_ctl2).
 
 use crate::backend::Placed7;
 use crate::pack::{CmtKind, PackedCmt};
@@ -184,22 +194,16 @@ fn check(c: &PackedCmt, bufgs: &[crate::pack::PackedBufg]) -> Result<(), String>
             ));
         }
     }
-    match bufg_feedback(c, bufgs) {
-        Some(false) => {}
-        Some(true) if mmcm => {}
-        _ => {
-            return Err(format!(
-                "cmt: {n}: feedback must be internal (CLKFBOUT wired straight to CLKFBIN) or, on an MMCM, through one BUFG; other paths are not measured"
-            ))
-        }
+    if bufg_feedback(c, bufgs).is_none() {
+        return Err(format!(
+            "cmt: {n}: feedback must be internal (CLKFBOUT wired straight to CLKFBIN) or through one BUFG; other paths are not measured"
+        ));
     }
     if c.clkin1_net.is_none() {
         return Err(format!("cmt: {n}: CLKIN1 is not connected"));
     }
-    for (pin, net) in [("RST", &c.rst_net), ("PWRDWN", &c.pwrdwn_net), ("CLKIN2", &c.clkin2_net)] {
-        if !is_const(net) {
-            return Err(format!("cmt: {n}: {pin} driven by logic is not supported yet (only tied low)"));
-        }
+    if !is_const(&c.clkin2_net) {
+        return Err(format!("cmt: {n}: CLKIN2 driven is not supported yet (only tied low; CLKINSEL selects CLKIN1)"));
     }
     Ok(())
 }
@@ -226,8 +230,12 @@ pub fn emit_lines(placed: &Placed7) -> Result<Vec<String>, String> {
             _ => "COMPENSATION.Z_ZHOLD_OR_CLKIN_BUF",
         }
         .into());
-        for z in if mmcm { &["ZINV_PSEN", "ZINV_PSINCDEC", "ZINV_PWRDWN", "ZINV_RST"][..] } else { &["ZINV_PWRDWN", "ZINV_RST"][..] } {
-            f((*z).into());
+        // A pin tied low stays on the INT tile's VCC and the site inverts it
+        // (ZINV set); a pin driven by logic is not inverted (ZINV clear).
+        for (z, net) in [("ZINV_PSEN", &None), ("ZINV_PSINCDEC", &None), ("ZINV_PWRDWN", &c.pwrdwn_net), ("ZINV_RST", &c.rst_net)] {
+            if (mmcm || !z.starts_with("ZINV_PS")) && is_const(net) {
+                f(z.into());
+            }
         }
         // name, divide, duty, phase, register-2 prefix, output enabled
         let mut counters: Vec<(String, f64, f64, f64, String, bool)> = Vec::new();
@@ -318,7 +326,8 @@ pub fn emit_lines(placed: &Placed7) -> Result<Vec<String>, String> {
     Ok(lines)
 }
 
-/// Routing endpoints of every CMT's fabric pins: LOCKED (a driver). The
+/// Routing endpoints of every CMT's fabric pins: LOCKED (a driver), and RST
+/// and PWRDWN when logic drives them (loads). The
 /// clock pins are added by the router with the clock nets.
 pub fn endpoints(placed: &Placed7) -> Vec<(String, String, String, bool)> {
     let mut out = Vec::new();
@@ -326,6 +335,11 @@ pub fn endpoints(placed: &Placed7) -> Vec<(String, String, String, bool)> {
         let Some(c) = placed.packed.cmts.iter().find(|c| c.name == pc.name) else { continue };
         if let Some(n) = &c.locked_net {
             out.push((n.clone(), pc.site.clone(), "LOCKED".to_string(), true));
+        }
+        for (pin, net) in [("RST", &c.rst_net), ("PWRDWN", &c.pwrdwn_net)] {
+            if let (false, Some(n)) = (is_const(net), net) {
+                out.push((n.clone(), pc.site.clone(), pin.to_string(), false));
+            }
         }
     }
     out
@@ -356,7 +370,8 @@ pub fn tie_lines(
         let mut zero: Vec<String> = vec!["DEN".into(), "DWE".into()];
         zero.extend((0..7).map(|i| format!("DADDR{i}")));
         zero.extend((0..16).map(|i| format!("DI{i}")));
-        let mut one: Vec<&str> = vec!["CLKINSEL", "RST", "PWRDWN"];
+        let mut one: Vec<&str> = vec!["CLKINSEL"];
+        one.extend([("RST", &c.rst_net), ("PWRDWN", &c.pwrdwn_net)].into_iter().filter(|(_, n)| is_const(n)).map(|(p, _)| p));
         if mmcm {
             one.extend(["PSEN", "PSINCDEC"]);
         }
@@ -585,6 +600,28 @@ mod tests {
         assert_eq!(t(11.875)[..2], [1099382629377, 996]);
     }
 
+    /// Driven RST/PWRDWN (Vivado sweep_ctl, sweep_ctl2): the pin is a routed
+    /// load and its ZINV bit is clear; a tied pin keeps ZINV set.
+    #[test]
+    fn driven_rst_and_pwrdwn_are_loads_with_zinv_clear() {
+        for kind in [CmtKind::MmcmE2Adv, CmtKind::PllE2Adv] {
+            let c = PackedCmt { kind, rst_net: Some("btn".into()), pwrdwn_net: Some("0".into()), ..base() };
+            let placed = Placed7 {
+                cmts: vec![crate::place::PlacedCmt { name: "u".into(), kind, tile: "T".into(), site: "S".into() }],
+                packed: crate::pack::Packed7 { cmts: vec![c], ..Default::default() },
+                ..Default::default()
+            };
+            let f = emit_lines(&placed).unwrap();
+            let site = if kind == CmtKind::MmcmE2Adv { "MMCME2_ADV" } else { "PLLE2_ADV" };
+            assert!(!f.contains(&format!("T.{site}.ZINV_RST")), "{f:?}");
+            assert!(f.contains(&format!("T.{site}.ZINV_PWRDWN")), "{f:?}");
+            assert_eq!(f.iter().any(|l| l.ends_with("ZINV_PSEN")), kind == CmtKind::MmcmE2Adv);
+            let eps = endpoints(&placed);
+            assert!(eps.contains(&("btn".into(), "S".into(), "RST".into(), false)), "{eps:?}");
+            assert!(!eps.iter().any(|e| e.2 == "PWRDWN"));
+        }
+    }
+
     #[test]
     fn check_accepts_measured_and_refuses_the_rest() {
         let bufg = |i: &str, o: &str| crate::pack::PackedBufg { in_net: i.into(), out_net: o.into(), ..Default::default() };
@@ -599,12 +636,14 @@ mod tests {
         assert!(e.contains("0.125"), "{e}");
         let e = check(&PackedCmt { clkout0_divide_f: 10.5, clkout_duty: [0.4, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5], ..base() }, &[]).unwrap_err();
         assert!(e.contains("DUTY"), "{e}");
-        // Feedback through one BUFG: MMCM yes (COMP.ZHOLD), PLL unmeasured.
+        // Feedback through one BUFG: MMCM COMP.ZHOLD.
         let fb = PackedCmt { clkfbin_net: Some("fb_buf".into()), ..base() };
         assert_eq!(bufg_feedback(&fb, &[bufg("fb", "fb_buf")]), Some(true));
         assert!(check(&fb, &[bufg("fb", "fb_buf")]).is_ok());
         assert!(check(&fb, &[]).is_err());
-        assert!(check(&PackedCmt { kind: CmtKind::PllE2Adv, ..fb.clone() }, &[bufg("fb", "fb_buf")]).is_err());
+        // PLL through one BUFG (sweep_ctl, 2026-11-30): same compensation word.
+        assert!(check(&PackedCmt { kind: CmtKind::PllE2Adv, ..fb.clone() }, &[bufg("fb", "fb_buf")]).is_ok());
+        assert!(check(&PackedCmt { clkin2_net: Some("c2".into()), ..base() }, &[]).is_err());
         assert!(check(&PackedCmt { kind: CmtKind::PllE2Adv, clkout0_divide_f: 10.5, ..base() }, &[]).is_err());
     }
 }

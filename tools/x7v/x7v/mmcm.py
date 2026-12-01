@@ -114,7 +114,7 @@ class Counter:
 class Cmt:
     kind: str
     counters: dict                  # name -> Counter
-    comp: str                       # MMCM: ZHOLD / Z_ZHOLD / none
+    comp: str                       # MMCM ZHOLD / Z_ZHOLD, PLL Z_ZHOLD_OR_CLKIN_BUF, or none
     static: dict                    # STATIC name -> value
     power: int
     flags: set                      # IN_USE, ZINV_*, INV_CLKINSEL, STARTUP_WAIT, SS_EN
@@ -288,8 +288,12 @@ def model_cmt(x, s, nl):
     err = lambda m: x.errors.append(f"{s.name} ({s.tile}.{s.fprefix}): {m}")
     for e in check(c):
         err(e)
-    if c.comp not in ("Z_ZHOLD", "none"):
-        err(f"compensation {c.comp} not modelled (only internal feedback, COMP.Z_ZHOLD, is validated)")
+    # Compensation words Vivado writes (sweep_ctl, 2026-11-30, and the
+    # x7_mmcm sweep): MMCM Z_ZHOLD with internal feedback, ZHOLD through a
+    # BUFG; PLL Z_ZHOLD_OR_CLKIN_BUF either way. Co-simulation is zero-delay,
+    # so the word only has to agree with the feedback path (checked below).
+    if c.comp not in ("Z_ZHOLD", "ZHOLD", "Z_ZHOLD_OR_CLKIN_BUF", "none"):
+        err(f"compensation {c.comp} not modelled")
     n = N_OUT[kind]
 
     def pin(p: str, what: str, inv: bool = False, need: bool = True) -> str:
@@ -317,14 +321,31 @@ def model_cmt(x, s, nl):
         v = const(p, inv)
         if v != 0:
             err(f"{p} is {v if v is not None else 'not constant'}: dynamic phase shift / DRP is not modelled")
-    # Feedback: CLKFBIN from this CMT's CLKFBOUT, directly or through one BUFG.
+    # Feedback: CLKFBIN from this CMT's CLKFBOUT, directly or through one
+    # BUFG, which may reach CLKFBIN through a BUFHCE (Vivado's PLL feedback,
+    # sweep_ctl: BUFG -> BUFHCE -> CLKFBIN).
     fb = x.pin_driver(s, "CLKFBIN")
     ok = fb[:3] == ("site", s.name, "CLKFBOUT")
-    if fb[0] == "site" and x.sites[fb[1]].stype == "BUFGCTRL":
-        b = x.sites[fb[1]]
-        ok = any(x.pin_driver(b, p)[:3] == ("site", s.name, "CLKFBOUT") for p in ("I0", "I1"))
+    via_bufg = False
+    d = fb
+    for _ in range(2):
+        if d[0] != "site" or x.sites[d[1]].stype not in ("BUFHCE", "BUFGCTRL"):
+            break
+        b = x.sites[d[1]]
+        via_bufg |= b.stype == "BUFGCTRL"
+        ins = [x.pin_driver(b, p) for p in (("I0", "I1") if b.stype == "BUFGCTRL" else ("I",))]
+        if via_bufg and any(i[:3] == ("site", s.name, "CLKFBOUT") for i in ins):
+            ok = True
+            break
+        d = next((i for i in ins if i[0] == "site"), ("none",))
     if not ok:
         err(f"feedback loop not closed: CLKFBIN is driven by {fb}, not this CMT's CLKFBOUT (it would never lock)")
+    elif kind == "MMCME2_ADV" and c.comp in ("Z_ZHOLD", "ZHOLD"):
+        if via_bufg != (c.comp == "ZHOLD"):
+            err(f"COMP.{c.comp} with feedback {'through a BUFG' if via_bufg else 'internal'}: Vivado writes "
+                f"{'ZHOLD' if via_bufg else 'Z_ZHOLD'} for that path")
+    elif kind == "PLLE2_ADV" and c.comp != "Z_ZHOLD_OR_CLKIN_BUF":
+        err(f"PLL compensation {c.comp}: Vivado writes Z_ZHOLD_OR_CLKIN_BUF for internal and BUFG feedback")
     clkin = pin("CLKIN1", "clock in")
     rst = pin("RST", "reset", inv="ZINV_RST" in c.flags)
     pwrdwn = pin("PWRDWN", "power down", inv="ZINV_PWRDWN" in c.flags)
