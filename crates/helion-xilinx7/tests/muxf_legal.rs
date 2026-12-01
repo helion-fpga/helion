@@ -81,13 +81,11 @@ fn the_muxf_guards_are_not_vacuous() {
 }
 
 #[test]
-#[ignore = "G139 open: helion-ir pack_muxf7_muxf8_trees shares one LUT between two mux trees (28 of 31 pico MUXF inputs)"]
 fn pico_muxes_have_their_own_luts() {
     check("pico", "examples/zedboard_pico_soc.sv,third_party/picorv32/picorv32.v", "zedboard_pico_soc");
 }
 
 #[test]
-#[ignore = "G139 open: helion-ir pack_muxf7_muxf8_trees feeds a MUXF7 from another mux tree's output (mask_gen)"]
 fn mask_gen_muxes_have_their_own_luts() {
     check("mask_gen", "ip/h_mask_gen/h_mask_gen.v", "h_mask_gen");
 }
