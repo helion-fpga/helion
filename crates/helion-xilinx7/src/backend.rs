@@ -93,7 +93,11 @@ impl Backend for Xilinx7Backend {
     fn place(&self, packed: &Self::Packed) -> Result<Self::Placed, String> {
         let xdev = self.xdevice(&packed.bufgs);
         let mut placed = crate::place::place_with_pools(packed, &xdev, (self.device.bram18_sites(), self.device.bram36_sites(), self.device.dsp48_sites()))?;
+        // G43: ties to 0 and to 1 both ride a routed tie net (TIEOFF
+        // HARD0 / HARD1), so no constant depends on an IMUX default the
+        // router could claim out from under it.
         placed.tie_eps = crate::bram::tie0_endpoints(&placed, &self.device, &xdev);
+        placed.tie_eps.extend(crate::bram::tie1_endpoints(&placed, &self.device, &xdev));
         Ok(placed)
     }
 
