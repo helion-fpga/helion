@@ -3453,6 +3453,13 @@ fn insert_input_buffers(netlist: &Design, packed: &mut Packed7) -> Result<(), St
     for c in &packed.cmts {
         read.extend(c.clkin1_net.iter().chain(c.clkin2_net.iter()).filter(|n| !matches!(n.as_str(), "0" | "const0" | "$false" | "GND" | "gnd")).cloned());
     }
+    // A BUFG input straight from a port gets its IBUF here too (G135: a
+    // user BUFG fed straight from a port had no input pad, because only
+    // CMT clock inputs were counted as read nets).
+    for b in &packed.bufgs {
+        read.insert(b.in_net.clone());
+        read.extend(b.in1_net.iter().cloned());
+    }
     // Clock ports already have an IBUF; data loads of the raw port net read
     // its output instead.
     let clock_ibuf: HashMap<String, String> = packed
@@ -4045,6 +4052,22 @@ mod tests {
         let packed = pack(&d).unwrap();
         assert!(packed.brams[0].pins.iter().any(|(p, n, _)| p == "ENARDEN" && n == "en"), "pins: {:?}", packed.brams[0].pins);
         assert!(packed.iobs.iter().any(|i| i.dir == IobDir::In && i.net == "en"), "iobs: {:?}", packed.iobs.iter().map(|i| &i.net).collect::<Vec<_>>());
+    }
+
+    /// G135: a user BUFG fed straight from a port gets an input pad for
+    /// that port. Before the fix, `insert_input_buffers` counted only CMT
+    /// clock inputs as read nets, so the port had no IBUF.
+    #[test]
+    fn pack_gives_a_port_read_only_by_a_bufg_its_input_pad() {
+        let mut d = Design::new("bufg_in");
+        d.add_port("clk", PortDir::In);
+        d.add_cell("u_bufg", CellKind::BlackBox { module: intern("BUFG") });
+        d.connect("clk", "u_bufg", "I");
+        d.connect("cb", "u_bufg", "O");
+        let packed = pack(&d).unwrap();
+        assert_eq!(packed.bufgs.len(), 1);
+        assert_eq!(packed.bufgs[0].in_net, "clk");
+        assert!(packed.iobs.iter().any(|i| i.dir == IobDir::In && i.net == "clk"), "iobs: {:?}", packed.iobs.iter().map(|i| &i.net).collect::<Vec<_>>());
     }
 
     #[test]
