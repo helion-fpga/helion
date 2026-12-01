@@ -579,12 +579,36 @@ impl NetlistStage {
     }
 }
 
-/// One pin of a netlist cell.
+/// The bits one pin connection joins when that is not the whole pin on
+/// the whole net (an RTL slice or concatenation): bits `pin` of the pin are
+/// bits `net` of the net, each as `(msb, lsb)`, the net's as its source
+/// numbers them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PinRange {
+    pub pin: (u32, u32),
+    pub net: (u32, u32),
+}
+
+impl PinRange {
+    /// A cell's `RANGE.<pin key>` attribute (written by `helion_sv`'s
+    /// `v2::rtl`): `<pin> <pin msb> <pin lsb> <net msb> <net lsb>`.
+    pub fn from_attr(v: &str) -> Option<(String, PinRange)> {
+        let mut f = v.split_whitespace();
+        let pin = f.next()?.to_string();
+        let mut n = || -> Option<u32> { f.next()?.parse().ok() };
+        Some((pin, PinRange { pin: (n()?, n()?), net: (n()?, n()?) }))
+    }
+}
+
+/// One pin of a netlist cell. A pin fed from several nets (a concatenation)
+/// is listed once per net, each with its `range`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NetlistPin {
     pub name: String,
     pub output: bool,
     pub net: String,
+    /// `None`: the whole pin is the whole net.
+    pub range: Option<PinRange>,
 }
 
 /// One netlist cell: its type in the family's (or RTL) terms, its pins and,
@@ -606,6 +630,11 @@ pub struct NetlistNet {
     pub name: String,
     pub drivers: Vec<String>,
     pub loads: Vec<String>,
+    /// Bits in the net: a word at RTL, 1 for a bit net.
+    pub width: u32,
+    /// A constant's value as a sized literal (`4'b0001`): the net has no
+    /// driver, and a schematic writes the value on its pin.
+    pub value: Option<String>,
 }
 
 /// A top-level port and the nets it connects to.
@@ -633,7 +662,9 @@ impl SchematicNetlist {
     /// The netlist of a Helion IR design. `kind` names a cell's type from
     /// the cell and its connected pin names; `is_output` says whether a pin
     /// drives its net. A port's nets come from its `NET` attribute (comma
-    /// separated) when it has one, else the net of the port's own name.
+    /// separated) when it has one, else the net of the port's own name. A
+    /// cell's `RANGE.<pin>` attributes give pin ranges, a net's `WIDTH` and
+    /// `VALUE` attributes its width and constant value.
     pub fn from_ir(
         d: &helion_ir::Design,
         stage: NetlistStage,
@@ -646,14 +677,25 @@ impl SchematicNetlist {
         let mut nets: Vec<NetlistNet> = Vec::with_capacity(d.nets.len());
         for n in &d.nets {
             let name = resolve(n.name).to_string();
-            let mut net = NetlistNet { name: name.clone(), drivers: Vec::new(), loads: Vec::new() };
+            let mut net = NetlistNet {
+                name: name.clone(),
+                drivers: Vec::new(),
+                loads: Vec::new(),
+                width: n.attrs.get("WIDTH").and_then(|w| w.parse().ok()).unwrap_or(1),
+                value: n.attrs.get("VALUE").map(str::to_string),
+            };
             for e in &n.endpoints {
                 let (cell, pin) = (resolve(e.cell), resolve(e.pin));
-                let output = cell_ix.get(cell).is_some_and(|&i| is_output(&d.cells[i], pin));
-                if let Some(&i) = cell_ix.get(cell) {
-                    pins[i].push(NetlistPin { name: pin.to_string(), output, net: name.clone() });
+                let ix = cell_ix.get(cell).copied();
+                let output = ix.is_some_and(|i| is_output(&d.cells[i], pin));
+                let (pin_name, range) = match ix.and_then(|i| d.cells[i].attrs.get(&format!("RANGE.{pin}"))).and_then(PinRange::from_attr) {
+                    Some((p, r)) => (p, Some(r)),
+                    None => (pin.to_string(), None),
+                };
+                if output { &mut net.drivers } else { &mut net.loads }.push(format!("{cell}/{pin_name}"));
+                if let Some(i) = ix {
+                    pins[i].push(NetlistPin { name: pin_name, output, net: name.clone(), range });
                 }
-                if output { &mut net.drivers } else { &mut net.loads }.push(format!("{cell}/{pin}"));
             }
             nets.push(net);
         }
@@ -861,6 +903,35 @@ impl ImplView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Guard (G105, G106): pin ranges, net widths and constant values the
+    /// RTL netlist writes as attributes reach the contract as fields.
+    #[test]
+    fn from_ir_keeps_pin_ranges_net_widths_and_constant_values() {
+        let mut d = helion_ir::Design::new("t");
+        d.add_cell("q", helion_ir::CellKind::BlackBox { module: helion_ir::intern("RTL_REG") });
+        d.connect("b", "q", "D");
+        d.connect("a", "q", "D#1");
+        d.connect("q_D_2_const", "q", "D#2");
+        d.connect("y", "q", "Q");
+        for (k, v) in [("RANGE.D", "D 3 0 3 0"), ("RANGE.D#1", "D 7 4 13 10"), ("RANGE.D#2", "D 9 8 1 0"), ("OUT_PINS", "Q")] {
+            d.set_cell_attr("q", k, v).unwrap();
+        }
+        for (n, w) in [("a", "8"), ("b", "4"), ("q_D_2_const", "2"), ("y", "10")] {
+            d.set_net_attr(n, "WIDTH", w).unwrap();
+        }
+        d.set_net_attr("q_D_2_const", "VALUE", "2'b10").unwrap();
+        let n = SchematicNetlist::from_ir(&d, NetlistStage::Rtl, |_, _| "RTL_REG".into(), |c, p| c.attrs.get("OUT_PINS").is_some_and(|o| o.split(',').any(|x| x == p)));
+        let pin = |net: &str| n.cells[0].pins.iter().find(|p| p.net == net).expect("pin");
+        assert_eq!((pin("a").name.as_str(), pin("a").range), ("D", Some(PinRange { pin: (7, 4), net: (13, 10) })));
+        assert_eq!(pin("b").range, Some(PinRange { pin: (3, 0), net: (3, 0) }));
+        assert_eq!((pin("y").name.as_str(), pin("y").range, pin("y").output), ("Q", None, true));
+        let net = |name: &str| n.nets.iter().find(|x| x.name == name).expect("net");
+        assert_eq!(net("a").loads, vec!["q/D".to_string()], "a load names the pin, not its key");
+        assert_eq!((net("a").width, net("y").width), (8, 10));
+        assert_eq!(net("q_D_2_const").value.as_deref(), Some("2'b10"));
+        assert_eq!(net("a").value, None);
+    }
 
     #[test]
     fn overflow_percentages_may_exceed_100_and_directions_stay_separate() {
