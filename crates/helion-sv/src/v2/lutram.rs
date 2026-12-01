@@ -3,11 +3,27 @@
 //! or fewer than [`super::mem::MIN_BITS`] bits. Like block RAM it is built
 //! only with [`super::set_hard`] on.
 //!
-//! The memory needs one write port (rising edge, whole elements or whole
-//! bytes); it may have any number of reads. Every read is asynchronous: a
-//! read inside a clocked process sees the contents before the edge, which is
-//! what the LUT shows until the write lands at the edge. Cells (UG953), by
-//! depth:
+//! The memory needs one write port, or two write ports on the same clock
+//! and edge and at depth 16 or deeper (a shallower two-port memory costs
+//! more LUTs as two RAM copies plus an owner register than as flops); a
+//! falling-edge write sets `IS_WCLK_INVERTED` on the cells (the svcheck RAM
+//! models honour it) and keeps the root clock on `WCLK`. A variable byte
+//! part-select write is expanded into per-byte-lane enables in
+//! [`super::mem::mem_write`], so it lands here like a whole-byte write.
+//! There is no minimum size: a multi-element array of any total size builds
+//! as LUT RAM, with the unused INIT bits reading 0. A memory with no write
+//! port at all (a ROM) builds with its write enable tied off.
+//!
+//! Two write ports get one copy of the RAM each, plus a per-byte
+//! last-writer owner register (one flop per address per byte): a read byte
+//! comes from the copy that wrote it most recently, so the second port wins
+//! a same-address conflict and the ports merge byte-wise on a shared
+//! address. The owner is capped at 1024 flops; past that the memory goes to
+//! flops. The dual path also needs depth at least 16 (see above).
+//!
+//! Every read is asynchronous: a read inside a clocked process sees the
+//! contents before the edge, which is what the LUT shows until the write
+//! lands at the edge. Cells (UG953), by depth:
 //!
 //! * up to 32: `RAM32M` (LUTs A-C hold 32 x 2 each and read anywhere, LUT D
 //!   reads at the write address), `RAM32X1S` / `RAM32X1D` for one bit;
@@ -23,7 +39,7 @@
 
 use super::dag::{bits_for_u, N};
 use super::elab::{Elab, R};
-use super::lower::{Drv, Hard};
+use super::lower::{Drv, Hard, Reg};
 use std::collections::HashMap;
 
 fn clog2(x: u64) -> u32 {
@@ -51,38 +67,190 @@ struct Cell {
     outs: Vec<(String, usize, u32)>,
 }
 
+/// One copy of a LUT RAM memory: the hidden signals its reads come from,
+/// per read address and bank, with the address width of the cells.
+struct LutramCopy {
+    outs: Vec<Vec<u32>>,
+    cbits: u32,
+    nbank: u32,
+    /// Read addresses, extended to `cbits + clog2(nbank)` bits.
+    ras: Vec<N>,
+}
+
 impl Elab {
     /// Build memory `m` as LUT RAM, or ask for it in flops. `why` says why
     /// block RAM did not take it; `users` is [`Elab::build_mems`]' map of
     /// what reads each hidden read signal.
     pub(super) fn build_lutram(&mut self, m: usize, users: &HashMap<u32, Vec<Option<usize>>>, why: &str) -> R<()> {
-        let mem = &self.mem.mems[m];
-        if mem.w.len() != 1 {
-            let n = mem.w.len();
-            return self.retry(m, &format!("{why}; LUT RAM needs one write port, it has {n}"));
+        // Write ports: none (a ROM), one, or two on the same clock and edge.
+        let (nw, clk, neg, depth, ew) = {
+            let mem = &self.mem.mems[m];
+            let (clk, neg) = mem.w.first().map(|w| (w.clk, w.neg)).unwrap_or((0, false));
+            (mem.w.len(), clk, neg, mem.depth, mem.ew)
+        };
+        if nw > 2 {
+            return self.retry(m, &format!("{why}; LUT RAM needs at most two write ports, it has {nw}"));
         }
-        if mem.w[0].neg {
-            return self.retry(m, &format!("{why}; LUT RAM is written on the rising edge only"));
+        if self.mem.mems[m].w.iter().any(|w| w.clk != clk || w.neg != neg) {
+            return self.retry(m, &format!("{why}; LUT RAM needs its write ports on the same clock and edge"));
         }
-        let (depth, ew, msig, partial) = (mem.depth, mem.ew, mem.sig, mem.partial);
-        let (wclk, waddr, wd, we) = (mem.w[0].clk, mem.w[0].addr, mem.w[0].wd, mem.w[0].we);
-        let mname = self.sigs[msig as usize].name.clone();
         // Each address read and used, once; the reads it serves.
-        let mut addrs: Vec<N> = Vec::new();
-        let mut reads: Vec<(u32, usize)> = Vec::new();
-        for r in &mem.r {
-            if users.get(&r.r).map_or(true, |u| u.is_empty()) {
-                continue;
+        let (addrs, reads) = {
+            let mem = &self.mem.mems[m];
+            let mut addrs: Vec<N> = Vec::new();
+            let mut reads: Vec<(u32, usize)> = Vec::new();
+            for r in &mem.r {
+                if users.get(&r.r).is_none_or(|u| u.is_empty()) {
+                    continue;
+                }
+                let k = addrs.iter().position(|a| *a == r.addr).unwrap_or_else(|| {
+                    addrs.push(r.addr);
+                    addrs.len() - 1
+                });
+                reads.push((r.r, k));
             }
-            let k = addrs.iter().position(|a| *a == r.addr).unwrap_or_else(|| {
-                addrs.push(r.addr);
-                addrs.len() - 1
-            });
-            reads.push((r.r, k));
-        }
+            (addrs, reads)
+        };
         if addrs.is_empty() {
             return Ok(());
         }
+        // The write port as Dag nodes: (clock, address, write data, byte
+        // enables, falling edge). No write port is a ROM, whose write
+        // enable is tied off and whose clock and address are constant.
+        let port = |e: &mut Elab, wp: usize| -> (N, N, N, N, bool) {
+            if wp >= nw {
+                let abits = clog2(depth as u64).max(1);
+                return (e.dag.bit(false), e.dag.zero(abits), e.dag.zero(ew), e.dag.zero(ew.div_ceil(8)), false);
+            }
+            let (wclk, waddr, wd, we, wneg) = {
+                let w = &e.mem.mems[m].w[wp];
+                (w.clk, w.addr, w.wd, w.we, w.neg)
+            };
+            (wclk, waddr, e.dag.read(wd, ew), e.dag.read(we, ew.div_ceil(8)), wneg)
+        };
+        if nw <= 1 {
+            let p0 = port(self, 0);
+            let copy = self.build_lutram_copy(m, p0, "", &addrs)?;
+            return self.drive_lutram_reads(m, &reads, &copy, None);
+        }
+        // Two write ports: one copy each, plus a per-byte last-writer owner.
+        // The second copy, the owner register, and the per-read copy muxes
+        // cost more LUTs than the flop version for a shallow memory, so the
+        // dual path only runs at depth 16 or deeper, where it pays off; a
+        // shallower two-port memory stays in flops. (Ibex pins this: its
+        // depth-3 RVFI trace arrays took the dual path and cost 68 packed
+        // LUTs and 2 levels of depth; at depth 16 the dual copy is cheaper
+        // than the flop read muxes it replaces.)
+        let nb = ew.div_ceil(8);
+        if depth < 16 {
+            return self.retry(m, &format!("{why}; two write ports need depth at least 16 for LUT RAM, it has {depth}"));
+        }
+        if depth * nb > 1024 {
+            return self.retry(m, &format!("{why}; two write ports need a last-writer owner of {} flops", depth * nb));
+        }
+        let pa = port(self, 0);
+        let ca = self.build_lutram_copy(m, pa, "_a", &addrs)?;
+        let pb = port(self, 1);
+        let cb = self.build_lutram_copy(m, pb, "_b", &addrs)?;
+        let owner = self.build_lutram_owner(m, clk, neg)?;
+        self.drive_lutram_reads(m, &reads, &ca, Some((&cb, owner)))
+    }
+
+    /// The last-writer owner for a two-write-port memory: one flop per
+    /// address per byte, 1 when the second port wrote that byte most
+    /// recently. Both copies start with the same contents, so the owner
+    /// powers up at 0 (the first copy wins).
+    fn build_lutram_owner(&mut self, m: usize, clk: N, neg: bool) -> R<u32> {
+        let (depth, ew, mname) = {
+            let mem = &self.mem.mems[m];
+            (mem.depth, mem.ew, self.sigs[mem.sig as usize].name.clone())
+        };
+        let nb = ew.div_ceil(8);
+        let wps: Vec<(N, u32)> = self.mem.mems[m].w.iter().map(|w| (w.addr, w.we)).collect();
+        let owner_w = depth * nb;
+        let owner = self.hidden_sig(format!("{mname}_owner"), owner_w);
+        let owner_n = self.dag.read(owner, owner_w);
+        let aw = wps.iter().map(|(a, _)| self.dag.w(*a)).max().unwrap_or(1).max(bits_for_u(depth as u128));
+        let mut bits: Vec<N> = Vec::with_capacity(owner_w as usize);
+        for a in (0..depth).rev() {
+            for b in (0..nb).rev() {
+                let mut dbit = self.dag.slice(owner_n, a * nb + b, 1);
+                // The second port wins a conflict: test it first.
+                for (wp, val) in [(1usize, true), (0usize, false)] {
+                    let (waddr, we) = wps[wp];
+                    let wen = self.dag.read(we, nb);
+                    let wen_b = self.dag.slice(wen, b, 1);
+                    let waddr_x = self.dag.zext(waddr, aw);
+                    let ka = self.dag.kval(a as u128, aw);
+                    let eq = self.dag.eq(waddr_x, ka);
+                    let hit = self.dag.and(wen_b, eq);
+                    let one = self.dag.bit(val);
+                    dbit = self.dag.mux(hit, one, dbit);
+                }
+                bits.push(dbit);
+            }
+        }
+        let d = self.dag.concat(bits);
+        let ri = self.regs.len() as u32;
+        self.regs.push(Reg { sig: owner, d, clk, negedge: neg, mask: vec![true; owner_w as usize], arst: None, arst_mask: vec![false; owner_w as usize] });
+        for bit in 0..owner_w {
+            self.sigs[owner as usize].drv[bit as usize] = Drv::Reg(ri);
+        }
+        Ok(owner)
+    }
+
+    /// Drive the hidden read signals from one LUT RAM copy, or from two
+    /// copies through the per-byte owner register.
+    fn drive_lutram_reads(&mut self, m: usize, reads: &[(u32, usize)], a: &LutramCopy, b: Option<(&LutramCopy, u32)>) -> R<()> {
+        let ew = self.mem.mems[m].ew;
+        let depth = self.mem.mems[m].depth;
+        let read_val = |e: &mut Elab, c: &LutramCopy, k: usize| -> N {
+            let rows: Vec<N> = c.outs[k].iter().map(|&s| e.dag.read(s, ew)).collect();
+            if c.nbank > 1 {
+                let hb = e.dag.slice(c.ras[k], c.cbits, clog2(c.nbank as u64));
+                e.select(&rows, hb)
+            } else {
+                rows[0]
+            }
+        };
+        let owner_n = b.map(|(_, o)| self.dag.read(o, depth * ew.div_ceil(8)));
+        for &(r, k) in reads {
+            let v = match (b, owner_n) {
+                (Some((cb, _)), Some(owner_n)) => {
+                    let va = read_val(self, a, k);
+                    let vb = read_val(self, cb, k);
+                    let nb = ew.div_ceil(8);
+                    let mut parts: Vec<N> = Vec::new();
+                    for by in (0..nb).rev() {
+                        let w = (ew - by * 8).min(8);
+                        let rows: Vec<N> = (0..depth).map(|x| self.dag.slice(owner_n, x * nb + by, 1)).collect();
+                        let ob = self.select(&rows, a.ras[k]);
+                        let ab = self.dag.slice(va, by * 8, w);
+                        let bb = self.dag.slice(vb, by * 8, w);
+                        parts.push(self.dag.mux(ob, bb, ab));
+                    }
+                    self.dag.concat(parts)
+                }
+                _ => read_val(self, a, k),
+            };
+            for bit in 0..ew {
+                self.sigs[r as usize].drv[bit as usize] = Drv::Comb(v, bit);
+            }
+        }
+        Ok(())
+    }
+
+    /// Build one copy of memory `m` as LUT RAM cells, written by `port`
+    /// (write clock, write address, write data, byte enables, falling
+    /// edge), and return the hidden signals its reads come from. `tag`
+    /// distinguishes the copies of a two-write-port memory.
+    fn build_lutram_copy(&mut self, m: usize, port: (N, N, N, N, bool), tag: &str, addrs: &[N]) -> R<LutramCopy> {
+        let (wclk, waddr, wdn, wen, neg) = port;
+        let (depth, ew, msig, partial, lo) = {
+            let mem = &self.mem.mems[m];
+            (mem.depth, mem.ew, mem.sig, mem.partial, mem.lo)
+        };
+        let mname = self.sigs[msig as usize].name.clone();
         let free: Vec<usize> = (0..addrs.len()).filter(|&k| addrs[k] != waddr).collect();
         let at_w = (0..addrs.len()).find(|&k| addrs[k] == waddr);
         let (bank, cbits) = match depth {
@@ -95,11 +263,11 @@ impl Elab {
         let hbits = clog2(nbank as u64);
         let init: Vec<Vec<bool>> = (0..depth)
             .map(|a| {
-                let off = self.sigs[msig as usize].ty.offset(mem.lo + a as i64).unwrap() as usize;
+                let off = self.sigs[msig as usize].ty.offset(lo + a as i64).unwrap() as usize;
                 self.sigs[msig as usize].init[off..off + ew as usize].to_vec()
             })
             .collect();
-        let bit_at = |b: u32, a: u32, eb: u32| init.get((b * bank + a) as usize).map_or(false, |e| e[eb as usize]);
+        let bit_at = |b: u32, a: u32, eb: u32| init.get((b * bank + a) as usize).is_some_and(|e| e[eb as usize]);
         let one = self.dag.bit(true);
         // Addresses: cell bits [0, cbits) and bank bits above.
         let full = |e: &mut Elab, a: N| {
@@ -119,8 +287,6 @@ impl Elab {
             self.dag.ult(a, d)
         };
         let lanes: Vec<(u32, u32)> = if partial { (0..ew.div_ceil(8)).map(|b| (b * 8, (b * 8 + 8).min(ew))).collect() } else { vec![(0, ew)] };
-        let wen = self.dag.read(we, ew.div_ceil(8));
-        let wdn = self.dag.read(wd, ew);
         let mut cells: Vec<(u32, Cell)> = Vec::new(); // (bank, cell)
         for b in 0..nbank {
             let hit = if nbank > 1 {
@@ -225,15 +391,23 @@ impl Elab {
                 }
             }
         }
+        // A falling-edge write inverts the cell clock: the svcheck RAM
+        // models (and the Xilinx primitive) honour IS_WCLK_INVERTED, and
+        // WCLK stays the root clock, so gated-clock folding still applies.
+        if neg {
+            for (_, c) in &mut cells {
+                c.attrs.push(("IS_WCLK_INVERTED".to_string(), "1".to_string()));
+            }
+        }
         // Outputs: one hidden signal per read address and bank.
         let mut outs: Vec<Vec<u32>> = Vec::new();
         for k in 0..addrs.len() {
-            outs.push((0..nbank).map(|b| self.hidden_sig(format!("{mname}_lr{k}_{b}"), ew)).collect());
+            outs.push((0..nbank).map(|b| self.hidden_sig(format!("{mname}_lr{tag}{k}_{b}"), ew)).collect());
         }
         let n0 = self.hard.len();
         for (i, (b, c)) in cells.into_iter().enumerate() {
             let hi = (n0 + i) as u32;
-            let name = format!("{mname}_lutram{i}");
+            let name = format!("{mname}_lutram{tag}{i}");
             let mut hout = Vec::new();
             for (pin, k, eb) in c.outs {
                 let s = outs[k][b as usize];
@@ -242,18 +416,6 @@ impl Elab {
             }
             self.hard.push(Hard { name, module: c.module.into(), attrs: c.attrs, ins: c.ins, outs: hout });
         }
-        for (r, k) in reads {
-            let rows: Vec<N> = outs[k].iter().map(|&s| self.dag.read(s, ew)).collect();
-            let v = if nbank > 1 {
-                let hb = self.dag.slice(ras[k], cbits, hbits);
-                self.select(&rows, hb)
-            } else {
-                rows[0]
-            };
-            for bit in 0..ew {
-                self.sigs[r as usize].drv[bit as usize] = Drv::Comb(v, bit);
-            }
-        }
-        Ok(())
+        Ok(LutramCopy { outs, cbits, nbank, ras })
     }
 }
