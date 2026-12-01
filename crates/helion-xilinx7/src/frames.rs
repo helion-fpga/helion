@@ -108,6 +108,11 @@ impl TileAlias {
     /// tile's naming. With `start_offset == 0` the SING tile's only site is
     /// the alias tile's `*_Y1` half; with `start_offset == 2` it is `*_Y0`.
     pub fn alias_feature(&self, feature: &str) -> String {
+        // A pip `DST.SRC`, in the alias tile's own wire names (G147).
+        if let Some((d, s)) = feature.split_once('.').filter(|(d, s)| !d.contains("_Y") && !s.contains('.')) {
+            let w = |x| crate::device::alias_base_wire(x, self.start_offset);
+            return format!("{}.{}", w(d), w(s));
+        }
         if self.start_offset != 0 {
             return feature.to_string();
         }
