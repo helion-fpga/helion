@@ -419,7 +419,10 @@ pub fn run_xdc_flow(source: &Path, part: &str, out_dir: &Path, send: &dyn Fn(Str
     let mut log = |l: &str| send(l.to_string(), MsgSev::Info);
     let b = helion_targets::xdc_flow::run(&design_arg, &xdc.display().to_string(), &bit.display().to_string(), top.as_deref(), false, "auto", part, None, &mut log)?
         .ok_or("xdc_flow stopped before routing")?;
-    let mut view = helion_targets::view_xilinx7::from_built(&b);
+    // The XDC lets the view judge the constraints (TIMING-17/18, NSTD-1)
+    // and give an undeclared clock no switching power, as Vivado does.
+    let xdc_text = std::fs::read_to_string(&xdc).map_err(|e| format!("{}: {e}", xdc.display()))?;
+    let mut view = helion_targets::view_xilinx7::from_built_with_xdc(&b, &xdc_text);
     // The synthesized and implemented schematics are the packed netlist (G107).
     crate::views::schematic::packed::fill(&mut view, &b);
     let dev = b.backend.device();
@@ -642,7 +645,7 @@ mod tests {
         let p = v.power.as_ref().expect("power estimate");
         assert!(p.dynamic_mw > 0.0 && p.static_mw > 0.0 && !p.tiles.is_empty() && p.method.contains("fit error"), "{p:?}");
         assert!(v.resources.iter().any(|r| r.name == "Slice Registers" && r.used >= 27.0), "utilization rows");
-        assert_eq!(v.congestion.len(), 2, "H and V congestion levels");
+        assert_eq!(v.congestion.iter().map(|c| c.direction).collect::<Vec<_>>(), ["North", "East", "South", "West"], "Vivado's four congestion directions");
     }
 
     /// One real run of the ZedBoard OLED demo, shared by the schematic and

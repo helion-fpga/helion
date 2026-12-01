@@ -324,7 +324,7 @@ pub fn fill_congestion(view: &mut ImplView, engine: &str, threshold_pct: f32) {
         "congestion",
         Provenance::new(
             engine,
-            format!("routed wires per tile by direction against the tile's wires of that direction; level = largest 2^l x 2^l tile window (l <= 7) whose summed use over summed capacity reaches {threshold_pct}% (the 7-series threshold, applied to this family unchanged), level 0 reports the hottest single tile"),
+            format!("routed wires per tile by direction against the tile's wires of that direction; level = largest 2^l x 2^l tile window (l <= 7) whose summed use over summed capacity reaches {threshold_pct}% ({}), level 0 reports the hottest single tile", crate::view::congestion_threshold(view.family).1),
             "routed design of this run",
         ),
     );
