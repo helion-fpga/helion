@@ -3611,6 +3611,61 @@ const WIDE_SINKS: usize = 64;
 ///   whose inputs stay single makes one wide net per input: on the DSP fill
 ///   24 copies of `restart` did that and routing never settled.)
 ///
+/// Copies of a flop whose control output reaches too many fabric pins (G42).
+///
+/// `replicate_hard_block_drivers` copies a driver per *group of hard blocks*;
+/// a flop that drives 200 CE pins on ordinary slices belongs to no group, so
+/// it was never copied and one net had to reach all 200 sinks. This splits
+/// such a net into `ceil(sinks / MAX_FABRIC_FANOUT)` copies by sink order:
+/// the original keeps the first share, each copy takes the next, so every
+/// copy drives a bounded number of loads and the copies can be placed near
+/// their own sinks.
+///
+/// Only D/CE/SR of flops are rewritten: those are the high-fanout control
+/// nets replication is for. A LUT input is not, because a copied LUT would
+/// need its own inputs copied too (see the note on LUT copies above).
+pub(crate) fn replicate_wide_fabric_fanout(packed: &mut Packed7) {
+    const MAX_FABRIC_FANOUT: usize = 64;
+    for fi in 0..packed.ffs.len() {
+        let net = packed.ffs[fi].q_net.clone();
+        if net.ends_with("_rep0") || packed.lone_cells.contains(&packed.ffs[fi].name) {
+            continue;
+        }
+        let sinks: Vec<usize> = (0..packed.ffs.len())
+            .filter(|&j| {
+                let f = &packed.ffs[j];
+                f.d_net == net || f.ce_net.as_deref() == Some(net.as_str()) || f.sr_net.as_deref() == Some(net.as_str())
+            })
+            .collect();
+        let copies = sinks.len() / MAX_FABRIC_FANOUT;
+        if copies == 0 {
+            continue;
+        }
+        let f = packed.ffs[fi].clone();
+        for c in 0..copies {
+            let copy_net = format!("{net}_fan{c}");
+            // The first `MAX_FABRIC_FANOUT` sinks stay on the original; each
+            // copy after that takes the next share.
+            let lo = MAX_FABRIC_FANOUT * (c + 1);
+            let hi = (lo + MAX_FABRIC_FANOUT).min(sinks.len());
+            for &j in &sinks[lo..hi] {
+                let g = &mut packed.ffs[j];
+                if g.d_net == net {
+                    g.d_net = copy_net.clone();
+                }
+                if g.ce_net.as_deref() == Some(net.as_str()) {
+                    g.ce_net = Some(copy_net.clone());
+                }
+                if g.sr_net.as_deref() == Some(net.as_str()) {
+                    g.sr_net = Some(copy_net.clone());
+                }
+            }
+            packed.lone_cells.insert(format!("{}_fan{c}", f.name));
+            packed.ffs.push(PackedFf { name: format!("{}_fan{c}", f.name), q_net: copy_net, ..f.clone() });
+        }
+    }
+}
+
 /// Placement runs this once the blocks have sites: `site_xy` gives a
 /// block's site `(X, Y)` by cell name.
 pub(crate) fn replicate_hard_block_drivers(packed: &mut Packed7, site_xy: &dyn Fn(&str) -> Option<(i32, i32)>) {
@@ -3915,6 +3970,47 @@ fn insert_clock_spine(netlist: &Design, packed: &mut Packed7) -> Result<(), Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// G42: a flop whose output drives many CE pins across the die gets
+    /// copies, each taking a share of the loads, so no single net has to
+    /// reach 200 flops.
+    #[test]
+    fn wide_ce_fanout_is_replicated() {
+        let mut p = Packed7::default();
+        p.ffs.push(PackedFf {
+            name: "ce_reg".into(), d_net: "ce_d".into(), q_net: "ce".into(), clk_net: "clk".into(),
+            ce_net: None, sr_net: None, init: false, srval: false, sr_async: false,
+        });
+        for i in 0..200 {
+            p.ffs.push(PackedFf {
+                name: format!("q{i}"), d_net: format!("d{i}"), q_net: format!("q{i}"),
+                clk_net: "clk".into(), ce_net: Some("ce".into()),
+                sr_net: None, init: false, srval: false, sr_async: false,
+            });
+        }
+        let before = p.ffs.len();
+        // No hard blocks at all: this is the fabric-only case.
+        replicate_wide_fabric_fanout(&mut p);
+        replicate_hard_block_drivers(&mut p, &|_| None);
+        assert!(p.ffs.len() > before, "a 200-load CE net must be replicated: {before} flops, still {}", p.ffs.len());
+        // The original still drives some loads and every copy drives the rest.
+        let nets: std::collections::HashMap<&str, usize> =
+            p.ffs.iter().filter_map(|f| f.ce_net.as_deref()).fold(Default::default(), |mut m, n| {
+                *m.entry(n).or_default() += 1;
+                m
+            });
+        assert!(nets.contains_key("ce"), "the original keeps its share: {nets:?}");
+        assert!(nets.len() > 1, "copies take the rest: {nets:?}");
+        assert_eq!(nets.values().sum::<usize>(), 200, "every load keeps exactly one driver");
+        assert!(nets.values().all(|&n| n <= 64), "no copy drives more than {} loads: {nets:?}", WIDE_SINKS);
+        // A copy reads the same data as the original, so it is a real flop.
+        let orig = p.ffs.iter().find(|f| f.name == "ce_reg").expect("original kept");
+        for f in p.ffs.iter().filter(|f| f.name.starts_with("ce_reg_fan")) {
+            assert_eq!(f.d_net, orig.d_net, "{} must copy the same input", f.name);
+            assert_eq!(f.clk_net, orig.clk_net);
+            assert_ne!(f.q_net, orig.q_net, "each copy drives its own net");
+        }
+    }
 
     #[test]
     fn hard_block_fanout_is_replicated_per_group() {

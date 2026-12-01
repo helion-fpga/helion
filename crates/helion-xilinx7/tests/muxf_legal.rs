@@ -69,6 +69,17 @@ fn check(name: &str, paths: &str, top: &str) {
     assert!(bad.is_empty(), "{name}: {} MUXF inputs the slice cannot build:\n{}", bad.len(), bad.join("\n"));
 }
 
+/// The checks below mean something only while designs still pack MUXFs.
+/// The v2 flow calls `helion_ir::pack_muxf7_muxf8_trees` (82fe5df8), so pico
+/// packs them today; if a change stops it doing so, this fails instead of the
+/// MUXF checks passing on an empty set.
+#[test]
+fn the_muxf_guards_are_not_vacuous() {
+    let p = pack("examples/zedboard_pico_soc.sv,third_party/picorv32/picorv32.v", "zedboard_pico_soc");
+    eprintln!("pico packs {} MUXFs", p.muxfs.len());
+    assert!(!p.muxfs.is_empty(), "pico packs no MUXF, so the MUXF input checks would prove nothing");
+}
+
 #[test]
 #[ignore = "G139 open: helion-ir pack_muxf7_muxf8_trees shares one LUT between two mux trees (28 of 31 pico MUXF inputs)"]
 fn pico_muxes_have_their_own_luts() {
