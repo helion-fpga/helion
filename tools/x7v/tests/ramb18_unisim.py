@@ -3,7 +3,7 @@
 
     python3 tests/ramb18_unisim.py UNISIM_DIR [--work DIR]
 
-UNISIM_DIR holds `glbl.v` and `RAMB18E1.v` from a Vivado install
+UNISIM_DIR holds `RAMB18E1.v` from a Vivado install
 (`data/verilog/src/`); they are Xilinx's and are not in this repository.
 Eight configurations (TDP widths 1 to 18, mixed read/write widths, the three
 write modes, output registers, SDP 36), each on both halves of a tile, get
@@ -27,7 +27,9 @@ import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
+sys.path.insert(0, HERE)
 from x7v.bram import VERILOG_MODEL  # noqa: E402
+from ramb36_cosim import GLBL  # noqa: E402
 
 WM = {"WRITE_FIRST": 0, "READ_FIRST": 1, "NO_CHANGE": 2}
 CFG = {
@@ -99,7 +101,7 @@ module tb;
     .DOA(ma),.DOPA(mpa),.DOB(mb),.DOPB(mpb));
   integer t, bad=0;
   initial begin
-    {{ena,enb,rsta,rstb,rga,rgb,cea,ceb,wea,web,aa,ab,da,db,pa,pb}}=0; #200;  // after glbl's 100 ns GSR
+    {{ena,enb,rsta,rstb,rga,rgb,cea,ceb,wea,web,aa,ab,da,db,pa,pb}}=0; #2;  // GSR (ramb36_cosim.GLBL) loads INIT at 1 ps; every cycle is checked, power-up included
     for (t=0;t<20000;t=t+1) begin
       @(negedge clk);
       if (((xa^ma)&{ma}) !== 0 || ((xb^mb)&{mb}) !== 0 || ((xpa^mpa)&{mpa}) !== 0 || ((xpb^mpb)&{mpb}) !== 0) begin bad=bad+1;
@@ -119,13 +121,15 @@ endmodule
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("unisim", help="directory with Xilinx's glbl.v and RAMB18E1.v")
+    ap.add_argument("unisim", help="directory with Xilinx's RAMB18E1.v")
     ap.add_argument("--work", default=None)
     a = ap.parse_args()
     work = a.work or tempfile.mkdtemp(prefix="x7v_ramb18_unisim_")
     model = os.path.join(work, "model.v")
     open(model, "w").write(VERILOG_MODEL)
-    lib = [os.path.join(a.unisim, f) for f in ("glbl.v", "RAMB18E1.v")]
+    glbl = os.path.join(work, "glbl_cosim.v")
+    open(glbl, "w").write(GLBL)
+    lib = [glbl, os.path.join(a.unisim, "RAMB18E1.v")]
     rng = random.Random(7)
     ok = True
     for name, c in CFG.items():
