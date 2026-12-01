@@ -1,4 +1,4 @@
-# Check helion_route.tcl against Vivado's own routing (G20 guard):
+# Check crates/helion-xilinx7/src/vivado_route.tcl against Vivado's own routing (G20 guard):
 #   vivado -mode batch -source route_string_check.tcl -tclargs <routed.dcp> [max_nets]
 # For every routed signal net: rebuild the route string from the net's pips
 # and compare its edges with the ROUTE property; then, on up to 20 nets,

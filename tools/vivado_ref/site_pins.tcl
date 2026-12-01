@@ -13,7 +13,9 @@ foreach t $types {
         foreach p [lsort [get_pins -of $c]] {
             set sp [get_site_pins -quiet -of $p]
             set net [get_nets -quiet -of $p]
-            puts $f "$c [get_property REF_PIN_NAME $p] $site $tile [join [lmap s $sp {lindex [split $s /] end}] ,] [expr {$net eq "" ? "-" : [get_property TYPE $net]}]"
+            set names {}
+            foreach s $sp { lappend names [lindex [split $s /] end] }  ;# Tcl 8.5: no lmap
+            puts $f "$c [get_property REF_PIN_NAME $p] $site $tile [join $names ,] [expr {$net eq "" ? "-" : [get_property TYPE $net]}]"
         }
     }
 }
