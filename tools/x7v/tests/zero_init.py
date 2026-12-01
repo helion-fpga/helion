@@ -5,7 +5,8 @@
 
 * plugin: a register with no reset or initializer, a memory word and a
   register in a generate block start at 0 (the FPGA's INIT); a declaration
-  initializer keeps its value; an explicit `'x` stays X (a don't-care).
+  initializer keeps its value; an explicit `'x` stays X (a don't-care);
+  automatic tasks and functions are skipped (reading them aborts Icarus).
 * blinky: examples/zedboard_blinky.sv, whose counter has neither reset nor
   initializer, verifies with the default simulator. Before the plug-in it
   failed with every RTL sample a don't-care (0 compared).
@@ -38,6 +39,10 @@ module dut(input clk, output [3:0] q, output [3:0] m, output [3:0] k, output [3:
     reg [3:0] inner; always @(posedge clk) inner <= inner + 1; assign g = inner;
   end
   assign q = cnt; assign m = mem[1]; assign k = five + lv; assign x = dc;
+  // An automatic task's variables have no storage before a call: the
+  // plug-in must leave them alone (Icarus aborted on the PS7 AXI bench).
+  task automatic poke(input [3:0] v); reg [3:0] t; t = v; endtask
+  function automatic [3:0] twice(input [3:0] v); reg [3:0] u; u = v + v; twice = u; endfunction
 endmodule
 module tb; reg clk = 0; wire [3:0] q, m, k, g, x; dut d(clk, q, m, k, g, x);
   initial begin repeat (3) begin #1 clk = 1; #1 clk = 0; end $display("q=%0d m=%0d k=%0d g=%0d x=%b", q, m, k, g, x); $finish; end
