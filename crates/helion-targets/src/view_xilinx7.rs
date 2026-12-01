@@ -451,8 +451,11 @@ pub fn fill_resources(view: &mut ImplView, routed: &Routed7, dev: &Device) {
     let p = &routed.placed;
     let slices = dev.slices().len() as u32;
     let slicem = dev.sites_of_types(&["SLICEM"]).len() as u32;
-    // One physical LUT per (site, letter): an O5/O6 pair shares it.
-    let logic: HashSet<(&str, char)> = p.luts.iter().map(|l| (l.site.as_str(), l.bel.chars().next().unwrap_or('A'))).collect();
+    // One physical LUT per (site, letter): an O5/O6 pair shares it. A LUT
+    // that only passes a net into a CARRY4 S input is a route-through, which
+    // Vivado's "Slice LUTs" leaves out (G103).
+    let rt = helion_xilinx7::xdc_flow::carry_route_throughs(&p.packed);
+    let logic: HashSet<(&str, char)> = p.luts.iter().filter(|l| !rt.contains(&l.name)).map(|l| (l.site.as_str(), l.bel.chars().next().unwrap_or('A'))).collect();
     let ram: u32 = p.packed.lutrams.iter().map(|r| lutram_luts(&r.module)).sum();
     let srl = p.srls.len() as u32;
     let f8 = p.muxfs.iter().filter(|m| m.bel.starts_with("F8")).count() as u32;
@@ -497,7 +500,7 @@ pub fn fill_resources(view: &mut ImplView, routed: &Routed7, dev: &Device) {
         "resources",
         Provenance::new(
             "helion-xilinx7 place",
-            "placed primitives in report_utilization's rows: a LUT is one per (slice, letter) so an O5/O6 pair counts once; LUT RAM by its primitive's LUT count; slices are distinct occupied SLICE sites; a RAMB18 is half a block RAM tile; bonded IOB against package pins bonded to IOB sites",
+            "placed primitives in report_utilization's rows: a LUT is one per (slice, letter) so an O5/O6 pair counts once, and a LUT that only feeds a carry chain's S input is a route-through, not counted; LUT RAM by its primitive's LUT count; slices are distinct occupied SLICE sites; a RAMB18 is half a block RAM tile; bonded IOB against package pins bonded to IOB sites",
             SCOPE,
         ),
     );
