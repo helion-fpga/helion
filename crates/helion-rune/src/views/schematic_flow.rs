@@ -228,10 +228,22 @@ fn widen<K: Eq + std::hash::Hash>(m: &mut HashMap<K, (f32, f32)>, k: K, lo: f32,
     m.entry(k).and_modify(|s| *s = (s.0.min(lo), s.1.max(hi))).or_insert((lo, hi));
 }
 
+/// Pin heights a caller fixes, as offsets from a node's top, per
+/// `(node, net)`: on the node's input side (`[0]`) and output side (`[1]`).
+/// A hierarchy block fixes its pins at its own terminals, so a wire runs
+/// straight on into the block's sheet.
+pub type Fixed = [HashMap<(usize, usize), f32>; 2];
+
 /// Lay out `sizes.len()` nodes (`[w, h]` each; `seq` marks the registers), `n_left` input terminals and
 /// `n_right` output terminals of size `term`, connected by `edges`, with the
 /// sheet's top-left corner at `origin`.
 pub fn layout(sizes: &[[f32; 2]], seq: &[bool], n_left: usize, n_right: usize, term: [f32; 2], edges: &[Edge], origin: [f32; 2]) -> Sheet {
+    layout_fixed(sizes, seq, n_left, n_right, term, edges, origin, &Fixed::default())
+}
+
+/// [`layout`] with some node pins at heights the caller fixes.
+#[allow(clippy::too_many_arguments)]
+pub fn layout_fixed(sizes: &[[f32; 2]], seq: &[bool], n_left: usize, n_right: usize, term: [f32; 2], edges: &[Edge], origin: [f32; 2], fixed: &Fixed) -> Sheet {
     let n = sizes.len();
     let (level, ncols) = levels(n, seq, edges);
     let col = |e: End| -> usize {
@@ -405,7 +417,11 @@ pub fn layout(sizes: &[[f32; 2]], seq: &[bool], n_left: usize, n_right: usize, t
         }
         let (top, h) = span_y(end);
         for (i, net) in seen.iter().enumerate() {
-            pin_in.insert((end, *net), top + h * (i + 1) as f32 / (seen.len() + 1) as f32);
+            let at = match end {
+                End::Node(u) => fixed[0].get(&(u, *net)).copied(),
+                _ => None,
+            };
+            pin_in.insert((end, *net), top + at.unwrap_or(h * (i + 1) as f32 / (seen.len() + 1) as f32));
         }
     }
     // An output pin faces the input pins of the end in the same row one
@@ -424,6 +440,14 @@ pub fn layout(sizes: &[[f32; 2]], seq: &[bool], n_left: usize, n_right: usize, t
         let across: &[(usize, f32)] = facing.get(&(col(end) + 1, row(end))).map_or(&[], Vec::as_slice);
         let mut taken: Vec<f32> = Vec::new();
         for (j, &net) in nets.iter().enumerate() {
+            if let Some(dy) = match end {
+                End::Node(u) => fixed[1].get(&(u, net)),
+                _ => None,
+            } {
+                taken.push(top + dy);
+                pin_out.insert((end, net), top + dy);
+                continue;
+            }
             let inside = |y: f32| y >= top + 2.0 && y <= top + h - 2.0;
             let ideal = across
                 .iter()
@@ -730,6 +754,17 @@ mod tests {
         let s = layout(&vec![NODE; n], &[], 0, 0, TERM, &edges, [0.0, 0.0]);
         assert_eq!(s.nodes.len(), n);
         assert!(start.elapsed().as_secs() < 20, "took {:?}", start.elapsed());
+    }
+
+    #[test]
+    fn a_fixed_pin_keeps_the_height_its_caller_gave() {
+        let edges = vec![e(0, End::Node(0), End::Node(1)), e(1, End::Node(0), End::Node(1))];
+        let mut fixed = Fixed::default();
+        fixed[0].insert((1, 1), 5.0);
+        fixed[1].insert((0, 0), 20.0);
+        let s = layout_fixed(&vec![NODE; 2], &[], 0, 0, TERM, &edges, [0.0, 0.0], &fixed);
+        assert!((s.paths[1].last().unwrap()[1] - (s.nodes[1][1] + 5.0)).abs() < 0.01, "{:?}", s.paths[1]);
+        assert!((s.paths[0][0][1] - (s.nodes[0][1] + 20.0)).abs() < 0.01, "{:?}", s.paths[0]);
     }
 
     #[test]

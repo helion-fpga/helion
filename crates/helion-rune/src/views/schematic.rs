@@ -42,6 +42,9 @@ use crate::views::schematic_cone::{self as cone, ConeTrace, SheetFind};
 use crate::views::schematic_flow as flow;
 use crate::views::sources::pane_header;
 
+pub mod packed;
+
+
 /// Minimum sheet width in points at 100%; the layout extends it with the
 /// logic depth.
 pub const WORLD_W: f32 = 660.0;
@@ -81,6 +84,16 @@ const CHILD_H: f32 = 24.0;
 /// Top-level cell size.
 const KIND_W: f32 = 105.0;
 const CELL_H: f32 = 28.0;
+/// One constant pin label under a cell's name.
+const CONST_H: f32 = 11.0;
+/// An expanded block's own terminals: where a net crosses its outline.
+const BLOCK_TERM: [f32; 2] = [0.0, 8.0];
+/// Side of one tile of the sheet index (world units).
+const TILE: f32 = 1024.0;
+
+fn tile(v: f32) -> i32 {
+    (v / TILE).floor() as i32
+}
 /// Space above the first row of the sheet.
 const SHEET_TOP: f32 = 16.0;
 
@@ -150,6 +163,10 @@ pub struct SchemWire {
     pub head: usize,
     /// Trailing points from a block's edge to a cell inside it.
     pub tail: usize,
+    /// One bit of a bus, or a word: drawn thick, on the bus's own track.
+    pub bus: bool,
+    /// The bits of the net its sink reads, when not all of it (a ripper).
+    pub tap: Option<String>,
 }
 
 /// Signal-flow layout of a live netlist ([`flow`]): rects for every port,
@@ -169,6 +186,22 @@ pub struct SchemLayout {
     pub blocks: HashMap<String, [f32; 4]>,
     /// One star leg per net sink.
     pub wires: Vec<SchemWire>,
+    /// Cell names in name order; the tile index holds positions here.
+    cell_order: Vec<String>,
+    /// Cells per tile of [`TILE`] world units, to find the ones around the view.
+    cell_tiles: HashMap<(i32, i32), Vec<u32>>,
+    /// Wires per tile their segments cross.
+    wire_tiles: HashMap<(i32, i32), Vec<u32>>,
+}
+
+/// Which blocks are open, hashed: a layout and the tree rows depend on it.
+fn expanded_key(live: &LiveNetlist, st: &SchematicState) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for b in &live.hier {
+        st.is_expanded(&b.name).hash(&mut h);
+    }
+    h.finish()
 }
 
 impl SchemLayout {
@@ -180,26 +213,13 @@ impl SchemLayout {
     /// cells end on its outline; the sheet reflows, so collapse never leaves
     /// a void.
     pub fn of(live: &LiveNetlist, st: &SchematicState) -> std::rc::Rc<Self> {
-        use std::hash::{Hash, Hasher};
         thread_local! {
-            static LAST: std::cell::RefCell<Option<(u64, std::rc::Rc<SchemLayout>)>> = const { std::cell::RefCell::new(None) };
+            static LAST: std::cell::RefCell<Option<((u64, u64), std::rc::Rc<SchemLayout>)>> = const { std::cell::RefCell::new(None) };
         }
-        // The layout depends on the netlist and on which blocks are open:
-        // hash both (cheap next to the layout) and keep the last result, so
-        // scrolling and selecting do not lay the sheet out again each frame.
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        live.design.hash(&mut h);
-        for c in &live.cells {
-            (c.name.as_str(), matches!(c.kind, crate::live::LiveKind::Ff)).hash(&mut h);
-        }
-        for n in &live.nets {
-            (n.name.as_str(), n.loads, &n.cells).hash(&mut h);
-        }
-        (&live.ports_in, &live.ports_out).hash(&mut h);
-        for b in &live.hier {
-            (b.name.as_str(), st.is_expanded(&b.name)).hash(&mut h);
-        }
-        let key = h.finish();
+        // The layout depends on the netlist and on which blocks are open;
+        // keep the last one, so scrolling and selecting do not lay the
+        // sheet out again. The netlist hashes once (G24).
+        let key = (live.fingerprint(), expanded_key(live, st));
         if let Some(hit) = LAST.with(|c| c.borrow().as_ref().filter(|(k, _)| *k == key).map(|(_, l)| l.clone())) {
             return hit;
         }
@@ -219,10 +239,12 @@ impl SchemLayout {
             Top(usize),
             Kid(usize, usize),
         }
-        /// Which sheet routed a wire, and the edge's index there.
+        /// Which sheet routed a wire: inside block `.0` (its edge `.1`), or
+        /// the top sheet (edge `e`) with the legs inside the blocks at its
+        /// ends, `(block, edge)`, between the cell and the block's terminal.
         enum Route {
             Inner(usize, usize),
-            Top(usize),
+            Top { e: usize, from_block: Option<(usize, usize)>, into_block: Option<(usize, usize)> },
         }
 
         // Top-level nodes are the blocks, then the cells outside every block.
@@ -246,11 +268,29 @@ impl SchemLayout {
             }
         }
 
+        // One wire per bus: the bits of a bus share their pins and tracks.
+        let mut buses: HashMap<&str, usize> = HashMap::new();
+        let group: Vec<usize> = live
+            .nets
+            .iter()
+            .enumerate()
+            .map(|(ni, n)| match live.bus.get(&n.name) {
+                Some(b) => {
+                    let next = live.nets.len() + buses.len();
+                    *buses.entry(b.as_str()).or_insert(next)
+                }
+                None => ni,
+            })
+            .collect();
+
         // One leg per sink: an input port drives its net, else the net's
         // first cell does; an output port is one more sink.
         let mut inner_edges: Vec<Vec<Edge>> = vec![Vec::new(); nb];
+        // Each open block's terminals per net: inputs on its left edge,
+        // outputs on its right.
+        let mut terms: Vec<[HashMap<usize, usize>; 2]> = (0..nb).map(|_| Default::default()).collect();
         let mut top_edges: Vec<Edge> = Vec::new();
-        let mut legs: Vec<(usize, NetLevel, &str, At, &str, At, Route)> = Vec::new();
+        let mut legs: Vec<(usize, NetLevel, &str, &str, Route)> = Vec::new();
         for (ni, net) in live.nets.iter().enumerate() {
             let name = net.name.as_str();
             let in_port = live.ports_in.binary_search(&net.name).ok();
@@ -275,6 +315,7 @@ impl SchemLayout {
                     _ => NetLevel::Detail,
                 }
             };
+            let g = group[ni];
             let (driver, da) = ends[0];
             for &(sink, sa) in &ends[1..] {
                 let route = match (da, sa) {
@@ -283,7 +324,7 @@ impl SchemLayout {
                             // Both ends are inside one collapsed block.
                             continue;
                         }
-                        inner_edges[b].push(Edge { net: ni, from: End::Node(k0), to: End::Node(k1) });
+                        inner_edges[b].push(Edge { net: g, from: End::Node(k0), to: End::Node(k1) });
                         Route::Inner(b, inner_edges[b].len() - 1)
                     }
                     _ => {
@@ -298,23 +339,60 @@ impl SchemLayout {
                             At::Top(n) | At::Kid(n, _) => End::Node(n),
                             At::In(_) => continue,
                         };
-                        top_edges.push(Edge { net: ni, from, to });
-                        Route::Top(top_edges.len() - 1)
+                        // Inside an open block the leg runs on the block's
+                        // own sheet between the cell and a terminal (G110).
+                        let from_block = match da {
+                            At::Kid(b, k) if open[b] => {
+                                let next = terms[b][1].len();
+                                let t = *terms[b][1].entry(g).or_insert(next);
+                                inner_edges[b].push(Edge { net: g, from: End::Node(k), to: End::Right(t) });
+                                Some((b, inner_edges[b].len() - 1))
+                            }
+                            _ => None,
+                        };
+                        let into_block = match sa {
+                            At::Kid(b, k) if open[b] => {
+                                let next = terms[b][0].len();
+                                let t = *terms[b][0].entry(g).or_insert(next);
+                                inner_edges[b].push(Edge { net: g, from: End::Left(t), to: End::Node(k) });
+                                Some((b, inner_edges[b].len() - 1))
+                            }
+                            _ => None,
+                        };
+                        top_edges.push(Edge { net: g, from, to });
+                        Route::Top { e: top_edges.len() - 1, from_block, into_block }
                     }
                 };
-                legs.push((ni, level.clone(), driver, da, sink, sa, route));
+                legs.push((ni, level.clone(), driver, sink, route));
             }
         }
 
         // Registers and latches end a loop: the flow layout cuts it at their output.
         let is_seq = |name: &str| live.cell(name).is_some_and(|c| matches!(c.kind, crate::live::LiveKind::Ff));
+        // A cell grows a row per constant pin it writes under its name.
+        let const_rows = |name: &str| live.consts.get(name).map_or(0, Vec::len) as f32 * CONST_H;
         // Expanded blocks first: their size is what the top sheet places.
         let inner: Vec<Option<flow::Sheet>> = (0..nb)
             .map(|b| {
                 let seq: Vec<bool> = kids[b].iter().map(|k| is_seq(k)).collect();
-                open[b].then(|| flow::layout(&vec![[CHILD_W, CHILD_H]; kids[b].len()], &seq, 0, 0, [0.0, 0.0], &inner_edges[b], [0.0, 0.0]))
+                let sizes: Vec<[f32; 2]> = kids[b].iter().map(|k| [CHILD_W, CHILD_H + const_rows(k)]).collect();
+                open[b].then(|| flow::layout(&sizes, &seq, terms[b][0].len(), terms[b][1].len(), BLOCK_TERM, &inner_edges[b], [0.0, 0.0]))
             })
             .collect();
+        // A block's pins sit at its terminals, so a wire runs straight on
+        // from the top sheet into the block's own tracks.
+        let mut fixed = flow::Fixed::default();
+        for (b, s) in inner.iter().enumerate() {
+            let Some(s) = s else { continue };
+            for (e, p) in inner_edges[b].iter().zip(&s.paths) {
+                if let (End::Left(_), Some(first)) = (e.from, p.first()) {
+                    fixed[0].insert((b, e.net), BLOCK_HEAD + first[1]);
+                }
+                if let (End::Right(_), Some(last)) = (e.to, p.last()) {
+                    fixed[1].insert((b, e.net), BLOCK_HEAD + last[1]);
+                }
+            }
+        }
         let mut sizes: Vec<[f32; 2]> = inner
             .iter()
             .map(|s| match s {
@@ -322,9 +400,9 @@ impl SchemLayout {
                 None => [BLOCK_W, BLOCK_HEAD],
             })
             .collect();
-        sizes.extend(tops.iter().map(|_| [KIND_W, CELL_H]));
+        sizes.extend(tops.iter().map(|t| [KIND_W, CELL_H + const_rows(t)]));
         let seq: Vec<bool> = (0..nb).map(|_| false).chain(tops.iter().map(|t| is_seq(t))).collect();
-        let sheet = flow::layout(&sizes, &seq, live.ports_in.len(), live.ports_out.len(), [PORT_W, PORT_H], &top_edges, [PORT_IN_X, SHEET_TOP]);
+        let sheet = flow::layout_fixed(&sizes, &seq, live.ports_in.len(), live.ports_out.len(), [PORT_W, PORT_H], &top_edges, [PORT_IN_X, SHEET_TOP], &fixed);
 
         let mut out = SchemLayout {
             world_w: (PORT_IN_X + sheet.size[0] + 10.0).max(WORLD_W),
@@ -352,44 +430,83 @@ impl SchemLayout {
                 }
             }
         }
-        for (ni, level, driver, da, sink, sa, route) in legs {
+        // A leg on block `b`'s own sheet, in world units.
+        let leg = |b: usize, e: usize| -> Vec<[f32; 2]> {
+            let [ox, oy] = inner_at(b);
+            inner[b].as_ref().map(|s| s.paths[e].iter().map(|p| [p[0] + ox, p[1] + oy]).collect()).unwrap_or_default()
+        };
+        for (ni, level, driver, sink, route) in legs {
             let (mut pts, mut head, mut tail) = (Vec::new(), 0, 0);
             match route {
-                Route::Inner(b, e) => {
-                    let [ox, oy] = inner_at(b);
-                    if let Some(s) = &inner[b] {
-                        pts.extend(s.paths[e].iter().map(|p| [p[0] + ox, p[1] + oy]));
-                    }
-                }
-                Route::Top(e) => {
-                    // shortcut: inside an expanded block the leg from its outline to the cell takes the short way and can pass under the block's other cells; give blocks their own terminals when that reads badly.
-                    if let (At::Kid(b, _), Some(c)) = (da, out.cells.get(driver)) {
-                        if open[b] {
-                            let (cy, jx, edge) = (c[1] + c[3] / 2.0, c[0] + c[2] + 4.0, sheet.paths[e][0]);
-                            pts.extend([[c[0] + c[2], cy], [jx, cy], [jx, edge[1]]]);
-                            head = 3;
-                        }
+                Route::Inner(b, e) => pts = leg(b, e),
+                Route::Top { e, from_block, into_block } => {
+                    if let Some((b, ie)) = from_block {
+                        pts = leg(b, ie);
+                        head = pts.len();
                     }
                     pts.extend(sheet.paths[e].iter().copied());
-                    if let (At::Kid(b, _), Some(c)) = (sa, out.cells.get(sink)) {
-                        if open[b] {
-                            let (cy, jx, edge) = (c[1] + c[3] / 2.0, c[0] - 4.0, pts[pts.len() - 1]);
-                            pts.extend([[jx, edge[1]], [jx, cy], [c[0], cy]]);
-                            tail = 3;
+                    if let Some((b, ie)) = into_block {
+                        let p = leg(b, ie);
+                        tail = p.len();
+                        pts.extend(p);
+                    }
+                }
+            }
+            let name = &live.nets[ni].name;
+            let tap = if live.taps.is_empty() { None } else { live.taps.get(&(name.clone(), sink.to_string())).map(|t| t.join(", ")) };
+            out.wires.push(SchemWire { name: name.clone(), pts, level, ends: (driver.to_string(), sink.to_string()), head, tail, bus: live.bus.contains_key(name), tap });
+        }
+        // Tile indexes for the part of the sheet around the view (G24).
+        let mut names: Vec<String> = out.cells.keys().cloned().collect();
+        names.sort_unstable();
+        for (i, n) in names.iter().enumerate() {
+            let r = out.cells[n];
+            for tx in tile(r[0])..=tile(r[0] + r[2]) {
+                for ty in tile(r[1])..=tile(r[1] + r[3]) {
+                    out.cell_tiles.entry((tx, ty)).or_default().push(i as u32);
+                }
+            }
+        }
+        out.cell_order = names;
+        for (i, w) in out.wires.iter().enumerate() {
+            for seg in w.pts.windows(2) {
+                let (x0, x1) = (seg[0][0].min(seg[1][0]), seg[0][0].max(seg[1][0]));
+                let (y0, y1) = (seg[0][1].min(seg[1][1]), seg[0][1].max(seg[1][1]));
+                for tx in tile(x0)..=tile(x1) {
+                    for ty in tile(y0)..=tile(y1) {
+                        let v = out.wire_tiles.entry((tx, ty)).or_default();
+                        if v.last() != Some(&(i as u32)) {
+                            v.push(i as u32);
                         }
                     }
                 }
             }
-            out.wires.push(SchemWire {
-                name: live.nets[ni].name.clone(),
-                pts,
-                level,
-                ends: (driver.to_string(), sink.to_string()),
-                head,
-                tail,
-            });
         }
         out
+    }
+
+    /// Indexes in `tiles` of everything in the tiles that `[x0, y0, x1, y1]` meets, ascending.
+    fn in_window(tiles: &HashMap<(i32, i32), Vec<u32>>, [x0, y0, x1, y1]: [f32; 4]) -> Vec<u32> {
+        let (tx, ty) = (tile(x0)..=tile(x1), tile(y0)..=tile(y1));
+        let span = (tx.end() - tx.start() + 1) as usize * (ty.end() - ty.start() + 1) as usize;
+        let mut v: Vec<u32> = if span > tiles.len() {
+            tiles.iter().filter(|(k, _)| tx.contains(&k.0) && ty.contains(&k.1)).flat_map(|(_, v)| v.iter().copied()).collect()
+        } else {
+            tx.flat_map(|x| ty.clone().map(move |y| (x, y))).filter_map(|k| tiles.get(&k)).flatten().copied().collect()
+        };
+        v.sort_unstable();
+        v.dedup();
+        v
+    }
+
+    /// Cells whose rect may meet sheet window `w` (`[x0, y0, x1, y1]`), in name order.
+    pub fn cells_in(&self, w: [f32; 4]) -> Vec<&str> {
+        Self::in_window(&self.cell_tiles, w).into_iter().map(|i| self.cell_order[i as usize].as_str()).collect()
+    }
+
+    /// Indexes of the wires that may cross sheet window `w`, ascending.
+    pub fn wires_in(&self, w: [f32; 4]) -> Vec<usize> {
+        Self::in_window(&self.wire_tiles, w).into_iter().map(|i| i as usize).collect()
     }
 
     /// Mounted rect for a wire endpoint: the cell/port rect when it mounts,
@@ -883,30 +1000,22 @@ fn hier_row(s: &AppState, t: &VivadoTheme, sel: SchemSel, detail: &str, depth: u
 /// Hierarchy navigator over the real instance tree: blocks with children,
 /// top-level cells, then ports.
 fn hierarchy_tree(s: &AppState, t: &VivadoTheme, live: &LiveNetlist) -> El {
-    // (selection, detail, depth) per row; rows mount virtually (Ibex has 16k cells).
-    let mut rows: Vec<(SchemSel, String, u32)> = Vec::new();
-    let mut kids_of: std::collections::HashMap<&str, Vec<&str>> = std::collections::HashMap::new();
-    let mut top: Vec<&str> = Vec::new();
-    for c in &live.cells {
-        match live.owner_of(&c.name) {
-            Some(o) => kids_of.entry(o).or_default().push(c.name.as_str()),
-            None => top.push(c.name.as_str()),
+    type Rows = std::rc::Rc<Vec<(SchemSel, String, u32)>>;
+    thread_local! {
+        static LAST: std::cell::RefCell<Option<((u64, u64), Rows)>> = const { std::cell::RefCell::new(None) };
+    }
+    // The rows change with the netlist and the open blocks, not with a
+    // click: keep the last ones (G24).
+    let key = (live.fingerprint(), expanded_key(live, &s.schematic));
+    let rows = match LAST.with(|c| c.borrow().as_ref().filter(|(k, _)| *k == key).map(|(_, r)| r.clone())) {
+        Some(rows) => rows,
+        None => {
+            let rows: Rows = std::rc::Rc::new(hierarchy_rows(s, live));
+            LAST.with(|c| *c.borrow_mut() = Some((key, rows.clone())));
+            rows
         }
-    }
-    for h in &live.hier {
-        rows.push((SchemSel::Hier(h.name.clone()), format!("{} · {}", h.module, h.cells), 0));
-        if s.schematic.is_expanded(&h.name) {
-            for c in kids_of.get(h.name.as_str()).into_iter().flatten() {
-                rows.push((SchemSel::Cell((*c).to_string()), String::new(), 1));
-            }
-        }
-    }
-    rows.extend(top.into_iter().map(|c| (SchemSel::Cell(c.to_string()), String::new(), 0)));
-    for p in live.ports_in.iter().chain(live.ports_out.iter()) {
-        rows.push((SchemSel::Port(p.clone()), String::new(), 0));
-    }
-    let (t, rows) = (*t, std::rc::Rc::new(rows));
-    let keys = rows.clone();
+    };
+    let (t, keys) = (*t, rows.clone());
     col()
         .key("schematic-hier")
         .role("tree")
@@ -930,6 +1039,34 @@ fn hierarchy_tree(s: &AppState, t: &VivadoTheme, live: &LiveNetlist) -> El {
                     },
                 ),
         )
+}
+
+/// The tree's rows: (selection, detail, depth) for blocks with their cells
+/// when open, top-level cells, then ports. They mount virtually (Ibex has
+/// 16k cells).
+fn hierarchy_rows(s: &AppState, live: &LiveNetlist) -> Vec<(SchemSel, String, u32)> {
+    let mut rows: Vec<(SchemSel, String, u32)> = Vec::new();
+    let mut kids_of: std::collections::HashMap<&str, Vec<&str>> = std::collections::HashMap::new();
+    let mut top: Vec<&str> = Vec::new();
+    for c in &live.cells {
+        match live.owner_of(&c.name) {
+            Some(o) => kids_of.entry(o).or_default().push(c.name.as_str()),
+            None => top.push(c.name.as_str()),
+        }
+    }
+    for h in &live.hier {
+        rows.push((SchemSel::Hier(h.name.clone()), format!("{} · {}", h.module, h.cells), 0));
+        if s.schematic.is_expanded(&h.name) {
+            for c in kids_of.get(h.name.as_str()).into_iter().flatten() {
+                rows.push((SchemSel::Cell((*c).to_string()), String::new(), 1));
+            }
+        }
+    }
+    rows.extend(top.into_iter().map(|c| (SchemSel::Cell(c.to_string()), String::new(), 0)));
+    for p in live.ports_in.iter().chain(live.ports_out.iter()) {
+        rows.push((SchemSel::Port(p.clone()), String::new(), 0));
+    }
+    rows
 }
 
 /// The sheet under everything: dotted grid and sheet frame.
@@ -976,15 +1113,29 @@ fn grid_shape(s: &AppState, t: &VivadoTheme, layout: &SchemLayout) -> Shape {
     shape
 }
 
-/// Net wires (red when touching the selection) and pin dots at Full LOD.
-/// They paint over the hierarchy blocks, so the nets inside an expanded
-/// block show, and under the cells and ports.
-fn wires_shape(s: &AppState, t: &VivadoTheme, live: &LiveNetlist, layout: &SchemLayout) -> Shape {
+/// A bus ripper's label: which bits of the net its sink reads, at the
+/// sink's pin (zoomed point).
+struct TapLabel {
+    key: String,
+    at: [f32; 2],
+    text: String,
+}
+
+/// Net wires (red when touching the selection), buses thick, pin dots and
+/// bus rippers at Full LOD. They paint over the hierarchy blocks, so the
+/// nets inside an expanded block show, and under the cells and ports.
+/// Only the wires around the view are visited (G24).
+fn wires_shape(s: &AppState, t: &VivadoTheme, live: &LiveNetlist, layout: &SchemLayout) -> (Shape, Vec<TapLabel>) {
     let z = s.schematic.zoom;
     let px = |x: f32, y: f32| [x * z, y * z];
     let mut shape = Shape::new();
+    let mut taps = Vec::new();
+    let near: Vec<usize> = match s.schematic.near_window() {
+        Some(w) => layout.wires_in(w),
+        None => (0..layout.wires.len()).collect(),
+    };
     // Wires, re-anchored through the live visibility rules.
-    for wire in &layout.wires {
+    for wire in near.into_iter().map(|i| &layout.wires[i]) {
         if !s.schematic.wire_visible(live, layout, wire) {
             continue;
         }
@@ -1017,7 +1168,15 @@ fn wires_shape(s: &AppState, t: &VivadoTheme, live: &LiveNetlist, layout: &Schem
             (false, Some(false)) => (1.0, t.pass.alpha(0.3)),
             (false, None) => (1.5, t.pass),
         };
+        // A bus is one thick wire.
+        let width = if wire.bus { width + 1.5 } else { width };
         shape = shape.stroke(pts.clone(), width, ink);
+        if let (Some(tap), Lod::Full, true) = (&wire.tap, s.schematic.lod(), drawn(&wire.ends.1)) {
+            // A ripper: a slanted tap off the bus into the pin, with the bits it takes.
+            let [ex, ey] = pts[pts.len() - 1];
+            shape = shape.stroke(vec![[ex - 10.0, ey - 5.0], [ex - 5.0, ey]], 1.5, ink);
+            taps.push(TapLabel { key: format!("schematic-tap-{}-{}", slug(&wire.name), slug(&wire.ends.1)), at: [ex, ey], text: tap.clone() });
+        }
         if s.schematic.lod() == Lod::Full {
             for [ex, ey] in [pts[0], pts[pts.len() - 1]] {
                 shape = shape.fill(
@@ -1032,7 +1191,7 @@ fn wires_shape(s: &AppState, t: &VivadoTheme, live: &LiveNetlist, layout: &Schem
             }
         }
     }
-    shape
+    (shape, taps)
 }
 
 /// One canvas node (cell, port, or hierarchy block): an absolutely positioned
@@ -1120,6 +1279,33 @@ fn cell_node(
     // middle, full name on hover).
     let small = w < 100.0;
     let label_w = (w * z - 8.0).max(0.0);
+    // Constant pins write their value under the name, on the input side, as
+    // Vivado writes a constant on its pin (G105); a port tied to a constant
+    // shows the value as its kind.
+    let consts = live.consts.get(sel.name()).filter(|_| !is_hier && !expanded_block);
+    let body_h = match (&sel, consts) {
+        (SchemSel::Cell(_), Some(c)) => h - CONST_H * c.len() as f32,
+        _ => h,
+    };
+    let port_value = match (&sel, consts) {
+        (SchemSel::Port(_), Some(c)) => Some(format!("= {}", c.join(", "))),
+        _ => None,
+    };
+    let kind_label = port_value.as_deref().unwrap_or(kind_label);
+    if let (SchemSel::Cell(n), Some(c), Lod::Full) = (&sel, consts, lod) {
+        for (i, v) in c.iter().enumerate() {
+            node = node.child(
+                text(v.as_str())
+                    .key(format!("schematic-const-{}-{i}", slug(n)))
+                    .font(FONT_PIN)
+                    .color(t.text_dim)
+                    .absolute(4.0 * z, (body_h + CONST_H * i as f32) * z)
+                    .max_w(label_w)
+                    .truncate()
+                    .help_when_truncated(v.clone()),
+            );
+        }
+    }
     if expanded_block {
         node = node.child(
             text(name.as_str())
@@ -1132,7 +1318,7 @@ fn cell_node(
         );
     } else if small || lod != Lod::Full {
         node = node.child(
-            col().w_full().h_full().center().child(
+            col().w_full().h(body_h * z).center().child(
                 text(name.as_str())
                     .font(if small {
                         FONT_PIN
@@ -1149,7 +1335,7 @@ fn cell_node(
         node = node.child(
             col()
                 .w_full()
-                .h_full()
+                .h(body_h * z)
                 .center()
                 .child(
                     text(name.as_str())
@@ -1195,22 +1381,39 @@ fn schematic_canvas(s: &AppState, t: &VivadoTheme, live: &LiveNetlist, layout: &
             sheet = sheet.child(cell_node(s, t, live, SchemSel::Hier(h.name.clone()), *rect));
         }
     }
-    sheet = sheet.child(canvas(wires_shape(s, t, live, layout)).absolute(0.0, 0.0).w_full().h_full().inert());
+    let (wires, taps) = wires_shape(s, t, live, layout);
+    sheet = sheet.child(canvas(wires).absolute(0.0, 0.0).w_full().h_full().inert());
+    for tap in taps {
+        // The ripper's bits, right-aligned above the pin it feeds.
+        let [ex, ey] = tap.at;
+        sheet = sheet.child(
+            row()
+                .key(tap.key)
+                .absolute(ex - 96.0, ey - 14.0)
+                .w(86.0)
+                .h(12.0)
+                .inert()
+                .child(el().grow(1.0))
+                .child(text(tap.text).font(FONT_PIN).color(t.text_dim)),
+        );
+    }
     for (name, rect) in layout.ports.iter().filter(|(_, r)| near(r)) {
         sheet = sheet.child(cell_node(s, t, live, SchemSel::Port(name.clone()), *rect));
     }
-    let mut names: Vec<&String> = layout.cells.keys().collect();
-    names.sort();
-    for name in names {
-        let selected = matches!(&s.schematic.selected, Some(SchemSel::Cell(c)) if c == name);
-        if s.schematic.cell_visible(live, name) && (selected || near(&layout.cells[name])) {
-            sheet = sheet.child(cell_node(
-                s,
-                t,
-                live,
-                SchemSel::Cell(name.clone()),
-                layout.cells[name],
-            ));
+    // Only the cells around the view mount, plus the selection (G24).
+    let names: Vec<&str> = match s.schematic.near_window() {
+        Some(w) => layout.cells_in(w),
+        None => layout.cell_order.iter().map(String::as_str).collect(),
+    };
+    let chosen = match &s.schematic.selected {
+        Some(SchemSel::Cell(c)) if names.binary_search(&c.as_str()).is_err() => Some(c.as_str()),
+        _ => None,
+    };
+    for name in names.iter().copied().chain(chosen) {
+        let selected = chosen == Some(name) || matches!(&s.schematic.selected, Some(SchemSel::Cell(c)) if c == name);
+        let Some(rect) = layout.cells.get(name) else { continue };
+        if s.schematic.cell_visible(live, name) && (selected || near(rect)) {
+            sheet = sheet.child(cell_node(s, t, live, SchemSel::Cell(name.to_string()), *rect));
         }
     }
     col()
@@ -1766,6 +1969,203 @@ mod tests {
                 .any(|t| t.title == "Not in project sources"),
             "never pretend a different file is the source"
         );
+    }
+
+    /// An Ibex-sized synthesized netlist as a run's view contract: 16,000
+    /// cells in 40 blocks, chained with cross links inside each block and
+    /// one link in fifty to the next block.
+    pub(crate) fn ibex_sized() -> helion_targets::view::ImplView {
+        use helion_ir::{CellKind, PortDir, intern};
+        let (blocks, per) = (40usize, 400usize);
+        let mut d = helion_ir::Design::new("ibex_sized");
+        d.add_port("clk", PortDir::In);
+        let cell = |b: usize, k: usize| format!("u_b{b}_c{k}");
+        for b in 0..blocks {
+            d.instances.push(helion_ir::Instance { name: intern(&format!("u_b{b}")), module: intern("blk"), conns: Vec::new(), attrs: helion_ir::Attrs::default() });
+            for k in 0..per {
+                let c = cell(b, k);
+                let ff = k % 4 == 3;
+                d.add_cell(&c, if ff { CellKind::Hff } else { CellKind::Lut6 { init: 0x8 } });
+                d.connect(&format!("{c}_o"), &c, if ff { "Q" } else { "O" });
+                if k > 0 {
+                    d.connect(&format!("{}_o", cell(b, k - 1)), &c, if ff { "D" } else { "I0" });
+                }
+                if ff {
+                    d.connect("clk", &c, "C");
+                } else {
+                    d.connect(&format!("{}_o", cell(b, (k * 31 + 7) % per)), &c, "I1");
+                    if k % 50 == 0 {
+                        d.connect(&format!("{}_o", cell((b + 1) % blocks, k + 1)), &c, "I2");
+                    }
+                }
+            }
+        }
+        let mut v = helion_targets::view::ImplView::empty(helion_targets::Family::Xilinx7, "xc7z020clg484-1", helion_targets::view::Stage::Routed);
+        v.schematic.push(helion_targets::view::SchematicNetlist::from_ir(
+            &d,
+            helion_targets::view::NetlistStage::Synthesized,
+            helion_targets::view_xilinx7::primitive_of,
+            helion_targets::view_xilinx7::is_output_pin,
+        ));
+        v
+    }
+
+    /// Guard (G24): selecting a cell on an Ibex-sized sheet rebuilds the
+    /// view within one 60 Hz frame (it took 130-185 ms on Ibex).
+    #[test]
+    fn a_click_on_an_ibex_sized_sheet_draws_within_a_frame() {
+        if cfg!(debug_assertions) {
+            eprintln!("skipped: frame time is measured on a release build");
+            return;
+        }
+        let mut s = init();
+        s.center = crate::state::CenterPane::Schematic;
+        s.runs.impl_view = Some(ibex_sized());
+        s.schematic.stage = Some(helion_targets::view::NetlistStage::Synthesized);
+        // Stay at 100% so the cells mount.
+        s.schematic.fit_pending = false;
+        let mut rt = harness_with(s);
+        for i in 0..3 {
+            rt.frame(i as f64 / 60.0);
+        }
+        let live = schematic_netlist(&rt.state).expect("netlist");
+        assert_eq!(live.cells.len(), 16_000);
+        let layout = SchemLayout::of(&live, &rt.state.schematic);
+        let mut near: Vec<(&String, &[f32; 4])> = layout.cells.iter().collect();
+        near.sort_by(|a, b| (a.1[0] + a.1[1]).total_cmp(&(b.1[0] + b.1[1])).then(a.0.cmp(b.0)));
+        let picks: Vec<(String, String)> = near.iter().map(|(n, _)| ((*n).clone(), SchemSel::Cell((*n).clone()).key())).filter(|(_, k)| rt.find(k).is_some()).take(2).collect();
+        assert_eq!(picks.len(), 2, "cells near the origin mount at 100%");
+        // The first click of a fresh process shapes the selection's text
+        // once; a click after that is the steady cost G24 measured.
+        for (_, key) in &picks {
+            tap(&mut rt, key);
+        }
+        let mut worst = std::time::Duration::ZERO;
+        for i in 0..8 {
+            let t = std::time::Instant::now();
+            tap(&mut rt, &picks[i % 2].1);
+            worst = worst.max(t.elapsed());
+        }
+        assert_eq!(rt.state.schematic.selected, Some(SchemSel::Cell(picks[1].0.clone())), "the clicks select");
+        eprintln!("worst click on an Ibex-sized sheet: {worst:?}");
+        assert!(worst < std::time::Duration::from_millis(16), "a click took {worst:?}");
+    }
+
+    /// Whether segment `a`-`b` passes through the inside of rect `r`.
+    fn crosses(a: [f32; 2], b: [f32; 2], r: [f32; 4]) -> bool {
+        let (lo_x, hi_x) = (a[0].min(b[0]), a[0].max(b[0]));
+        let (lo_y, hi_y) = (a[1].min(b[1]), a[1].max(b[1]));
+        hi_x > r[0] + 0.5 && lo_x < r[0] + r[2] - 0.5 && hi_y > r[1] + 0.5 && lo_y < r[1] + r[3] - 0.5
+    }
+
+    /// The live view of `d` as a run's synthesized stage (drivers first).
+    fn synthesized(d: &helion_ir::Design) -> LiveNetlist {
+        LiveNetlist::from_netlist(&helion_targets::view::SchematicNetlist::from_ir(
+            d,
+            helion_targets::view::NetlistStage::Synthesized,
+            helion_targets::view_xilinx7::primitive_of,
+            helion_targets::view_xilinx7::is_output_pin,
+        ))
+    }
+
+    /// Guard (G110): a leg between a cell inside an expanded block and the
+    /// block's outline runs on the block's own tracks to a terminal on the
+    /// outline, so no wire passes under a cell. It used to take the short
+    /// way across the block's other cells.
+    #[test]
+    fn no_wire_runs_under_a_cell_inside_an_expanded_block() {
+        use helion_ir::CellKind;
+        // Block u_b holds two chains a0 -> m0 -> z0 and a1 -> m1 -> z1; s
+        // outside feeds z0, and a0 also feeds t outside.
+        let mut d = helion_ir::Design::new("t");
+        d.instances.push(helion_ir::Instance { name: helion_ir::intern("u_b"), module: helion_ir::intern("blk"), conns: Vec::new(), attrs: helion_ir::Attrs::default() });
+        for c in ["u_b_a0", "u_b_m0", "u_b_z0", "u_b_a1", "u_b_m1", "u_b_z1", "s", "t"] {
+            d.add_cell(c, CellKind::Lut6 { init: 2 });
+            d.connect(&format!("{c}_o"), c, "O");
+        }
+        for (from, to, pin) in [("u_b_a0", "u_b_m0", "I0"), ("u_b_m0", "u_b_z0", "I0"), ("u_b_a1", "u_b_m1", "I0"), ("u_b_m1", "u_b_z1", "I0"), ("s", "u_b_z0", "I1"), ("u_b_a0", "t", "I0")] {
+            d.connect(&format!("{from}_o"), to, pin);
+        }
+        let live = synthesized(&d);
+        let layout = SchemLayout::of(&live, &SchematicState::new());
+        let into = layout.wires.iter().find(|w| w.ends == ("s".to_string(), "u_b_z0".to_string())).expect("s -> z0");
+        let out = layout.wires.iter().find(|w| w.ends == ("u_b_a0".to_string(), "t".to_string())).expect("a0 -> t");
+        assert!(into.tail > 0 && out.head > 0, "the legs inside the block are their own part of the wire");
+        let b = layout.blocks["u_b"];
+        assert!((into.pts[into.pts.len() - 1 - into.tail][0] - b[0]).abs() < 0.01, "the wire meets the block on its outline");
+        for w in &layout.wires {
+            for seg in w.pts.windows(2) {
+                for (name, r) in &layout.cells {
+                    if *name != w.ends.0 && *name != w.ends.1 {
+                        assert!(!crosses(seg[0], seg[1], *r), "{} ({} -> {}) runs under {name}: {seg:?}", w.name, w.ends.0, w.ends.1);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Guard (G109): the bits of a bus draw as one thick wire: they share a
+    /// track in each channel instead of taking one track per bit.
+    #[test]
+    fn a_bus_draws_as_one_thick_wire() {
+        use helion_ir::CellKind;
+        // An 8-bit counter after synthesis: flop k drives cnt_k into LUT k,
+        // which drives nxt_k back into the flop.
+        let mut d = helion_ir::Design::new("t");
+        d.add_port("clk", helion_ir::PortDir::In);
+        for k in 0..8 {
+            let (ff, lut) = (format!("ff{k}"), format!("lut{k}"));
+            d.add_cell(&ff, CellKind::Hff);
+            d.add_cell(&lut, CellKind::Lut6 { init: 6 });
+            d.connect(&format!("cnt_{k}"), &ff, "Q");
+            d.connect(&format!("cnt_{k}"), &lut, "I0");
+            d.connect(&format!("nxt_{k}"), &lut, "O");
+            d.connect(&format!("nxt_{k}"), &ff, "D");
+            d.connect("clk", &ff, "C");
+        }
+        let live = synthesized(&d);
+        assert_eq!(live.bus.get("cnt_3").map(String::as_str), Some("cnt"));
+        assert!(!live.bus.contains_key("clk"));
+        let layout = SchemLayout::of(&live, &SchematicState::new());
+        let cnt: Vec<&SchemWire> = layout.wires.iter().filter(|w| w.name.starts_with("cnt_")).collect();
+        assert_eq!(cnt.len(), 8);
+        assert!(cnt.iter().all(|w| w.bus), "bus bits draw thick");
+        let tracks: std::collections::BTreeSet<i64> = cnt
+            .iter()
+            .flat_map(|w| w.pts.windows(2).filter(|s| (s[0][0] - s[1][0]).abs() < 0.01 && (s[0][1] - s[1][1]).abs() > 0.01).map(|s| (s[0][0] * 100.0).round() as i64))
+            .collect();
+        // The feedback crosses two channels: one track in each for all 8 bits.
+        assert!(tracks.len() <= 2, "one track per channel for the bus, not one per bit: {tracks:?}");
+    }
+
+    /// Guard (G105, G106): on the RTL sheet a constant is written on the pin
+    /// that reads it, and a pin reading part of a net gets a ripper
+    /// labelled with the bits it takes.
+    #[test]
+    fn the_rtl_sheet_writes_constants_on_pins_and_rips_part_net_reads() {
+        let rtl = helion_sv::synth_sv_v2("module s(input clk, input [7:0] a, output reg [3:0] q, output reg [7:0] r);\n always @(posedge clk) begin\n q <= a[7:4];\n r <= r ^ 8'h5a;\n end\nendmodule\n", "s.sv", None).expect("synth").rtl;
+        let mut v = helion_targets::view::ImplView::empty(helion_targets::Family::Xilinx7, "xc7z020clg484-1", helion_targets::view::Stage::Routed);
+        v.schematic.push(helion_targets::view::SchematicNetlist::from_ir(&rtl, helion_targets::view::NetlistStage::Rtl, helion_targets::view_xilinx7::primitive_of, helion_targets::view_xilinx7::is_output_pin));
+        let mut s = init();
+        s.center = crate::state::CenterPane::Schematic;
+        s.runs.impl_view = Some(v);
+        s.schematic.stage = Some(helion_targets::view::NetlistStage::Rtl);
+        s.schematic.fit_pending = false;
+        let live = schematic_netlist(&s).expect("netlist");
+        assert!(!live.cells.iter().any(|c| c.prim == "RTL_CONST"));
+        let xor = live.cells.iter().find(|c| c.prim == "RTL_XOR").unwrap_or_else(|| panic!("no xor: {:?}", live.cells.iter().map(|c| (&c.name, &c.prim)).collect::<Vec<_>>())).name.clone();
+        let k = live.consts.get(&xor).expect("the xor writes its constant");
+        assert!(k.len() == 1 && k[0].ends_with("=8'b01011010"), "{k:?}");
+        assert_eq!(live.taps.get(&("a".to_string(), "q".to_string())), Some(&vec!["a[7:4]".to_string()]));
+        let layout = SchemLayout::of(&live, &s.schematic);
+        let w = layout.wires.iter().find(|w| w.name == "a" && w.ends.1 == "q").expect("a -> q");
+        assert_eq!(w.tap.as_deref(), Some("a[7:4]"));
+        assert!(w.bus, "a word net draws thick");
+        let mut rt = harness_with(s);
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find(&format!("schematic-const-{}-0", slug(&xor))).is_some(), "the constant is on the sheet");
+        assert!(rt.find(&format!("schematic-tap-{}-{}", slug("a"), slug("q"))).is_some(), "the ripper is on the sheet");
     }
 
     #[test]
