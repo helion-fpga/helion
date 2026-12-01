@@ -79,9 +79,18 @@ def check_old_logs_still_parse():
     assert r["slack_ns"] == 3.0, r["slack_ns"]
 
 
+def check_g6_target_is_vivados_fmax():
+    """G68: targets.json once held G6 at 50 MHz while the ledger and Vivado's
+    own Ibex result are 38.9 MHz; a target that drifts from its gap passes or
+    fails for the wrong reason."""
+    targets = json.load(open(os.path.join(HERE, "targets.json")))
+    g6 = [t for t in targets if t["gap"] == "G6"]
+    assert g6 and all(t["metric"] == "fmax_mhz" and t["min"] == 38.9 for t in g6), g6
+
+
 def main():
     for fn in (check_emitter_and_parser_agree, check_parser_reads_summary,
-               check_missing_key_is_loud, check_old_logs_still_parse):
+               check_missing_key_is_loud, check_old_logs_still_parse, check_g6_target_is_vivados_fmax):
         fn()
         print(f"ok  {fn.__name__}")
     return 0
