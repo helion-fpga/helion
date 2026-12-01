@@ -1634,3 +1634,101 @@ fn ibex_alu_bneg_fusion() {
     );
     assert_eq!(s.depth, 9, "ibex_alu depth stays 9");
 }
+
+// G128 (Dec 1, 2026): nested sync resets that load the same value share
+// the one SR pin. `if (!rstn) q <= 0; else if (clear) q <= 0; else if (en)
+// q <= q + d;` must put `~rstn | clear` on SR (one shared OR LUT) and
+// `en` on CE, with the per-bit clear mux gone from D: 8 adder S LUTs +
+// 1 SR LUT = 9, not 8 + 8 clear muxes + 1 NOT = 17. Values pin the
+// semantics: reset and clear both load 0, enable loads the sum, hold
+// keeps q.
+#[test]
+fn nested_same_value_sync_resets_share_one_sr_pin() {
+    use helion_sim::Sim;
+    let mut d = synth(
+        "module t(input logic clk, rstn, clear, en, input logic [7:0] d, output logic [7:0] q);
+           always_ff @(posedge clk) begin
+             if (!rstn) q <= 8'h00;
+             else if (clear) q <= 8'h00;
+             else if (en) q <= q + d;
+           end
+         endmodule",
+        "t",
+    );
+    let pins = d.pin_index();
+    let ffs: Vec<&str> = d
+        .cells
+        .iter()
+        .filter(|c| matches!(c.kind, CellKind::Hff))
+        .map(|c| resolve(c.name))
+        .collect();
+    assert_eq!(ffs.len(), 8, "8-bit counter");
+    let srs: std::collections::HashSet<&str> = ffs
+        .iter()
+        .map(|f| pins.net_on(f, "SR").map(resolve).expect("SR pin"))
+        .collect();
+    assert_eq!(srs.len(), 1, "all 8 flops share one SR net, got {srs:?}");
+    for f in &ffs {
+        assert_eq!(pins.net_on(f, "CE").map(resolve), Some("en"), "{f} CE");
+    }
+    let luts = count(&d, |k| matches!(k, CellKind::Lut6 { .. }));
+    assert_eq!(luts, 9, "8 adder S LUTs + 1 shared SR LUT, got {luts}");
+
+    bit_blast_ports(&mut d);
+    let mut sim = Sim::new(&d);
+    let drive = |sim: &mut Sim, name: &str, v: bool| {
+        sim.drive_input(name, v).unwrap_or_else(|e| panic!("drive {name}: {e}"));
+    };
+    let drive_bus = |sim: &mut Sim, v: u64| {
+        for i in 0..8 {
+            sim.drive_input(&format!("d_{i}"), (v >> i) & 1 == 1)
+                .unwrap_or_else(|e| panic!("drive d_{i}: {e}"));
+        }
+    };
+    let sample_q = |sim: &Sim| -> u64 {
+        let mut v = 0u64;
+        for i in 0..8 {
+            let bit = sim.sample(&format!("q_{i}")).unwrap_or_else(|| panic!("sample q_{i}"));
+            v |= (bit & 1) << i;
+        }
+        v
+    };
+    // Reset loads 0.
+    drive(&mut sim, "rstn", false);
+    drive(&mut sim, "clear", false);
+    drive(&mut sim, "en", false);
+    drive_bus(&mut sim, 0);
+    sim.step_posedge(10);
+    assert_eq!(sample_q(&sim), 0, "reset loads 0");
+    // Enable loads the sum.
+    drive(&mut sim, "rstn", true);
+    drive(&mut sim, "en", true);
+    drive_bus(&mut sim, 5);
+    sim.step_posedge(10);
+    assert_eq!(sample_q(&sim), 5, "en loads q+d");
+    drive_bus(&mut sim, 3);
+    sim.step_posedge(10);
+    assert_eq!(sample_q(&sim), 8, "en accumulates");
+    // Hold keeps q.
+    drive(&mut sim, "en", false);
+    drive_bus(&mut sim, 0xff);
+    sim.step_posedge(10);
+    assert_eq!(sample_q(&sim), 8, "en=0 holds q");
+    // Clear loads 0 even with en low.
+    drive(&mut sim, "clear", true);
+    sim.step_posedge(10);
+    assert_eq!(sample_q(&sim), 0, "clear loads 0");
+    // Clear wins over enable.
+    drive(&mut sim, "clear", true);
+    drive(&mut sim, "en", true);
+    drive_bus(&mut sim, 7);
+    sim.step_posedge(10);
+    assert_eq!(sample_q(&sim), 0, "clear beats en");
+    // Reset wins over everything.
+    drive(&mut sim, "rstn", false);
+    drive(&mut sim, "clear", false);
+    drive(&mut sim, "en", true);
+    drive_bus(&mut sim, 9);
+    sim.step_posedge(10);
+    assert_eq!(sample_q(&sim), 0, "reset beats en");
+}

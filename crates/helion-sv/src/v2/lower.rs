@@ -1523,15 +1523,109 @@ impl<'a> Blaster<'a> {
     /// top: `(select literal, value, rest)` when the outermost select is a
     /// mux with a constant arm (`if (rst) q <= K; else ...`), the flop
     /// loading `value` while the select is 1 and `rest` (a node and bit)
-    /// otherwise. Only the outermost mux counts: a reset under an enable
-    /// must not override it, and the SR pin does.
-    fn sync_reset(&mut self, n: N, i: u32) -> Result<Option<(Lit, bool, N, u32)>, String> {
+    /// otherwise. A reset under an enable must not override it, so the
+    /// extraction stops at the first mux with no constant arm (the
+    /// enable mux), and the SR pin does the rest.
+    ///
+    /// G128: nested sync resets that load the same value share the one
+    /// SR pin. `rst ? v : (clear ? v : rest)` loads `v` exactly when
+    /// `rst | clear`, and SR wins over CE on the flop, so the merged
+    /// select `rst | clear` with the same value is exactly equivalent
+    /// and the per-bit `clear ? v : data` mux in front of D disappears.
+    /// Only same-valued nests in the else arm merge; a different value,
+    /// or a nested mux with no constant arm, stops the chain and the
+    /// rest keeps its mux.
+    ///
+    /// Merging only pays when the merged SR pin is shared by at least
+    /// `merge_min` flops: a merged SR with fewer users folds back
+    /// into D (the fold-back below) and costs a LUT instead of
+    /// removing one, sometimes by breaking another flop's CE sharing
+    /// (hamming `out_v`: its merged SR folded back and q's CE lost
+    /// the shared out_v D net, +1; quad_enc `dir_up`, popcount,
+    /// rot_mm `do_rot` likewise). The caller counts each chain
+    /// prefix over all live register bits first (see `lower`) and
+    /// passes those counts in; a level merges only when its prefix
+    /// is shared widely enough. A level whose select equals the
+    /// running select is free (the inner mux is redundant) and
+    /// always merges. A nested select that is the flop's own Q
+    /// (a self-clear, `if (q) q <= 0`) ends the chain: it puts Q on
+    /// the SR pin of a single flop.
+    fn sync_reset(
+        &mut self,
+        n: N,
+        i: u32,
+        q: Lit,
+        counts: &std::collections::HashMap<(Vec<Lit>, bool), usize>,
+        merge_min: usize,
+    ) -> Result<Option<(Lit, bool, N, u32)>, String> {
+        let Some((selects, v, rests)) = self.reset_chain(n, i, q)? else {
+            return Ok(None);
+        };
+        let mut sel = selects[0];
+        let mut level = 0;
+        for k in 1..selects.len() {
+            if selects[k] == sel {
+                level = k;
+                continue;
+            }
+            let prefix = (selects[..=k].to_vec(), v);
+            if counts.get(&prefix).copied().unwrap_or(0) < merge_min {
+                break;
+            }
+            sel = self.aig.or(sel, selects[k]);
+            level = k;
+        }
+        let (rest, ri) = rests[level];
+        Ok(Some((sel, v, rest, ri)))
+    }
+
+    /// The chain of same-valued sync resets in bit `i` of `n`: the
+    /// selects from the outermost mux inward, the loaded value, and
+    /// the rest after each level (`rests[0]` is the rest after the
+    /// outermost mux alone). Stops at the first mux with a different
+    /// value, a self-Q select, or no constant arm.
+    fn reset_chain(
+        &mut self,
+        n: N,
+        i: u32,
+        q: Lit,
+    ) -> Result<Option<(Vec<Lit>, bool, Vec<(N, u32)>)>, String> {
+        let (sel, v, mut rest, mut ri) = match self.sync_reset_one(n, i)? {
+            Some(t) => t,
+            None => return Ok(None),
+        };
+        let mut selects = vec![sel];
+        let mut rests = vec![(rest, ri)];
+        loop {
+            // Thread the effective bit index (ri) through: the rest node
+            // sits at the bit sync_reset_one descended to (through a
+            // Slice/Concat), not at the original i. Passing the stale
+            // i indexes a 1-bit constant arm out of range (G66).
+            let Some((sel2, v2, rest2, ri2)) = self.sync_reset_one(rest, ri)? else {
+                break;
+            };
+            if v2 != v {
+                break;
+            }
+            if sel2 == q || sel2 == q ^ 1 {
+                break;
+            }
+            selects.push(sel2);
+            rests.push((rest2, ri2));
+            rest = rest2;
+            ri = ri2;
+        }
+        Ok(Some((selects, v, rests)))
+    }
+
+    /// One level of `sync_reset`: the outermost mux with a constant arm.
+    fn sync_reset_one(&mut self, n: N, i: u32) -> Result<Option<(Lit, bool, N, u32)>, String> {
         let dag = &self.flat.dag;
         match dag.op(n).clone() {
-            Op::Slice(a, lo) => self.sync_reset(a, lo + i),
+            Op::Slice(a, lo) => self.sync_reset_one(a, lo + i),
             Op::Concat(parts) => {
                 let (p, k) = concat_part(dag, &parts, i)?;
-                self.sync_reset(p, k)
+                self.sync_reset_one(p, k)
             }
             Op::Mux(s, a, b) => {
                 let ca = const_bit(dag, a, i)?;
@@ -2637,6 +2731,26 @@ pub fn lower(flat: &Flat) -> Result<(Design, Stats, Vec<String>), String> {
         sr: Option<(Lit, bool)>,
     }
     let mut reg_bits: Vec<RegBit> = Vec::new();
+    // A control shared by fewer than this many flops folds back into D.
+    const CE_MIN_FLOPS: usize = 4;
+    // G128: count each same-valued reset chain prefix over all live
+    // register bits, so `sync_reset` merges a nested reset only when
+    // its select prefix is shared by at least CE_MIN_FLOPS flops.
+    // `live_regs` is cloned because the chain walk builds AIG nodes.
+    let mut merge_counts: std::collections::HashMap<(Vec<Lit>, bool), usize> =
+        std::collections::HashMap::new();
+    for &(sig, bit) in &bl.live_regs.clone() {
+        let Drv::Reg(ri) = flat.sigs[sig as usize].drv[bit as usize] else {
+            continue;
+        };
+        let r = &flat.regs[ri as usize];
+        let q = bl.sig_bit[&(sig, bit)];
+        if let Some((selects, v, _)) = bl.reset_chain(r.d, bit, q)? {
+            for k in 1..selects.len() {
+                *merge_counts.entry((selects[..=k].to_vec(), v)).or_default() += 1;
+            }
+        }
+    }
     // Every hard cell is built; its inputs are roots. A clock pin resolves
     // through `clock_shape` (a gated clock becomes its root clock, and the
     // gate's enables fold into the cell's enable pins); every other pin is
@@ -2693,7 +2807,15 @@ pub fn lower(flat: &Flat) -> Result<(Design, Stats, Vec<String>), String> {
         // act while the gate is shut).
         let has_arst = r.arst.is_some() && r.arst_mask[bit as usize];
         let srst = match xil && !has_arst && enables.is_empty() {
-            true => bl.sync_reset(r.d, bit)?,
+            // The flop's own Q lit guards the chain against self-clears;
+            // the prefix counts gate the merge on sharing (see above).
+            true => bl.sync_reset(
+                r.d,
+                bit,
+                bl.sig_bit[&(sig, bit)],
+                &merge_counts,
+                CE_MIN_FLOPS,
+            )?,
             false => None,
         };
         let (dn, di) = srst.map_or((r.d, bit), |(_, _, n, i)| (n, i));
@@ -2738,7 +2860,6 @@ pub fn lower(flat: &Flat) -> Result<(Design, Stats, Vec<String>), String> {
     // Each enable or reset is a slice control set: one shared by only a few
     // flops costs slice space for nothing, so those keep the mux in front
     // of D. A reset folded back also opens the enable (it wins over CE).
-    const CE_MIN_FLOPS: usize = 4;
     let mut sr_uses: HashMap<Lit, usize> = HashMap::new();
     for (l, _) in reg_bits.iter().filter_map(|rb| rb.sr) {
         *sr_uses.entry(l).or_default() += 1;
