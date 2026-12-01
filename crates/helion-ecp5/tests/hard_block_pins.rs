@@ -337,6 +337,8 @@ fn ebr_and_dsp_pins_route_to_their_drivers_in_the_bitstream() {
 /// An EBR clock on the global clock its flops use takes the same branch
 /// wire: the CIB clock mux beside the RAM selects `G_HPBX0000`, like the
 /// slices' `CLK0`, and the RAM's clock pin is a load of the clock net.
+/// This checks the router's record: the textcfg writer emits no global
+/// clock arcs yet, for slices or RAMs alike (a separate gap).
 #[test]
 fn an_ebr_on_the_global_clock_takes_the_clock_branch() {
     let mut d = Design::new("ebr_clk");
