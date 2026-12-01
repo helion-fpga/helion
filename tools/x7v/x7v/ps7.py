@@ -458,7 +458,8 @@ def run_axi(workdir: str, rtl_files: list[str], tb: str) -> tuple[list[str], lis
     vvp = os.path.join(workdir, "axi.vvp")
     r = subprocess.run(["iverilog", "-g2012", "-o", vvp, tbf, *rtl_files], capture_output=True, text=True)
     if r.returncode == 0:
-        r = subprocess.run(["vvp", "-n", vvp], capture_output=True, text=True, cwd=workdir)
+        from .cosim import zero_init_vpi
+        r = subprocess.run(["vvp", "-n", *zero_init_vpi(workdir), vvp], capture_output=True, text=True, cwd=workdir)
     if r.returncode != 0:
         raise RuntimeError(f"AXI master run failed:\n{(r.stdout + r.stderr)[-3000:]}")
     lines = open(os.path.join(workdir, "axi.log")).read().splitlines()

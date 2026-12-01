@@ -733,6 +733,11 @@ fn program_x7_blocking(job: &ProgramJob, emit: &dyn Fn(HwEvent)) -> HwEvent {
     };
     let bytes = std::fs::metadata(path).map(|m| m.len() as usize).unwrap_or(0);
     emit(HwEvent::Stage { step: 2, label: format!("Loading {}", path.display()) });
+    // The IDE builds without --ignore-timing, so a failing summary here is a
+    // CLI override build; the IDE has no override (G19).
+    if let Err(e) = helion_hw::x7_timing_gate(path) {
+        return fail(format!("program_hw: {e} (from the command line: helion hw program --ignore-timing)"));
+    }
     // Load a copy with a SHUTDOWN preamble so a reload over a running design
     // starts clean (G87); the .bit on disk stays as written.
     let patched = match std::fs::read(path).map_err(|e| e.to_string()).and_then(|b| helion_hw::x7_bit_with_shutdown(&b)) {

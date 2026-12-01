@@ -97,6 +97,18 @@ def vhdl_ports(files: list[str], top: str) -> list[Port]:
 # design in `X7V_DEFINES`, comma separated).
 RTL_SIM = os.environ.get("X7V_RTL_SIM", "iverilog")
 
+def zero_init_vpi(workdir: str) -> list[str]:
+    """`vvp` arguments that load x7v's power-up plug-in (`zero_init.c`, G80):
+    every register and memory word Icarus would start at X starts at 0, the
+    FPGA's INIT, while explicit `'x` stays a don't-care. Without it a design
+    with no reset or initializer is all X on the RTL side and checks nothing."""
+    src = os.path.join(os.path.dirname(__file__), "zero_init.c")
+    r = subprocess.run(["iverilog-vpi", "--name=x7v_zero_init", src], capture_output=True, text=True, cwd=workdir)
+    if r.returncode != 0:
+        raise RuntimeError(f"iverilog-vpi (needs a C compiler) could not build the power-up plug-in:\n{(r.stdout + r.stderr)[-2000:]}")
+    return ["-M", workdir, "-m", "x7v_zero_init"]
+
+
 # Probability per cycle that a reset-like input flips after start-up
 # (`verify --reset-rate`). Lower values give long runs between resets, which
 # a processor needs to get anywhere in its program.
@@ -468,7 +480,8 @@ def run(workdir: str, rtl_files: list[str], top: str, xdc: str, netlist_v: str,
                             os.path.join(workdir, "tb_rtl.v"), *rtl_files], capture_output=True, text=True)
         logs.append(r.stdout + r.stderr)
         if r.returncode == 0:
-            r = subprocess.run(["vvp", "-n", os.path.join(workdir, "rtl.vvp")], capture_output=True, text=True, cwd=workdir)
+            r = subprocess.run(["vvp", "-n", *zero_init_vpi(workdir), os.path.join(workdir, "rtl.vvp")],
+                               capture_output=True, text=True, cwd=workdir)
             logs.append(r.stdout[-2000:] + r.stderr[-2000:])
         if r.returncode != 0:
             res.log = "\n".join(logs)

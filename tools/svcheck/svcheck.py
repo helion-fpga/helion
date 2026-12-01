@@ -450,7 +450,7 @@ def verilate(work: str, files: list[str], tag: str):
     r = subprocess.run(cmd, capture_output=True, text=True, timeout=1800)
     if r.returncode != 0:
         err = [l for l in r.stderr.splitlines() if "%Error" in l]
-        return None, (err or r.stderr.splitlines() or ["verilator failed"])[0]
+        return None, "\n".join(err or r.stderr.splitlines()[:1] or ["verilator failed"])
     r = subprocess.run([os.path.join(obj, "sim")], capture_output=True, text=True, timeout=1800)
     return r.stdout, ""
 
@@ -498,6 +498,19 @@ def check(files: list[str], top: str | None, cycles: int, seed: int, work: str, 
         reg_list = [tuple(l.split()) for l in open(regmap) if l.split()[2] != "-"]
     open(tb, "w").write(bench(nl, clocks, cycles, seed, True, reg_list, pulses=not async_as_sync))
     out, err = verilate(work, [src, nv, tb], "c")
+    internal = []
+    while out is None and reg_list:
+        # The front end names some flops after a register the RTL does not
+        # declare (G54: a block RAM's row-select flop, `mem_bramsel1`). There
+        # is no RTL value to compare them with: leave them out and say so.
+        missing = set(re.findall(r"Can't find definition of '([^']+)'", err))
+        drop = [r for r in reg_list if r[1] in missing or r[1].split(".")[-1] in missing]
+        if not drop:
+            break
+        internal += drop
+        reg_list = [r for r in reg_list if r not in drop]
+        open(tb, "w").write(bench(nl, clocks, cycles, seed, True, reg_list, pulses=not async_as_sync))
+        out, err = verilate(work, [src, nv, tb], "c")
     if out is None:
         return False, notes + [f"co-simulation did not build: {err[:300]}"]
     outs = [p for p, d in nl.ports if d == "out"]
@@ -535,6 +548,8 @@ def check(files: list[str], top: str | None, cycles: int, seed: int, work: str, 
         notes.append("no output bit could be compared")
     ok = not notes
     tail = " (reset held at start-up only: asynchronous resets are built as synchronous)" if async_as_sync else ""
+    if internal:
+        tail += f"; {len(internal)} flops not compared, no RTL register ({', '.join(sorted({r[1] for r in internal})[:4])})"
     return ok, notes + ([] if not ok else [f"{compared} output samples equal over {cycles} cycles{tail}"])
 
 
