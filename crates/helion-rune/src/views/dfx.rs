@@ -649,7 +649,11 @@ pub fn tcl_verb(s: &mut AppState, name: &str, args: &[String]) -> Result<String,
 
 /// Scene fixture: a real two-module DFX run over generated temp sources.
 pub fn scene_fill(s: &mut AppState) {
-    let dir = std::env::temp_dir().join("helion-rune-scenes").join("dfx");
+    // One dir per call: parallel builds of this scene rewrote the sources
+    // and the run's output under each other (G26).
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join("helion-rune-scenes").join(format!("dfx-{}-{seq}", std::process::id()));
     let _ = std::fs::create_dir_all(&dir);
     let top = dir.join("top.v");
     let inv = dir.join("rm_inv.v");
@@ -678,7 +682,7 @@ mod tests {
     fn dfx_verbs_build_a_partition_and_run_it_off_thread() {
         let mut s = AppState::demo();
         scene_fill(&mut s);
-        let dir = std::env::temp_dir().join("helion-rune-scenes").join("dfx");
+        let dir = s.dfx.partitions[0].modules[0].sources[0].parent().unwrap().to_path_buf();
         s.dfx = DfxState::default();
         s.runs.source = Some(dir.join("top.v"));
         assert!(launch(&mut s).is_err(), "no partition yet");

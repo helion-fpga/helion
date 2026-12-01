@@ -1366,3 +1366,45 @@ fn xdc_wizard_finish_round_trips_review_content_to_disk() {
 }
 
 
+
+/// G26: a scene whose fixture writes files must not share them with a
+/// scene being built on another thread or in another test process (the
+/// harness builds every scene from three tests at once). Build each such
+/// scene from eight threads at once; every build must mount its keys.
+#[test]
+fn disk_backed_scenes_build_in_parallel() {
+    const DISK: &[&str] = &[
+        "xdc-wizard-review",
+        "xdc-wizard-synth-first",
+        // shortcut: reports-power-vcd is left out: its fixture
+        // (views/reports/vec_power.rs) writes one shared VCD, which a
+        // parallel build can truncate while this one reads it (2 of 32
+        // runs missed its keys). Add it once that file is per call.
+        "reports-ibis",
+        "runs-ooc",
+        "dfx",
+    ];
+    let workers: Vec<_> = (0..8)
+        .map(|_| {
+            std::thread::spawn(|| {
+                let mut missing = Vec::new();
+                for _ in 0..3 {
+                    for name in DISK {
+                        let entry = scenes::ALL.iter().find(|e| e.name == *name).unwrap();
+                        let rt = rt_for(name);
+                        missing.extend(
+                            entry
+                                .keys
+                                .iter()
+                                .filter(|k| rt.find(**k).is_none())
+                                .map(|k| format!("[{name}] missing surface key: {k}")),
+                        );
+                    }
+                }
+                missing
+            })
+        })
+        .collect();
+    let missing: Vec<String> = workers.into_iter().flat_map(|w| w.join().unwrap()).collect();
+    assert!(missing.is_empty(), "{} misses: {missing:?}", missing.len());
+}

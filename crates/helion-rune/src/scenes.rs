@@ -2364,7 +2364,11 @@ pub fn xdc_wizard_rows_for(s: &mut AppState, name: &str, port: &str, period_ns: 
 pub fn xdc_wizard_review(s: &mut AppState) {
     xdc_wizard_design(s);
     xdc_wizard_rows(s);
-    let dir = std::env::temp_dir().join("helion-rune-scene-xdc");
+    // One dir per call: a parallel build of this scene removed the dir
+    // between this one's create and write, so the write failed (G26).
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join("helion-rune-scenes").join(format!("xdc-{}-{seq}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::create_dir_all(&dir);
     s.project.location = dir.display().to_string();
