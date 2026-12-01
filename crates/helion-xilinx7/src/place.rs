@@ -669,6 +669,10 @@ pub fn place_with_pools(
         .filter_map(|(n, s)| parse_site_xy(s).map(|xy| (n.clone(), xy)))
         .collect();
     let mut replicated = packed.clone();
+    // G42: a control flop with wide fabric fanout is first split into copies
+    // with bounded load counts, before the hard-block grouping runs (which
+    // only moves sinks belonging to a block group).
+    crate::pack::replicate_wide_fabric_fanout(&mut replicated);
     crate::pack::replicate_hard_block_drivers(&mut replicated, &|n| site_xy.get(n).copied());
     out.packed = replicated.clone();
     let packed = &replicated;
