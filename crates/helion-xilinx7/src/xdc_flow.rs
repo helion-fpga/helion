@@ -232,6 +232,40 @@ fn clock_periods(packed: &crate::pack::Packed7, pin_period: u32, fclk: &HashMap<
                 periods.insert(dom.clone(), (src as u64 * c.divclk_divide as u64 * o / m) as u32);
                 return false;
             }
+            // G129: a clock made by a LUT. After mapping, a gated clock is
+            // `clk & en` in a LUT; the buffer output is buffered and runs at
+            // the same period as the clock the LUT gates. The period is
+            // taken from the LUT's own clock input, which must already be
+            // known (pads, FCLKs and CMT outputs are resolved first, and
+            // the loop retries). A LUT whose inputs carry no known clock is
+            // not timed rather than timed against an invented period.
+            if let Some(l) = packed.luts.iter().find(|l| l.output_net == b.in_net) {
+                // The LUT's inputs are the nets as packed, which for a pad
+                // clock is the pad net (`clk`), not the buffered domain name
+                // (`clk_bufg`) `periods` is keyed by. A pad input therefore
+                // carries the XDC period; any other input is looked up by
+                // its own domain, and an enable/free input carries no clock
+                // and is skipped.
+                let src = l
+                    .input_nets
+                    .iter()
+                    .flatten()
+                    .filter_map(|n| {
+                        if pads.contains(n.as_str()) {
+                            Some(pin_period)
+                        } else {
+                            periods.get(n.as_str()).copied().or_else(|| fclk.get(n.as_str()).copied())
+                        }
+                    })
+                    .min();
+                match src {
+                    Some(p) => {
+                        periods.insert(dom.clone(), p);
+                        return false;
+                    }
+                    None => return true,
+                }
+            }
             let Some(f) = packed.ffs.iter().find(|f| f.q_net == b.in_net) else { return true };
             let Some(&src) = periods.get(&f.clk_net) else { return true };
             let toggles = f.ce_net.is_none()
@@ -860,6 +894,54 @@ mod tests {
 
     const PAD: &str = "create_clock -period 3.000 -name gclk [get_ports gclk]";
     const FCLK: &str = "create_clock -period 10.000 -name fclk0 [get_pins ps7/FCLKCLK[0]]";
+
+    /// G129: the timing half. A clock made by a LUT (`clk & en`) is given
+    /// the period of the pad clock it gates, so it is timed rather than
+    /// refused with "its period is unknown". The enable input carries no
+    /// clock and must not change the answer.
+    #[test]
+    fn lut_driven_clock_takes_its_source_period() {
+        use crate::pack::{IobDir, PackedBufg, PackedIob, PackedLut};
+        let mut p = crate::pack::Packed7::default();
+        // As `insert_clock_spine` builds it: the pad's IOB drives `<port>_ibuf`.
+        let iob = |name: &str, port: &str, loc: &str| PackedIob {
+            name: name.into(), port: port.into(), dir: IobDir::In, net: format!("{port}_ibuf"),
+            loc: Some(loc.into()), iostandard: "LVCMOS33".into(), drive: None, slew: None,
+        };
+        p.iobs.push(iob("clk_ibuf", "clk", "Y9"));
+        p.iobs.push(iob("en_ibuf", "en", "T22"));
+        p.bufgs.push(PackedBufg { name: "bufg_clk".into(), in_net: "clk_ibuf".into(), out_net: "clk_bufg".into(), ..Default::default() });
+        // gate = clk & en, buffered into the domain `gate_bufg`.
+        p.luts.push(PackedLut {
+            name: "gate".into(),
+            init: 0x8888_8888_8888_8888,
+            // As packed for the real design: the LUT reads the buffered clock.
+            input_nets: [Some("clk_bufg".into()), Some("en_ibuf".into()), None, None, None, None],
+            output_net: "gate".into(),
+        });
+        p.bufgs.push(PackedBufg { name: "bufg_gate".into(), in_net: "gate".into(), out_net: "gate_bufg".into(), ..Default::default() });
+        // A flop clocked by each domain: `clock_domains` reports what clocks
+        // the design actually uses.
+        p.ffs.push(crate::pack::PackedFf {
+            name: "ff_a".into(), d_net: "d".into(), q_net: "qa".into(), clk_net: "clk_bufg".into(),
+            ce_net: None, sr_net: None, init: false, srval: false, sr_async: false,
+        });
+        p.ffs.push(crate::pack::PackedFf {
+            name: "ff_b".into(), d_net: "d".into(), q_net: "qb".into(), clk_net: "gate_bufg".into(),
+            ce_net: None, sr_net: None, init: false, srval: false, sr_async: false,
+        });
+        // Both ways a gated clock reaches the LUT in practice: reading the
+        // buffered clock (what the packer emits when the source is a BUFG
+        // output) and reading the raw pad net (`clk`, which is what the
+        // zedbit lutclk run produces). Both must resolve to the pad period.
+        for input in ["clk_bufg", "clk"] {
+            p.luts[0].input_nets[0] = Some(input.into());
+            let periods = clock_periods(&p, 10_000, &HashMap::new())
+                .unwrap_or_else(|e| panic!("a LUT-gated clock (reading {input}) must be timed, not refused: {e}"));
+            assert_eq!(periods.get("gate_bufg").copied(), Some(10_000), "reading {input}: {periods:?}");
+            assert_eq!(periods.get("clk_bufg").copied(), Some(10_000), "reading {input}: {periods:?}");
+        }
+    }
 
     #[test]
     fn pad_period_ignores_a_ps7_clock_in_either_order() {
