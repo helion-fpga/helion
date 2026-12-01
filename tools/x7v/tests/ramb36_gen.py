@@ -87,7 +87,8 @@ for k, (n, w, mode, wm) in enumerate(r18):
     v.append(f"  RAMB18E1 #({', '.join(ps)}) q{k}(")
     v.append(f"    .CLKARDCLK(cb), .CLKBWRCLK(cb), .ENARDEN(c[{s}]), .ENBWREN(c[{s + 1}]), .REGCEAREGCE(1'b0), .REGCEB(1'b0),")
     v.append(f"    .RSTRAMARSTRAM(c[{s + 2}] & c[{s + 3}]), .RSTRAMB(c[{s + 3}] & c[{s + 4}]), .RSTREGARSTREG(1'b0), .RSTREGB(1'b0),")
-    v.append(f"    .ADDRARDADDR(c[{s + 20}:{s + 7}]), .ADDRBWRADDR(c[{s + 35}:{s + 22}]), .WEA(c[{s + 6}:{s + 5}]), .WEBWE(c[{s + 12}:{s + 9}]),")
+    wea = "2'b00" if mode == "SDP" else f"c[{s + 6}:{s + 5}]"  # Vivado DRC REQP-1931: SDP WEA unconnected or GND
+    v.append(f"    .ADDRARDADDR(c[{s + 20}:{s + 7}]), .ADDRBWRADDR(c[{s + 35}:{s + 22}]), .WEA({wea}), .WEBWE(c[{s + 12}:{s + 9}]),")
     v.append(f"    .DIADI(c[{s + 30}:{s + 15}]), .DIBDI(c[{s + 45}:{s + 30}]), .DIPADIP(c[{s + 2}:{s + 1}]), .DIPBDIP(c[{s + 4}:{s + 3}]),")
     v.append(f"    .DOADO(doa{k}), .DOBDO(dob{k}), .DOPADOP(dopa{k}), .DOPBDOP(dopb{k}));")
     v.append(f"  assign led[{k}] = ^{{doa{k}, dob{k}, dopa{k}, dopb{k}}};")
@@ -96,3 +97,69 @@ v.append("endmodule")
 open(f"{out}/rtl/ramb18_probe.sv", "w").write("\n".join(v) + "\n")
 open(f"{out}/rtl/ramb18_probe.xdc", "w").write("\n".join(x) + "\n")
 print("ramb18_probe")
+
+# ---- One-hot INIT_A/B and SRVAL_A/B (initab_probe): each RAM sets one bit
+# per value, so the decoded ZINIT/ZSRVAL bits name exactly where Vivado puts
+# that bit. RAMB36 at port widths 9 and 18 (36 RAMs each: bit j and its
+# rotations), RAMB18 at widths 1 and 2 (18 each).
+cells = [("RAMB36E1", 36, w, j) for w in (9, 18) for j in range(36)] + [("RAMB18E1", 18, w, j) for w in (1, 2) for j in range(18)]
+v = ["module initab_probe(input logic clk, output logic [7:0] led);",
+     "  logic cb; BUFG ubin(.I(clk), .O(cb));",
+     "  logic [63:0] c = '0; always_ff @(posedge cb) c <= c + 64'h9E3779B97F4A7C15;",
+     f"  logic [{len(cells) - 1}:0] x;"]
+for i, (prim, n, w, j) in enumerate(cells):
+    ps = [f".READ_WIDTH_A({w})", f".WRITE_WIDTH_A({w})", f".READ_WIDTH_B({w})", f".WRITE_WIDTH_B({w})"]
+    for q, p in enumerate(("INIT_A", "INIT_B", "SRVAL_A", "SRVAL_B")):
+        ps.append(f".{p}({n}'h{1 << ((j + q * n // 4) % n):0{(n + 3) // 4}X})")
+    d, a, we = (32, 16, 4) if n == 36 else (16, 14, 2)
+    s = i % 23
+    v.append(f"  logic [{d - 1}:0] da{i}, db{i}; logic [{d // 8 - 1}:0] pa{i}, pb{i};")
+    v.append(f"  {prim} #({', '.join(ps)}) m{i}(")
+    v.append(f"    .CLKARDCLK(cb), .CLKBWRCLK(cb), .ENARDEN(c[{s}]), .ENBWREN(c[{s + 1}]), .REGCEAREGCE(1'b0), .REGCEB(1'b0),")
+    v.append(f"    .RSTRAMARSTRAM(c[{s + 2}] & c[{s + 3}]), .RSTRAMB(c[{s + 3}] & c[{s + 4}]), .RSTREGARSTREG(1'b0), .RSTREGB(1'b0),")
+    # Vivado DRC PDCN-135: a RAMB36 without cascade needs ADDR*[15] tied to 1.
+    ad = (lambda lo: f"{{1'b1, c[{lo + 14}:{lo}]}}") if n == 36 else (lambda lo: f"c[{lo + 13}:{lo}]")
+    v.append(f"    .ADDRARDADDR({ad(s + 5)}), .ADDRBWRADDR({ad(s + 20)}), .WEA(c[{s + we + 5}:{s + 6}]), .WEBWE(c[{s + 2 * we + 9}:{s + 10}]),")
+    v.append(f"    .DIADI(c[{s + d - 1}:{s}]), .DIBDI(c[{s + d + 7}:{s + 8}]), .DIPADIP(c[{s + d // 8 + 1}:{s + 2}]), .DIPBDIP(c[{s + d // 8 + 3}:{s + 4}]),")
+    v.append(f"    .DOADO(da{i}), .DOBDO(db{i}), .DOPADOP(pa{i}), .DOPBDOP(pb{i}){', .CASCADEINA(1' + chr(39) + 'b0), .CASCADEINB(1' + chr(39) + 'b0), .INJECTDBITERR(1' + chr(39) + 'b0), .INJECTSBITERR(1' + chr(39) + 'b0)' if n == 36 else ''});")
+    v.append(f"  assign x[{i}] = ^{{da{i}, db{i}, pa{i}, pb{i}}};")
+v.append("  assign led = {" + ", ".join(f"^x[{i * 27 // 2 + 13}:{i * 27 // 2}]" for i in reversed(range(8))) + "};")
+v.append("endmodule")
+open(f"{out}/rtl/initab_probe.sv", "w").write("\n".join(v) + "\n")
+open(f"{out}/rtl/initab_probe.xdc", "w").write("\n".join(x) + "\n")
+print("initab_probe")
+
+# ---- Write modes and output registers (mode_probe): what Vivado writes for
+# SDP with READ_FIRST (it turned WRITE_FIRST into NO_CHANGE; NO_CHANGE itself
+# is DRC AVAL-140 in SDP), and
+# how it clocks the output register (REGCLK) of a RAMB18 and of an SDP RAMB36.
+modes = [("RAMB18E1", "SDP", 36, "READ_FIRST", 0), ("RAMB36E1", "SDP", 72, "WRITE_FIRST", 1), ("RAMB18E1", "TDP", 18, "WRITE_FIRST", 1),
+         ("RAMB18E1", "TDP", 9, "READ_FIRST", 0), ("RAMB18E1", "SDP", 36, "WRITE_FIRST", 1),
+         ("RAMB36E1", "SDP", 72, "READ_FIRST", 1), ("RAMB36E1", "TDP", 36, "NO_CHANGE", 0), ("RAMB36E1", "TDP", 18, "READ_FIRST", 1)]
+v = ["module mode_probe(input logic clk, output logic [7:0] led);",
+     "  logic cb; BUFG ubin(.I(clk), .O(cb));",
+     "  logic [63:0] c = '0; always_ff @(posedge cb) c <= c + 64'h9E3779B97F4A7C15;"]
+for i, (prim, mode, w, wm, reg) in enumerate(modes):
+    big = prim == "RAMB36E1"
+    d, a, we, wb = (32, 16, 4, 8) if big else (16, 14, 2, 4)
+    ps = [f'.RAM_MODE("{mode}")', f'.WRITE_MODE_A("{wm}")', f'.WRITE_MODE_B("{wm}")', f".DOA_REG({reg})", f".DOB_REG({reg})"]
+    if mode == "SDP":
+        ps += [f".READ_WIDTH_A({w})", f".WRITE_WIDTH_B({w})", ".READ_WIDTH_B(0)", ".WRITE_WIDTH_A(0)"]
+    else:
+        ps += [f".READ_WIDTH_A({w})", f".WRITE_WIDTH_A({w})", f".READ_WIDTH_B({w})", f".WRITE_WIDTH_B({w})"]
+    s = 3 * i
+    wea = f"{we}'b0" if mode == "SDP" else f"c[{s + we + 5}:{s + 6}]"  # REQP-1931
+    v.append(f"  logic [{d - 1}:0] da{i}, db{i}; logic [{d // 8 - 1}:0] pa{i}, pb{i};")
+    v.append(f"  {prim} #({', '.join(ps)}) n{i}(")
+    v.append(f"    .CLKARDCLK(cb), .CLKBWRCLK(cb), .ENARDEN(c[{s}]), .ENBWREN(c[{s + 1}]), .REGCEAREGCE(c[{s + 40}]), .REGCEB(c[{s + 41}]),")
+    v.append(f"    .RSTRAMARSTRAM(c[{s + 2}] & c[{s + 3}]), .RSTRAMB(c[{s + 3}] & c[{s + 4}]), .RSTREGARSTREG(c[{s + 42}]), .RSTREGB(c[{s + 39}]),")
+    ad = (lambda lo: f"{{1'b1, c[{lo + 14}:{lo}]}}") if big else (lambda lo: f"c[{lo + 13}:{lo}]")  # PDCN-135
+    v.append(f"    .ADDRARDADDR({ad(s + 5)}), .ADDRBWRADDR({ad(s + 20)}), .WEA({wea}), .WEBWE(c[{s + wb + 9}:{s + 10}]),")
+    v.append(f"    .DIADI(c[{s + d - 1}:{s}]), .DIBDI(c[{s + d + 7}:{s + 8}]), .DIPADIP(c[{s + d // 8 + 1}:{s + 2}]), .DIPBDIP(c[{s + d // 8 + 3}:{s + 4}]),")
+    tail = ", .CASCADEINA(1'b0), .CASCADEINB(1'b0), .INJECTDBITERR(1'b0), .INJECTSBITERR(1'b0)" if big else ""
+    v.append(f"    .DOADO(da{i}), .DOBDO(db{i}), .DOPADOP(pa{i}), .DOPBDOP(pb{i}){tail});")
+    v.append(f"  assign led[{i}] = ^{{da{i}, db{i}, pa{i}, pb{i}}};")
+v.append("endmodule")
+open(f"{out}/rtl/mode_probe.sv", "w").write("\n".join(v) + "\n")
+open(f"{out}/rtl/mode_probe.xdc", "w").write("\n".join(x) + "\n")
+print("mode_probe")

@@ -5,8 +5,8 @@
 //! deterministically.
 
 use crate::pack::{
-    BramKind, CascadeOrder, ClockBufKind, DdrClkEdge, IobDir, IodelayKind, MuxfKind,
-    RamMode, RamWriteMode, SrlKind, SrType,
+    BramKind, ClockBufKind, DdrClkEdge, IobDir, IodelayKind, MuxfKind,
+    SrlKind, SrType,
 };
 use crate::place::Placed7;
 use crate::route::{RouteKind, Routed7};
@@ -685,14 +685,12 @@ pub fn emit_fasm(routed: &Routed7, device: &dyn EmitDevice) -> Result<Bitstream7
         match kind {
             BramKind::Ramb18e1 => {
                 // X-Ray names the halves by parity of the site Y, not by site.
-                let half = crate::bram::half(&bram.site)?;
-                lines.push(format!("{}.{half}.IN_USE", bram.tile));
-                emit_bram_common_features(&mut lines, &bram.tile, half, bram, pbram);
+                let pb = pbram.ok_or_else(|| format!("emit: RAMB18E1 {} was placed but not packed", bram.name))?;
+                lines.extend(crate::bram::ramb18_lines(&bram.tile, crate::bram::half(&bram.site)?, pb));
             }
             BramKind::Ramb36e1 => {
-                // shortcut: a RAMB36 needs its INIT/INIT_A/SRVAL split bit-interleaved
-                // over both RAMB18 halves and its widths mapped per half; refuse until written.
-                return Err(format!("emit: {}: RAMB36E1 is not supported yet (use RAMB18E1)", bram.name));
+                let pb = pbram.ok_or_else(|| format!("emit: RAMB36E1 {} was placed but not packed", bram.name))?;
+                lines.extend(crate::bram::ramb36_lines(&bram.tile, pb).map_err(|e| format!("emit: {e}"))?);
             }
         }
     }
@@ -1288,76 +1286,6 @@ pub fn emit_fasm(routed: &Routed7, device: &dyn EmitDevice) -> Result<Bitstream7
     })
 }
 
-fn emit_bram_common_features(
-    lines: &mut Vec<String>,
-    tile: &str,
-    prefix: &str,
-    bram: &crate::place::PlacedBram,
-    pbram: Option<&crate::pack::PackedBram>,
-) {
-    // X-Ray has widths 1..18 per port; 36 is the SDP feature below.
-    for (port, w) in [
-        ("READ_WIDTH_A", bram.read_width_a),
-        ("READ_WIDTH_B", bram.read_width_b),
-        ("WRITE_WIDTH_A", bram.write_width_a),
-        ("WRITE_WIDTH_B", bram.write_width_b),
-    ] {
-        if matches!(w, 1 | 2 | 4 | 9 | 18) {
-            lines.push(format!("{tile}.{prefix}.{port}_{w}"));
-        }
-    }
-    let Some(pb) = pbram else {
-        return;
-    };
-    if pb.ram_mode == RamMode::Sdp {
-        lines.push(format!("{}.{}.SDP_READ_WIDTH_36", tile, prefix));
-        lines.push(format!("{}.{}.SDP_WRITE_WIDTH_36", tile, prefix));
-    }
-    // WRITE_FIRST is the all-clear encoding: no feature.
-    for (port, wm) in [("A", pb.write_mode_a), ("B", pb.write_mode_b)] {
-        match wm {
-            RamWriteMode::WriteFirst => {}
-            RamWriteMode::ReadFirst => lines.push(format!("{tile}.{prefix}.WRITE_MODE_{port}_READ_FIRST")),
-            RamWriteMode::NoChange => lines.push(format!("{tile}.{prefix}.WRITE_MODE_{port}_NO_CHANGE")),
-        }
-    }
-    if pb.doa_reg == 1 {
-        lines.push(format!("{}.{}.DOA_REG", tile, prefix));
-    }
-    if pb.dob_reg == 1 {
-        lines.push(format!("{}.{}.DOB_REG", tile, prefix));
-    }
-    // Pins are never inverted: ZINV set means "not inverted".
-    for pin in crate::bram::RAMB18_ZINV {
-        lines.push(format!("{tile}.{prefix}.ZINV_{pin}"));
-    }
-    // INIT_A/B and SRVAL_A/B are stored inverted (18 bits per half).
-    let m = (1u64 << 18) - 1;
-    for (f, v) in [("ZINIT_A", pb.init_a), ("ZINIT_B", pb.init_b), ("ZSRVAL_A", pb.srval_a), ("ZSRVAL_B", pb.srval_b)] {
-        let z = !v & m;
-        if z != 0 {
-            lines.push(format!("{tile}.{prefix}.{f}[17:0] = 18'h{z:05X}"));
-        }
-    }
-    // Only the lower RAMB36 of a cascade has a feature; NONE/UPPER is all-clear.
-    for (port, order) in [("A", pb.cascade_order_a), ("B", pb.cascade_order_b)] {
-        if order == CascadeOrder::First {
-            lines.push(format!("{tile}.RAMB36.RAM_EXTENSION_{port}_LOWER"));
-        }
-    }
-    for (&row, words) in &pb.init_rows {
-        lines.push(format!(
-            "{}.{}.INIT_{row:02X}[255:0] = 256'h{:016X}{:016X}{:016X}{:016X}",
-            tile, prefix, words[3], words[2], words[1], words[0]
-        ));
-    }
-    for (&prow, words) in &pb.initp_rows {
-        lines.push(format!(
-            "{}.{}.INITP_{prow:02X}[255:0] = 256'h{:016X}{:016X}{:016X}{:016X}",
-            tile, prefix, words[3], words[2], words[1], words[0]
-        ));
-    }
-}
 
 /// `"A6LUT"` → `"ALUT"`.
 fn lut_bel(bel: &str) -> Result<String, String> {

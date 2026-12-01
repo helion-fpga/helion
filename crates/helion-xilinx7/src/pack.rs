@@ -2049,9 +2049,10 @@ fn pack_bram(
 
     let mut pin_nets = Vec::new();
     let mut ties = Vec::new();
-    if kind == BramKind::Ramb18e1 {
-        use crate::bram::{pin_names, RAMB18_INPUTS, RAMB18_OUTPUTS};
-        for (list, is_out) in [(&RAMB18_INPUTS[..], false), (&RAMB18_OUTPUTS[..], true)] {
+    {
+        let (ins, outs) = crate::bram::pin_lists(kind);
+        for (list, is_out) in [(ins, false), (outs, true)] {
+            use crate::bram::pin_names;
             for pin in pin_names(list) {
                 let Some(n) = pins.net_on(cell_name, &pin) else { continue };
                 let n = resolve(n);

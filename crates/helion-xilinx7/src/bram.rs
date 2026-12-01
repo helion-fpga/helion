@@ -15,10 +15,10 @@
 //! serves only the BRAM, so these wires are free.
 
 use crate::device::Device;
-use crate::pack::BramKind;
+use crate::pack::{BramKind, PackedBram};
 use crate::place::{parse_site_xy, Placed7};
 use crate::route::{RouteKind, RouteQuery};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 /// Input pins of `RAMB18E1` that pack records (bus pins as `NAMEi`).
 pub const RAMB18_INPUTS: [(&str, u32); 22] = [
@@ -63,6 +63,43 @@ pub const RAMB18_ZINV: [&str; 10] = [
     "RSTREGARSTREG",
     "RSTREGB",
 ];
+
+/// Input pins of `RAMB36E1` that pack records (cascade pins are pack fields).
+pub const RAMB36_INPUTS: [(&str, u32); 22] = [
+    ("ADDRARDADDR", 16),
+    ("ADDRBWRADDR", 16),
+    ("CLKARDCLK", 0),
+    ("CLKBWRCLK", 0),
+    ("DIADI", 32),
+    ("DIBDI", 32),
+    ("DIPADIP", 4),
+    ("DIPBDIP", 4),
+    ("ENARDEN", 0),
+    ("ENBWREN", 0),
+    ("REGCEAREGCE", 0),
+    ("REGCEB", 0),
+    ("REGCLKARDRCLK", 0),
+    ("REGCLKB", 0),
+    ("RSTRAMARSTRAM", 0),
+    ("RSTRAMB", 0),
+    ("RSTREGARSTREG", 0),
+    ("RSTREGB", 0),
+    ("WEA", 4),
+    ("WEBWE", 8),
+    ("WEA", 0),
+    ("WEBWE", 0),
+];
+
+/// Output pins of `RAMB36E1`.
+pub const RAMB36_OUTPUTS: [(&str, u32); 4] = [("DOADO", 32), ("DOBDO", 32), ("DOPADOP", 4), ("DOPBDOP", 4)];
+
+/// `(inputs, outputs)` that pack records for a block RAM of `kind`.
+pub fn pin_lists(kind: BramKind) -> (&'static [(&'static str, u32)], &'static [(&'static str, u32)]) {
+    match kind {
+        BramKind::Ramb18e1 => (&RAMB18_INPUTS, &RAMB18_OUTPUTS),
+        BramKind::Ramb36e1 => (&RAMB36_INPUTS, &RAMB36_OUTPUTS),
+    }
+}
 
 /// Every pin name in `list`, bus bits expanded.
 pub fn pin_names(list: &[(&str, u32)]) -> Vec<String> {
@@ -126,20 +163,409 @@ pub fn site_pins(site: &str, pin: &str) -> Result<Vec<String>, String> {
     }
 }
 
+/// Write-enable bits a port of this width uses: one per byte lane written.
+fn we_bits(width: u8) -> u32 {
+    match width {
+        0..=9 => 1,
+        18 => 2,
+        36 => 4,
+        _ => 8,
+    }
+}
+
+/// The output-register clock pin that port clock `clk` also drives: with
+/// `DOx_REG = 1` and no net on `REGCLK*`, Vivado wires the port clock to it
+/// (`ramb36_probe` w36reg, `mode_probe` n1, n2, n4, n5), except for the SDP
+/// write port (`CLKBWRCLK`), which has no output to register.
+fn shared_regclk(clk: &str, b: &PackedBram) -> Option<&'static str> {
+    let (reg, regclk) = match clk {
+        "CLKARDCLK" => (b.doa_reg, "REGCLKARDRCLK"),
+        "CLKBWRCLK" if b.ram_mode != crate::pack::RamMode::Sdp => (b.dob_reg, "REGCLKB"),
+        _ => return None,
+    };
+    (reg == 1 && !b.pins.iter().any(|(n, _, _)| n == regclk)).then_some(regclk)
+}
+
+/// Site pins of a placed `RAMB36E1` (site `RAMBFIFO36E1`) that primitive
+/// pin `pin` drives or reads, as Vivado 2017.3 wires them (`ramb36_probe`,
+/// widths 1 to 72, `tools/vivado_ref/site_pins.tcl`):
+///
+/// * control pins and `ADDR*[14:0]` go to both halves (`...L`, `...U`);
+///   `ADDR*[15]` (the cascade select) to the lower half only;
+///   `RSTRAMARSTRAM`'s lower pin is `RSTRAMARSTRAMLRST`;
+/// * write-enable bit `k` of a port that uses `n` bits (`we_bits`) drives
+///   lane `l` of both halves for every `l % n == k`, lanes 0-3 (0-7 for
+///   the 72-bit SDP write); bits past `n` are unused;
+/// * data pins keep their names, except that a 1-bit port writes `DI*[0]`
+///   to `DI*0` and `DI*1` (one per half) and a 9-bit port its parity
+///   `DIP*[0]` to `DIP*0` and `DIP*1`; the bits they replace, and parity
+///   below 9 bits, have no site pin;
+/// * the port clock also drives the halves' `REGCLK` pins where
+///   [`shared_regclk`] says so.
+pub fn site_pins36(pin: &str, b: &PackedBram) -> Result<Vec<String>, String> {
+    let (base, bit) = split_bus(pin);
+    let both = |s: String| Ok(vec![format!("{s}L"), format!("{s}U")]);
+    let port_a = matches!(base, "WEA" | "ADDRARDADDR" | "CLKARDCLK" | "DIADI" | "DIPADIP" | "ENARDEN" | "REGCEAREGCE" | "REGCLKARDRCLK" | "RSTRAMARSTRAM" | "RSTREGARSTREG");
+    let width = if port_a { b.write_width_a } else { b.write_width_b };
+    match (base, bit) {
+        ("ADDRARDADDR" | "ADDRBWRADDR", Some(15)) => Ok(vec![format!("{base}L15")]),
+        ("ADDRARDADDR" | "ADDRBWRADDR", Some(k)) if k < 15 => Ok(vec![format!("{base}L{k}"), format!("{base}U{k}")]),
+        ("RSTRAMARSTRAM", None) => Ok(vec!["RSTRAMARSTRAMLRST".into(), "RSTRAMARSTRAMU".into()]),
+        ("CLKARDCLK" | "CLKBWRCLK", None) => {
+            let mut v = vec![format!("{base}L"), format!("{base}U")];
+            if let Some(r) = shared_regclk(base, b) {
+                v.extend([format!("{r}L"), format!("{r}U")]);
+            }
+            Ok(v)
+        }
+        ("ENARDEN" | "ENBWREN" | "REGCEAREGCE" | "REGCEB" | "REGCLKARDRCLK" | "REGCLKB" | "RSTRAMB" | "RSTREGARSTREG" | "RSTREGB", None) => {
+            both(base.to_string())
+        }
+        // In SDP, port A only reads: Vivado leaves WEA unwired.
+        ("WEA", _) if b.ram_mode == crate::pack::RamMode::Sdp => Ok(vec![]),
+        ("WEA" | "WEBWE", _) => {
+            let lanes = if base == "WEBWE" && width == 72 { 8 } else { 4 };
+            let n = we_bits(width);
+            Ok((0..lanes)
+                .filter(|l| bit.map_or(true, |k| k < n && l % n == k))
+                .flat_map(|l| [format!("{base}L{l}"), format!("{base}U{l}")])
+                .collect())
+        }
+        ("DIADI" | "DIBDI", Some(k)) if k < 32 => Ok(match (width, k) {
+            (1, 0) => vec![format!("{base}0"), format!("{base}1")],
+            (1, 1) => vec![],
+            _ => vec![format!("{base}{k}")],
+        }),
+        ("DIPADIP" | "DIPBDIP", Some(k)) if k < 4 => Ok(match (width, k) {
+            (1 | 2 | 4, 0 | 1) | (9, 1) => vec![],
+            (9, 0) => vec![format!("{base}0"), format!("{base}1")],
+            _ => vec![format!("{base}{k}")],
+        }),
+        ("DOADO" | "DOBDO", Some(k)) if k < 32 => Ok(vec![pin.to_string()]),
+        ("DOPADOP" | "DOPBDOP", Some(k)) if k < 4 => Ok(vec![pin.to_string()]),
+        _ => Err(format!("bram: {}: RAMB36E1 pin `{pin}` has no site pin", b.name)),
+    }
+}
+
+/// Site write-enable lanes of a RAMB18 (`ramb18_probe`, Vivado 2017.3):
+/// a port using `n` enable bits (`we_bits`) gives bit `k` the `k`-th run
+/// of `lanes / n` lanes, 4 lanes per port and 8 for the 36-bit SDP write;
+/// bits past `n` are unwired, and in SDP so is all of `WEA`.
+fn we_lanes18(pin: &str, bit: Option<u32>, b: &PackedBram) -> Vec<String> {
+    let base = if pin.starts_with("WEA") { "WEA" } else { "WEBWE" };
+    let sdp = b.ram_mode == crate::pack::RamMode::Sdp;
+    if base == "WEA" && sdp {
+        return vec![];
+    }
+    let width = if base == "WEA" { b.write_width_a } else { b.write_width_b };
+    let lanes = if base == "WEBWE" && sdp && width == 36 { 8 } else { 4 };
+    let n = we_bits(width);
+    let run = lanes / n;
+    match bit {
+        None => (0..lanes).map(|l| format!("{base}{l}")).collect(),
+        Some(k) if k < n => (k * run..(k + 1) * run).map(|l| format!("{base}{l}")).collect(),
+        Some(_) => vec![],
+    }
+}
+
+/// Site pins of placed block RAM `b` on `site` that primitive pin `pin` uses.
+pub fn block_site_pins(site: &str, pin: &str, b: &PackedBram) -> Result<Vec<String>, String> {
+    match b.kind {
+        BramKind::Ramb18e1 => match split_bus(pin) {
+            ("WEA" | "WEBWE", bit) => Ok(we_lanes18(pin, bit, b)),
+            ("CLKARDCLK" | "CLKBWRCLK", None) => {
+                let mut v = site_pins(site, pin)?;
+                if let Some(r) = shared_regclk(pin, b) {
+                    v.extend(site_pins(site, r)?);
+                }
+                Ok(v)
+            }
+            _ => site_pins(site, pin),
+        },
+        BramKind::Ramb36e1 => site_pins36(pin, b),
+    }
+}
+
+/// X-Ray `ZINIT_*` / `ZSRVAL_*` field of one RAMB18 half whose output
+/// latch starts at `v` (`{parity[1:0], data[15:0]}`): stored inverted and
+/// bit-reversed, field bit `i` holding bit `17 - i` (Vivado `ramb18_probe`
+/// and `ramb36_probe`: 16 of 16 and 64 of 64 values).
+pub fn zinit_field(v: u64) -> u32 {
+    (!(v as u32) & 0x3FFFF).reverse_bits() >> 14
+}
+
+/// A RAMB18 port's 18-bit `INIT_x` / `SRVAL_x` in the latch's own layout.
+/// A 9-bit port gives its parity in bit 8, which the latch keeps in bit 16
+/// (`ramb18_probe` t9: Vivado swaps bits 8 and 16).
+pub fn ramb18_latch(v: u64, width: u8) -> u64 {
+    if width != 9 {
+        return v;
+    }
+    let (b8, b16) = ((v >> 8) & 1, (v >> 16) & 1);
+    v & !(1 << 8 | 1 << 16) | b8 << 16 | b16 << 8
+}
+
+/// The two RAMB18 latches (lower, upper) of a RAMB36 port whose 36-bit
+/// `INIT_x` / `SRVAL_x` is `v`. Widths 1, 2, 4, 36 and 72 read `v` as
+/// `{parity[3:0], data[31:0]}`: data bit `2i + h` and parity bit `2j + h` go
+/// to half `h`'s data bit `i` and parity bit `j` (`ramb36_probe`).
+/// Widths 9 and 18 move the port word's parity bits (8; 16 and 17) into the
+/// halves' parity slots, and the rest follow in order (`initab_probe`,
+/// one-hot values over all 36 bits on both ports, unique fit).
+pub fn ramb36_latches(v: u64, width: u8) -> [u64; 2] {
+    // Source bit of `v` for half `h`'s latch bit `i`.
+    let src = |h: usize, i: usize| -> usize {
+        match (width, h, i) {
+            (9, 0, 0..=3) => 2 * i,
+            (9, 0, 4..=15) => 2 * i + 2,
+            (9, 0, 16) => 8,
+            (18, _, 0..=7) => 2 * i + h,
+            (18, _, 8..=15) => 2 * i + 2 + h,
+            (18, _, 16) => 16 + h,
+            (_, _, 0..=15) => 2 * i + h,
+            _ => 32 + 2 * (i - 16) + h,
+        }
+    };
+    [0, 1].map(|h| (0..18).map(|i| ((v >> src(h, i)) & 1) << i).sum())
+}
+
+/// `INIT_xx` (or `INITP_xx`) rows of the two halves of a RAMB36: content bit
+/// `2i + h` is bit `i` of half `h` (`ramb36_probe`, all eight widths).
+/// Rows are 256 bits, `[u64; 4]` LSB first; all-zero rows are left out.
+pub fn split_rows(rows: &BTreeMap<u8, [u64; 4]>) -> [BTreeMap<u8, [u64; 4]>; 2] {
+    let mut halves: [BTreeMap<u8, [u64; 4]>; 2] = Default::default();
+    for (&row, w) in rows {
+        for g in 0..256u32 {
+            if (w[(g / 64) as usize] >> (g % 64)) & 1 == 0 {
+                continue;
+            }
+            let at = row as u32 * 256 + g;
+            let i = at / 2;
+            let half = halves[(at % 2) as usize].entry((i / 256) as u8).or_insert([0; 4]);
+            half[((i % 256) / 64) as usize] |= 1 << (i % 64);
+        }
+    }
+    halves
+}
+
+/// `ZALMOST_EMPTY/FULL_OFFSET`, which Vivado writes as 1fff whenever the
+/// lower (FIFO-capable) half of a tile is in use, FIFO or not.
+pub fn almost_offsets(tile: &str) -> [String; 2] {
+    ["EMPTY", "FULL"].map(|k| format!("{tile}.ZALMOST_{k}_OFFSET[12:0] = 13'h1FFF"))
+}
+
+/// FASM of a placed `RAMB18E1` in half `half` (`RAMB18_Y0`/`RAMB18_Y1`) of
+/// `tile`, as Vivado 2017.3 writes it (`ramb18_probe`, decoded with x7v):
+///
+/// * port widths 2..18 (1 is X-Ray's all-clear encoding); a 36-bit SDP read
+///   is `READ_WIDTH_B_18` + `SDP_READ_WIDTH_36`, plus `READ_WIDTH_A_18` only
+///   with `DOA_REG = 1` (otherwise READ_WIDTH_A is left at 1),
+///   a 36-bit SDP write `WRITE_WIDTH_A_18` + `WRITE_WIDTH_B_18` +
+///   `SDP_WRITE_WIDTH_36`;
+/// * write modes (WRITE_FIRST clear; in SDP Vivado writes it as NO_CHANGE),
+///   `DOx_REG`, every inverter disabled (`ZINV_*`), INIT_A/B and SRVAL_A/B
+///   ([`zinit_field`], [`ramb18_latch`]), INIT/INITP rows;
+/// * the lower half also gets [`almost_offsets`].
+pub fn ramb18_lines(tile: &str, half: &str, pb: &PackedBram) -> Vec<String> {
+    use crate::pack::{RamMode, RamWriteMode};
+    let pre = format!("{tile}.{half}");
+    let mut l = vec![format!("{pre}.IN_USE")];
+    if half == "RAMB18_Y0" {
+        l.extend(almost_offsets(tile));
+    }
+    let sdp = pb.ram_mode == RamMode::Sdp;
+    let mut widths = [
+        ("READ_WIDTH_A", pb.read_width_a),
+        ("READ_WIDTH_B", pb.read_width_b),
+        ("WRITE_WIDTH_A", pb.write_width_a),
+        ("WRITE_WIDTH_B", pb.write_width_b),
+    ];
+    if sdp && pb.read_width_a == 36 {
+        // READ_WIDTH_A only with port A's output register (mode_probe n4 vs n0, q2).
+        widths[0].1 = if pb.doa_reg == 1 { 18 } else { 1 };
+        widths[1].1 = 18;
+        l.push(format!("{pre}.SDP_READ_WIDTH_36"));
+    }
+    if sdp && pb.write_width_b == 36 {
+        widths[2].1 = 18;
+        widths[3].1 = 18;
+        l.push(format!("{pre}.SDP_WRITE_WIDTH_36"));
+    }
+    for (port, w) in widths {
+        if matches!(w, 2 | 4 | 9 | 18) {
+            l.push(format!("{pre}.{port}_{w}"));
+        }
+    }
+    for (port, wm) in [("A", pb.write_mode_a), ("B", pb.write_mode_b)] {
+        match (wm, sdp) {
+            (RamWriteMode::WriteFirst, false) => {}
+            (RamWriteMode::ReadFirst, _) => l.push(format!("{pre}.WRITE_MODE_{port}_READ_FIRST")),
+            (RamWriteMode::NoChange, _) | (RamWriteMode::WriteFirst, true) => l.push(format!("{pre}.WRITE_MODE_{port}_NO_CHANGE")),
+        }
+    }
+    for (f, r) in [("DOA_REG", pb.doa_reg), ("DOB_REG", pb.dob_reg)] {
+        if r == 1 {
+            l.push(format!("{pre}.{f}"));
+        }
+    }
+    // Pins are never inverted: ZINV set means "not inverted".
+    for pin in RAMB18_ZINV {
+        l.push(format!("{pre}.ZINV_{pin}"));
+    }
+    for (f, v, w) in [
+        ("ZINIT_A", pb.init_a, pb.read_width_a),
+        ("ZINIT_B", pb.init_b, pb.read_width_b),
+        ("ZSRVAL_A", pb.srval_a, pb.read_width_a),
+        ("ZSRVAL_B", pb.srval_b, pb.read_width_b),
+    ] {
+        let z = zinit_field(ramb18_latch(v, w));
+        if z != 0 {
+            l.push(format!("{pre}.{f}[17:0] = 18'h{z:05X}"));
+        }
+    }
+    for (name, rows) in [("INIT", &pb.init_rows), ("INITP", &pb.initp_rows)] {
+        for (row, w) in rows {
+            l.push(format!("{pre}.{name}_{row:02X}[255:0] = 256'h{:016X}{:016X}{:016X}{:016X}", w[3], w[2], w[1], w[0]));
+        }
+    }
+    l
+}
+
+/// FASM of a placed `RAMB36E1` (both halves of `tile`), from Vivado 2017.3
+/// (`ramb36_probe`, decoded with x7v):
+///
+/// * both halves `IN_USE`, each at half the port width: 1 and 2 -> 1,
+///   4 -> 2, 9 -> 4, 18 -> 9, 36 -> 18; widths 1 and 9 add
+///   `RAMB36.BRAM36_<READ|WRITE>_WIDTH_<A|B>_1`;
+/// * the 72-bit SDP: every half width 18 plus `SDP_READ/WRITE_WIDTH_36`;
+/// * write modes, `DOx_REG`, inverters, INIT/INITP and the latches per half
+///   ([`split_rows`], [`ramb36_latches`]);
+/// * `ZALMOST_EMPTY/FULL_OFFSET = 1fff`, which Vivado writes whenever the
+///   lower (FIFO) half is in use.
+pub fn ramb36_lines(tile: &str, pb: &PackedBram) -> Result<Vec<String>, String> {
+    use crate::pack::{CascadeOrder, RamMode, RamWriteMode};
+    let sdp = pb.ram_mode == RamMode::Sdp;
+    if sdp && (pb.read_width_a, pb.write_width_b) != (72, 72) {
+        return Err(format!(
+            "bram: {}: SDP RAMB36E1 with READ_WIDTH_A {} / WRITE_WIDTH_B {} is not measured (only 72/72)",
+            pb.name, pb.read_width_a, pb.write_width_b
+        ));
+    }
+    let ports = [
+        ("READ_WIDTH_A", pb.read_width_a),
+        ("READ_WIDTH_B", pb.read_width_b),
+        ("WRITE_WIDTH_A", pb.write_width_a),
+        ("WRITE_WIDTH_B", pb.write_width_b),
+    ];
+    let lat = [
+        ("ZINIT_A", ramb36_latches(pb.init_a, pb.read_width_a)),
+        ("ZINIT_B", ramb36_latches(pb.init_b, pb.read_width_b)),
+        ("ZSRVAL_A", ramb36_latches(pb.srval_a, pb.read_width_a)),
+        ("ZSRVAL_B", ramb36_latches(pb.srval_b, pb.read_width_b)),
+    ];
+    let init = split_rows(&pb.init_rows);
+    let initp = split_rows(&pb.initp_rows);
+    let mut l = Vec::new();
+    for (h, half) in ["RAMB18_Y0", "RAMB18_Y1"].into_iter().enumerate() {
+        let pre = format!("{tile}.{half}");
+        l.push(format!("{pre}.IN_USE"));
+        for (port, w) in ports {
+            let hw = if sdp { 18 } else { match w { 4 => 2, 9 => 4, 18 => 9, 36 => 18, _ => 1 } };
+            // Width 1 is X-Ray's all-clear encoding.
+            if hw > 1 {
+                l.push(format!("{pre}.{port}_{hw}"));
+            }
+        }
+        if sdp {
+            l.push(format!("{pre}.SDP_READ_WIDTH_36"));
+            l.push(format!("{pre}.SDP_WRITE_WIDTH_36"));
+        }
+        for (port, wm) in [("A", pb.write_mode_a), ("B", pb.write_mode_b)] {
+            match (wm, sdp) {
+                // Vivado writes WRITE_FIRST in SDP as NO_CHANGE (ramb36_probe sdp72).
+                (RamWriteMode::NoChange, _) | (RamWriteMode::WriteFirst, true) => l.push(format!("{pre}.WRITE_MODE_{port}_NO_CHANGE")),
+                (RamWriteMode::ReadFirst, _) => l.push(format!("{pre}.WRITE_MODE_{port}_READ_FIRST")),
+                (RamWriteMode::WriteFirst, false) => {}
+            }
+        }
+        for (f, r) in [("DOA_REG", pb.doa_reg), ("DOB_REG", pb.dob_reg)] {
+            if r == 1 {
+                l.push(format!("{pre}.{f}"));
+            }
+        }
+        for pin in RAMB18_ZINV {
+            l.push(format!("{pre}.ZINV_{pin}"));
+        }
+        for (f, v) in &lat {
+            let z = zinit_field(v[h]);
+            if z != 0 {
+                l.push(format!("{pre}.{f}[17:0] = 18'h{z:05X}"));
+            }
+        }
+        for (name, rows) in [("INIT", &init[h]), ("INITP", &initp[h])] {
+            for (row, w) in rows {
+                l.push(format!("{pre}.{name}_{row:02X}[255:0] = 256'h{:016X}{:016X}{:016X}{:016X}", w[3], w[2], w[1], w[0]));
+            }
+        }
+    }
+    if !sdp {
+        for (port, w) in ports {
+            if matches!(w, 1 | 9) {
+                l.push(format!("{tile}.RAMB36.BRAM36_{port}_1"));
+            }
+        }
+    }
+    for (port, order) in [("A", pb.cascade_order_a), ("B", pb.cascade_order_b)] {
+        if order == CascadeOrder::First {
+            l.push(format!("{tile}.RAMB36.RAM_EXTENSION_{port}_LOWER"));
+        }
+    }
+    l.extend(almost_offsets(tile));
+    Ok(l)
+}
+
+/// The block RAM rules Vivado 2017.3 refuses a design over:
+/// * PDCN-135: a RAMB36 port without cascade (`RAM_EXTENSION_x` NONE)
+///   needs `ADDR*[15]` held at 1 (unconnected, which reads the INT tile's
+///   default VCC, or tied to 1);
+/// * REQP-1931: an SDP RAMB18's `WEA` must be unconnected or 0 (an SDP
+///   RAMB36's `WEA` Vivado accepts and leaves unwired);
+/// * AVAL-140: SDP with `WRITE_MODE_x = NO_CHANGE` (Vivado itself writes an
+///   SDP WRITE_FIRST as the NO_CHANGE bits, but refuses the parameter).
+pub fn drc(b: &PackedBram) -> Result<(), String> {
+    use crate::pack::{CascadeOrder, RamMode, RamWriteMode};
+    if b.ram_mode == RamMode::Sdp && [b.write_mode_a, b.write_mode_b].contains(&RamWriteMode::NoChange) {
+        return Err(format!("bram: {}: NO_CHANGE is not supported in SDP mode (Vivado DRC AVAL-140)", b.name));
+    }
+    let driven = |p: &str| b.pins.iter().any(|(n, _, _)| n == p) || b.ties.iter().any(|(n, v)| n == p && !v);
+    if b.kind == BramKind::Ramb36e1 {
+        for (bus, order) in [("ADDRARDADDR15", b.cascade_order_a), ("ADDRBWRADDR15", b.cascade_order_b)] {
+            if order == CascadeOrder::None && driven(bus) {
+                return Err(format!("bram: {}: {bus} must be 1 on a RAMB36 without cascade (Vivado DRC PDCN-135)", b.name));
+            }
+        }
+    }
+    if b.ram_mode == RamMode::Sdp && b.kind == BramKind::Ramb18e1 {
+        if let Some((p, _, _)) = b.pins.iter().find(|(p, _, _)| p.starts_with("WEA")) {
+            return Err(format!("bram: {}: {p} must be unconnected or 0 in SDP mode (Vivado DRC REQP-1931)", b.name));
+        }
+        if let Some((p, _)) = b.ties.iter().find(|(p, v)| p.starts_with("WEA") && *v) {
+            return Err(format!("bram: {}: {p} must be unconnected or 0 in SDP mode (Vivado DRC REQP-1931)", b.name));
+        }
+    }
+    Ok(())
+}
+
 /// Every routed endpoint of the placed BRAMs, plus the tie-off nets of
 /// [`tie0_endpoints`]: `(net, site, site pin, is_driver)`.
-/// RAMB36E1 is refused: its pins split over the two halves (L/U) and no
-/// path for that is written or checked yet.
 pub fn endpoints(placed: &Placed7) -> Result<Vec<(String, String, String, bool)>, String> {
     // The tie-off nets of BRAM and DSP inputs held at 0 ride along here.
     let mut out = placed.tie_eps.clone();
     for b in &placed.packed.brams {
         let Some(pb) = placed.brams.iter().find(|p| p.name == b.name) else { continue };
-        if b.kind == BramKind::Ramb36e1 {
-            return Err(format!("bram: {}: RAMB36E1 pin routing is not supported yet (use RAMB18E1)", b.name));
-        }
+        drc(b)?;
         for (pin, net, out_pin) in &b.pins {
-            for sp in site_pins(&pb.site, pin)? {
+            for sp in block_site_pins(&pb.site, pin, b)? {
                 out.push((net.clone(), pb.site.clone(), sp, *out_pin));
             }
         }
@@ -158,15 +584,12 @@ pub fn tie_lines(placed: &Placed7, nets: &[crate::route::RoutedNet7], device: &D
             continue;
         }
         let Some(pb) = placed.brams.iter().find(|p| p.name == b.name) else { continue };
-        if b.kind == BramKind::Ramb36e1 {
-            return Err(format!("bram: {}: RAMB36E1 constant pins are not supported yet", b.name));
-        }
         for (pin, value) in &b.ties {
             // A clock tied to a constant never ticks; leaving it unrouted is the same.
             if pin.starts_with("CLK") || pin.starts_with("REGCLK") {
                 continue;
             }
-            for sp in site_pins(&pb.site, pin)? {
+            for sp in block_site_pins(&pb.site, pin, b)? {
                 // Routed as a tie-off net (`tie0_endpoints`).
                 if !*value && placed.tie_eps.iter().any(|(_, s, p, drv)| !drv && *s == pb.site && *p == sp) {
                     continue;
@@ -221,14 +644,11 @@ pub fn tie0_endpoints(placed: &Placed7, device: &Device, rq: &dyn RouteQuery) ->
     let mut pins: Vec<(String, String)> = Vec::new();
     for b in &placed.packed.brams {
         let Some(pb) = placed.brams.iter().find(|p| p.name == b.name) else { continue };
-        if b.kind == BramKind::Ramb36e1 {
-            continue;
-        }
         for (pin, value) in &b.ties {
             if *value || pin.starts_with("CLK") || pin.starts_with("REGCLK") {
                 continue;
             }
-            for sp in site_pins(&pb.site, pin).unwrap_or_default() {
+            for sp in block_site_pins(&pb.site, pin, b).unwrap_or_default() {
                 pins.push((pb.site.clone(), sp));
             }
         }
