@@ -220,6 +220,22 @@ pub fn report_timing(
 /// (116-157 ps); its 303 ps clock-to-Q is the outlier this replaces with the
 /// vendor's value.
 pub const LUT_PS: u32 = 124;
+/// A dual LUT's O5 output, the second output of one LUT site (G72). Unlike
+/// O6, which the vendor times at one arc (124 ps) for every input, O5 has
+/// its own arc per input pin and per LUT position, and it is slower: X-Ray's
+/// `timings/slicel.sdf`, cell `LUT5`, slow max, gives
+///
+///            I0   I1   I2   I3   I4
+///   A5LUT   152  152  150  150  118
+///   B5LUT   152  152  152  150  119
+///   C5LUT   154  154  153  153  120
+///   D5LUT   149  150  149  149  117
+///
+/// The table holds the worst of the four positions per pin, because the
+/// placer assigns BEL letters freely. Timing an O5 path with `LUT_PS` (124)
+/// would be optimistic by up to 30 ps. Index is the LUT input I0..I4; I5 is
+/// tied 1 in a dual LUT and never selects O5.
+pub const LUT_O5_PS: [u32; 5] = [154, 154, 153, 153, 120];
 /// A LUT input that is not the path's last arrival: the LUT pays for a
 /// second input switching, 296-300 ps in the vendor's reports (one LUT4 with
 /// I1 at 299 ps and I0 at 124 ps). The liberty arc carries no value, so this
@@ -1579,6 +1595,28 @@ mod tests {
     /// carry tap is never timed with another tap's number, which is what the
     /// old single-value-per-S-bit table did (S0->CO0 by 168 ps, S2->CO2 by
     /// 84 ps, and the CIN->CO3 tap read CIN->CO3's value for all four).
+    /// G72: O5 arcs. A dual LUT's second output is slower than O6 and its
+    /// arc depends on the input pin, so it must not be timed as a plain LUT.
+    /// Values are X-Ray `slicel.sdf`, cell LUT5, slow max.
+    #[test]
+    fn dual_lut_o5_arcs_come_from_the_sdf() {
+        // `slicel.sdf`, cell LUT5, per LUT position, A1..A5 -> O5, slow max.
+        let per_position = [
+            [152u32, 152, 150, 150, 118], // A5LUT
+            [152, 152, 152, 150, 119],    // B5LUT
+            [154, 154, 153, 153, 120],    // C5LUT
+            [149, 150, 149, 149, 117],    // D5LUT
+        ];
+        for pin in 0..5 {
+            let worst = per_position.iter().map(|p| p[pin]).max().unwrap();
+            assert_eq!(LUT_O5_PS[pin], worst, "I{pin}: the table must hold the worst LUT position");
+        }
+        // O5 on I0..I3 is slower than the one O6 arc; on I4 it is faster.
+        // Either way it is not the O6 number.
+        assert!(LUT_O5_PS[..4].iter().all(|&p| p > LUT_PS), "O5 on I0..I3 is slower than O6: {LUT_O5_PS:?}");
+        assert!(LUT_O5_PS[4] < LUT_PS, "O5 on I4 is the fast pin: {LUT_O5_PS:?}");
+    }
+
     #[test]
     fn carry_arcs_are_per_bit() {
         // S_k -> O_o, slow max (ps) from the SDF.
