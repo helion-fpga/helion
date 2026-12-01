@@ -1,0 +1,3 @@
+# examples/counter.sv on the HX8K breakout (as examples/ice40_counter.xdc).
+set_io clk J3
+set_io led B5
