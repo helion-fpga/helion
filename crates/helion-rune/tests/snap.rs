@@ -1376,10 +1376,7 @@ fn disk_backed_scenes_build_in_parallel() {
     const DISK: &[&str] = &[
         "xdc-wizard-review",
         "xdc-wizard-synth-first",
-        // shortcut: reports-power-vcd is left out: its fixture
-        // (views/reports/vec_power.rs) writes one shared VCD, which a
-        // parallel build can truncate while this one reads it (2 of 32
-        // runs missed its keys). Add it once that file is per call.
+        "reports-power-vcd",
         "reports-ibis",
         "runs-ooc",
         "dfx",
