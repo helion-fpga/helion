@@ -34,10 +34,14 @@ pub struct IoBinding {
 pub fn io_port_name(design: &Design, cell: &str) -> Option<String> {
     let c = design.cell(cell)?;
     if let Some(port) = c.attrs.get("PORT") {
-        if c.attrs.get("VECTOR") == Some("0") {
+        let bit = c.attrs.get("BIT").unwrap_or("0");
+        // A port with one IO cell at bit 0 is scalar. `bind_pcf` marks it
+        // VECTOR=0; a design placed by port LOC attributes never passes
+        // through it, so the same rule is applied here.
+        let one_cell = || design.cells.iter().filter(|o| matches!(o.kind, CellKind::IobOut | CellKind::IobIn) && o.attrs.get("PORT") == Some(port)).count() == 1;
+        if c.attrs.get("VECTOR") == Some("0") || (bit == "0" && design.ports.iter().any(|p| resolve(p.name) == port) && one_cell()) {
             return Some(port.to_string());
         }
-        let bit = c.attrs.get("BIT").unwrap_or("0");
         return Some(format!("{port}[{bit}]"));
     }
     design.net_on(intern(cell), intern("PAD")).map(|n| resolve(n).to_string())
