@@ -42,6 +42,8 @@ use crate::views::schematic_cone::{self as cone, ConeTrace, SheetFind};
 use crate::views::schematic_flow as flow;
 use crate::views::sources::pane_header;
 
+pub mod packed;
+
 
 /// Minimum sheet width in points at 100%; the layout extends it with the
 /// logic depth.
