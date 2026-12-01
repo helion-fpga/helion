@@ -66,22 +66,36 @@ fn synth_zb(paths: &[&str], top: Option<&str>) -> Result<Design, String> {
         // The zb front end is frozen (crates/zb/README.md): refuse here, at
         // synthesis, instead of failing an hour later in route (G88).
         return Err(format!(
-            "zb front end: {} net(s) read by logic but never driven: {}; it cannot build this design (a constant array read by a variable index is one known case). Use --front=v2",
+            "zb front end: {} net(s) read by logic but never driven: {}{}; it cannot build this design (a constant array read by a variable index is one known case). Use --front=v2",
             undriven.len(),
-            undriven.iter().take(5).map(|n| format!("`{n}`")).collect::<Vec<_>>().join(", ")
+            undriven.iter().take(12).map(|n| format!("`{n}`")).collect::<Vec<_>>().join(", "),
+            if undriven.len() > 12 { ", ..." } else { "" }
         ));
     }
     Ok(d)
 }
 
-/// Nets with readers and no driver. Only nets whose every endpoint is a LUT
-/// input or a flop input count, so a net touching a port or a primitive this
-/// check does not model is never flagged.
+/// Nets with readers and no driver, sorted. Only nets whose every endpoint
+/// is a LUT input or a flop input count, so a net touching a primitive this
+/// check does not model is never flagged. Input ports drive their nets
+/// without being endpoints (`clk`, `sw[3]`), so their nets are left out.
 fn undriven_reads(d: &Design) -> Vec<String> {
-    d.nets
+    let inputs: Vec<&str> = d.ports.iter().filter(|p| p.dir != helion_ir::PortDir::Out).map(|p| resolve(p.name)).collect();
+    let is_input = |n: &str| {
+        inputs.iter().any(|p| {
+            n.strip_prefix(p).is_some_and(|r| {
+                r.is_empty()
+                    || r.strip_prefix('[').is_some_and(|b| b.trim_end_matches(']').parse::<u32>().is_ok())
+                    || r.strip_prefix('_').is_some_and(|b| b.parse::<u32>().is_ok())
+            })
+        })
+    };
+    let mut out: Vec<String> = d
+        .nets
         .iter()
         .filter(|n| {
             !n.endpoints.is_empty()
+                && !is_input(resolve(n.name))
                 && n.endpoints.iter().all(|e| match d.cell(resolve(e.cell)).map(|c| &c.kind) {
                     Some(CellKind::Lut6 { .. }) => resolve(e.pin) != "O",
                     Some(CellKind::Hff) => resolve(e.pin) != "Q",
@@ -89,7 +103,10 @@ fn undriven_reads(d: &Design) -> Vec<String> {
                 })
         })
         .map(|n| resolve(n.name).to_string())
-        .collect()
+        .collect();
+    out.sort();
+    out.dedup();
+    out
 }
 
 /// The current front end. VHDL goes through the VHDL-to-SystemVerilog
@@ -926,7 +943,7 @@ mod tests {
         // of the zb front end as an undriven net and failed only in route.
         let demo = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/zedboard_oled_demo.sv");
         let e = synth(demo, Some("zedboard_oled_demo"), "zb", &mut |_| {}).map(|_| ()).unwrap_err();
-        assert!(e.contains("`FONT`") && e.contains("--front=v2"), "{e}");
+        assert!(e.contains("`FONT`") && e.contains("--front=v2") && !e.contains("`clk`"), "{e}");
         let blinky = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/zedboard_blinky.sv");
         assert!(synth(blinky, Some("zedboard_blinky"), "zb", &mut |_| {}).is_ok(), "a design zb builds is not refused");
     }
