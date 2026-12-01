@@ -12,14 +12,14 @@ use std::path::PathBuf;
 
 use helion_targets::view::{ImplView, congestion_threshold_pct};
 
-/// `n` registers, each loading the XOR of five others picked across the
+/// `n` registers, each loading a function of five others picked across the
 /// whole register file: every net crosses the placement, so a small region
 /// carries far more wires than its share.
 pub fn congested_sv(n: usize) -> String {
     let mut s = format!("module congest (input wire clk, input wire rst, output wire q);\n    reg [{}:0] r;\n    always @(posedge clk) begin\n        if (rst) r <= {{{n}{{1'b1}}}};\n        else begin\n", n - 1);
     for i in 0..n {
         let t: Vec<String> = [37usize, 101, 53, 211, 13].iter().zip([1usize, 7, 3, 5, 11]).map(|(m, a)| format!("r[{}]", (i * m + a) % n)).collect();
-        s.push_str(&format!("            r[{i}] <= {};\n", t.join(" ^ ")));
+        s.push_str(&format!("            r[{i}] <= {} ^ {} ^ {} ^ ({} & {});\n", t[0], t[1], t[2], t[3], t[4])); // all-ones is no fixed point: no constant folding
     }
     s.push_str("        end\n    end\n    reg p;\n    always @(posedge clk) p <= ^r;\n    assign q = p;\nendmodule\n");
     s
@@ -76,5 +76,5 @@ fn ecp5_congested_design_reaches_the_ecp5_threshold() {
 fn the_generator_writes_n_registers_of_five_inputs() {
     let s = congested_sv(8);
     assert_eq!(s.matches(" <= r[").count(), 8);
-    assert!(s.contains("r[0] <= r[1] ^ r[7] ^ r[3] ^ r[5] ^ r[3];"), "{s}");
+    assert!(s.contains("r[0] <= r[1] ^ r[7] ^ r[3] ^ (r[5] & r[3]);"), "{s}");
 }

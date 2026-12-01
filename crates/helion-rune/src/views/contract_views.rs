@@ -1459,14 +1459,14 @@ mod tests {
         assert_eq!(heat_panel(&v, HeatMap::Power).body, PanelBody::Missing("the model attributes nothing to a tile".into()));
     }
 
-    /// `n` registers, each loading the XOR of five others across the whole
+    /// `n` registers, each loading a function of five others across the whole
     /// register file (the generator `helion-targets`'s `family_congestion`
     /// test uses).
     fn congested_sv(n: usize) -> String {
         let mut s = format!("module congest (input wire clk, input wire rst, output wire q);\n    reg [{}:0] r;\n    always @(posedge clk) begin\n        if (rst) r <= {{{n}{{1'b1}}}};\n        else begin\n", n - 1);
         for i in 0..n {
             let t: Vec<String> = [37usize, 101, 53, 211, 13].iter().zip([1usize, 7, 3, 5, 11]).map(|(m, a)| format!("r[{}]", (i * m + a) % n)).collect();
-            s.push_str(&format!("            r[{i}] <= {};\n", t.join(" ^ ")));
+            s.push_str(&format!("            r[{i}] <= {} ^ {} ^ {} ^ ({} & {});\n", t[0], t[1], t[2], t[3], t[4])); // all-ones is no fixed point: no constant folding
         }
         s.push_str("        end\n    end\n    reg p;\n    always @(posedge clk) p <= ^r;\n    assign q = p;\nendmodule\n");
         s
