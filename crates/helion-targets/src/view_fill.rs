@@ -1,12 +1,11 @@
 //! Pieces the family fillers share: the schematic stages from a Helion IR
-//! netlist, setup timing over a placed LUT/flop graph, congestion levels
+//! netlist, setup and hold over a routed timing graph, congestion levels
 //! over the usage grid, control sets and high fanout nets.
 //!
 //! No em dashes anywhere.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use helion_backend::TimingModel;
 use helion_ir::Design;
 
 use crate::view::{
@@ -74,6 +73,22 @@ pub fn fill_schematic(
     view.schematic.push(imp);
 }
 
+/// Put a run's elaborated netlist in the RTL stage (replacing the reason
+/// [`fill_schematic`] recorded), or name why the run has none. `engine` is
+/// the front end that elaborated it.
+pub fn set_rtl(view: &mut ImplView, rtl: Result<&Design, &str>, engine: &str) {
+    view.schematic.retain(|n| n.stage != NetlistStage::Rtl);
+    view.missing.remove(NetlistStage::Rtl.section());
+    match rtl {
+        Ok(r) => {
+            let kind = |c: &helion_ir::Cell, pins: &[NetlistPin]| primitive_name(c, pins, ["RTL_REG", "IBUF", "OBUF", "BUFG", "RTL_RAM", "RTL_MULT", "RTL_ADD"]);
+            view.schematic.insert(0, SchematicNetlist::from_ir(r, NetlistStage::Rtl, kind, is_output_pin));
+            view.set_provenance(NetlistStage::Rtl.section(), Provenance::new(engine, "elaborated word-level netlist before bit blasting: one cell per operator, register and constant", "this run's sources"));
+        }
+        Err(why) => view.mark_missing(NetlistStage::Rtl.section(), why),
+    }
+}
+
 /// Whether a pin of a Helion IR cell drives its net: the cell's `OUT_PINS`
 /// list when it has one, else the usual output pin names.
 // shortcut: name-based for primitives without OUT_PINS; a new primitive with other output names reads as all inputs until it is listed here.
@@ -107,147 +122,184 @@ pub fn primitive_name(c: &helion_ir::Cell, pins: &[NetlistPin], names: [&str; 7]
     }
 }
 
-/// One placed LUT of the timing graph.
-#[derive(Clone, Debug)]
-pub struct GraphLut {
-    pub name: String,
-    /// Routed input nets (a dedicated carry input is `carry_prev`, not here).
-    pub inputs: Vec<String>,
-    pub output: String,
-    /// Index of the LUT whose carry out feeds this one's carry in.
-    pub carry_prev: Option<usize>,
-    pub xy: (u32, u32),
-}
+/// Fast- and slow-corner delay of one timing arc, in ps.
+pub type Delay = (i64, i64);
 
-/// One placed flop of the timing graph.
-#[derive(Clone, Debug)]
-pub struct GraphFf {
+/// One cell of the routed timing graph: its pins, its arcs, and the
+/// checks a clock makes at its inputs. Pins are named `cell.pin`.
+#[derive(Clone, Debug, Default)]
+pub struct TCell {
     pub name: String,
-    pub d: String,
-    pub q: String,
-    pub clk: String,
+    /// Input pins as `(pin, net)`.
+    pub ins: Vec<(String, String)>,
+    /// Output pins as `(pin, net)`.
+    pub outs: Vec<(String, String)>,
+    /// Combinational arcs `(input, output, delay)`.
+    pub arcs: Vec<(usize, usize, Delay)>,
+    /// Clock net of a clocked cell.
+    pub clock: Option<String>,
+    /// Outputs the clock launches, with the clock-to-output delay.
+    pub launch: Vec<(usize, Delay)>,
+    /// Inputs the clock captures, with the setup and hold requirements.
+    pub capture: Vec<(usize, i64, i64)>,
+    /// An input pad: its outputs start this long after the package pin.
+    pub pad_in: Option<Delay>,
+    /// An output pad: input 0 reaches the package pin this much later.
+    pub pad_out: Option<Delay>,
     pub xy: (u32, u32),
     pub site: String,
 }
 
-/// Setup timing over a placed LUT/flop graph with a family delay model.
+/// Arrival at a pin: slowest and fastest, each with the pin it started
+/// from and the clock that launched it (`None` from a pad or a constant).
+#[derive(Clone, Debug, Default)]
+struct Arr {
+    max: i64,
+    min: i64,
+    from_max: Option<String>,
+    from_min: Option<String>,
+    clock: Option<String>,
+}
+
+impl Arr {
+    fn plus(&self, d: Delay) -> Arr {
+        Arr { max: self.max + d.1, min: self.min + d.0, ..self.clone() }
+    }
+}
+
+/// Setup and hold over the routed timing graph.
 ///
-/// A path starts at a flop's Q (clock to Q) or at any other net (a pad, a
-/// RAM or DSP output; arrival 0, as IO paths are unconstrained) and ends at
-/// a flop's D. A LUT costs its arc plus its per-input loading; a connection
-/// costs one routing hop per tile of Manhattan distance between the placed
-/// driver and load; a carry step costs the carry arc. `period_ps` gives the
-/// period of a flop's clock net, `None` for an unconstrained clock (its
-/// flops are not endpoints). Returns `None` when no flop is constrained.
-pub fn graph_timing(luts: &[GraphLut], ffs: &[GraphFf], tm: &TimingModel, period_ps: &dyn Fn(&str) -> Option<u32>) -> Option<TimingSummary> {
-    #[derive(Clone, Copy)]
-    enum Src {
-        Lut(usize),
-        Ff(usize),
+/// `wire(net, cell, input)` is the routed delay from the net's driver to
+/// that input pin. A path starts at a launched output (clock to out), at an
+/// input pad (pad delay, no input delay) or at an undriven net (0), and
+/// ends at a captured input (setup against the capture clock's period,
+/// hold at the same edge; ideal clocks) or at an output pad (setup against
+/// the period of the clock that launched it, no output delay). `period_ps`
+/// gives a clock net's period, `None` for an unconstrained clock. Returns
+/// `None` when nothing is constrained.
+pub fn routed_timing(cells: &[TCell], wire: &dyn Fn(&str, usize, usize) -> Delay, period_ps: &dyn Fn(&str) -> Option<u32>) -> Option<TimingSummary> {
+    // Output pins: id = base[cell] + output index.
+    let mut base = Vec::with_capacity(cells.len());
+    let mut owner: Vec<(usize, usize)> = Vec::new();
+    for (ci, c) in cells.iter().enumerate() {
+        base.push(owner.len());
+        owner.extend((0..c.outs.len()).map(|o| (ci, o)));
     }
-    let mut driver: HashMap<&str, Src> = HashMap::new();
-    for (i, l) in luts.iter().enumerate() {
-        driver.insert(l.output.as_str(), Src::Lut(i));
+    let mut driver: HashMap<&str, usize> = HashMap::new();
+    for (ci, c) in cells.iter().enumerate() {
+        for (o, (_, net)) in c.outs.iter().enumerate() {
+            driver.insert(net.as_str(), base[ci] + o);
+        }
     }
-    // A flop's Q wins over the LUT packed with it: the net leaves from the flop.
-    for (i, f) in ffs.iter().enumerate() {
-        driver.insert(f.q.as_str(), Src::Ff(i));
-    }
-    let dist = |a: (u32, u32), b: (u32, u32)| (a.0.abs_diff(b.0) + a.1.abs_diff(b.1)) as i64;
-    // Per LUT: (output arrival, carry-out arrival, start point of the worst path).
-    let mut arr: Vec<Option<(i64, i64, Option<usize>)>> = vec![None; luts.len()];
-    let mut busy = vec![false; luts.len()];
-    // Arrival of `net` at a load placed at `at`, and the flop it started from.
-    let at_load = |net: &str, at: (u32, u32), arr: &[Option<(i64, i64, Option<usize>)>]| -> (i64, Option<usize>) {
-        match driver.get(net) {
-            Some(Src::Ff(j)) => (tm.ff_ckq_ps + dist(ffs[*j].xy, at) * tm.hop_ps, Some(*j)),
-            Some(Src::Lut(j)) => arr[*j].map(|a| (a.0 + dist(luts[*j].xy, at) * tm.hop_ps, a.2)).unwrap_or((0, None)),
-            None => (0, None),
+    let pin = |ci: usize, name: &str| format!("{}.{name}", cells[ci].name);
+    let mut arr: Vec<Option<Arr>> = vec![None; owner.len()];
+    let mut busy = vec![false; owner.len()];
+    let at_input = |ci: usize, i: usize, arr: &[Option<Arr>]| -> Arr {
+        let net = cells[ci].ins[i].1.as_str();
+        match driver.get(net).and_then(|&d| arr[d].as_ref()) {
+            Some(a) => a.plus(wire(net, ci, i)),
+            None => Arr::default(),
         }
     };
-    for root in 0..luts.len() {
+    for root in 0..owner.len() {
         let mut stack = vec![root];
-        while let Some(&i) = stack.last() {
-            if arr[i].is_some() {
+        while let Some(&id) = stack.last() {
+            if arr[id].is_some() {
                 stack.pop();
                 continue;
             }
-            busy[i] = true;
-            let l = &luts[i];
-            // A LUT still being computed below is a combinational loop: it reads as settled at 0.
-            let pending: Vec<usize> = l
-                .inputs
-                .iter()
-                .filter_map(|n| match driver.get(n.as_str()) {
-                    Some(Src::Lut(j)) => Some(*j),
-                    _ => None,
-                })
-                .chain(l.carry_prev)
-                .filter(|&j| arr[j].is_none() && !busy[j])
-                .collect();
+            busy[id] = true;
+            let (ci, o) = owner[id];
+            let c = &cells[ci];
+            let ins: Vec<usize> = c.arcs.iter().filter(|a| a.1 == o).map(|a| a.0).collect();
+            // A pin still being computed below is a combinational loop: it reads as settled at 0.
+            let pending: Vec<usize> = ins.iter().filter_map(|&i| driver.get(c.ins[i].1.as_str()).copied()).filter(|&d| arr[d].is_none() && !busy[d]).collect();
             if !pending.is_empty() {
                 stack.extend(pending);
                 continue;
             }
-            let mut worst: (i64, Option<usize>) = (0, None);
-            for n in &l.inputs {
-                let a = at_load(n, l.xy, &arr);
-                if a.0 > worst.0 || (worst.1.is_none() && a.0 == worst.0) {
-                    worst = a;
+            let a = if let Some(&(_, d)) = c.launch.iter().find(|l| l.0 == o) {
+                let p = Some(pin(ci, &c.outs[o].0));
+                Arr { max: d.1, min: d.0, from_max: p.clone(), from_min: p, clock: c.clock.clone() }
+            } else if let Some(d) = c.pad_in {
+                let p = Some(format!("{} (pad)", c.name));
+                Arr { max: d.1, min: d.0, from_max: p.clone(), from_min: p, clock: None }
+            } else {
+                let mut acc: Option<Arr> = None;
+                for &(i, _, d) in c.arcs.iter().filter(|a| a.1 == o) {
+                    let x = at_input(ci, i, &arr).plus(d);
+                    acc = Some(match acc {
+                        None => x,
+                        Some(mut m) => {
+                            if x.max > m.max || (m.from_max.is_none() && x.max == m.max) {
+                                (m.max, m.from_max, m.clock) = (x.max, x.from_max, x.clock);
+                            }
+                            if x.min < m.min {
+                                (m.min, m.from_min) = (x.min, x.from_min);
+                            }
+                            m
+                        }
+                    });
                 }
-            }
-            let cin = l.carry_prev.and_then(|p| arr[p]).map(|a| (a.1, a.2));
-            let through = match cin {
-                Some(c) if c.0 > worst.0 => c,
-                _ => worst,
+                acc.unwrap_or_default()
             };
-            let out = through.0 + tm.lut_ps + l.inputs.len() as i64 * tm.pin_ps;
-            arr[i] = Some((out, through.0 + tm.carry_ps, through.1));
+            arr[id] = Some(a);
             stack.pop();
         }
     }
-    let mut endpoints = Vec::new();
-    let mut worst: Option<(i64, usize, Option<usize>, u32)> = None;
-    for (i, f) in ffs.iter().enumerate() {
-        let Some(period) = period_ps(&f.clk) else { continue };
-        let (a, start) = at_load(&f.d, f.xy, &arr);
-        let slack = period as i64 - a - tm.setup_ps;
-        endpoints.push(EndpointSlack { endpoint: format!("{}.D", f.name), slack_ps: slack, clock: f.clk.clone(), site: Some(f.site.clone()), x: Some(f.xy.0), y: Some(f.xy.1) });
-        if worst.is_none_or(|w| slack < w.0) {
-            worst = Some((slack, i, start, period));
+    // (slack, endpoint, start, clock, requirement) per check.
+    type Check = (i64, String, Option<String>, String, i64);
+    let (mut setup, mut hold): (Vec<(Check, usize)>, Vec<Check>) = (Vec::new(), Vec::new());
+    for (ci, c) in cells.iter().enumerate() {
+        if let (Some(clk), false) = (&c.clock, c.capture.is_empty()) {
+            let Some(period) = period_ps(clk) else { continue };
+            for &(i, su, ho) in &c.capture {
+                let a = at_input(ci, i, &arr);
+                let to = pin(ci, &c.ins[i].0);
+                setup.push(((period as i64 - a.max - su, to.clone(), a.from_max.clone(), clk.clone(), period as i64), ci));
+                hold.push((a.min - ho, to, a.from_min.clone(), clk.clone(), 0));
+            }
+        }
+        if let Some(d) = c.pad_out {
+            let a = at_input(ci, 0, &arr);
+            let Some((clk, period)) = a.clock.as_deref().and_then(|k| Some((k.to_string(), period_ps(k)?))) else { continue };
+            setup.push(((period as i64 - a.max - d.1, format!("{} (pad)", c.name), a.from_max.clone(), clk, period as i64), ci));
         }
     }
-    let (wns, end, start, period) = worst?;
+    let worst = setup.iter().min_by_key(|(c, _)| c.0)?.0.clone();
+    let endpoints: Vec<EndpointSlack> = setup
+        .iter()
+        .map(|((slack, to, _, clk, _), ci)| EndpointSlack { endpoint: to.clone(), slack_ps: *slack, clock: clk.clone(), site: Some(cells[*ci].site.clone()), x: Some(cells[*ci].xy.0), y: Some(cells[*ci].xy.1) })
+        .collect();
+    let path = |c: &Check, kind: &'static str| TimingPath {
+        from: c.2.clone().unwrap_or_else(|| "an undriven net or constant".into()),
+        to: c.1.clone(),
+        clock: c.3.clone(),
+        slack_ps: c.0,
+        requirement_ps: c.4,
+        kind,
+    };
+    let worst_hold = hold.iter().min_by_key(|c| c.0);
     Some(TimingSummary {
-        wns_ps: wns,
+        wns_ps: worst.0,
         tns_ps: endpoints.iter().map(|e| e.slack_ps.min(0)).sum(),
-        whs_ps: None,
-        ths_ps: None,
+        whs_ps: worst_hold.map(|h| h.0),
+        ths_ps: worst_hold.map(|_| hold.iter().map(|h| h.0.min(0)).sum()),
         failing_endpoints: endpoints.iter().filter(|e| e.slack_ps < 0).count(),
         total_endpoints: endpoints.len(),
-        worst_path: Some(TimingPath {
-            from: start.map(|j| format!("{}.Q", ffs[j].name)).unwrap_or_else(|| "an unclocked source (pad, RAM or constant)".into()),
-            to: format!("{}.D", ffs[end].name),
-            clock: ffs[end].clk.clone(),
-            slack_ps: wns,
-            requirement_ps: period as i64,
-            kind: "setup",
-        }),
-        worst_hold_path: None,
+        worst_path: Some(path(&worst, "setup")),
+        worst_hold_path: worst_hold.map(|h| path(h, "hold")),
+        fmax_mhz: (worst.4 - worst.0 > 0).then(|| 1.0e6 / (worst.4 - worst.0) as f64),
         endpoints,
-        fmax_mhz: (period as i64 - wns > 0).then(|| 1.0e6 / (period as i64 - wns) as f64),
     })
 }
 
-/// The method note for [`graph_timing`] on a family model.
-pub fn graph_timing_method(model: &str) -> String {
+/// The method note for [`routed_timing`] with a family's delay data.
+pub fn routed_timing_method(data: &str) -> String {
     format!(
-        "setup over the placed LUT and flop graph with the {model}: clock to Q, LUT arc plus per-input loading, carry arc, and one routing hop per tile of Manhattan distance between placed driver and load (the router's own wire delays are not exported); paths from pads, RAMs and DSPs start at 0; ideal clock"
+        "setup and hold over the routed netlist with {data}: each connection costs the delay of the wires and muxes the router put it on to that load pin (fast corner for hold, slow corner for setup), cells their arcs, flops and block RAM ports their setup and hold; paths from input pads start at the pad with no input delay, paths into output pads end at the pin with no output delay against the clock that launched them; ideal clocks (no skew, no clock tree delay)"
     )
 }
-
-/// Why a family filled by [`graph_timing`] has no hold numbers.
-pub const NO_HOLD: &str = "the family delay model has one corner (no fast-corner delays), so no hold check is run";
 
 /// Congestion level per direction over every tile of the usage grid.
 pub fn fill_congestion(view: &mut ImplView, engine: &str, threshold_pct: f32) {
@@ -303,56 +355,81 @@ pub fn fill_high_fanout(view: &mut ImplView, clocks: &HashSet<&str>, max_nets: u
 mod tests {
     use super::*;
 
-    fn tm() -> TimingModel {
-        TimingModel { lut_ps: 100, ff_ckq_ps: 50, setup_ps: 30, pin_ps: 10, iob_ps: 0, hop_ps: 20, hold_req_ps: 0, carry_ps: 5 }
+    fn lut(name: &str, ins: &[&str], out: &str, d: Delay, xy: (u32, u32)) -> TCell {
+        TCell {
+            name: name.into(),
+            ins: ins.iter().enumerate().map(|(i, n)| (format!("I{i}"), n.to_string())).collect(),
+            outs: vec![("O".into(), out.into())],
+            arcs: (0..ins.len()).map(|i| (i, 0, d)).collect(),
+            xy,
+            site: format!("S{}_{}", xy.0, xy.1),
+            ..Default::default()
+        }
     }
 
-    fn ff(name: &str, d: &str, q: &str, clk: &str, xy: (u32, u32)) -> GraphFf {
-        GraphFf { name: name.into(), d: d.into(), q: q.into(), clk: clk.into(), xy, site: format!("S{}_{}", xy.0, xy.1) }
+    fn ff(name: &str, d: &str, q: &str, clk: &str, xy: (u32, u32)) -> TCell {
+        TCell {
+            name: name.into(),
+            ins: vec![("D".into(), d.into())],
+            outs: vec![("Q".into(), q.into())],
+            clock: Some(clk.into()),
+            launch: vec![(0, (40, 50))],
+            capture: vec![(0, 30, 10)],
+            xy,
+            site: format!("S{}_{}", xy.0, xy.1),
+            ..Default::default()
+        }
     }
 
-    fn lut(name: &str, inputs: &[&str], output: &str, xy: (u32, u32)) -> GraphLut {
-        GraphLut { name: name.into(), inputs: inputs.iter().map(|s| s.to_string()).collect(), output: output.into(), carry_prev: None, xy }
-    }
-
+    /// Guard (G113): setup and hold over routed per-sink delays, with pad
+    /// endpoints timed and an unconstrained clock left out.
     #[test]
-    fn graph_timing_adds_depth_distance_and_carry_and_times_every_flop() {
-        // a.Q -> l0 -> l1 -> b.D, one tile apart at each step; c.D straight from a.Q.
-        let luts = vec![lut("l0", &["qa", "pad"], "n0", (1, 0)), lut("l1", &["n0"], "n1", (2, 0))];
-        let ffs = vec![ff("a", "x", "qa", "clk", (0, 0)), ff("b", "n1", "qb", "clk", (3, 0)), ff("c", "qa", "qc", "clk", (0, 2)), ff("u", "n1", "qu", "other", (9, 9))];
+    fn routed_timing_adds_each_sinks_wire_delay_and_checks_hold() {
+        // a.Q -> l0 -> l1 -> b.D; c.D straight from a.Q; a.D from a pad; l1 drives an output pad.
+        let cells = vec![
+            ff("a", "pin", "qa", "clk", (0, 0)),
+            lut("l0", &["qa"], "n0", (80, 100), (1, 0)),
+            lut("l1", &["n0"], "n1", (80, 100), (2, 0)),
+            ff("b", "n1", "qb", "clk", (3, 0)),
+            ff("c", "qa", "qc", "clk", (0, 2)),
+            ff("u", "n1", "qu", "other", (9, 9)),
+            TCell { name: "ipad".into(), outs: vec![("O".into(), "pin".into())], pad_in: Some((500, 600)), xy: (0, 5), site: "P0".into(), ..Default::default() },
+            TCell { name: "opad".into(), ins: vec![("I".into(), "n1".into())], pad_out: Some((900, 1000)), xy: (5, 0), site: "P1".into(), ..Default::default() },
+        ];
+        // Each sink's own routed delay: c.D is far, b.D close.
+        let wire = |net: &str, ci: usize, _i: usize| -> Delay {
+            match (net, cells[ci].name.as_str()) {
+                ("qa", "c") => (300, 400),
+                ("pin", _) => (5, 10),
+                _ => (10, 20),
+            }
+        };
         let period = |c: &str| (c == "clk").then_some(1000u32);
-        let t = graph_timing(&luts, &ffs, &tm(), &period).expect("timing");
-        // b: 50 ckq + 20 hop + (100 + 2*10) l0 + 20 hop + (100 + 10) l1 + 20 hop + 30 setup = 370.
+        let t = routed_timing(&cells, &wire, &period).expect("timing");
         let slack = |e: &str| t.endpoints.iter().find(|x| x.endpoint == e).map(|x| x.slack_ps);
-        assert_eq!(slack("b.D"), Some(630));
-        // c: 50 + 2 hops (40) + 30.
-        assert_eq!(slack("c.D"), Some(880));
-        // a.D comes from a net nothing in the graph drives: arrival 0.
-        assert_eq!(slack("a.D"), Some(970));
+        // b: 50 ckq + 20 + 100 (l0) + 20 + 100 (l1) + 20 + 30 setup = 340.
+        assert_eq!(slack("b.D"), Some(660));
+        // c: 50 + 400 + 30.
+        assert_eq!(slack("c.D"), Some(520));
+        // a.D from the pad: 600 + 10 + 30.
+        assert_eq!(slack("a.D"), Some(360));
+        // The output pad: launched by a's clock, 50 + 20 + 100 + 20 + 100 + 20 + 1000.
+        assert_eq!(slack("opad (pad)"), Some(1000 - 1310));
         assert_eq!(slack("u.D"), None, "a flop on an unconstrained clock is not an endpoint");
-        assert_eq!((t.wns_ps, t.total_endpoints, t.failing_endpoints, t.tns_ps), (630, 3, 0, 0));
+        assert_eq!((t.wns_ps, t.total_endpoints, t.failing_endpoints, t.tns_ps), (-310, 4, 1, -310));
         let p = t.worst_path.as_ref().unwrap();
-        assert_eq!((p.from.as_str(), p.to.as_str(), p.requirement_ps), ("a.Q", "b.D", 1000));
+        assert_eq!((p.from.as_str(), p.to.as_str(), p.requirement_ps), ("a.Q", "opad (pad)", 1000));
+        // Hold: c.D fastest arrival 40 + 300 - 10; b.D 40 + 10 + 80 + 10 + 80 + 10 - 10; a.D 500 + 5 - 10.
+        assert_eq!(t.whs_ps, Some(220));
+        let h = t.worst_hold_path.as_ref().unwrap();
+        assert_eq!((h.from.as_str(), h.to.as_str(), h.kind), ("a.Q", "b.D", "hold"));
         assert_eq!(t.endpoints.iter().find(|x| x.endpoint == "b.D").map(|x| (x.x, x.y)), Some((Some(3), Some(0))));
-        assert!(t.whs_ps.is_none(), "one corner: no hold");
-        // A tighter clock fails the long path only.
-        let fast = |c: &str| (c == "clk").then_some(300u32);
-        let t = graph_timing(&luts, &ffs, &tm(), &fast).unwrap();
-        assert_eq!((t.wns_ps, t.failing_endpoints, t.tns_ps), (-70, 1, -70));
-        // A carry step costs the carry arc, not a LUT.
-        let mut chain = vec![lut("c0", &["qa"], "s0", (0, 0)), lut("c1", &[], "s1", (0, 0))];
-        chain[1].carry_prev = Some(0);
-        let ffs = vec![ff("a", "x", "qa", "clk", (0, 0)), ff("b", "s1", "qb", "clk", (0, 0))];
-        let t = graph_timing(&chain, &ffs, &tm(), &period).unwrap();
-        // 50 ckq, carry out of c0 at 55, c1 output 55 + 100, setup 30.
-        assert_eq!(t.wns_ps, 1000 - (50 + 5 + 100 + 30));
-        assert!(graph_timing(&luts, &[], &tm(), &period).is_none(), "no flop, no timing");
+        assert!(routed_timing(&cells[1..3], &wire, &period).is_none(), "no flop, no timing");
     }
 
     #[test]
     fn a_combinational_loop_does_not_hang_the_timing_graph() {
-        let luts = vec![lut("l0", &["n1"], "n0", (0, 0)), lut("l1", &["n0"], "n1", (0, 0))];
-        let ffs = vec![ff("a", "n1", "qa", "clk", (0, 0))];
-        assert!(graph_timing(&luts, &ffs, &tm(), &|_| Some(1000)).is_some());
+        let cells = vec![lut("l0", &["n1"], "n0", (1, 1), (0, 0)), lut("l1", &["n0"], "n1", (1, 1), (0, 0)), ff("a", "n1", "qa", "clk", (0, 0))];
+        assert!(routed_timing(&cells, &|_, _, _| (0, 0), &|_| Some(1000)).is_some());
     }
 }

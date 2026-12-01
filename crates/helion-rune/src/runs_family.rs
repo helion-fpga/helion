@@ -115,8 +115,8 @@ pub fn family_timing(
 }
 
 /// The Timing view's state from an implementation run's view contract: the
-/// placed-graph analysis the contract carries, so the Timing pane, the
-/// status bar and the contract reports state one WNS.
+/// routed analysis the contract carries, so the Timing pane, the status bar
+/// and the contract reports state one WNS.
 fn view_timing(v: &helion_targets::view::ImplView, part: &str, send: &dyn Fn(String, MsgSev)) -> Option<TimingState> {
     let Some(t) = &v.timing else {
         let why = v.missing.get("timing").map(String::as_str).unwrap_or("no timing in this run");
@@ -124,7 +124,7 @@ fn view_timing(v: &helion_targets::view::ImplView, part: &str, send: &dyn Fn(Str
         return None;
     };
     let model = v.provenance.get("timing").map(|p| p.method.clone()).unwrap_or_default();
-    send(format!("report_timing WNS_PS={} TNS_PS={} endpoints={} ({} placed logic graph)", t.wns_ps, t.tns_ps, t.total_endpoints, v.family.label()), MsgSev::Info);
+    send(format!("report_timing WNS_PS={} TNS_PS={} endpoints={} ({} routed netlist)", t.wns_ps, t.tns_ps, t.total_endpoints, v.family.label()), MsgSev::Info);
     let clocks = v
         .clocks
         .iter()
@@ -140,6 +140,8 @@ fn view_timing(v: &helion_targets::view::ImplView, part: &str, send: &dyn Fn(Str
     Some(TimingState {
         wns_ps: Some(t.wns_ps),
         tns_ps: t.tns_ps,
+        whs_ps: t.whs_ps,
+        ths_ps: t.ths_ps.unwrap_or(0),
         failing_endpoints: t.failing_endpoints,
         failing_setup: t.failing_endpoints,
         endpoints: t.total_endpoints,
@@ -182,8 +184,12 @@ pub fn foreign_family(part: &str) -> Option<helion_targets::Family> {
 }
 
 /// Run the family flow on `design` and write its artifact under `out_dir`.
+/// `rtl` is the front end's elaborated netlist for the RTL schematic, or why
+/// there is none.
+#[allow(clippy::too_many_arguments)]
 pub fn run_family(
     mut design: helion_ir::Design,
+    rtl: Result<&helion_ir::Design, &str>,
     part: &str,
     package_pins: &[(String, String)],
     out_dir: &Path,
@@ -209,7 +215,10 @@ pub fn run_family(
     }
     send(format!("launch_runs impl_1 -part {part} ({})", family.label()), MsgSev::Info);
     let periods: Vec<(String, u32)> = clks.iter().map(|c| (if c.source.is_empty() { c.name.clone() } else { c.source.clone() }, c.period_ps as u32)).collect();
-    let (out, view) = helion_targets::implement_view(&design, part, &periods, &mut |line| send(line.to_string(), MsgSev::Info))?;
+    let (out, mut view) = helion_targets::implement_view(&design, part, &periods, &mut |line| send(line.to_string(), MsgSev::Info))?;
+    if let Some(v) = view.as_mut() {
+        helion_targets::view_fill::set_rtl(v, rtl, "helion-sv v2");
+    }
     let util = family_util(&design, part).map_err(|e| send(format!("WARN: utilization skipped: {e}"), MsgSev::Warn)).ok();
     let drc = family_drc(&design, part).map_err(|e| send(format!("WARN: DRC skipped: {e}"), MsgSev::Warn)).ok();
     if let Some(d) = &drc {
@@ -444,7 +453,8 @@ pub fn run_xdc_flow(source: &Path, part: &str, out_dir: &Path, send: &dyn Fn(Str
 /// real family flow (temp output dir) and apply the run's reports.
 pub fn seed_family_fixture(s: &mut crate::state::AppState, part: &str) -> Result<(), String> {
     let src = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/counter.sv");
-    let design = helion_sv::synth_sv_path(&src)?;
+    // The run worker's front end: v2, which keeps the elaborated netlist.
+    let syn = helion_sv::synth_sv_v2_path(&src, None)?;
     // One scratch dir per call: scenes for the same part render in parallel
     // in the snapshot tests, and a shared dir was deleted under a live run.
     static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -470,7 +480,7 @@ pub fn seed_family_fixture(s: &mut crate::state::AppState, part: &str) -> Result
     } else {
         vec![("clk".into(), "A10".into()), ("led".into(), "A12".into())]
     };
-    let art = run_family(design, part, &pins, &dir, &helion_sta::Constraints::default(), &[clk], &|_, _| {})?;
+    let art = run_family(syn.design, Ok(&syn.rtl), part, &pins, &dir, &helion_sta::Constraints::default(), &[clk], &|_, _| {})?;
     s.project.part = part.to_string();
     s.flow.impl_run = crate::state::RunStatus::Complete;
     crate::runs::apply_artifacts(s, art);
@@ -504,12 +514,25 @@ pub fn seed_xilinx7_view_fixture(s: &mut crate::state::AppState) -> Result<(), S
 /// A real HL10 implementation of `examples/board_counter.sv` at 100 MHz:
 /// its reset and enable pads reach the logic over interconnect wires.
 pub fn hl10_board_counter_run() -> Result<RunArtifacts, String> {
+    hl10_board_counter_run_with("")
+}
+
+/// [`hl10_board_counter_run`] with `xdc` (when not empty) as the project's
+/// constraint file instead of its one clock line.
+fn hl10_board_counter_run_with(xdc: &str) -> Result<RunArtifacts, String> {
     static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let dir = std::env::temp_dir().join(format!("helion-rune-hl10-view-{}-{}", std::process::id(), SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let prj = dir.join("board_counter.prj");
     let sv = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/board_counter.sv");
-    let art = std::fs::write(&prj, format!("part HL10T-C32-1\nread_sv {}\ncreate_clock -period 10.000 [get_ports clk]\n", sv.display()))
+    let constraints = if xdc.is_empty() {
+        "create_clock -period 10.000 [get_ports clk]\n".to_string()
+    } else {
+        let f = dir.join("board_counter.xdc");
+        std::fs::write(&f, xdc).map_err(|e| format!("{}: {e}", f.display()))?;
+        format!("read_xdc {}\n", f.display())
+    };
+    let art = std::fs::write(&prj, format!("part HL10T-C32-1\nread_sv {}\n{constraints}", sv.display()))
         .map_err(|e| format!("{}: {e}", prj.display()))
         .and_then(|()| crate::runs::run_blocking(crate::runs::RunKind::Impl, &prj, "HL10T-C32-1", &|_, _| {}));
     let _ = std::fs::remove_dir_all(&dir);
@@ -756,7 +779,12 @@ mod tests {
         let syn = v.netlist(NetlistStage::Synthesized).expect("synthesized netlist");
         let imp = v.netlist(NetlistStage::Implemented).expect("implemented netlist");
         assert!(syn.kinds().keys().any(|k| k.starts_with("LUT")) && imp.cells.iter().filter(|c| c.site.is_some()).count() >= 4);
-        assert!(v.netlist(NetlistStage::Rtl).is_none() && v.missing[NetlistStage::Rtl.section()].contains("word-level"), "the missing RTL stage names why");
+        // G118: the run keeps the v2 front end's elaborated netlist.
+        let rtl = v.netlist(NetlistStage::Rtl).expect("RTL netlist");
+        assert!(!v.missing.contains_key(NetlistStage::Rtl.section()));
+        assert!(rtl.kinds().contains_key("RTL_REG") && rtl.kinds().keys().all(|k| k.starts_with("RTL_") || !k.starts_with("LUT")), "word-level cells: {:?}", rtl.kinds());
+        assert_eq!(rtl.ports.len(), syn.ports.len(), "the design's own ports");
+        assert_eq!(v.schematic.iter().map(|n| n.stage).collect::<Vec<_>>(), NetlistStage::ALL.to_vec());
         for section in ["board"] {
             assert!(v.missing.get(section).is_some_and(|m| m.len() > 20), "{section} names its reason");
         }
@@ -789,12 +817,21 @@ mod tests {
         assert_eq!((pin("led").package_pin.as_str(), pin("led").bank, pin("led").clock_capable), ("B5", Some(0), Some(false)));
         assert!(v.clocks.as_ref().unwrap().clocks[0].buffer.as_deref().is_some_and(|b| b.starts_with("glb_netwk_")));
         assert!(v.clock_regions().is_empty() && v.missing["clock-regions"].contains("no clock regions"));
-        assert!(v.missing["io-standard"].contains("VCCIO") && v.missing["power"].contains("no power model") && v.missing["hold"].contains("one corner"));
-        assert!(v.power.is_none() && v.timing.as_ref().unwrap().whs_ps.is_none());
-        assert!(v.provenance["timing"].method.contains("iCE40-HX8K delay model"));
+        assert!(v.missing["power"].contains("no power model") && v.power.is_none());
+        // G113: routed per-load delays from icetime's data, hold, the LED pad timed.
+        let t = v.timing.as_ref().unwrap();
+        assert!(v.provenance["timing"].method.contains("icetime") && v.provenance["timing"].method.contains("routed"), "{}", v.provenance["timing"].method);
+        assert!(t.whs_ps.is_some_and(|h| h >= 0) && t.worst_hold_path.is_some() && !v.missing.contains_key("hold"), "hold is checked: {:?}", t.whs_ps);
+        assert!(t.endpoints.iter().any(|e| e.endpoint.ends_with("(pad)")), "the LED pad is an endpoint: {:?}", t.endpoints);
+        assert!(t.wns_ps > 0 && t.wns_ps < 10_000, "a 4-bit counter meets 100 MHz on the HX8K: {}", t.wns_ps);
+        // G116: the full CT256 table, the exact global buffer pad, IO standards, named control sets.
+        assert_eq!(io.package_pins, 206);
+        assert!(io.pins.iter().all(|p| p.iostandard == "SB_LVCMOS" && p.iostandard_default), "{:?}", io.pins);
+        assert!(!v.missing.contains_key("io-standard"));
+        assert_eq!(v.provenance["control_sets"].method, helion_targets::view_ice40::CONTROL_SETS);
         let ran = |id: &str| v.drc_rules.iter().find(|r| r.id == id).unwrap().not_run.is_none();
-        assert!(ran("UCIO-1") && ran("LUTLP-1") && ran("RTSTAT-1") && ran("HLN-CLKPIN") && !ran("NSTD-1") && !ran("ZPS7-1"));
-        assert!(v.drc.is_empty(), "{:?}", v.drc);
+        assert!(ran("UCIO-1") && ran("LUTLP-1") && ran("RTSTAT-1") && ran("HLN-CLKPIN") && ran("NSTD-1") && ran("BIVC-1") && !ran("ZPS7-1"));
+        assert!(v.drc.iter().all(|d| d.rule == "NSTD-1" && d.message.contains("SB_LVCMOS: led, clk")), "only the unset IOSTANDARDs: {:?}", v.drc);
     }
 
     /// Guard: an ECP5 implementation run fills the view contract from the
@@ -812,8 +849,22 @@ mod tests {
         assert!(io.pins.iter().any(|p| p.port == "led" && p.package_pin == "A12"));
         assert!(v.nets.iter().any(|n| n.kind == "clock-spine" && !n.hops.is_empty()), "the global clock's arcs");
         assert!(v.tiles_of(helion_targets::view::TileClass::Dsp).count() > 0 && v.tiles_of(helion_targets::view::TileClass::Ram).count() > 0);
-        assert!(v.missing["io-standard"].contains("IO type") && v.missing["power"].contains("no power model"));
-        assert!(v.drc.is_empty(), "{:?}", v.drc);
+        assert!(v.missing["power"].contains("no power model"));
+        // G114: the placer keeps the counter's flops together, so one quadrant clocks them.
+        assert_eq!(c.regions.len(), 1, "{c:?}");
+        // G113: routed per-load delays from Trellis's speed grade 6 data, hold, the LED pad timed.
+        let t = v.timing.as_ref().unwrap();
+        let m = &v.provenance["timing"].method;
+        assert!(m.contains("Trellis speed grade 6") && m.contains(" 0 routed pips have no Trellis pip class"), "{m}");
+        assert!(t.whs_ps.is_some_and(|h| h >= 0) && t.worst_hold_path.is_some() && !v.missing.contains_key("hold"), "hold is checked: {:?}", t.whs_ps);
+        assert!(t.endpoints.iter().any(|e| e.endpoint.ends_with("(pad)")), "the LED pad is an endpoint: {:?}", t.endpoints);
+        assert!(t.wns_ps > 0, "a 4-bit counter meets 100 MHz on the LFE5U-85F: {}", t.wns_ps);
+        // G117: IO type per port, named control sets and clock regions.
+        assert!(io.pins.iter().all(|p| p.iostandard == "LVCMOS33" && p.iostandard_default), "{:?}", io.pins);
+        assert!(!v.missing.contains_key("io-standard"));
+        assert_eq!(v.provenance["control_sets"].method, helion_targets::view_ecp5::CONTROL_SETS);
+        assert!(v.provenance["tiles"].method.contains(helion_targets::view_ecp5::CLOCK_REGIONS));
+        assert!(v.drc.iter().all(|d| d.rule == "NSTD-1" && d.message.contains("LVCMOS33: clk, led")), "only the unset IO types: {:?}", v.drc);
     }
 
     /// Guard: an HL10 implementation run (the run worker's own flow) fills
@@ -834,14 +885,74 @@ mod tests {
         assert!(io.pins.iter().any(|p| p.port == "clk" && p.package_pin == "configuration port"), "the implicit user clock: {:?}", io.pins);
         assert_eq!(io.pins.iter().filter(|p| p.package_pin.starts_with("IOB_X") && p.bank.is_some()).count(), 10, "rst, en and eight LEDs on pads");
         let p = v.power.as_ref().expect("power from the HL10 model");
-        assert!(p.total_mw > 0.0 && (p.total_mw - p.static_mw - p.dynamic_mw).abs() < 1e-6 && p.tiles.is_empty());
-        assert!(v.missing["power-tiles"].contains("attributes nothing to a tile"));
+        assert!(p.total_mw > 0.0 && (p.total_mw - p.static_mw - p.dynamic_mw).abs() < 1e-6);
+        // G115: the model's totals split over the tiles, summing to the total.
+        assert!(!p.tiles.is_empty() && !v.missing.contains_key("power-tiles"));
+        assert!((p.tiles.iter().map(|t| t.mw).sum::<f64>() - p.total_mw).abs() < 1e-6, "tiles sum to the total");
+        let tile_mw = |kind: &str| v.cells.iter().find(|c| c.kind == kind).and_then(|c| v.tiles.iter().find(|t| Some(&t.name) == c.tile.as_ref())).and_then(|t| p.tiles.iter().find(|x| (x.x, x.y) == (t.x, t.y))).map(|x| x.mw);
+        assert!(tile_mw("LUT").is_some_and(|mw| mw > 0.0) && tile_mw("IOB").is_some_and(|mw| mw > 0.0), "used logic and pads draw power");
+        // G115: per-tile wire capacity from the router's grid (a pad tile drives one direction).
+        let dev = helion_device::Device::load_part("HL10T-C32-1").unwrap();
+        for u in v.usage.iter() {
+            if let Some(o) = u.overflow {
+                assert_eq!((o.h_capacity, o.v_capacity), helion_targets::view_hl10::wire_capacity(&dev, u.x, u.y));
+            }
+        }
+        assert!(v.usage.iter().filter_map(|u| u.overflow).any(|o| o.h_capacity + o.v_capacity == helion_device::tracks::TRACKS), "pad tiles drive one direction");
+        assert_eq!(v.missing.get("hold-endpoints").map(String::as_str), Some(helion_targets::view_hl10::HOLD_ONE_FIGURE));
         assert!(v.missing["clock-regions"].contains("no clock regions") && v.missing["clock-capable"].contains("any HL10 input pad"));
         // No IOSTANDARD and no pin in the project: reported as Vivado would.
         assert!(v.drc.iter().any(|d| d.rule == "NSTD-1" && d.message.contains("LVCMOS18")), "{:?}", v.drc);
         assert!(v.drc.iter().any(|d| d.rule == "UCIO-1" && d.message.contains("the flow chose IOB_X")), "{:?}", v.drc);
         assert!(!v.drc.iter().any(|d| d.rule == "UCIO-1" && d.message.starts_with("clk:")), "the implicit clock needs no pin: {:?}", v.drc);
         assert!(v.drc_rules.iter().find(|r| r.id == "HLN-CLKPIN").unwrap().not_run.is_some());
+    }
+
+    /// Guard (G115): every endpoint slack carries the run's XDC adjustments,
+    /// so the worst endpoint is the run's WNS with uncertainty on the clock.
+    #[test]
+    fn hl10_endpoint_slacks_carry_the_xdc_adjustments() {
+        let plain = hl10_board_counter_run().expect("HL10 run").view.expect("view");
+        let art = hl10_board_counter_run_with("create_clock -period 10.000 [get_ports clk]\nset_clock_uncertainty 0.300 [get_clocks clk]\n").expect("HL10 run");
+        let wns = art.timing.as_ref().and_then(|t| t.wns_ps).expect("WNS");
+        let t = art.view.as_ref().and_then(|v| v.timing.clone()).expect("view timing");
+        let p = plain.timing.as_ref().unwrap();
+        assert_eq!((t.wns_ps, p.wns_ps - 300), (wns, wns), "the uncertainty reached the run's WNS");
+        assert_eq!(t.endpoints.iter().map(|e| e.slack_ps).min(), Some(wns), "the worst endpoint is the run's WNS");
+        for e in &t.endpoints {
+            let before = p.endpoints.iter().find(|x| x.endpoint == e.endpoint).expect("same endpoints").slack_ps;
+            assert_eq!(e.slack_ps, before - 300, "{}", e.endpoint);
+        }
+    }
+
+    #[test]
+    fn hl10_wire_capacity_follows_the_routers_grid() {
+        use helion_targets::view_hl10::wire_capacity;
+        let dev = helion_device::Device::load_part("HL10T-C32-1").unwrap();
+        let t = helion_device::tracks::TRACKS;
+        let (x0, y0) = (dev.clb_x0 - 1, dev.clb_y0 - 1);
+        let (x1, y1) = (x0 + dev.interior_cols + 1, y0 + dev.interior_rows + 1);
+        assert_eq!(wire_capacity(&dev, x0 + 2, y0 + 2), (2 * t, 2 * t), "an interior CLB");
+        assert_eq!(wire_capacity(&dev, x0 + 1, y0 + 1), (2 * t, 2 * t), "a corner CLB still reaches the pads beside it");
+        assert_eq!(wire_capacity(&dev, x0 + 2, y0), (0, t), "a bottom pad drives north only");
+        assert_eq!(wire_capacity(&dev, x0, y0 + 2), (t, 0), "a left pad drives east only");
+        assert_eq!(wire_capacity(&dev, x0, y0), (0, 0), "a corner has no wire");
+        assert_eq!(wire_capacity(&dev, x1 + 1, y1), (0, 0), "off the grid");
+    }
+
+    /// Guard (G118): an iCE40 run from a project through the run worker
+    /// keeps the v2 front end's elaborated netlist for the RTL schematic.
+    #[test]
+    fn a_family_project_run_has_an_rtl_schematic() {
+        use helion_targets::view::NetlistStage;
+        let prj = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/ice40_counter.prj");
+        let art = crate::runs::run_blocking(crate::runs::RunKind::Impl, &prj, "ice40-hx8k", &|_, _| {}).expect("iCE40 run");
+        let v = art.view.expect("view");
+        let rtl = v.netlist(NetlistStage::Rtl).expect("RTL netlist");
+        assert_eq!(rtl.top, "counter");
+        assert_eq!(rtl.cells.iter().find(|c| c.name == "cnt").map(|c| c.kind.as_str()), Some("RTL_REG"), "cnt is one word register: {:?}", rtl.kinds());
+        assert!(rtl.kinds().keys().all(|k| k.starts_with("RTL_")), "word-level cells only: {:?}", rtl.kinds());
+        assert_eq!(v.provenance[NetlistStage::Rtl.section()].engine, "helion-sv v2");
     }
 
     #[test]
@@ -855,6 +966,7 @@ mod tests {
         let lines = std::cell::RefCell::new(Vec::new());
         let art = run_family(
             d,
+            Err("a test netlist"),
             "ice40-hx8k",
             &[("clk".into(), "J3".into()), ("led".into(), "B5".into())],
             &dir,

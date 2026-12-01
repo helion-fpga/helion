@@ -38,6 +38,7 @@ pub mod place;
 pub mod route;
 pub mod textcfg;
 pub mod tiledata;
+pub mod timing;
 
 pub use backend::Ecp5Backend;
 pub use device::Device;

@@ -1,0 +1,23 @@
+From Project IceStorm (YosysHQ/icestorm), as installed under share/icestorm:
+
+- timings_hx8k.txt: chipdb/timings_hx8k.txt, unchanged (icetime's HX8K
+  delays, min:typ:max in ps).
+- ct256_pins.txt: the `.pins ct256` section of chipdb/chipdb-8k.txt
+  (package pin, tile x, tile y, pad index), unchanged lines.
+- The global buffer pads in src/ice40_data.rs are icebox.py padin_pio_db["8k"].
+
+Licence (ISC), from icebox.py:
+
+  Copyright (C) 2015  Claire Xenia Wolf <claire@clairexen.net>
+
+  Permission to use, copy, modify, and/or distribute this software for any
+  purpose with or without fee is hereby granted, provided that the above
+  copyright notice and this permission notice appear in all copies.
+
+  THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+  WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+  MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+  ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+  WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+  ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+  OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.

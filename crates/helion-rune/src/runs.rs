@@ -1126,11 +1126,14 @@ fn run_worker(
     } else {
         crate::views::ooc::synth_with_ooc(&source, &part_req, &ooc, &ooc_cache, &send).map(|(d, rows)| {
             ooc_rows = rows;
-            d
+            (d, Err("out-of-context synthesis stitches the blocks' netlists and keeps no elaborated netlist".to_string()))
         })
     };
+    // The elaborated netlist for the RTL schematic, or why there is none.
+    let rtl: Result<helion_ir::Design, String>;
     let mut design = match synthesized {
-        Ok(d) => {
+        Ok((d, r)) => {
+            rtl = r;
             send(
                 format!(
                     "synth_design cells={} luts={}",
@@ -1214,7 +1217,7 @@ fn run_worker(
             .as_ref()
             .and_then(|c| c.parent().map(std::path::Path::to_path_buf))
             .unwrap_or_else(|| std::env::temp_dir().join("helion-rune-runs"));
-        finish(crate::runs_family::run_family(design, &part_req, &pkg, &out_dir, &xdc, &clks, &send));
+        finish(crate::runs_family::run_family(design, rtl.as_ref().map_err(String::as_str), &part_req, &pkg, &out_dir, &xdc, &clks, &send));
         return;
     }
     let dev = match resolve_device(&part_req, &send) {
@@ -1424,8 +1427,11 @@ fn run_worker(
         design,
         routed,
         &dev,
-        &helion_targets::view_hl10::Hl10Reports { timing: timing_opt.as_ref(), clocks: &clks, power: Some(&pr) },
+        &helion_targets::view_hl10::Hl10Reports { timing: timing_opt.as_ref(), clocks: &clks, power: Some(&pr), xdc: Some(&xdc) },
     ));
+    if let Some(v) = art.view.as_mut() {
+        helion_targets::view_fill::set_rtl(v, rtl.as_ref().map_err(String::as_str), "helion-sv v2");
+    }
     let mut drc = helion_drc::check_routed(design, routed, &dev);
     if !pblocks.is_empty() {
         // Floorplan check: every pblock member inside its pblock (`PBLK-1`).
@@ -1850,10 +1856,17 @@ pub(crate) fn rtl_files(source: &std::path::Path) -> Result<Vec<PathBuf>, String
     }
 }
 
+/// A run's synthesized netlist with its elaborated (RTL) netlist, or why it
+/// has none.
+type Synthesized = (helion_ir::Design, Result<helion_ir::Design, String>);
+
+/// Why a design the first-generation front end built has no RTL netlist.
+const NO_RTL_LEGACY: &str = "the first-generation front end built this design (the v2 front end refused it); it keeps no elaborated netlist";
+
 /// Elaborate by extension, mirroring `synth_hdl_path`
 /// (`crates/helion-gui/src/lib.rs:90`): `.prj` multi-file, `.vhd`/`.vhdl`
 /// through helion-vhdl, else SystemVerilog.
-fn synth_source(source: &PathBuf) -> Result<helion_ir::Design, String> {
+fn synth_source(source: &PathBuf) -> Result<Synthesized, String> {
     let ext = source
         .extension()
         .and_then(|e| e.to_str())
@@ -1861,14 +1874,34 @@ fn synth_source(source: &PathBuf) -> Result<helion_ir::Design, String> {
         .to_ascii_lowercase();
     match ext.as_str() {
         "prj" => synth_prj_source(source),
-        "vhd" | "vhdl" => helion_vhdl::synth_vhdl_path(source),
-        _ => helion_sv::synth_sv_auto_path(source),
+        "vhd" | "vhdl" => helion_vhdl::synth_vhdl_path(source).map(|d| (d, Err("the VHDL front end keeps no elaborated netlist".to_string()))),
+        _ => synth_sv_keep_rtl(source),
     }
+}
+
+/// `helion_sv::synth_sv_auto_path` (v2 first, the first-generation front
+/// end for what v2 does not support), keeping v2's elaborated netlist.
+fn synth_sv_keep_rtl(path: &std::path::Path) -> Result<Synthesized, String> {
+    let mode = std::env::var("HELION_SV_FRONTEND").unwrap_or_default();
+    if mode != "legacy" {
+        match helion_sv::synth_sv_v2_files(&[path], None) {
+            Ok(s) => {
+                for w in &s.warnings {
+                    eprintln!("warning: {w}");
+                }
+                eprintln!("synth: {} LUTs, {} flops, {} LUT levels", s.luts, s.ffs, s.depth);
+                return Ok((s.design, Ok(s.rtl)));
+            }
+            Err(e) if mode == "v2" => return Err(e),
+            Err(e) => eprintln!("note: {e}\nnote: falling back to the first-generation front end for this design"),
+        }
+    }
+    Ok((helion_sv::synth_sv_path(path)?, Err(NO_RTL_LEGACY.to_string())))
 }
 
 /// Multi-file `.prj` elaboration, mirroring `synth_prj_path`
 /// (`crates/helion-gui/src/lib.rs:133`).
-fn synth_prj_source(path: &PathBuf) -> Result<helion_ir::Design, String> {
+fn synth_prj_source(path: &PathBuf) -> Result<Synthesized, String> {
     let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
     let mut prj = helion_proj::load_prj(&text)?;
     let _ = helion_proj::expand_ip_packages(&mut prj, path)?;
@@ -1893,7 +1926,7 @@ fn synth_prj_source(path: &PathBuf) -> Result<helion_ir::Design, String> {
         return Err("project has no SystemVerilog sources".into());
     }
     if rtl.len() == 1 && prj.top.is_none() {
-        return helion_sv::synth_sv_auto_path(&rtl[0]);
+        return synth_sv_keep_rtl(&rtl[0]);
     }
     let mut owned: Vec<(String, String)> = Vec::new();
     for p in &rtl {
@@ -1911,12 +1944,12 @@ fn synth_prj_source(path: &PathBuf) -> Result<helion_ir::Design, String> {
     let paths: Vec<&std::path::Path> = rtl.iter().map(|p| p.as_path()).collect();
     if std::env::var("HELION_SV_FRONTEND").as_deref() != Ok("legacy") {
         match helion_sv::synth_sv_v2_files(&paths, prj.top.as_deref()) {
-            Ok(s) => return Ok(s.design),
+            Ok(s) => return Ok((s.design, Ok(s.rtl))),
             Err(e) => eprintln!("note: {e}\nnote: falling back to the first-generation front end for this design"),
         }
     }
     let (d, _) = helion_sv::elaborate_sv_sources(&refs, prj.top.as_deref(), &params, &opts)?;
-    Ok(d)
+    Ok((d, Err(NO_RTL_LEGACY.to_string())))
 }
 
 fn wns_text(summary: &helion_sta::TimingSummary) -> String {
