@@ -147,19 +147,67 @@ impl Aig {
                     leaves.push(f);
                 }
             }
-            let mut items: Vec<Lit> = leaves.iter().map(|&f| self.bal(f / 2, refs, before, st) ^ (f & 1)).collect();
+            // Each item is a rebuilt supergate leaf plus whether it is
+            // still one (an AND built here is not): only leaves group
+            // (see below).
+            let mut items: Vec<(Lit, bool)> = leaves
+                .iter()
+                .map(|&f| (self.bal(f / 2, refs, before, st) ^ (f & 1), true))
+                .collect();
+            // G78: group the leaves themselves, six at a time (three at
+            // a time for a remainder of three, four or five). A LUT6
+            // covers three two-input XNOR pairs, but a
+            // binary-balanced tree only offers power-of-two subtrees,
+            // so a cut holds two XNORs (4 inputs) or four (8 inputs,
+            // too many) and the mapper lands on two. Six consecutive
+            // leaves are three XNOR pairs (6 inputs), so the top of
+            // their balanced subtree is the cut the mapper emits as
+            // one LUT. Only leaves group, only when they arrive
+            // level-equal (a flat reduction, such as an equality
+            // tree), and only when each leaf is a PI or an AND of two
+            // PIs (level at most 1): a leaf with a wide cone, such as
+            // a one-hot rotate arm, would make the group top span far
+            // more than 6 inputs and cost the mapper LUTs instead of
+            // saving them (an incomplete 31-arm rotate went 633 to
+            // 755 LUTs without this bound). Above the bottom, binary
+            // pairing resumes, and skewed arrivals keep it too.
+            while items.len() >= 3 {
+                items.sort_by_key(|&(x, _)| std::cmp::Reverse(st.lvl[(x / 2) as usize]));
+                let k = if items.len() >= 6 { 6 } else { 3 };
+                let group = &items[items.len() - k..];
+                let lv0 = st.lvl[(group[0].0 / 2) as usize];
+                if lv0 <= 1
+                    && group
+                        .iter()
+                        .all(|&(x, f)| f && st.lvl[(x / 2) as usize] == lv0)
+                {
+                    let mut v: Vec<Lit> = group.iter().map(|&(x, _)| x).collect();
+                    items.truncate(items.len() - k);
+                    while v.len() > 1 {
+                        let mut next = Vec::with_capacity(v.len().div_ceil(2));
+                        for c in v.chunks(2) {
+                            next.push(if c.len() == 2 {
+                                st.and_lv(c[0], c[1])
+                            } else {
+                                c[0]
+                            });
+                        }
+                        v = next;
+                    }
+                    items.push((v[0], false));
+                } else {
+                    break;
+                }
+            }
             // Pair the two earliest arrivals until one is left.
             while items.len() > 1 {
-                items.sort_by_key(|&x| std::cmp::Reverse(st.lvl[(x / 2) as usize]));
-                let (x, y) = (items.pop().unwrap(), items.pop().unwrap());
-                let z = st.new.and(x, y);
-                if (z / 2) as usize >= st.lvl.len() {
-                    let lv = 1 + st.lvl[(x / 2) as usize].max(st.lvl[(y / 2) as usize]);
-                    st.lvl.push(lv);
-                }
-                items.push(z);
+                items.sort_by_key(|&(x, _)| std::cmp::Reverse(st.lvl[(x / 2) as usize]));
+                let (x, _) = items.pop().unwrap();
+                let (y, _) = items.pop().unwrap();
+                let z = st.and_lv(x, y);
+                items.push((z, false));
             }
-            items[0]
+            items[0].0
         };
         st.memo.insert(node, l);
         l
@@ -184,6 +232,20 @@ struct Bal {
     /// Level of each node of `new`.
     lvl: Vec<u32>,
     memo: HashMap<u32, Lit>,
+}
+
+impl Bal {
+    /// AND with level bookkeeping: a fresh node gets one level entry,
+    /// `1 +` the deeper fanin level; a node the hash or the two-level
+    /// rules return as-is keeps the level it already has.
+    fn and_lv(&mut self, a: Lit, b: Lit) -> Lit {
+        let z = self.new.and(a, b);
+        if (z / 2) as usize >= self.lvl.len() {
+            let lv = 1 + self.lvl[(a / 2) as usize].max(self.lvl[(b / 2) as usize]);
+            self.lvl.push(lv);
+        }
+        z
+    }
 }
 
 /// What drives one bit of a signal.
