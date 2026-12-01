@@ -335,8 +335,8 @@ pub fn congestion_level(grid: &BTreeMap<(u32, u32), (u32, u32)>, threshold_pct: 
 /// pair), against the wires of that direction it can drive or hold. Only
 /// the 7-series has a vendor cut-point: the floor of Vivado's routed
 /// congestion table ("less than 85% congestion are not reported"). The
-/// other families have no vendor metric, so each takes the same 15% of
-/// headroom on its own per-track measure; their congested test designs
+/// other families have no vendor metric: iCE40 and ECP5 thresholds are
+/// measured ceilings on their own per-track measure, HL10 keeps 85%; their congested test designs
 /// (`family_congestion`, and HL10 in `helion-rune`) show each reaches it.
 pub fn congestion_threshold_pct(family: Family) -> f32 {
     congestion_threshold(family).0
