@@ -245,16 +245,27 @@ pub const SITE_INTERNAL_PS: u32 = 60;
 /// per-bit tables below.
 pub const CARRY_S_TO_O_PS: u32 = 520;
 pub const CARRY_CI_TO_CO_PS: u32 = 293;
-/// CARRY4 arcs from X-Ray's SDF, slow max; column 0-3 is O0-O3, column 4 is
-/// CO3 (the CO0-CO2 taps are timed like CO3). 0: no arc.
-pub const CARRY_S_PS: [[u32; 5]; 4] = [
-    [223, 400, 523, 582, 508],
-    [0, 205, 558, 618, 528],
-    [0, 0, 226, 330, 376],
-    [0, 0, 0, 227, 380],
+/// CARRY4 S arcs from X-Ray's SDF, slow max; column 0-3 is O0-O3, column 4-7
+/// is CO0-CO3. 0: no arc.
+///
+/// G91: the table used to keep a single CO value per S bit -- the CO3 one --
+/// and time every CO tap with it. The SDF gives a separate arc for each tap
+/// and they are not close: S0->CO0 is 340 ps and S0->CO3 is 508 ps, so a
+/// path summed through CO0 with the CO3 number was optimistic by 168 ps
+/// (S0->CO1 by 75, S2->CO2 by 84, ...). Each tap now has its own value. The
+/// S->O columns are unchanged; they already matched the base CARRY4 cell.
+pub const CARRY_S_PS: [[u32; 8]; 4] = [
+    //          O0   O1   O2   O3 | CO0  CO1  CO2  CO3
+    [223, 400, 523, 582, 340, 433, 512, 508],
+    [0, 205, 558, 618, 0, 469, 548, 528],
+    [0, 0, 226, 330, 0, 0, 292, 376],
+    [0, 0, 0, 227, 0, 0, 0, 380],
 ];
-pub const CARRY_CI_PS: [u32; 5] = [235, 348, 256, 329, 114];
-pub const CARRY_CYINIT_PS: [u32; 5] = [491, 613, 600, 657, 580];
+/// CIN -> O0-O3 and CIN -> CO0-CO3, X-Ray SDF slow max, same layout as
+/// [`CARRY_S_PS`]. G91: the CO end used to read a single CI value.
+pub const CARRY_CI_PS: [u32; 8] = [235, 348, 256, 329, 271, 157, 228, 114];
+/// CYINIT -> O0-O3 and CYINIT -> CO0-CO3, same layout.
+pub const CARRY_CYINIT_PS: [u32; 8] = [491, 613, 600, 657, 536, 494, 592, 580];
 /// F7 and F8 multiplexers, data input -> O (X-Ray `slicem.sdf`, slow max).
 pub const MUXF7_PS: u32 = 193;
 pub const MUXF8_PS: u32 = 104;
@@ -787,9 +798,18 @@ fn analyze_domain(routed: &Routed7, domain: &str, period_ps: u32) -> Result<Anal
                 carry_by_net.insert(o.as_str(), (c, Some(j)));
             }
         }
-        // CO0-CO2 taps are timed like CO3 (shortcut: CO3's delay is the
-        // longest of the four, so this is pessimistic for the taps).
-        for co in c.co_net.iter().chain(c.co_nets.iter().flatten()) {
+        // COi is its own tap: carry bit i is read from COi. G91: every tap
+        // used to be timed like CO3 on the theory that CO3 is the slowest of
+        // the four. The SDF says otherwise -- S0->CO0 is 340 ps against
+        // S0->CO3's 508, but CYINIT->CO0 is 536 against CYINIT->CO3's 580
+        // and CIN->CO2 is 228 against CIN->CO3's 114, so no single tap bounds
+        // the others. `Some(i)` now means carry bit i.
+        for (i, co) in c.co_nets.iter().enumerate() {
+            if let Some(co) = co {
+                carry_by_net.insert(co.as_str(), (c, Some(i)));
+            }
+        }
+        if let Some(co) = &c.co_net {
             carry_by_net.insert(co.as_str(), (c, None));
         }
     }
@@ -1191,7 +1211,14 @@ fn arrival<'a>(
         let site = site_of.get(c.name.as_str()).copied().unwrap_or("");
         let mut best = (0u32, Vec::new());
         let mut wire = 0;
-        let out = j.unwrap_or(4); // O0..O3, or 4 for CO3 and the taps
+        // Output column: O0..O3 for a data tap. A carry tap (the net is COi)
+        // reads column 4 + i, so `CARRY_S_PS[k][4 + i]` is the S_k -> COi
+        // arc; every table here uses that same layout.
+        let out = match j {
+            Some(i) => 4 + *i,
+            // The cascade-out net is carry bit 3.
+            None => 7,
+        };
         for (k, s) in c.s_nets.iter().enumerate() {
             let Some(s) = s else { continue };
             let arc = CARRY_S_PS[k][out];
@@ -1546,6 +1573,45 @@ mod tests {
     /// routed connection adds `net_extra_ps` of its slice distance; flops
     /// launch at `FF_CKQ_PS`. Pins the measured values, so a "tidy-up" back
     /// to the old 303 ps clock-to-Q or one LUT delay for all inputs fails here.
+    /// G91: the CARRY4 arc tables against the vendor's own SDF
+    /// (`prjxray-db/zynq7/timings/slicel.sdf`, cell `CARRY4`, slow max).
+    /// Every entry is the measured value; the point of the test is that a
+    /// carry tap is never timed with another tap's number, which is what the
+    /// old single-value-per-S-bit table did (S0->CO0 by 168 ps, S2->CO2 by
+    /// 84 ps, and the CIN->CO3 tap read CIN->CO3's value for all four).
+    #[test]
+    fn carry_arcs_are_per_bit() {
+        // S_k -> O_o, slow max (ps) from the SDF.
+        let s_to_o = [
+            [223, 400, 523, 582],
+            [0, 205, 558, 618],
+            [0, 0, 226, 330],
+            [0, 0, 0, 227],
+        ];
+        // S_k -> CO_o.
+        let s_to_co = [
+            [340, 433, 512, 508],
+            [0, 469, 548, 528],
+            [0, 0, 292, 376],
+            [0, 0, 0, 380],
+        ];
+        let ci = [235, 348, 256, 329, 271, 157, 228, 114]; // O0..O3, CO0..CO3
+        let cyinit = [491, 613, 600, 657, 536, 494, 592, 580];
+        for k in 0..4 {
+            for o in 0..4 {
+                assert_eq!(CARRY_S_PS[k][o], s_to_o[k][o], "S{k}->O{o}");
+                assert_eq!(CARRY_S_PS[k][4 + o], s_to_co[k][o], "S{k}->CO{o}");
+            }
+        }
+        assert_eq!(CARRY_CI_PS, ci, "CIN arcs");
+        assert_eq!(CARRY_CYINIT_PS, cyinit, "CYINIT arcs");
+        // No tap is a stand-in for another: the four CO arcs of S0 differ,
+        // and so do the four CIN->CO arcs.
+        let co0 = &CARRY_S_PS[0][4..8];
+        assert!(co0.windows(2).any(|w| w[0] != w[1]), "S0's CO taps must not collapse to one value: {co0:?}");
+        assert!(CARRY_CI_PS[4..8].windows(2).any(|w| w[0] != w[1]), "CIN's CO taps must not collapse: {:?}", &CARRY_CI_PS[4..8]);
+    }
+
     #[test]
     fn arcs_follow_the_measured_model() {
         let ff = |name: &str, d: &str, q: &str| crate::pack::PackedFf {
@@ -1586,7 +1652,12 @@ mod tests {
         assert_eq!(to_lut - lut_wire, LUT_XMUX_PS, "{:?}", a.worst_path);
         assert_eq!(to_ff, UNKNOWN_ROUTE_PS, "{:?}", a.worst_path);
         assert_eq!(a.endpoints, 2, "{:?}", a.worst_path);
-        let via_carry = FF_CKQ_PS + SITE_INTERNAL_PS + CARRY_S_PS[0][0] + lut_wire + LUT_XMUX_PS + to_ff;
+        // The carry step is S->CO0 on carry bit 0 (column 4), not S->O0:
+        // this path leaves the chain on its carry output, so it pays
+        // CARRY_S_PS[0][4] (340 ps from the SDF). It used to pay
+        // CARRY_S_PS[0][0], the O0 arc, because every tap was timed with one
+        // column; see `carry_arcs_are_per_bit` (G91).
+        let via_carry = FF_CKQ_PS + SITE_INTERNAL_PS + CARRY_S_PS[0][4] + lut_wire + LUT_XMUX_PS + to_ff;
         // Within 12 ps of the constant sum: the residue is open (see above).
         assert!((a.wns_ps - (10_000 - (FF_SETUP_PS + MARGIN_PS + CLOCK_TREE_PS + via_carry) as i64)).abs() <= 12, "{:?}", a.worst_path);
         // Without the carry path, f2's path (flop -> l2, routed arc) is the
