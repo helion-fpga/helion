@@ -724,6 +724,23 @@ fn check_no_crossings(packed: &crate::pack::Packed7, is_async: &dyn Fn(&str, &st
             carry_ins.insert(o.as_str(), ins.clone());
         }
     }
+    // A LUT RAM output is launched by the LUT RAM's own clock, exactly as a
+    // flop output is launched by its flop's clock. G65: these outputs were
+    // missing from the walk, so a path from one clock through LUT RAM into
+    // another clock's flop was never seen as a crossing and was timed as if
+    // the RAM read were the same clock.
+    for r in &packed.lutrams {
+        for (_, net, _, _) in &r.outs {
+            ff_by_q.insert(net.as_str(), r.clk.as_str());
+        }
+        // ... and the pins it writes are ends clocked by the RAM's clock, so a
+        // foreign clock reaching one is the same crossing. Only timed pins
+        // (those carrying a setup time) are write ends, as in `write_ends`.
+        let ins: Vec<&str> = r.ins.iter().filter(|(_, _, s)| s.is_some()).map(|(_, n, _)| n.as_str()).collect();
+        if !ins.is_empty() {
+            ends.push((format!("LUT RAM {}", r.name), r.clk.as_str(), ins, false));
+        }
+    }
     // Clocks that launch into each net (memoized walk).
     let mut memo: HashMap<&str, Vec<&str>> = HashMap::new();
     fn launches<'a>(
@@ -1598,6 +1615,58 @@ mod tests {
     /// G72: O5 arcs. A dual LUT's second output is slower than O6 and its
     /// arc depends on the input pin, so it must not be timed as a plain LUT.
     /// Values are X-Ray `slicel.sdf`, cell LUT5, slow max.
+    /// G65: a path that crosses clock domains *through* a LUT RAM must be
+    /// refused like any other crossing. The LUT RAM's output is launched by
+    /// the RAM's own clock, so reading it from another clock's flop is a
+    /// domain crossing, not a same-clock path.
+    #[test]
+    fn crossing_through_lut_ram_is_refused() {
+        use crate::pack::Packed7;
+        let ram = |clk: &str| crate::lutram::PackedLutRam {
+            name: "ram".into(),
+            module: "RAM32X1D".into(),
+            clk: clk.into(),
+            ins: vec![("D".into(), "d".into(), None), ("A0".into(), "a0".into(), None)],
+            outs: vec![("A".into(), "q".into(), vec!["A0".into()], 361)],
+            features: vec![],
+            init: [Some(0), None, None, None],
+        };
+        let ff = |name: &str, d: &str, q: &str, clk: &str| crate::pack::PackedFf {
+            name: name.into(), d_net: d.into(), q_net: q.into(), clk_net: clk.into(),
+            ce_net: None, sr_net: None, init: false, srval: false, sr_async: false,
+        };
+        // The RAM is clocked by clk_a; its output `q` is captured by a clk_b
+        // flop. That is a clk_a -> clk_b crossing through the LUT RAM.
+        let mut p = Packed7 {
+            lutrams: vec![ram("clk_a")],
+            ffs: vec![ff("a", "d", "qa", "clk_a"), ff("b", "q", "qb", "clk_b")],
+            ..Default::default()
+        };
+        let err = check_no_crossings(&p, &|_, _| false)
+            .expect_err("a path through LUT RAM into another clock must be refused");
+        assert!(err.contains("clk_a") && err.contains("clk_b"), "got: {err}");
+
+        // The same capture on the RAM's own clock: not a crossing.
+        p.ffs[1].clk_net = "clk_a".into();
+        check_no_crossings(&p, &|_, _| false).expect("one clock through LUT RAM is not a crossing");
+
+        // A write whose data comes from the other domain is the mirror case.
+        let mut w = Packed7 {
+            lutrams: vec![crate::lutram::PackedLutRam {
+                // The A flop's output is the RAM's data input.
+                ins: vec![("D".into(), "qa".into(), Some(255))],
+                ..ram("clk_b")
+            }],
+            ffs: vec![ff("a", "d", "qa", "clk_a")],
+            ..Default::default()
+        };
+        let err = check_no_crossings(&w, &|_, _| false)
+            .expect_err("a clk_a flop writing a clk_b LUT RAM must be refused");
+        assert!(err.contains("clk_a") && err.contains("clk_b"), "got: {err}");
+        w.ffs[0].clk_net = "clk_b".into();
+        check_no_crossings(&w, &|_, _| false).expect("same-clock RAM write is not a crossing");
+    }
+
     #[test]
     fn dual_lut_o5_arcs_come_from_the_sdf() {
         // `slicel.sdf`, cell LUT5, per LUT position, A1..A5 -> O5, slow max.
