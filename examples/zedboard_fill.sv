@@ -31,15 +31,21 @@
 module zedboard_fill #(
     parameter int          LANES   = 1040, // 960 until synchronous resets went on SR (7549af3) and the DSP part shrank
     parameter int          NCYC    = 1024,
-    parameter logic [31:0] EXP_LUT = 32'h45D1E1CB
+    parameter logic [31:0] EXP_LUT = 32'h45D1E1CB,
+    parameter bit          RAM_DSP = 1'b1  // 0: LUT lanes only (zedboard_fill_lanes96, G75's guard)
 ) (
     input  logic       clk,
     input  logic       rst,
     output logic [7:0] led
 );
     logic [7:0] led_ram, led_dsp;
-    zedboard_bram_fill      u_ram (.clk(clk), .rst(rst), .led(led_ram));
-    zedboard_dsp_fill_prims u_dsp (.clk(clk), .rst(rst), .led(led_dsp));
+    if (RAM_DSP) begin : g_ram_dsp
+        zedboard_bram_fill      u_ram (.clk(clk), .rst(rst), .led(led_ram));
+        zedboard_dsp_fill_prims u_dsp (.clk(clk), .rst(rst), .led(led_dsp));
+    end else begin : g_lanes_only
+        assign led_ram = 8'hC0;  // done and passed
+        assign led_dsp = 8'hC0;
+    end
 
     localparam int GRP = 6;                     // words XORed in one LUT level
     localparam int NG  = (LANES + GRP - 1) / GRP;

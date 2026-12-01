@@ -31,6 +31,8 @@ DESIGNS = [
     # Designs proven on the board (rungs 1 and 4), and RAMs on a derived clock (G33).
     ("mmcm", "quick", "examples/zedboard_mmcm.sv", "examples/zedboard_mmcm.xdc", "zedboard_mmcm", {}),
     ("ibex_soc", "full", "examples/ysyx_ibex.sv,examples/zedboard_ibex_soc.sv", "examples/zedboard_ibex_soc.xdc", "zedboard_ibex_soc", {"HELION_DEFINES": "VERILATOR"}),
+    # G75: 96 register banks, one clock enable each; routes only if the placer gathers each bank.
+    ("lanes96", "quick", "examples/zedboard_fill_lanes96.sv,examples/zedboard_fill.sv", "examples/zedboard_bram_fill.xdc", "zedboard_fill_lanes96", {}),
     ("bram_fill_25mhz", "full", "examples/zedboard_bram_fill_25mhz.sv,examples/zedboard_bram_fill.sv", "examples/zedboard_bram_fill.xdc", "zedboard_bram_fill_25mhz", {}),
 ]
 # Built twice; the .bit must be byte-identical (G22: PicoRV32 is where the old
