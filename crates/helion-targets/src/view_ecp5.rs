@@ -12,16 +12,16 @@
 //!   arcs.
 //! - **Usage**: occupied sites per position; `H`/`V` wires a routed arc
 //!   drives there against the `H`/`V` wires the position's muxes can drive.
-//! - **Timing**: [`view_fill::graph_timing`] with the LFE5U-85F delay model.
+//! - **Timing**: [`view_fill::routed_timing`] with each load's routed
+//!   delay and the Trellis speed grade 6 data (`helion_ecp5::timing`).
 //!
 //! What the ECP5 flow does not have is named in [`ImplView::missing`]:
-//! per-pin IO types, a power model, a hold corner, a board.
+//! routed block RAM and DSP pins, a power model, a board.
 //!
 //! No em dashes anywhere.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use helion_backend::TimingModel;
 use helion_ecp5::device::SiteClass;
 use helion_ecp5::pack::IoDir;
 use helion_ecp5::place::{PlacedEcp5, SiteAddr};
@@ -30,10 +30,20 @@ use helion_ecp5::Device;
 use helion_ir::Design;
 
 use crate::view::{CellPlacement, ClockNet, ClockUtilization, ImplView, IoPin, IoPlan, Overflow, Provenance, ResourceRow, RoutedNet, Stage, TileClass, TileUsage, ViewTile, WireHop};
-use crate::view_fill::{self, GraphFf, GraphLut};
+use crate::view_fill::{self, TCell};
 use crate::{Family, view_drc};
 
 const SCOPE: &str = "routed design of this run";
+
+/// Why the ECP5 clock regions are its four quadrants.
+pub const CLOCK_REGIONS: &str = "clock region is the global clock quadrant (UL, UR, LL, LR) from globals.json: the ECP5 primary clock network drives each quadrant from the centre mux through its own DCC, and the spines and branches inside a quadrant are taps of that one network, not regions of their own";
+
+/// How ECP5 control sets are formed, and why the enable and set/reset
+/// columns are empty.
+pub const CONTROL_SETS: &str = "placed flops grouped by clock: every ECP5 flop Helion builds is a plain D flop with its slice's CE and LSR unused (synthesis folds enables and synchronous resets into the LUT before D, and the packer refuses an asynchronous reset, a reset or enable pin and a falling-edge clock), so the enable, set/reset and set/reset kind columns are empty";
+
+/// Why no routed net lists a block RAM or DSP pin.
+pub const NO_HARD_BLOCK_PINS: &str = "the helion-ecp5 router models LUT, flop, pad and clock pins only: block RAM (DP16KD) and DSP (MULT18X18D, ALU54B) pins are placed and configured but not routed, so no net lists them and their clock pins are not clock loads";
 
 fn tile_name(row: u32, col: u32) -> String {
     format!("R{row}C{col}")
@@ -113,7 +123,7 @@ pub fn from_routed(part: &str, design: &Design, dev: &Device, p: &PlacedEcp5, ro
     v.cols = helion_ecp5::device::GRID_COLS;
     v.rows = helion_ecp5::device::GRID_ROWS;
     v.row0_top = true;
-    v.set_provenance("tiles", Provenance::new("helion-ecp5 device", "Trellis tilegrid, the tile entries of one grid position merged; clock region is the global clock quadrant from globals.json; IO bank from iodb.json", part));
+    v.set_provenance("tiles", Provenance::new("helion-ecp5 device", format!("Trellis tilegrid, the tile entries of one grid position merged; IO bank from iodb.json; {CLOCK_REGIONS}"), part));
 
     // Placed cells.
     let mut cell = |name: &str, s: &SiteAddr, bel: Option<String>, kind: &str| {
@@ -205,8 +215,11 @@ pub fn from_routed(part: &str, design: &Design, dev: &Device, p: &PlacedEcp5, ro
     v.nets = nets;
     v.set_provenance(
         "routing",
-        Provenance::new("helion-ecp5 route", "each routed net's programmed arcs (source wire to destination wire in a tile); a global clock is its DCC input, spine and slice arcs; carry nets are dedicated cascades; driver and loads from the placed LUTs, flops, pads and clock buffers (block RAM and DSP pins are not listed)", SCOPE),
+        Provenance::new("helion-ecp5 route", "each routed net's programmed arcs (source wire to destination wire in a tile); a global clock is its DCC input, spine and slice arcs; carry nets are dedicated cascades; driver and loads from the placed LUTs, flops, pads and clock buffers", SCOPE),
     );
+    if !p.ebrs.is_empty() || !p.dsps.is_empty() {
+        v.mark_missing("hard-block-pins", NO_HARD_BLOCK_PINS);
+    }
 
     // Usage.
     let mut site_use: HashMap<&str, HashSet<&str>> = HashMap::new();
@@ -300,27 +313,20 @@ pub fn from_routed(part: &str, design: &Design, dev: &Device, p: &PlacedEcp5, ro
         })
         .collect();
     v.clocks = Some(ClockUtilization { clocks: nets, loads_by_region: by_region, bufgs_used: p.clocks.len(), bufgs_available: c.dcc_bels });
-    v.set_provenance("clocks", Provenance::new("helion-ecp5 place", "nets clocking a flop, their flops by global clock quadrant, and the DCC the placer assigned; period from the constraint on the net or on its pad (0 = unconstrained); block RAM and DSP clock pins are not counted", SCOPE));
+    v.set_provenance("clocks", Provenance::new("helion-ecp5 place", "nets clocking a flop, their flops by global clock quadrant, and the DCC the placer assigned; period from the constraint on the net or on its pad (0 = unconstrained); block RAM and DSP clock pins are not routed by this flow, so they are not loads", SCOPE));
 
-    // Timing.
-    let chain_at: HashMap<(usize, usize), usize> = p.luts.iter().enumerate().filter_map(|(i, l)| l.carry.map(|c| ((c.chain, c.seq), i))).collect();
-    let luts: Vec<GraphLut> = p
-        .luts
-        .iter()
-        .map(|l| GraphLut {
-            name: l.name.clone(),
-            inputs: l.inputs.iter().flatten().cloned().collect(),
-            output: l.output.clone(),
-            carry_prev: l.carry.and_then(|c| chain_at.get(&(c.chain, c.seq.checked_sub(1)?)).copied()),
-            xy: (l.site.tile_col, l.site.tile_row),
-        })
-        .collect();
-    let ffs: Vec<GraphFf> = p.ffs.iter().map(|f| GraphFf { name: f.name.clone(), d: f.d.clone(), q: f.q.clone(), clk: f.clk.clone(), xy: (f.site.tile_col, f.site.tile_row), site: site_name(&f.site) }).collect();
-    match view_fill::graph_timing(&luts, &ffs, &TimingModel::ecp5_85f(), &period) {
+    // Timing over the routed netlist with Trellis's speed grade 6 delays.
+    let (cells, unknown) = timing_cells(p, routed);
+    let wire_delay: HashMap<(&str, String), view_fill::Delay> =
+        routed.nets.iter().flat_map(|n| n.sinks.iter().map(move |s| ((n.name.as_str(), s.load.clone()), helion_ecp5::timing::sink_delay(n, s).0))).collect();
+    let wire = |net: &str, ci: usize, i: usize| wire_delay.get(&(net, format!("{}.{}", cells[ci].name, cells[ci].ins[i].0))).copied().unwrap_or((0, 0));
+    match view_fill::routed_timing(&cells, &wire, &period) {
         Some(t) => {
             v.timing = Some(t);
-            v.set_provenance("timing", Provenance::new("helion-targets view_fill", view_fill::graph_timing_method("ECP5 LFE5U-85F delay model (order-of-magnitude values, not correlated against nextpnr or Diamond)"), SCOPE));
-            v.mark_missing("hold", view_fill::NO_HOLD);
+            let data = format!(
+                "Project Trellis speed grade 6 delays (prjtrellis-db ECP5/timing: routing pip classes with their fanout adders, SLOGICB/SCCU2C slice arcs and checks, the pad's PIO IO type arcs); dedicated carry and a flop's own LUT cost 0; {unknown} routed pips have no Trellis pip class and cost 0"
+            );
+            v.set_provenance("timing", Provenance::new("helion-targets view_fill", view_fill::routed_timing_method(&data), SCOPE));
         }
         None => v.mark_missing("timing", if p.ffs.is_empty() { "the design has no flop, so no timed endpoint".to_string() } else { format!("no create_clock constraint reaches a flop's clock ({})", clock_nets.iter().copied().collect::<Vec<_>>().join(", ")) }),
     }
@@ -336,12 +342,12 @@ pub fn from_routed(part: &str, design: &Design, dev: &Device, p: &PlacedEcp5, ro
                 port: i.port.clone(),
                 package_pin: i.pin.clone(),
                 bank: pk.map(|x| x.bank),
-                iostandard: String::new(),
+                iostandard: pk.map(|x| x.io_type()).unwrap_or(helion_ecp5::pack::DEFAULT_IO_TYPE).to_string(),
                 direction: match i.dir {
                     IoDir::In => "input",
                     IoDir::Out => "output",
                 },
-                iostandard_default: false,
+                iostandard_default: pk.is_none_or(|x| x.io_type.is_none()),
                 pin_default: false,
                 clock_capable: pk.map(|x| dev.pio_metadata().iter().any(|m| m.col == x.pio_col && m.row == x.pio_row && m.pio == x.pio && m.function.as_deref().is_some_and(|f| f.contains("PCLK")))),
             }
@@ -349,14 +355,24 @@ pub fn from_routed(part: &str, design: &Design, dev: &Device, p: &PlacedEcp5, ro
         .collect();
     io.sort_by(|a, b| a.package_pin.cmp(&b.package_pin));
     v.io = Some(IoPlan { pins: io, package_pins });
-    v.set_provenance("io", Provenance::new("helion-ecp5 pack/place", format!("placed pads with their constrained {} pin and its bank from iodb.json; clock capable when the pad's special function is a primary clock input (PCLK)", p.package), SCOPE));
-    v.mark_missing("io-standard", "the ECP5 packer keeps no IO type per port: every pad is written with the flow's one default IO type");
+    v.set_provenance(
+        "io",
+        Provenance::new(
+            "helion-ecp5 pack/place",
+            format!(
+                "placed pads with their constrained {} pin and its bank from iodb.json; IO type from the port's IO_TYPE or IOSTANDARD, else the {} the bitstream programs; clock capable when the pad's special function is a primary clock input (PCLK)",
+                p.package,
+                helion_ecp5::pack::DEFAULT_IO_TYPE
+            ),
+            SCOPE,
+        ),
+    );
 
     view_fill::fill_control_sets(
         &mut v,
         p.ffs.iter().map(|f| (f.clk.clone(), f.ce.clone().unwrap_or_default(), f.sr.clone().unwrap_or_default(), String::new(), f.name.clone())),
         "helion-ecp5 place",
-        "placed flops grouped by (clock, enable, set/reset net); the placed flop does not record whether its set/reset is synchronous, so the kind column is empty",
+        CONTROL_SETS,
     );
     let clock_names: HashSet<&str> = clock_nets.iter().copied().collect();
     view_fill::fill_high_fanout(&mut v, &clock_names, 10, "helion-ecp5 place");
@@ -375,9 +391,129 @@ pub fn from_routed(part: &str, design: &Design, dev: &Device, p: &PlacedEcp5, ro
     v
 }
 
+/// The routed timing graph of a placed ECP5 design, and how many routed
+/// pips have no Trellis pip class. Arcs and checks come from
+/// `helion_ecp5::timing`; a carry bit links to the next by a dedicated
+/// FCO -> FCI wire (named `$cy<chain>_<bit>` here, 0 ps).
+pub fn timing_cells(p: &PlacedEcp5, routed: &RoutedEcp5) -> (Vec<TCell>, usize) {
+    use helion_ecp5::timing::{cell_arc, cell_check};
+    let unknown = routed.nets.iter().flat_map(|n| n.sinks.iter().map(move |s| helion_ecp5::timing::sink_delay(n, s).1)).sum();
+    let xy = |s: &SiteAddr| (s.tile_col, s.tile_row);
+    let arc = |cell: &str, from: &str, to: &str| cell_arc(cell, from, to).unwrap_or((0, 0));
+    let mut cells = Vec::new();
+    let in_chain: HashSet<(usize, usize)> = p.luts.iter().filter_map(|l| l.carry.map(|c| (c.chain, c.seq))).collect();
+    for l in &p.luts {
+        let h = l.half;
+        let mut c = TCell { name: l.name.clone(), outs: vec![(format!("F{h}"), l.output.clone())], xy: xy(&l.site), site: site_name(&l.site), ..Default::default() };
+        for (i, n) in l.inputs.iter().enumerate() {
+            if let Some(n) = n.as_ref().filter(|n| !n.starts_with(helion_ecp5::pack::CARRY_NET_PREFIX)) {
+                c.ins.push((["A", "B", "C", "D"][i].to_string(), n.clone()));
+            }
+        }
+        let cell = if l.carry.is_some() { "SCCU2C" } else { "SLOGICB" };
+        let data_ins = c.ins.len();
+        for i in 0..data_ins {
+            c.arcs.push((i, 0, arc(cell, &format!("A{h}"), &format!("F{h}"))));
+        }
+        if let Some(b) = l.carry {
+            c.outs.push(("FCO".into(), format!("$cy{}_{}", b.chain, b.seq)));
+            for i in 0..data_ins {
+                c.arcs.push((i, 1, arc(cell, &format!("A{h}"), "FCO")));
+            }
+            if b.seq > 0 && in_chain.contains(&(b.chain, b.seq - 1)) {
+                c.ins.push(("FCI".into(), format!("$cy{}_{}", b.chain, b.seq - 1)));
+                c.arcs.push((data_ins, 0, arc(cell, "FCI", &format!("F{h}"))));
+                c.arcs.push((data_ins, 1, arc(cell, "FCI", "FCO")));
+            }
+        }
+        cells.push(c);
+    }
+    for f in &p.ffs {
+        let h = f.half;
+        let (setup, hold) = cell_check("SLOGICB", &format!("DI{h}")).unwrap_or((0, 0));
+        cells.push(TCell {
+            name: f.name.clone(),
+            ins: vec![("D".into(), f.d.clone())],
+            outs: vec![(format!("Q{h}"), f.q.clone())],
+            clock: Some(f.clk.clone()),
+            launch: vec![(0, arc("SLOGICB", "CLK", &format!("Q{h}")))],
+            capture: vec![(0, setup, hold)],
+            xy: xy(&f.site),
+            site: site_name(&f.site),
+            ..Default::default()
+        });
+    }
+    let io_type: HashMap<&str, &str> = p.packed.ios.iter().map(|i| (i.name.as_str(), i.io_type())).collect();
+    for i in &p.ios {
+        let pio = |from: &str, to: &str| {
+            let t = io_type.get(i.name.as_str()).copied().unwrap_or(helion_ecp5::pack::DEFAULT_IO_TYPE);
+            cell_arc(&format!("PIO:IOTYPE={t}"), from, to).or_else(|| cell_arc(&format!("PIO:IOTYPE={}", helion_ecp5::pack::DEFAULT_IO_TYPE), from, to)).unwrap_or((0, 0))
+        };
+        let mut c = TCell { name: i.name.clone(), xy: xy(&i.site), site: site_name(&i.site), ..Default::default() };
+        match i.dir {
+            IoDir::In => {
+                c.outs.push(("O".into(), i.net.clone()));
+                c.pad_in = Some(pio("PAD", "PADDI"));
+            }
+            IoDir::Out => {
+                c.ins.push(("I".into(), i.net.clone()));
+                c.pad_out = Some(pio("PADDO", "PAD"));
+            }
+        }
+        cells.push(c);
+    }
+    (cells, unknown)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Guard (G117): a run with a block RAM names why no net lists its pins.
+    #[test]
+    fn a_block_ram_run_names_why_its_pins_are_not_on_nets() {
+        use helion_backend::Backend;
+        let mut d = Design::new("ram_only");
+        d.add_cell("u_dp", helion_ir::CellKind::BlackBox { module: helion_ir::intern("DP16KD") });
+        let b = helion_ecp5::Ecp5Backend::open("LFE5U-85F").unwrap();
+        let placed = b.place(&b.pack(&d).unwrap()).unwrap();
+        let routed = b.route(&placed).unwrap();
+        let v = from_routed("LFE5U-85F", &d, b.device(), &placed, &routed, &[]);
+        assert_eq!(v.missing.get("hard-block-pins").map(String::as_str), Some(NO_HARD_BLOCK_PINS));
+        assert!(v.cells.iter().any(|c| c.kind == "EBR"), "the block RAM is placed");
+    }
+
+    /// Guard (G113): every routed load of the timing graph has its path
+    /// through the router's tree, and its delay is the sum of that path's
+    /// Trellis pip classes.
+    #[test]
+    fn every_routed_load_has_its_own_routed_delay() {
+        use helion_backend::Backend;
+        let src = "module c(input wire clk, output wire led);\n reg [7:0] q = 0;\n always @(posedge clk) q <= q + 8'd1;\n assign led = q[7];\nendmodule\n";
+        let mut d = helion_sv::synth_sv(src, "c.sv").unwrap();
+        crate::insert_io_buffers(&mut d).unwrap();
+        crate::apply_pin_constraints(&mut d, &[("clk".into(), "A10".into()), ("led".into(), "A12".into())]);
+        let b = helion_ecp5::Ecp5Backend::open("LFE5U-85F").unwrap();
+        let placed = b.place(&b.pack(&d).unwrap()).unwrap();
+        let routed = b.route(&placed).unwrap();
+        let (cells, unknown) = timing_cells(&placed, &routed);
+        assert_eq!(unknown, 0, "every routed pip has a Trellis class");
+        let mut loads = 0;
+        for c in &cells {
+            for (pin, net) in &c.ins {
+                let Some(n) = routed.nets.iter().find(|n| &n.name == net && !n.segments.is_empty()) else { continue };
+                let Some(s) = n.sinks.iter().find(|s| s.load == format!("{}.{pin}", c.name)) else { continue };
+                assert!(!s.segments.is_empty(), "{}: no path", s.load);
+                let last = &n.segments[*s.segments.last().unwrap()];
+                assert!(last.dst.starts_with(pin.as_str()) || pin == "I", "{}: path ends at {}", s.load, last.dst);
+                let (dl, unk) = helion_ecp5::timing::sink_delay(n, s);
+                assert!(unk == 0 && dl.0 > 0 && dl.1 >= dl.0, "{}: {dl:?}", s.load);
+                loads += 1;
+            }
+        }
+        assert!(loads >= 8, "the counter's routed LUT inputs and the LED pad: {loads}");
+        assert!(routed.nets.iter().all(|n| n.sinks.iter().all(|s| s.segments.iter().all(|&i| i < n.segments.len()))));
+    }
 
     #[test]
     fn span_wires_have_a_direction_with_or_without_a_neighbour_prefix() {
