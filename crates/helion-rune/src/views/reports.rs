@@ -46,7 +46,7 @@
 
 pub mod io;
 pub mod vec_power;
-mod panels;
+pub(crate) mod panels;
 
 use rune::{Align, El, ScrollSpec, col, el, icon, row, text};
 use rune_kit::glyphs;
@@ -383,6 +383,10 @@ fn echo(s: &mut AppState, tcl: String) {
 /// shows a stale design's numbers.
 fn select_report(s: &mut AppState, nav: ReportNav) {
     s.reports_view.selected = nav;
+    // A page read from the run's view contract has no engine to start.
+    if panels::contract_report(s, nav).is_some() {
+        return;
+    }
     if nav == ReportNav::Qor {
         refresh_qor(s);
     }
@@ -1711,23 +1715,22 @@ fn report_content(s: &AppState, t: &VivadoTheme) -> El {
     if !panels::report_ready(s, selected) {
         return panels::not_ready(s, selected, t);
     }
-    col()
-        .w_full()
-        .gap(6.0)
-        .padding(8.0)
-        .child(panels::action_bar(s, selected, t))
-        .child(match selected {
-            ReportNav::Utilization => util_body(s, t),
-            ReportNav::Power => power_body(s, t),
-            ReportNav::Drc => drc_body(s, t),
-            ReportNav::Methodology => method_body(s, t),
-            ReportNav::Qor => qor_body(s, t),
-            ReportNav::ClockUtil => io::clock_body(s, t),
-            ReportNav::ControlSets => io::control_body(s, t),
-            ReportNav::Ssn => io::ssn_body(s, t),
-            ReportNav::Ibis => io::ibis_body(s, t),
-            ReportNav::ImplView => panels::impl_view_body(s, t),
-        })
+    let page = col().w_full().gap(6.0).padding(8.0).child(panels::action_bar(s, selected, t));
+    if let Some(r) = panels::contract_report(s, selected) {
+        return page.child(panels::contract_body(s, r, t));
+    }
+    page.child(match selected {
+        ReportNav::Utilization => util_body(s, t),
+        ReportNav::Power => power_body(s, t),
+        ReportNav::Drc => drc_body(s, t),
+        ReportNav::Methodology => method_body(s, t),
+        ReportNav::Qor => qor_body(s, t),
+        ReportNav::ClockUtil => io::clock_body(s, t),
+        ReportNav::ControlSets => io::control_body(s, t),
+        ReportNav::Ssn => io::ssn_body(s, t),
+        ReportNav::Ibis => io::ibis_body(s, t),
+        ReportNav::ImplView => panels::impl_view_body(s, t),
+    })
 }
 
 /// The center Reports pane wired into the shell.
@@ -1952,6 +1955,31 @@ mod tests {
             "detail panel must mount"
         );
         assert!(rt.find("reports-drc-hint").is_none());
+    }
+
+    /// Guard (G86): after a 7-series run every report page shows the run's
+    /// own numbers from its view contract, or (SSN, IBIS) the named data
+    /// the 7-series database lacks; none refuses for want of an HL10 model.
+    #[test]
+    fn seven_series_pages_read_the_runs_view_contract() {
+        let mut s = init();
+        s.center = crate::state::CenterPane::Reports;
+        s.project.part = "xc7z020".into();
+        s.flow.impl_run = RunStatus::Complete;
+        s.runs.impl_view = Some(panels::x7_test_view());
+        let mut rt = harness_with(s);
+        rt.frame(0.0);
+        for nav in ReportNav::ALL.into_iter().filter(|n| *n != ReportNav::ImplView) {
+            tap(&mut rt, nav.key());
+            assert!(rt.find("reports-contract").is_some(), "{nav:?} does not read the contract");
+            let named = rt.find("reports-contract-missing").is_some();
+            assert_eq!(named, matches!(nav, ReportNav::Ssn | ReportNav::Ibis), "{nav:?}: only SSN and IBIS name missing data");
+            assert!(rt.find("reports-no-model").is_none() && rt.find("reports-run-impl").is_none(), "{nav:?}");
+        }
+        // Opening the pages started no HL10 engine and logged no refusal.
+        assert!(!rt.state.console.lines.iter().any(|l| l.text.contains("HL10") || l.text.starts_with("ERROR")), "{:?}", rt.state.console.lines.iter().map(|l| &l.text).collect::<Vec<_>>());
+        let ssn = crate::views::contract_views::report(rt.state.runs.impl_view.as_ref().unwrap(), crate::views::contract_views::Report::Ssn);
+        assert!(ssn.render().contains("Project X-Ray"), "SSN names the missing data");
     }
 
     #[test]

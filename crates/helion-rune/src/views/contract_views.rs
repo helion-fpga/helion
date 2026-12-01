@@ -139,7 +139,8 @@ impl Panel {
 // Reports
 // ---------------------------------------------------------------------------
 
-/// The eleven reports the brief names.
+/// The reports the brief names, and the IDE's QoR, clock interaction, SSN
+/// and IBIS pages.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Report {
     TimingSummary,
@@ -153,10 +154,14 @@ pub enum Report {
     Io,
     HighFanout,
     RouteStatus,
+    Qor,
+    ClockInteraction,
+    Ssn,
+    Ibis,
 }
 
 impl Report {
-    pub const ALL: [Report; 11] = [
+    pub const ALL: [Report; 15] = [
         Report::TimingSummary,
         Report::Utilization,
         Report::Power,
@@ -168,6 +173,10 @@ impl Report {
         Report::Io,
         Report::HighFanout,
         Report::RouteStatus,
+        Report::Qor,
+        Report::ClockInteraction,
+        Report::Ssn,
+        Report::Ibis,
     ];
 
     pub fn title(self) -> &'static str {
@@ -183,6 +192,10 @@ impl Report {
             Report::Io => "I/O Report",
             Report::HighFanout => "High Fanout Nets",
             Report::RouteStatus => "Route Status",
+            Report::Qor => "QoR Assessment",
+            Report::ClockInteraction => "Clock Interaction",
+            Report::Ssn => "SSN",
+            Report::Ibis => "IBIS Model",
         }
     }
 }
@@ -207,6 +220,10 @@ pub fn report(view: &ImplView, which: Report) -> Panel {
         Report::Io => io_report(view),
         Report::HighFanout => high_fanout(view),
         Report::RouteStatus => route_status(view),
+        Report::Qor => qor(view),
+        Report::ClockInteraction => clock_interaction(view),
+        Report::Ssn => Panel::missing(Report::Ssn.title(), io_model_gap(view, "report_ssn needs the vendor's simultaneous-switching (SSO) noise limits per IO standard, drive strength and slew for each bank of the package")),
+        Report::Ibis => Panel::missing(Report::Ibis.title(), io_model_gap(view, "write_ibis needs the IBIS buffer models of the IO standards and the package's per-pin RLC parasitics")),
     }
 }
 
@@ -351,20 +368,29 @@ fn drc(view: &ImplView) -> Panel {
         return missing(view, "drc", Report::Drc.title());
     }
     let mut tbl = Table::new(&["Rule", "Severity", "Message"]);
-    for v in &view.drc {
+    let (found, ran, total) = deck_rows(view, false, &mut tbl);
+    Panel::table(Report::Drc.title(), tbl).with_note(format!("{found} violation(s); {ran} of {total} rules run on this view's contract"))
+}
+
+/// The violations, then every rule with its method or why it did not run,
+/// of one half of the deck: `report_drc` rules, or the `report_methodology`
+/// ones. Returns (violations, rules run, rules).
+fn deck_rows(view: &ImplView, methodology: bool, tbl: &mut Table) -> (usize, usize, usize) {
+    let rules: Vec<_> = view.drc_rules.iter().filter(|r| r.methodology == methodology).collect();
+    let ids: Vec<&str> = rules.iter().map(|r| r.id).collect();
+    let hits: Vec<_> = view.drc.iter().filter(|v| ids.contains(&v.rule.as_str()) || (!methodology && !view.drc_rules.iter().any(|r| r.id == v.rule))).collect();
+    for v in &hits {
         tbl.push(&[&v.rule, v.severity, &v.message]);
     }
-    // The deck: every rule with its method, or why it did not run.
-    for r in &view.drc_rules {
-        let found = view.drc.iter().filter(|v| v.rule == r.id).count();
+    for r in &rules {
+        let found = hits.iter().filter(|v| v.rule == r.id).count();
         let origin = if r.vivado { "Vivado rule id" } else { "Helion rule" };
         match &r.not_run {
             Some(why) => tbl.push(&[r.id, "not run", &format!("{}: {why}", r.title)]),
             None => tbl.push(&[r.id, if found == 0 { "checked, clean" } else { "checked" }, &format!("{} ({origin}): {}", r.title, r.method)]),
         }
     }
-    let ran = view.drc_rules.iter().filter(|r| r.not_run.is_none()).count();
-    Panel::table(Report::Drc.title(), tbl).with_note(format!("{} violation(s); {ran} of {} rules run on this view's contract", view.drc.len(), view.drc_rules.len()))
+    (hits.len(), rules.iter().filter(|r| r.not_run.is_none()).count(), rules.len())
 }
 
 /// Unique control sets as a share of the part's slices, in percent, with
@@ -380,6 +406,8 @@ fn methodology(view: &ImplView) -> Panel {
     // Methodology is derived from the contract: control sets, clock structure
     // and IO. Each check states its own result.
     let mut tbl = Table::new(&["Check", "Result", "Detail"]);
+    // Vivado's report_methodology rules the deck computes (TIMING-17, ...).
+    let (found, ran, total) = deck_rows(view, true, &mut tbl);
     let cs = view.control_sets.len();
     let slices = view.resources.iter().find(|r| r.name == "Slice").map(|r| r.available).filter(|n| *n > 0);
     match slices {
@@ -443,8 +471,100 @@ fn methodology(view: &ImplView) -> Panel {
             view.nets.len()
         ),
     ]);
-    Panel::table(Report::Methodology.title(), tbl)
-        .with_note("derived from the view contract: control sets, timing, fanout, clocks, routing; Helion's own checks (HLN-METH), not Vivado's report_methodology rule deck".to_string())
+    Panel::table(Report::Methodology.title(), tbl).with_note(format!(
+        "{found} violation(s) of Vivado's report_methodology rules, {ran} of {total} run on this view's contract; then Helion's own checks (HLN-METH) on control sets, timing, fanout, clocks and routing"
+    ))
+}
+
+/// Why an IO-buffer model report cannot be computed for this family: the
+/// data `need` names is not in the family's device database.
+fn io_model_gap(view: &ImplView, need: &str) -> String {
+    let db = match view.family {
+        helion_targets::Family::Xilinx7 => "Project X-Ray's database, Helion's only 7-series device data, has neither (Xilinx ships them with Vivado)",
+        helion_targets::Family::Ice40 => "Project IceStorm's database, Helion's iCE40 device data, has neither",
+        helion_targets::Family::Ecp5 => "Project Trellis's database, Helion's ECP5 device data, has neither",
+        helion_targets::Family::Helion => "the Helion device model has no IO buffer electrical model yet",
+    };
+    format!("{need}; {db}, so Helion has no {} {} model", view.family.label(), if need.starts_with("report_ssn") { "SSN" } else { "IBIS" })
+}
+
+/// One fail-fast row: the limit, the design's value, OK or REVIEW.
+fn failfast_row(tbl: &mut Table, check: &str, limit: &str, value: Option<f64>, over: impl Fn(f64) -> bool, unit: &str) -> bool {
+    match value {
+        Some(v) => {
+            let bad = over(v);
+            tbl.push(&[check, limit, &format!("{v:.2}{unit}"), if bad { "REVIEW" } else { "OK" }]);
+            bad
+        }
+        None => {
+            tbl.push(&[check, limit, "", "n/a"]);
+            false
+        }
+    }
+}
+
+/// QoR assessment from the contract: the default limits of UG949's
+/// design-analysis fail-fast checks (`report_failfast`) on utilization,
+/// clocking, control sets and fanout, plus setup timing and the routed
+/// congestion level (UG949: level 5 or more hurts routability).
+fn qor(view: &ImplView) -> Panel {
+    if view.resources.is_empty() {
+        return missing(view, "resources", Report::Qor.title());
+    }
+    let row = |n: &str| view.resources.iter().find(|r| r.name == n);
+    let pct = |n: &str| row(n).filter(|r| r.available > 0).map(|r| 100.0 * r.used / r.available as f64);
+    let mut tbl = Table::new(&["Check", "Limit", "Value", "Result"]);
+    let mut review = 0;
+    review += failfast_row(&mut tbl, "LUT", "70%", pct("Slice LUTs"), |v| v > 70.0, "%") as usize;
+    review += failfast_row(&mut tbl, "FD", "50%", pct("Slice Registers"), |v| v > 50.0, "%") as usize;
+    review += failfast_row(&mut tbl, "LUTRAM+SRL", "25%", pct("LUT as Memory"), |v| v > 25.0, "%") as usize;
+    review += failfast_row(&mut tbl, "MUXF7", "15%", pct("F7 Muxes"), |v| v > 15.0, "%") as usize;
+    review += failfast_row(&mut tbl, "DSP48", "80%", pct("DSPs"), |v| v > 80.0, "%") as usize;
+    review += failfast_row(&mut tbl, "RAMB/FIFO", "80%", pct("Block RAM Tile"), |v| v > 80.0, "%") as usize;
+    let avg = pct("DSPs").zip(pct("Block RAM Tile")).map(|(a, b)| (a + b) / 2.0);
+    review += failfast_row(&mut tbl, "DSP48+RAMB (average)", "70%", avg, |v| v > 70.0, "%") as usize;
+    review += failfast_row(&mut tbl, "BUFGCTRL", "24", row("BUFGCTRL").map(|r| r.used), |v| v > 24.0, "") as usize;
+    let slices = row("Slice").map(|r| r.available).filter(|n| *n > 0);
+    let cs_limit = slices.map(|n| format!("{} (7.5% of {n} slices)", (n as f64 * 0.075).round())).unwrap_or_else(|| "7.5% of slices".into());
+    review += failfast_row(&mut tbl, "Control sets", &cs_limit, slices.map(|_| view.control_sets.len() as f64), |v| slices.is_some_and(|n| v > (n as f64 * 0.075).round()), "") as usize;
+    let big = view.high_fanout.iter().filter(|n| !n.is_clock && n.fanout > 10_000).count();
+    review += failfast_row(&mut tbl, "Non-clock nets over 10k loads", "0", (!view.high_fanout.is_empty()).then_some(big as f64), |v| v > 0.0, "") as usize;
+    review += failfast_row(&mut tbl, "Setup WNS (ns)", "0", view.timing.as_ref().map(|t| t.wns_ps as f64 / 1000.0), |v| v < 0.0, "") as usize;
+    let level = view.congestion.iter().map(|c| c.level).max();
+    review += failfast_row(&mut tbl, "Routed congestion level", "4", level.map(f64::from), |v| v > 4.0, "") as usize;
+    Panel::table(Report::Qor.title(), tbl).with_note(format!(
+        "{review} check(s) to review. Limits: UG949's report_failfast defaults (LUT 70%, FD 50%, LUTRAM+SRL 25%, MUXF7 15%, DSP48 80%, RAMB/FIFO 80%, their average 70%, 24 global buffers, control sets 7.5% of slices, no non-clock net over 10k loads), setup WNS, and UG949's congestion level 5 or more; values from this run's view contract"
+    ))
+}
+
+/// Clock interaction from the contract: each timed clock against itself,
+/// with its worst setup slack and endpoint count. The 7-series and family
+/// timers key an endpoint by its capture clock only, so a pair of two
+/// clocks is named, not computed.
+fn clock_interaction(view: &ImplView) -> Panel {
+    let Some(cu) = view.clocks.as_ref().filter(|c| !c.clocks.is_empty()) else {
+        return missing(view, "clocks", Report::ClockInteraction.title());
+    };
+    let Some(t) = &view.timing else {
+        return missing(view, "timing", Report::ClockInteraction.title());
+    };
+    let mut tbl = Table::new(&["From Clock", "To Clock", "Relation", "WNS (ns)", "Endpoints"]);
+    for c in &cu.clocks {
+        let eps: Vec<i64> = t.endpoints.iter().filter(|e| e.clock == c.name).map(|e| e.slack_ps).collect();
+        let (rel, wns) = match eps.iter().min() {
+            Some(w) => ("Timed", fmt_ps(*w)),
+            None => ("No paths", String::new()),
+        };
+        tbl.push(&[&c.name, &c.name, rel, &wns, &eps.len().to_string()]);
+    }
+    for a in &cu.clocks {
+        for b in cu.clocks.iter().filter(|b| b.name != a.name) {
+            tbl.push(&[&a.name, &b.name, "not computed", "", ""]);
+        }
+    }
+    Panel::table(Report::ClockInteraction.title(), tbl).with_note(
+        "same-clock pairs from the run's endpoint slacks; a pair of two clocks is not computed: the timer records each endpoint's capture clock, not the clock that launched its path".to_string(),
+    )
 }
 
 fn design_analysis(view: &ImplView) -> Panel {
@@ -1274,11 +1394,15 @@ mod tests {
         let mut v = sample();
         assert!(matches!(drc(&v).body, PanelBody::Missing(_)), "no deck ran: not a clean result");
         v.drc_rules = vec![
-            DrcRule { id: "NSTD-1", vivado: true, title: "Unspecified I/O standard", method: "pins on the default standard", not_run: None },
-            DrcRule { id: "HLN-NDRV", vivado: false, title: "Undriven net with loads", method: "nets with loads and no driver", not_run: None },
-            DrcRule { id: "ZPS7-1", vivado: true, title: "PS7 block required", method: "a Zynq part with no PS7", not_run: Some("not a Zynq-7000 part".into()) },
+            DrcRule { id: "NSTD-1", vivado: true, title: "Unspecified I/O standard", method: "pins on the default standard", not_run: None, methodology: false },
+            DrcRule { id: "HLN-NDRV", vivado: false, title: "Undriven net with loads", method: "nets with loads and no driver", not_run: None, methodology: false },
+            DrcRule { id: "ZPS7-1", vivado: true, title: "PS7 block required", method: "a Zynq part with no PS7", not_run: Some("not a Zynq-7000 part".into()), methodology: false },
+            DrcRule { id: "TIMING-18", vivado: true, title: "Missing input or output delay", method: "ports with paths", not_run: None, methodology: true },
         ];
-        v.drc = vec![DrcViolation { rule: "NSTD-1".into(), severity: "Critical Warning", message: "1 port(s) have no IOSTANDARD".into() }];
+        v.drc = vec![
+            DrcViolation { rule: "NSTD-1".into(), severity: "Critical Warning", message: "1 port(s) have no IOSTANDARD".into() },
+            DrcViolation { rule: "TIMING-18".into(), severity: "Warning", message: "An output delay is missing on led[0] relative to clock(s) clk".into() },
+        ];
         let p = drc(&v);
         let PanelBody::Table(t) = &p.body else { panic!("a table") };
         assert_eq!(t.rows[0], vec!["NSTD-1", "Critical Warning", "1 port(s) have no IOSTANDARD"]);
@@ -1287,6 +1411,14 @@ mod tests {
         assert!(t.rows[2][1] == "checked, clean" && t.rows[2][2].contains("Helion rule"));
         assert_eq!(t.rows[3], vec!["ZPS7-1", "not run", "PS7 block required: not a Zynq-7000 part"]);
         assert_eq!(p.note.as_deref(), Some("1 violation(s); 2 of 3 rules run on this view's contract"));
+        assert!(!p.render().contains("TIMING-18"), "a methodology rule is not a DRC rule");
+        // Guard (G119): the Methodology report lists Vivado's methodology
+        // rules the deck computes, their violations first.
+        let m = methodology(&v);
+        let PanelBody::Table(t) = &m.body else { panic!("a table") };
+        assert_eq!(t.rows[0], vec!["TIMING-18", "Warning", "An output delay is missing on led[0] relative to clock(s) clk"]);
+        assert_eq!(t.rows[1][..2], ["TIMING-18".to_string(), "checked".to_string()]);
+        assert!(m.note.as_deref().unwrap().starts_with("1 violation(s) of Vivado's report_methodology rules, 1 of 1 run"), "{:?}", m.note);
     }
 
     #[test]
@@ -1327,6 +1459,45 @@ mod tests {
         assert_eq!(heat_panel(&v, HeatMap::Power).body, PanelBody::Missing("the model attributes nothing to a tile".into()));
     }
 
+    /// `n` registers, each loading the XOR of five others across the whole
+    /// register file (the generator `helion-targets`'s `family_congestion`
+    /// test uses).
+    fn congested_sv(n: usize) -> String {
+        let mut s = format!("module congest (input wire clk, input wire rst, output wire q);\n    reg [{}:0] r;\n    always @(posedge clk) begin\n        if (rst) r <= {{{n}{{1'b1}}}};\n        else begin\n", n - 1);
+        for i in 0..n {
+            let t: Vec<String> = [37usize, 101, 53, 211, 13].iter().zip([1usize, 7, 3, 5, 11]).map(|(m, a)| format!("r[{}]", (i * m + a) % n)).collect();
+            s.push_str(&format!("            r[{i}] <= {};\n", t.join(" ^ ")));
+        }
+        s.push_str("        end\n    end\n    reg p;\n    always @(posedge clk) p <= ^r;\n    assign q = p;\nendmodule\n");
+        s
+    }
+
+    /// Guard (G120): on HL10 the congestion level reaches HL10's threshold
+    /// on a design built to congest, and stays at 0 on a counter.
+    #[test]
+    fn hl10_congested_design_reaches_the_hl10_threshold() {
+        let run = |sv: &str, tag: &str| -> ImplView {
+            let dir = std::env::temp_dir().join(format!("helion-hl10-congest-{}-{tag}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let (src, prj) = (dir.join("congest.sv"), dir.join("congest.prj"));
+            std::fs::write(&src, sv).unwrap();
+            std::fs::write(&prj, format!("part HL10T-C32-1\nread_sv {}\ncreate_clock -period 20.000 [get_ports clk]\n", src.display())).unwrap();
+            let art = crate::runs::run_blocking(crate::runs::RunKind::Impl, &prj, "HL10T-C32-1", &|_, _| {});
+            let _ = std::fs::remove_dir_all(&dir);
+            art.expect("HL10 run").view.expect("a view")
+        };
+        let hot = run(&congested_sv(600), "hot");
+        let floor = helion_targets::view::congestion_threshold_pct(Family::Helion);
+        for c in &hot.congestion {
+            eprintln!("hl10 congested {} level {} at {:.0}% ({} .. {})", c.direction, c.level, c.percent, c.from_tile, c.to_tile);
+        }
+        assert!(hot.congestion.iter().any(|c| c.level >= 1 && c.percent >= floor), "no HL10 window reaches {floor}%: {:?}", hot.congestion);
+        let why = helion_targets::view::congestion_threshold(Family::Helion).1;
+        assert!(hot.provenance["congestion"].method.contains(why), "the view states HL10's own threshold: {}", hot.provenance["congestion"].method);
+        let quiet = run("module congest (input wire clk, input wire rst, output wire q);\n    reg [3:0] c;\n    always @(posedge clk) c <= rst ? 4'd0 : c + 4'd1;\n    assign q = c[3];\nendmodule\n", "quiet");
+        assert!(quiet.congestion.iter().all(|c| c.level == 0), "{:?}", quiet.congestion);
+    }
+
     #[test]
     fn every_report_renders_either_a_table_or_a_named_missing_reason() {
         let v = sample();
@@ -1339,6 +1510,44 @@ mod tests {
                 "{:?} has neither a table nor a reason:\n{text}",
                 r
             );
+        }
+    }
+
+    /// Guard (G86): on a 7-series view the QoR, clock interaction, SSN and
+    /// IBIS pages show 7-series numbers or name the exact missing data.
+    #[test]
+    fn qor_clock_interaction_ssn_and_ibis_compute_or_name_the_missing_data() {
+        use helion_targets::view::{ClockNet, ClockUtilization, CongestionWindow, ResourceRow};
+        let mut v = sample();
+        assert!(matches!(report(&v, Report::Qor).body, PanelBody::Missing(_)), "no utilization, no QoR");
+        let r = |name: &str, used: f64, available: u32| ResourceRow { name: name.into(), depth: 0, used, available };
+        v.resources = vec![r("Slice LUTs", 40_000.0, 53_200), r("Slice Registers", 2_000.0, 106_400), r("Slice", 100.0, 13_300), r("DSPs", 0.0, 220), r("Block RAM Tile", 120.0, 140), r("BUFGCTRL", 1.0, 32)];
+        v.control_sets = (0..1000).map(|i| helion_targets::view::ControlSet { key: (format!("c{i}"), String::new(), String::new(), String::new()), flops: vec![] }).collect();
+        v.timing = Some(timed(&[("f0.D", 150, "clk", 0, 0), ("f1.D", 400, "clk", 0, 0), ("g.D", -50, "fast", 0, 0)]));
+        v.congestion = vec![CongestionWindow { direction: "East", level: 5, percent: 96.0, from_tile: "a".into(), to_tile: "b".into(), overlap: false }];
+        let PanelBody::Table(t) = report(&v, Report::Qor).body else { panic!("a table") };
+        let res = |check: &str| t.rows.iter().find(|row| row[0] == check).map(|row| (row[2].clone(), row[3].clone())).unwrap();
+        assert_eq!(res("LUT"), ("75.19%".into(), "REVIEW".into()));
+        assert_eq!(res("FD").1, "OK");
+        assert_eq!(res("RAMB/FIFO"), ("85.71%".into(), "REVIEW".into()));
+        assert_eq!(res("Control sets"), ("1000.00".into(), "REVIEW".into()), "998 is 7.5% of 13300 slices");
+        assert_eq!(res("Setup WNS (ns)").1, "REVIEW");
+        assert_eq!(res("Routed congestion level").1, "REVIEW");
+        assert_eq!(res("LUTRAM+SRL").1, "n/a", "a row the view does not carry says so");
+        v.clocks = Some(ClockUtilization {
+            clocks: vec![ClockNet { name: "clk".into(), period_ps: 10_000, loads: 2, regions: vec![], buffer: None }, ClockNet { name: "fast".into(), period_ps: 4_000, loads: 1, regions: vec![], buffer: None }],
+            loads_by_region: BTreeMap::new(),
+            bufgs_used: 2,
+            bufgs_available: 32,
+        });
+        let PanelBody::Table(t) = report(&v, Report::ClockInteraction).body else { panic!("a table") };
+        assert_eq!(t.rows[0], vec!["clk", "clk", "Timed", "0.150", "2"]);
+        assert_eq!(t.rows[1], vec!["fast", "fast", "Timed", "-0.050", "1"]);
+        assert_eq!(t.rows[2][..3], ["clk".to_string(), "fast".to_string(), "not computed".to_string()]);
+        for (which, what) in [(Report::Ssn, "SSO"), (Report::Ibis, "IBIS buffer models")] {
+            let PanelBody::Missing(why) = report(&v, which).body else { panic!("{which:?} has no 7-series model") };
+            assert!(why.contains(what) && why.contains("Project X-Ray") && why.contains("Xilinx 7-Series"), "{why}");
+            assert!(!why.contains("not available"), "named, not a generic refusal");
         }
     }
 
