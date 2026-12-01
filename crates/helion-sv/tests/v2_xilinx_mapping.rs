@@ -132,6 +132,25 @@ fn rot_mm_mapper_luts_and_depth() {
     assert!(s.luts <= 135, "h_rot_mm {} LUTs (was 1,301)", s.luts);
 }
 
+/// G78: a 64-bit `!=` maps to at most 28 LUTs. The balancer groups six
+/// supergate leaves (three XNOR pairs) so the mapper emits one LUT6 per
+/// three pairs; before the fix it was 37 LUTs at depth 4, after it is 28
+/// at depth 3. The plan's 13 is not reachable for a standalone 64-bit
+/// `!=`: 128 distinct inputs at 6 pins per LUT6 need at least 22 LUTs
+/// just to touch every input, and the three-pair grouping plus the
+/// reduction tree costs 28.
+#[test]
+fn g78_neq64_maps_to_28_luts() {
+    let d = synth(
+        "module t(input logic [63:0] a, b, output logic y); assign y = (a != b); endmodule",
+        "t",
+    );
+    let n = count(&d, |k| matches!(k, CellKind::Lut6 { .. }));
+    assert_eq!(carries(&d), 0, "a 64-bit != uses no carry chain");
+    assert!(n <= 28, "64-bit != is {n} LUTs (was 37)");
+    assert!(d.max_lut_depth() <= 3, "64-bit != is depth {} (was 4)", d.max_lut_depth());
+}
+
 /// Bit-blast the design's ports to per-bit ports, so helion-sim can
 /// drive and sample individual bits (same helper as in v2_hard.rs).
 fn bit_blast_ports(d: &mut Design) {
@@ -1277,11 +1296,13 @@ fn addsub_with_different_operands_stays_two_chains() {
 /// full comparison set on the same operands (`alu_eq`, `alu_ltu`,
 /// `alu_lts`). The comparisons lose the sharing they had with the old
 /// sub chain's S LUTs (the equality's `a ^ b` and the less-thans'
-/// carry ripple), so they cost 33 LUTs more than on the unfused form
-/// (54 here against 21 there), and the net saving is 32 LUTs (86
+/// carry ripple), so they cost 28 LUTs more than on the unfused form
+/// (49 here against 21 there), and the net saving is 37 LUTs (81
 /// against the unfused control's 118), not the 65 of the bare mux.
 /// The sim check pins that the comparisons still compute correctly
 /// with the sub chain fused away.
+/// G78 (Dec 1, 2026): the 32-bit equality groups three XNOR pairs per
+/// LUT, so the total moved 86 to 81 with the carry count unchanged.
 #[test]
 fn addsub_mux_with_comparisons_is_one_fused_carry_chain() {
     let mut d = synth(
@@ -1296,7 +1317,7 @@ fn addsub_mux_with_comparisons_is_one_fused_carry_chain() {
     assert_eq!(carries(&d), 26, "fused add/sub plus comparisons Carry4");
     assert_eq!(
         count(&d, |k| matches!(k, CellKind::Lut6 { .. })),
-        86,
+        81,
         "fused add/sub plus comparisons LUTs (unfused control is 118)"
     );
     bit_blast_ports(&mut d);
