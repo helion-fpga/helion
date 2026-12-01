@@ -4280,6 +4280,54 @@ mod tests {
         assert_eq!(packed.luts.len(), 5, "u_s0, u_apos, u_s1..u_s3");
     }
 
+    /// G72: two LUTs that fit one LUT6_2 site pair into one physical
+    /// LUT with HELION_PACK_LUT62=1, and stay two LUTs with the
+    /// switch off (the default). The O6 LUT is the 6-input parity of
+    /// a..f; the O5 LUT is the 5-input parity of a..e, which is exactly
+    /// the O6 function with the sixth input (f, on I5) low, so the
+    /// pair is physically realizable in one shared 64-bit INIT.
+    #[test]
+    fn pack_lut62_pairs_two_luts_sharing_inputs() {
+        fn tt6(f: impl Fn([bool; 6]) -> bool) -> u64 {
+            let mut t = 0u64;
+            for a in 0..64u64 {
+                let bits = [0, 1, 2, 3, 4, 5].map(|i| (a >> i) & 1 == 1);
+                if f(bits) {
+                    t |= 1 << a;
+                }
+            }
+            t
+        }
+        let parity6 = tt6(|b| b.iter().fold(false, |x, y| x ^ y));
+        let parity5 = tt6(|b| b[..5].iter().fold(false, |x, y| x ^ y));
+        let design = || {
+            let mut d = Design::new("lut62_pair");
+            for n in ["a", "b", "c", "d", "e", "f"] {
+                d.add_port(n, PortDir::In);
+            }
+            d.add_cell("u_a", CellKind::Lut6 { init: parity6 });
+            for (i, n) in ["a", "b", "c", "d", "e", "f"].iter().enumerate() {
+                d.connect(n, "u_a", &format!("I{i}"));
+            }
+            d.connect("oa", "u_a", "O");
+            d.add_cell("u_b", CellKind::Lut6 { init: parity5 });
+            for (i, n) in ["a", "b", "c", "d", "e"].iter().enumerate() {
+                d.connect(n, "u_b", &format!("I{i}"));
+            }
+            d.connect("ob", "u_b", "O");
+            d
+        };
+        // Switch off (default): two LUTs, byte-identical to the base.
+        unsafe { std::env::remove_var("HELION_PACK_LUT62") };
+        let packed = pack(&design()).unwrap();
+        assert_eq!(packed.luts.len(), 2, "switch off must not pair");
+        // Switch on: one physical LUT.
+        unsafe { std::env::set_var("HELION_PACK_LUT62", "1") };
+        let packed = pack(&design()).unwrap();
+        unsafe { std::env::remove_var("HELION_PACK_LUT62") };
+        assert_eq!(packed.luts.len(), 1, "switch on must pair into one LUT6_2");
+    }
+
     #[test]
     fn pack_carry_without_ci_fails_loudly() {
         let mut d = Design::new("noci");
