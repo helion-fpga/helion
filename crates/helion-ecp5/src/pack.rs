@@ -10,8 +10,14 @@
 //!   `S[i] ? carry[i] : DI[i]` (Xilinx MUXCY semantics, preserved
 //!   bit-for-bit).
 //! - `Bram18` → `DP16KD` (the INIT payload is carried for the bitstream
-//!   worker; config bits are its job).
-//! - `Mac27` → `MULT18X18D`.
+//!   worker; config bits are its job). A connected `Bram18`/`Bram18e1` pin
+//!   is refused: RAMB18E1 ports have no DP16KD mapping yet.
+//! - `Mac27`/`Dsp48e1` → `MULT18X18D` (`A`, `B`, `P` bits only; other pins
+//!   are refused by name).
+//! - `DP16KD`, `PDPW16KD`, `MULT18X18D`, `ALU54B` black boxes keep every
+//!   connected pin with its net (a `PDPW16KD` renamed onto DP16KD pins as
+//!   nextpnr does) for the router; a pin tied to `vcc`/`gnd` gets the
+//!   shared constant LUT as its driver.
 //! - `BlackBox` `PLLB*`/`EHXPLL*` → PLL with divider parameters passed
 //!   through.
 //! - `IobIn`/`IobOut` → PIO sites resolved through the Trellis package pin
@@ -172,9 +178,9 @@ pub struct PackedEcp5Ram {
     /// 3-bit chip-select decode (`CSDECODE_A`, `CSDECODE_B`).
     pub csdecode_a: u8,
     pub csdecode_b: u8,
-    /// Cascade net chaining multiple EBR blocks.
-    pub cascade_in: Option<String>,
-    pub cascade_out: Option<String>,
+    /// Connected pins as `(DP16KD pin, net)`; a `PDPW16KD`'s pins are
+    /// renamed onto the DP16KD the way nextpnr-ecp5 does.
+    pub pins: Vec<(String, String)>,
 }
 
 impl Default for PackedEcp5Ram {
@@ -189,8 +195,7 @@ impl Default for PackedEcp5Ram {
             writemode_b: "READBEFOREWRITE".to_string(),
             csdecode_a: 0,
             csdecode_b: 0,
-            cascade_in: None,
-            cascade_out: None,
+            pins: Vec::new(),
         }
     }
 }
@@ -206,30 +211,17 @@ impl PackedEcp5Ram {
 #[derive(Clone, Debug, Default)]
 pub struct PackedEcp5Dsp {
     pub name: String,
-    pub a_net: String,
-    pub b_net: String,
-    pub c_net: Option<String>,
-    pub p_net: String,
-    /// Dedicated shift-register cascade nets (`SRIA` -> `SROA`, `SRIB` -> `SROB`, `ROUTC`).
-    pub sria_net: Option<String>,
-    pub sroa_net: Option<String>,
-    pub srib_net: Option<String>,
-    pub srob_net: Option<String>,
-    pub routp_net: Option<String>,
+    /// Connected pins as `(MULT18X18D pin, net)`, one per bit (`A0`..`A17`,
+    /// `P0`..`P35`, `SROA0`, ...).
+    pub pins: Vec<(String, String)>,
 }
 
 /// A packed `ALU54B` 54-bit DSP ALU/accumulator block.
 #[derive(Clone, Debug, Default)]
 pub struct PackedEcp5Alu54 {
     pub name: String,
-    /// Feeding `MULT18X18D` product nets (`MA`/`MB` or `ROUTC`).
-    pub ma_net: Option<String>,
-    pub mb_net: Option<String>,
-    pub c_net: Option<String>,
-    /// Dedicated 54-bit accumulator cascade input (`CIN`) and output (`CO` / `CASC`).
-    pub cin_net: Option<String>,
-    pub co_net: Option<String>,
-    pub r_net: Option<String>,
+    /// Connected pins as `(ALU54B pin, net)`, one per bit (`MA0`, `R0`, ...).
+    pub pins: Vec<(String, String)>,
     /// 56-bit pattern words (`MCPAT`, `MASKPAT`, `MASK01`, `RNDPAT`).
     pub mcpat: u64,
     pub maskpat: u64,
@@ -423,6 +415,19 @@ pub fn pack(netlist: &NetlistIr) -> Result<PackedEcp5, String> {
         ..Default::default()
     };
     let mut consts = ConstDrivers::default();
+    // Every cell's connected pins, `(pin, net)` sorted, for the hard blocks
+    // whose pins the router routes one by one.
+    let mut by_cell: HashMap<Spur, Vec<(String, String)>> = HashMap::new();
+    for n in &netlist.nets {
+        for e in &n.endpoints {
+            by_cell.entry(e.cell).or_default().push((resolve(e.pin).to_string(), resolve(n.name).to_string()));
+        }
+    }
+    let hard_pins = |cell: Spur| -> Vec<(String, String)> {
+        let mut v = by_cell.get(&cell).cloned().unwrap_or_default();
+        v.sort();
+        v
+    };
     // Carry4 cells are collected first: chains reference each other via
     // CI/CO[3] regardless of cell order; emission happens after the loop.
     let mut carry_cells: Vec<Carry4Data> = Vec::new();
@@ -514,10 +519,20 @@ pub fn pack(netlist: &NetlistIr) -> Result<PackedEcp5, String> {
                 });
             }
             CellKind::Bram18 | CellKind::Bram18e1 { .. } => {
+                // RAMB18E1-style ports lay data, parity and byte enables out
+                // unlike DP16KD: refuse a connected pin rather than drop it.
+                if let Some((pin, _)) = hard_pins(cell.name).first() {
+                    return Err(format!(
+                        "ecp5 pack: RAM {}: pin {pin} has no DP16KD mapping (RAMB18E1 data, parity and byte-enable ports differ from DP16KD's); instantiate DP16KD or PDPW16KD",
+                        resolve(cell.name)
+                    ));
+                }
                 out.rams.push(pack_ram(resolve(cell.name), &cell.attrs)?);
             }
             CellKind::Mac27 | CellKind::Dsp48e1 { .. } => {
-                out.dsps.push(pack_dsp(resolve(cell.name), &pins, &cell.attrs)?);
+                let name = resolve(cell.name);
+                let mapped = hard_pins(cell.name).into_iter().map(|(p, n)| Ok((dsp48_pin(name, &p)?, n))).collect::<Result<_, String>>()?;
+                out.dsps.push(pack_dsp(name, mapped, &cell.attrs)?);
             }
             CellKind::Carry4 => {
                 carry_cells.push(parse_carry4(resolve(cell.name), &pins, netlist)?);
@@ -527,6 +542,7 @@ pub fn pack(netlist: &NetlistIr) -> Result<PackedEcp5, String> {
                     resolve(cell.name),
                     resolve(*module),
                     &pins,
+                    hard_pins(cell.name),
                     &cell.attrs,
                     &mut out,
                 )?;
@@ -536,6 +552,21 @@ pub fn pack(netlist: &NetlistIr) -> Result<PackedEcp5, String> {
                     "ecp5 pack: ILA {} unsupported on the ECP5 backend v1",
                     resolve(cell.name)
                 ));
+            }
+        }
+    }
+
+    // Hard-block pins tied to a constant get the shared constant LUT as
+    // their driver, so the router has a real net to route.
+    for v in [false, true] {
+        let tied = |n: &String| const_value(n) == Some(v);
+        let any = out.rams.iter().flat_map(|r| &r.pins).chain(out.dsps.iter().flat_map(|d| &d.pins)).chain(out.alu54s.iter().flat_map(|a| &a.pins)).any(|(_, n)| tied(n));
+        if any {
+            let net = consts.net(v, &mut out);
+            for (_, n) in out.rams.iter_mut().flat_map(|r| &mut r.pins).chain(out.dsps.iter_mut().flat_map(|d| &mut d.pins)).chain(out.alu54s.iter_mut().flat_map(|a| &mut a.pins)) {
+                if tied(n) {
+                    *n = net.clone();
+                }
             }
         }
     }
@@ -840,13 +871,13 @@ fn pack_ram(name: &str, attrs: &Attrs) -> Result<PackedEcp5Ram, String> {
         writemode_b,
         csdecode_a: parse_cs("CSDECODE_A")?,
         csdecode_b: parse_cs("CSDECODE_B")?,
-        cascade_in: None,
-        cascade_out: None,
+        pins: Vec::new(),
     })
 }
 
-/// Pack a `Mac27` or `MULT18X18D` cell into `PackedEcp5Dsp`.
-fn pack_dsp(name: &str, pins: &PinIndex, attrs: &Attrs) -> Result<PackedEcp5Dsp, String> {
+/// Pack a `Mac27`/`Dsp48e1` (pins already renamed) or `MULT18X18D` cell
+/// into `PackedEcp5Dsp`.
+fn pack_dsp(name: &str, pins: Vec<(String, String)>, attrs: &Attrs) -> Result<PackedEcp5Dsp, String> {
     for (attr, what) in [("WIDTH_A", "A"), ("WIDTH_B", "B")] {
         if let Some(v) = attrs.get(attr) {
             let w: u32 = v.trim().parse().map_err(|_| {
@@ -860,31 +891,65 @@ fn pack_dsp(name: &str, pins: &PinIndex, attrs: &Attrs) -> Result<PackedEcp5Dsp,
             }
         }
     }
-    let need = |pin: &str, alt: &str| {
-        pins.net_on(name, pin)
-            .or_else(|| pins.net_on(name, alt))
-            .map(|s| resolve(s).to_string())
-            .ok_or_else(|| format!("ecp5 pack: DSP {name} has no {pin} net"))
-    };
-    Ok(PackedEcp5Dsp {
-        name: name.to_string(),
-        a_net: need("A", "A0")?,
-        b_net: need("B", "B0")?,
-        c_net: pins
-            .net_on(name, "C")
-            .or_else(|| pins.net_on(name, "C0"))
-            .map(|s| resolve(s).to_string()),
-        p_net: need("P", "P0")?,
-        sria_net: pins.net_on(name, "SRIA").map(|s| resolve(s).to_string()),
-        sroa_net: pins.net_on(name, "SROA").map(|s| resolve(s).to_string()),
-        srib_net: pins.net_on(name, "SRIB").map(|s| resolve(s).to_string()),
-        srob_net: pins.net_on(name, "SROB").map(|s| resolve(s).to_string()),
-        routp_net: pins.net_on(name, "ROUTC").map(|s| resolve(s).to_string()),
-    })
+    Ok(PackedEcp5Dsp { name: name.to_string(), pins })
+}
+
+/// `(base, bit)` of a bus pin name: `"ADA13"` -> `("ADA", Some(13))`.
+fn bus_bit(pin: &str) -> (&str, Option<u32>) {
+    let base = pin.trim_end_matches(|c: char| c.is_ascii_digit());
+    (base, pin[base.len()..].parse().ok())
+}
+
+/// A `PDPW16KD` pin as the `DP16KD` pins it drives: nextpnr-ecp5's
+/// `pack_ebr` renaming (`RST` resets both ports). Other names pass through
+/// for the router to refuse by name.
+fn pdpw16kd_pins(pin: &str) -> Vec<String> {
+    let one = |p: String| vec![p];
+    match bus_bit(pin) {
+        ("DI", Some(i)) if i < 18 => one(format!("DIA{i}")),
+        ("DI", Some(i)) => one(format!("DIB{}", i - 18)),
+        ("DO", Some(i)) if i < 18 => one(format!("DOB{i}")),
+        ("DO", Some(i)) => one(format!("DOA{}", i - 18)),
+        ("BE", Some(i)) => one(format!("ADA{i}")),
+        ("ADW", Some(i)) => one(format!("ADA{}", i + 5)),
+        ("ADR", Some(i)) => one(format!("ADB{i}")),
+        ("CSW", Some(i)) => one(format!("CSA{i}")),
+        ("CSR", Some(i)) => one(format!("CSB{i}")),
+        ("CLKW", None) => one("CLKA".into()),
+        ("CLKR", None) => one("CLKB".into()),
+        ("CEW", None) => one("CEA".into()),
+        ("CER", None) => one("CEB".into()),
+        ("OCER", None) => one("OCEB".into()),
+        ("RST", None) => vec!["RSTA".into(), "RSTB".into()],
+        _ => one(pin.to_string()),
+    }
+}
+
+/// A `Mac27`/`Dsp48e1` pin as its `MULT18X18D` pin. Only the multiplier
+/// operands and product map (a bare `A`, `B`, `P` is bit 0); a DSP48E1's
+/// adder, registers and cascades have no MULT18X18D equivalent, so those
+/// pins are refused by name instead of being dropped.
+fn dsp48_pin(name: &str, pin: &str) -> Result<String, String> {
+    match bus_bit(pin) {
+        ("A" | "B" | "P", None) => Ok(format!("{pin}0")),
+        ("A" | "B" | "P", Some(_)) => Ok(pin.to_string()),
+        _ => Err(format!(
+            "ecp5 pack: DSP {name}: pin {pin} has no MULT18X18D equivalent (only the A and B operands and the P product map); instantiate MULT18X18D/ALU54B"
+        )),
+    }
+}
+
+/// The constant a net name stands for (`vcc`/`1`/`$true`, `gnd`/`0`/`$false`).
+fn const_value(net: &str) -> Option<bool> {
+    match net {
+        "1" | "vcc" | "VCC" | "$true" => Some(true),
+        "0" | "gnd" | "GND" | "$false" => Some(false),
+        _ => None,
+    }
 }
 
 /// Pack an `ALU54B` 54-bit DSP ALU/accumulator block.
-fn pack_alu54(name: &str, pins: &PinIndex, attrs: &Attrs) -> Result<PackedEcp5Alu54, String> {
+fn pack_alu54(name: &str, pins: Vec<(String, String)>, attrs: &Attrs) -> Result<PackedEcp5Alu54, String> {
     let parse_pat = |key: &str, def: u64| -> Result<u64, String> {
         let Some(v) = attrs.get(key) else {
             return Ok(def);
@@ -908,24 +973,7 @@ fn pack_alu54(name: &str, pins: &PinIndex, attrs: &Attrs) -> Result<PackedEcp5Al
     }
     Ok(PackedEcp5Alu54 {
         name: name.to_string(),
-        ma_net: pins
-            .net_on(name, "MA")
-            .or_else(|| pins.net_on(name, "A"))
-            .map(|s| resolve(s).to_string()),
-        mb_net: pins
-            .net_on(name, "MB")
-            .or_else(|| pins.net_on(name, "B"))
-            .map(|s| resolve(s).to_string()),
-        c_net: pins.net_on(name, "C").map(|s| resolve(s).to_string()),
-        cin_net: pins.net_on(name, "CIN").map(|s| resolve(s).to_string()),
-        co_net: pins
-            .net_on(name, "CO")
-            .or_else(|| pins.net_on(name, "CASC"))
-            .map(|s| resolve(s).to_string()),
-        r_net: pins
-            .net_on(name, "R")
-            .or_else(|| pins.net_on(name, "P"))
-            .map(|s| resolve(s).to_string()),
+        pins,
         mcpat: parse_pat("MCPAT", 0)?,
         maskpat: parse_pat("MASKPAT", 0)?,
         mask01: parse_pat("MASK01", 0)?,
@@ -1017,6 +1065,7 @@ fn pack_ecp5_blackbox(
     name: &str,
     module: &str,
     pins: &PinIndex,
+    cell_pins: Vec<(String, String)>,
     attrs: &Attrs,
     out: &mut PackedEcp5,
 ) -> Result<(), String> {
@@ -1031,15 +1080,18 @@ fn pack_ecp5_blackbox(
                 a.set("MODE", module);
             }
             let mut ram = pack_ram(name, &a)?;
-            ram.cascade_in = pins.net_on(name, "CASI").map(|s| resolve(s).to_string());
-            ram.cascade_out = pins.net_on(name, "CASO").map(|s| resolve(s).to_string());
+            ram.pins = if module == "PDPW16KD" {
+                cell_pins.into_iter().flat_map(|(p, n)| pdpw16kd_pins(&p).into_iter().map(move |q| (q, n.clone()))).collect()
+            } else {
+                cell_pins
+            };
             out.rams.push(ram);
         }
         "MULT18X18D" => {
-            out.dsps.push(pack_dsp(name, pins, attrs)?);
+            out.dsps.push(pack_dsp(name, cell_pins, attrs)?);
         }
         "ALU54B" => {
-            out.alu54s.push(pack_alu54(name, pins, attrs)?);
+            out.alu54s.push(pack_alu54(name, cell_pins, attrs)?);
         }
         "DCUA" => {
             let dcu_idx: u8 = attrs
@@ -2052,11 +2104,9 @@ mod tests {
         d.connect("pbus", "u_mac0", "P");
         let p = pack(&d).unwrap();
         assert_eq!(p.dsps.len(), 1);
-        let dsp = &p.dsps[0];
-        assert_eq!(dsp.a_net, "abus");
-        assert_eq!(dsp.b_net, "bbus");
-        assert_eq!(dsp.c_net, None);
-        assert_eq!(dsp.p_net, "pbus");
+        // A bare bus name is bit 0 of the MULT18X18D port.
+        let pins: Vec<(&str, &str)> = p.dsps[0].pins.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+        assert_eq!(pins, [("A0", "abus"), ("B0", "bbus"), ("P0", "pbus")]);
     }
 
     #[test]

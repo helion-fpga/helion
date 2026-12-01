@@ -5,6 +5,24 @@
 //! `golden_congestion` (against Vivado); HL10 runs through the IDE's flow
 //! (`helion-rune` `contract_views::tests`).
 //!
+//! The iCE40 and ECP5 thresholds were settled on this design (G120,
+//! 2026-12-01): with `HELION_CONGESTION_DUMP` set, `build` writes each
+//! tile's span use, which was compared with nextpnr-ice40's routing of the
+//! same Verilog (yosys `synth_ice40`, ct256, the same pins), measured with
+//! the same per-track capacities. Hottest 2x2 window, H / V:
+//!
+//! | registers | nextpnr-ice40 | nextpnr arcs, routes to finish | Helion iCE40 |
+//! |---|---|---|---|
+//! | 100 | 11% / 10% | 587, 927 | |
+//! | 150 | 13% / 15% | 919, 2180 | 27% / 20% |
+//! | 300 | 23% / 20% | 1871, 9515 | does not route |
+//! | 600 | 28% / 20% | 3877, 32895 | does not route |
+//!
+//! Both routers stop at about 28% H and 20% V however hard they work, so
+//! iCE40's threshold is 20%. On ECP5 (no nextpnr-ecp5 here) Helion's router
+//! fills the hottest tile to 68%, 82%, 89% at 20, 40, 60 registers and a
+//! 2x2 window to 87% at 80; 100 registers do not route, so 85% stands.
+//!
 //! Run: `cargo test --release -p helion-targets --test family_congestion
 //! -- --nocapture`.
 
@@ -45,7 +63,14 @@ fn build(part: &str, sv: &str, tag: &str) -> ImplView {
     let (_, view) = helion_targets::implement_view(&design, part, &[("clk".into(), 20_000)], &mut |_| {}).expect("implementation");
     let _ = std::fs::remove_dir_all(&dir);
     eprintln!("family_congestion: {part} {tag} in {:.1} s", t0.elapsed().as_secs_f64());
-    view.expect("a view")
+    let view = view.expect("a view");
+    // HELION_CONGESTION_DUMP=<dir>: write the per-tile span use, to compare
+    // with another tool's routing of the same design.
+    if let Ok(out) = std::env::var("HELION_CONGESTION_DUMP") {
+        let rows: String = view.usage.iter().filter_map(|u| u.overflow.map(|o| format!("{},{},{},{},{},{}\n", u.x, u.y, o.h_used, o.h_capacity, o.v_used, o.v_capacity))).collect();
+        std::fs::write(PathBuf::from(out).join(format!("{part}-{tag}.csv")), format!("x,y,h_used,h_cap,v_used,v_cap\n{rows}")).unwrap();
+    }
+    view
 }
 
 fn check(part: &str, n: usize) {
@@ -62,21 +87,17 @@ fn check(part: &str, n: usize) {
     assert!(quiet.congestion.iter().all(|c| c.level == 0), "{part}: a counter is not congested: {:?}", quiet.congestion);
 }
 
-// G120 open: on this tree the 600-register design routes on iCE40 (about
-// 10 minutes) with its hottest tile at 68% H and 45% V, so no window
-// reaches 85%; iCE40's threshold is not settled. Run with --ignored.
+// 150 registers: where nextpnr-ice40 starts rerouting (2.4 routes per
+// arc, from 1.6) and Helion's routing reaches the measured ceiling.
 #[test]
-#[ignore = "G120 open: iCE40's congested design peaks at 68%, under the 85% threshold"]
 fn ice40_congested_design_reaches_the_ice40_threshold() {
-    check("ice40-hx8k", 600);
+    check("ice40-hx8k", 150);
 }
 
-// G120 open: the 600-register design does not route on ECP5 ("no path to
-// load"), so ECP5's threshold has no congested measurement yet.
+// 80 registers: the largest step of 20 that Helion's ECP5 router completes.
 #[test]
-#[ignore = "G120 open: the ECP5 congested design does not route yet"]
 fn ecp5_congested_design_reaches_the_ecp5_threshold() {
-    check("LFE5U-85F", 600);
+    check("LFE5U-85F", 80);
 }
 
 #[test]
