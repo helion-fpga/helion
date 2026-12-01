@@ -833,9 +833,23 @@ pub fn history_buttons(s: &AppState, t: &VivadoTheme) -> El {
 /// Sheet find: query, Cells/Ports/Nets scope, and the hit counter. Return
 /// selects and reveals the next hit.
 pub fn find_box(s: &AppState, t: &VivadoTheme, live: Option<&LiveNetlist>) -> El {
-    let hits = live
-        .map(|l| find_hits(l, &s.schematic.find.text, s.schematic.find_kind).len())
-        .unwrap_or(0);
+    thread_local! {
+        static LAST: std::cell::RefCell<Option<((u64, String, SheetFind), usize)>> = const { std::cell::RefCell::new(None) };
+    }
+    // The count changes with the netlist and the query, not with a click:
+    // keep the last one (G24; Ibex has 16k cells).
+    let hits = live.map_or(0, |l| {
+        let key = (l.fingerprint(), s.schematic.find.text.clone(), s.schematic.find_kind);
+        LAST.with(|c| {
+            let hit = c.borrow().as_ref().filter(|(k, _)| *k == key).map(|(_, n)| *n);
+            if let Some(n) = hit {
+                return n;
+            }
+            let n = find_hits(l, &s.schematic.find.text, s.schematic.find_kind).len();
+            *c.borrow_mut() = Some((key, n));
+            n
+        })
+    });
     let mut seg = row()
         .key("schematic-find-scope")
         .role("group")

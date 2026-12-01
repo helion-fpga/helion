@@ -161,6 +161,43 @@ pub struct LiveNetlist {
     pub ports_in: Vec<String>,
     pub ports_out: Vec<String>,
     pub hier: Vec<LiveHier>,
+    /// Per cell or output port, its input pins tied to a constant, as
+    /// Vivado writes them on the pin: `I1=4'b0001` (RTL).
+    pub consts: HashMap<String, Vec<String>>,
+    /// The bits of a net one load reads when that is not all of it, per
+    /// `(net, load cell)`: `count[7:4]`, drawn as a ripper (RTL).
+    pub taps: HashMap<(String, String), Vec<String>>,
+    /// The bus each net draws in, one thick wire per bus: a word net (RTL)
+    /// is its own bus, a bit net (`cnt_3`, `led[3]`) joins its siblings'.
+    pub bus: HashMap<String, String>,
+    /// Content hash, computed once (see [`LiveNetlist::fingerprint`]).
+    fp: std::cell::OnceCell<u64>,
+}
+
+/// The bus a bit net belongs to by its name: `cnt` for `cnt_3` or `cnt[3]`.
+// shortcut: by name only, so two one-bit signals named `a_1` and `a_2` draw as one bus; upgrade when the netlist marks bus bits.
+fn bus_base(name: &str) -> Option<&str> {
+    let (base, idx) = match name.strip_suffix(']') {
+        Some(s) => s.rsplit_once('[')?,
+        None => name.rsplit_once('_')?,
+    };
+    (!base.is_empty() && !idx.is_empty() && idx.bytes().all(|b| b.is_ascii_digit())).then_some(base)
+}
+
+/// Bit nets grouped into buses: each net whose base name two or more share.
+fn bit_buses<'a>(names: impl Iterator<Item = &'a str>) -> HashMap<String, String> {
+    let mut by: HashMap<&str, Vec<&str>> = HashMap::new();
+    for n in names {
+        if let Some(b) = bus_base(n) {
+            by.entry(b).or_default().push(n);
+        }
+    }
+    by.into_iter().filter(|(_, v)| v.len() >= 2).flat_map(|(b, v)| v.into_iter().map(move |n| (n.to_string(), b.to_string()))).collect()
+}
+
+/// `[7:4]`, or `[3]` for one bit.
+fn bit_range((hi, lo): (u32, u32)) -> String {
+    if hi == lo { format!("[{hi}]") } else { format!("[{hi}:{lo}]") }
 }
 
 impl LiveNetlist {
@@ -245,11 +282,13 @@ impl LiveNetlist {
         hier.sort_by(|a, b| a.name.cmp(&b.name));
         LiveNetlist {
             design: helion_ir::resolve(d.name).to_string(),
+            bus: bit_buses(nets.iter().map(|n| n.name.as_str())),
             cells,
             nets,
             ports_in,
             ports_out,
             hier,
+            ..Default::default()
         }
     }
 
@@ -322,7 +361,30 @@ impl LiveNetlist {
             .collect();
         hier.sort_by(|a, b| a.name.cmp(&b.name));
         hier.dedup_by(|a, b| a.name == b.name);
-        LiveNetlist { design: n.top.clone(), cells, nets, ports_in, ports_out, hier }
+        // Constants on pins and rippers on part-net reads.
+        let value: HashMap<&str, &str> = n.nets.iter().filter_map(|x| Some((x.name.as_str(), x.value.as_deref()?))).collect();
+        let mut consts: HashMap<String, Vec<String>> = HashMap::new();
+        let mut taps: HashMap<(String, String), Vec<String>> = HashMap::new();
+        for c in &n.cells {
+            for p in c.pins.iter().filter(|p| !p.output) {
+                match (value.get(p.net.as_str()), p.range) {
+                    (Some(v), r) => consts.entry(c.name.clone()).or_default().push(format!("{}{}={v}", p.name, r.map(|r| bit_range(r.pin)).unwrap_or_default())),
+                    (None, Some(r)) => taps.entry((p.net.clone(), c.name.clone())).or_default().push(format!("{}{}", p.net, bit_range(r.net))),
+                    (None, None) => {}
+                }
+            }
+        }
+        for p in n.ports.iter().filter(|p| p.direction != "input") {
+            for v in p.nets.iter().filter_map(|x| value.get(x.as_str())) {
+                consts.entry(p.name.clone()).or_default().push((*v).to_string());
+            }
+        }
+        let bus = if n.stage == helion_targets::view::NetlistStage::Rtl {
+            n.nets.iter().filter(|x| x.width > 1).map(|x| (x.name.clone(), x.name.clone())).collect()
+        } else {
+            bit_buses(nets.iter().map(|x| x.name.as_str()))
+        };
+        LiveNetlist { design: n.top.clone(), cells, nets, ports_in, ports_out, hier, consts, taps, bus, ..Default::default() }
     }
 
     pub fn cell(&self, name: &str) -> Option<&LiveCell> {
@@ -365,6 +427,34 @@ impl LiveNetlist {
 
     pub fn is_empty(&self) -> bool {
         self.cells.is_empty() && self.nets.is_empty()
+    }
+
+    /// Hash of everything the sheet layout reads, computed once per netlist:
+    /// a frame compares this, not 16k cells (G24).
+    pub fn fingerprint(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        *self.fp.get_or_init(|| {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            self.design.hash(&mut h);
+            for c in &self.cells {
+                (c.name.as_str(), c.kind == LiveKind::Ff).hash(&mut h);
+            }
+            for n in &self.nets {
+                (n.name.as_str(), n.loads, &n.cells).hash(&mut h);
+            }
+            (&self.ports_in, &self.ports_out).hash(&mut h);
+            for b in &self.hier {
+                b.name.hash(&mut h);
+            }
+            let mut consts: Vec<_> = self.consts.iter().collect();
+            consts.sort();
+            let mut taps: Vec<_> = self.taps.iter().collect();
+            taps.sort();
+            let mut bus: Vec<_> = self.bus.iter().collect();
+            bus.sort();
+            (consts, taps, bus).hash(&mut h);
+            h.finish()
+        })
     }
 }
 
