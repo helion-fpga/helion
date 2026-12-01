@@ -91,7 +91,10 @@ fn ibex_depth_and_carry_chains() {
     // MUXF lane (Nov 28, 2026): the MUXF7/MUXF8 pass moved the
     // front-end intermediate to 6,074 (was 6,255); the 7-series packed
     // count, the QoR metric, fell 5,539 to 5,361 and depth stayed 17.
-    assert!(s.luts <= 6074, "Ibex {} LUTs (was 6,255)", s.luts);
+    // G139 (Dec 1, 2026): the legality fix drops the illegal
+    // promotions, so the front-end intermediate rises 6,074 to 6,162
+    // and the packed count rises 5,336 to 5,439.
+    assert!(s.luts <= 6162, "Ibex {} LUTs (was 6,255)", s.luts);
 }
 
 /// MUXF lane (Nov 28, 2026): the MUXF7/MUXF8 pass. The 7-series flow
@@ -103,6 +106,9 @@ fn ibex_depth_and_carry_chains() {
 /// Pico-mux lane (Nov 29, 2026): the fused add/sub chain moves the
 /// front-end count 2,073 to 2,074 (the comparisons rebuild a LUT the
 /// packer then absorbs: the packed count falls 1,394 to 1,393).
+/// G139 (Dec 1, 2026): the legality fix drops the illegal MUXF
+/// promotions, so the front-end count rises 2,074 to 2,084 and the
+/// packed count rises 1,405 to 1,415.
 #[test]
 fn picorv32_mapper_luts_and_depth() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -112,7 +118,7 @@ fn picorv32_mapper_luts_and_depth() {
     helion_sv::v2::dag::set_carry_arith(true);
     let s = helion_sv::v2::synth(&sources, Some("zedboard_pico_soc"), &[("VERILATOR".into(), "1".into())], vec![]).expect("pico");
     assert!(s.depth <= 6, "PicoRV32 {} LUT levels (was 6)", s.depth);
-    assert!(s.luts <= 2074, "PicoRV32 {} LUTs (was 2,211)", s.luts);
+    assert!(s.luts <= 2084, "PicoRV32 {} LUTs (was 2,211)", s.luts);
 }
 
 /// MUXF lane (Nov 28, 2026): the MUXF7/MUXF8 pass cut the rotate MMIO
@@ -121,6 +127,9 @@ fn picorv32_mapper_luts_and_depth() {
 /// a shared-cone design: the rotate amount fans out to every result bit,
 /// so the cover choice is what decides whether the amount logic is
 /// shared or duplicated.
+/// G139 (Dec 1, 2026): the legality fix drops every promotion (all 64
+/// pass-1 trees share a data LUT), so the front-end count returns to
+/// 199 and the packed count rises 135 to 199.
 #[test]
 fn rot_mm_mapper_luts_and_depth() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -129,7 +138,7 @@ fn rot_mm_mapper_luts_and_depth() {
     helion_sv::v2::dag::set_carry_arith(true);
     let s = helion_sv::v2::synth(&sources, Some("h_rot_mm"), &[], vec![]).expect("h_rot_mm");
     assert!(s.depth <= 4, "h_rot_mm {} LUT levels (was 4)", s.depth);
-    assert!(s.luts <= 135, "h_rot_mm {} LUTs (was 1,301)", s.luts);
+    assert!(s.luts <= 199, "h_rot_mm {} LUTs (was 1,301)", s.luts);
 }
 
 /// G78: a 64-bit `!=` maps to at most 28 LUTs. The balancer groups six
@@ -842,14 +851,17 @@ fn one_hot_rol32_is_a_barrel_shifter() {
     // mux roots to MUXF7/MUXF8 cells (64 + 32), so the total Lut6-kind
     // count rises 96 to 160 while the packable LUTs fall to 64. Pin the
     // packable count and the MUXF count, not the total.
+    // G139 (Dec 1, 2026): the legality fix drops every promotion (all
+    // 32 trees share a data LUT), so packable returns to 96 and the
+    // MUXF count falls to 0.
     let packable = d
         .cells
         .iter()
         .filter(|c| matches!(c.kind, CellKind::Lut6 { .. }) && !c.is_muxf())
         .count();
     let muxf = d.cells.iter().filter(|c| c.is_muxf()).count();
-    assert_eq!(packable, 64, "rol32 barrel packable LUTs");
-    assert_eq!(muxf, 96, "rol32 barrel MUXF cells");
+    assert_eq!(packable, 96, "rol32 barrel packable LUTs");
+    assert_eq!(muxf, 0, "rol32 barrel MUXF cells");
     bit_blast_ports(&mut d);
     let mut sim = helion_sim::Sim::new(&d);
     for (v, n) in [
@@ -879,14 +891,16 @@ fn one_hot_ror32_is_a_barrel_shifter() {
     assert_eq!(carries(&d), 0, "rotate uses no Carry4");
     // MUXF lane (Nov 28, 2026): as for rol32 above, 32 per-bit 4:1 mux
     // roots promote to 64 MUXF7 + 32 MUXF8; packable LUTs fall 96 to 64.
+    // G139 (Dec 1, 2026): no legal promotions, packable back to 96,
+    // MUXF count 0.
     let packable = d
         .cells
         .iter()
         .filter(|c| matches!(c.kind, CellKind::Lut6 { .. }) && !c.is_muxf())
         .count();
     let muxf = d.cells.iter().filter(|c| c.is_muxf()).count();
-    assert_eq!(packable, 64, "ror32 barrel packable LUTs");
-    assert_eq!(muxf, 96, "ror32 barrel MUXF cells");
+    assert_eq!(packable, 96, "ror32 barrel packable LUTs");
+    assert_eq!(muxf, 0, "ror32 barrel MUXF cells");
     bit_blast_ports(&mut d);
     let mut sim = helion_sim::Sim::new(&d);
     for (v, n) in [
@@ -1026,6 +1040,9 @@ fn wide_selector_one_hot_rotate_is_not_a_barrel_shifter() {
 /// LUTs promote to MUXF (50 vs 96) and the packable count lands at 70
 /// rather than 64. The sim check pins the function, including the zero
 /// fill at the low end (v=1, n=31 shifts the one bit out entirely).
+/// G139 (Dec 1, 2026): the pass-1 promotions are all illegal, but 8
+/// legal pass-2 promotions survive, so packable returns to 84 and the
+/// MUXF count falls 50 to 8.
 #[test]
 fn one_hot_shl32_is_a_barrel_shifter() {
     let shl = one_hot_shl(32, "d", "n");
@@ -1040,8 +1057,8 @@ fn one_hot_shl32_is_a_barrel_shifter() {
         .filter(|c| matches!(c.kind, CellKind::Lut6 { .. }) && !c.is_muxf())
         .count();
     let muxf = d.cells.iter().filter(|c| c.is_muxf()).count();
-    assert_eq!(packable, 70, "shl32 barrel packable LUTs");
-    assert_eq!(muxf, 50, "shl32 barrel MUXF cells");
+    assert_eq!(packable, 84, "shl32 barrel packable LUTs");
+    assert_eq!(muxf, 8, "shl32 barrel MUXF cells");
     bit_blast_ports(&mut d);
     let mut sim = helion_sim::Sim::new(&d);
     for (v, n) in [
@@ -1065,6 +1082,8 @@ fn one_hot_shl32_is_a_barrel_shifter() {
 /// Maskgen lane (Nov 29, 2026): a one-hot right shift is the same
 /// barrel with the fill at the high end (74 packable / 54 MUXF: the
 /// cover's tie-breaking differs slightly from the left shift's 70/50).
+/// G139 (Dec 1, 2026): no legal promotions, packable back to 92,
+/// MUXF count 0.
 #[test]
 fn one_hot_shr32_is_a_barrel_shifter() {
     let shr = one_hot_shr(32, "d", "n");
@@ -1079,8 +1098,8 @@ fn one_hot_shr32_is_a_barrel_shifter() {
         .filter(|c| matches!(c.kind, CellKind::Lut6 { .. }) && !c.is_muxf())
         .count();
     let muxf = d.cells.iter().filter(|c| c.is_muxf()).count();
-    assert_eq!(packable, 74, "shr32 barrel packable LUTs");
-    assert_eq!(muxf, 54, "shr32 barrel MUXF cells");
+    assert_eq!(packable, 92, "shr32 barrel packable LUTs");
+    assert_eq!(muxf, 0, "shr32 barrel MUXF cells");
     bit_blast_ports(&mut d);
     let mut sim = helion_sim::Sim::new(&d);
     for (v, n) in [
@@ -1629,8 +1648,10 @@ fn ibex_alu_bneg_fusion() {
     assert_eq!(carries(d), 9, "ibex_alu keeps its 9 Carry4 adder chain");
     assert_eq!(
         count(d, |k| matches!(k, CellKind::Lut6 { .. })),
-        641,
-        "ibex_alu B-negation fusion (unfused is 665)"
+        545,
+        "ibex_alu B-negation fusion (unfused is 665; G139 Dec 1, 2026: \
+         the 48 illegal pass-1 promotions are gone, so the Lut6-kind \
+         total falls 641 to 545)"
     );
     assert_eq!(s.depth, 9, "ibex_alu depth stays 9");
 }
