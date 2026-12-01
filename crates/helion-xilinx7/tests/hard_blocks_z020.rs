@@ -153,9 +153,12 @@ fn ramb18_and_dsp_inputs_tied_to_0_are_routed_tieoffs() {
     assert_eq!(loads.iter().filter(|e| e.1 == *ram_site).count(), 6, "{:?}", placed.tie_eps);
     // The DSP's unconnected C, D-less pins and resets held at 0 are tied too.
     assert!(loads.iter().any(|e| e.1 == placed.dsps[0].site && e.2 == "C0"));
+    // Pins held at 1 ride `tie1_<INT>` nets from HARD1 the same way (G43).
     for e in placed.tie_eps.iter().filter(|e| e.3) {
-        assert!(e.0.starts_with("tie0_INT_") && e.1.starts_with("TIEOFF_") && e.2 == "HARD0", "{e:?}");
+        let hard = if e.0.starts_with("tie1_INT_") { "HARD1" } else { "HARD0" };
+        assert!((e.0.starts_with("tie0_INT_") || e.0.starts_with("tie1_INT_")) && e.1.starts_with("TIEOFF_") && e.2 == hard, "{e:?}");
     }
+    assert!(placed.tie_eps.iter().any(|e| e.3 && e.2 == "HARD0"), "no tie-to-0 net");
     let routed = backend.route(&placed).unwrap();
     let tie_nets: Vec<_> = routed.nets.iter().filter(|n| n.net.starts_with("tie0_")).collect();
     assert!(!tie_nets.is_empty());
