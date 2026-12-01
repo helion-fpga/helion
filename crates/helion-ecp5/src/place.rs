@@ -1370,7 +1370,7 @@ pub fn place(device: &Device, packed: &PackedEcp5) -> Result<PlacedEcp5, String>
         slice_units[si][slot.half as usize] = Some(ui);
     }
 
-    // Free half-slots, anchor-ordered, with a rotating cursor for the seed.
+    // Free half-slots, nearest the pads first, for the seed.
     let mut free: Vec<HalfSlot> = Vec::new();
     for pfu in 0..pfu_tiles.len() {
         for slice in 0..4u8 {
@@ -1407,11 +1407,17 @@ pub fn place(device: &Device, packed: &PackedEcp5) -> Result<PlacedEcp5, String>
             pfu_tiles.len()
         ));
     }
-    let mut cursor = 0usize;
+    // Each unit takes the nearest free slot it fits. The list keeps its
+    // order: a swap_remove here moved the farthest slot to the front, so
+    // every unit after the first landed in the die's far corner (G114).
+    let mut taken = vec![false; free.len()];
+    let mut first = 0usize;
     for &ui in &free_units {
         let mut placed_at = None;
-        for i in 0..free.len() {
-            let idx = (cursor + i) % free.len();
+        for idx in first..free.len() {
+            if taken[idx] {
+                continue;
+            }
             let s = free[idx];
             let si = s.pfu * 4 + s.slice as usize;
             // Tentatively occupy to test the slice-mate constraint.
@@ -1426,10 +1432,10 @@ pub fn place(device: &Device, packed: &PackedEcp5) -> Result<PlacedEcp5, String>
         let idx = placed_at.ok_or_else(|| {
             format!("place: no compatible half-slice for unit {ui} (slice control-net conflict)")
         })?;
-        // O(1) removal; the anchor ordering is only a seed heuristic, so
-        // disturbing the tail is harmless.
-        free.swap_remove(idx);
-        cursor = idx % free.len().max(1);
+        taken[idx] = true;
+        while first < taken.len() && taken[first] {
+            first += 1;
+        }
     }
 
     // Net -> units, for wirelength (clock nets excluded, see above).
@@ -2071,6 +2077,41 @@ mod tests {
                     pin.col, pin.row, pin.pio
                 );
             }
+        }
+    }
+
+    /// Guard (G114): the flops of a 4-bit counter sit within a few tiles of
+    /// each other and of their pads. The seed once sent every unit after
+    /// the first to the far corner of the die.
+    #[test]
+    fn a_small_designs_flops_sit_together_near_their_pads() {
+        let dev = device();
+        let mut packed = blinky_packed();
+        packed.luts.clear();
+        packed.alu_chains.clear();
+        packed.ffs.clear();
+        for i in 0..4 {
+            let ins: Vec<String> = (0..=i).map(|j| format!("q{j}")).collect();
+            packed.luts.push(PackedEcp5Lut {
+                name: format!("inc{i}"),
+                init: 0x6996,
+                input_nets: std::array::from_fn(|k| ins.get(k).cloned()),
+                output_net: format!("d{i}"),
+                paired_ff: None,
+                alu: None,
+            });
+            packed.ffs.push(PackedEcp5Ff { name: format!("cnt{i}"), d_net: format!("d{i}"), q_net: format!("q{i}"), clk_net: "clk".into(), packed_lut: None });
+        }
+        packed.ios[1].net = "q3".into();
+        let placed = place(dev, &packed).unwrap();
+        let at: Vec<(u32, u32)> = placed.ffs.iter().map(|f| (f.site.tile_row, f.site.tile_col)).collect();
+        let dist = |a: (u32, u32), b: (u32, u32)| a.0.abs_diff(b.0) + a.1.abs_diff(b.1);
+        let spread = at.iter().flat_map(|a| at.iter().map(move |b| dist(*a, *b))).max().unwrap();
+        assert!(spread <= 4, "flops {at:?} span {spread} tiles");
+        for io in &placed.ios {
+            let pad = (io.site.tile_row, io.site.tile_col);
+            let near = at.iter().map(|f| dist(*f, pad)).min().unwrap();
+            assert!(near <= 16, "nearest flop is {near} tiles from pad {} at {pad:?}: {at:?}", io.pin);
         }
     }
 
