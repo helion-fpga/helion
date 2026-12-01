@@ -1866,6 +1866,7 @@ dependencies = [
  "helion-update",
  "helion-verif",
  "helion-vhdl",
+ "helion-xilinx7",
  "rune",
  "rune-kit",
  "serde",

@@ -109,6 +109,44 @@ fn board_xdc_pins_exist_on_their_parts() {
     }
 }
 
+/// G108: the ZedBoard pin file carries every user pin of Digilent's master
+/// XDC, the ones no example uses included (audio SDATA_I, the HDMI
+/// interrupt and S/PDIF, USB OTG, PUDC_B, the XADC header, the whole FMC
+/// connector), each with the board's label, and every pin's IO standard
+/// matches its bank's supply (13 and 33 at 3.3 V; 34 and 35 on Vadj, 1.8 V).
+#[test]
+fn zedboard_pin_file_has_every_board_pin() {
+    let text = std::fs::read_to_string(repo().join("boards/zedboard.xdc")).unwrap();
+    let label_pin: HashMap<String, String> = text
+        .lines()
+        .filter_map(|l| {
+            let (body, label) = l.split_once('#')?;
+            let pin = body.split("PACKAGE_PIN").nth(1)?.split_whitespace().next()?;
+            Some((label.trim().to_string(), pin.to_string()))
+        })
+        .collect();
+    for (label, pin) in [("AC-GPIO1", "AA7"), ("HD-INT", "W16"), ("HD-SPDIF", "U15"), ("HD-SPDIFO", "Y18"), ("OTG-VBUSOC", "L16"), ("OTG-RESETN", "G17"), ("PUDC_B", "K16"), ("XADC-GIO0", "H15"), ("XADC-AD8P-R", "D16"), ("FMC-LA00_CC_P", "M19"), ("FMC-LA33_N", "B22"), ("FMC-CLK1_P", "D18"), ("FMC-PRSNT", "AB14")] {
+        assert_eq!(label_pin.get(label).map(String::as_str), Some(pin), "{label}");
+    }
+    let pins = xdc_pins(&text);
+    assert_eq!(pins.len(), 194, "Digilent's master XDC names 194 user pins");
+    assert_eq!(pins.iter().filter(|(p, _)| p.starts_with("fmc_")).count(), 75, "FMC: 68 LA, 4 clock, SCL, SDA, PRSNT");
+    if !have_db() {
+        return;
+    }
+    let pkg = package_pins(&parts::resolve(&default_db_root(), "xc7z020clg484-1").unwrap());
+    for line in text.lines().filter(|l| l.contains("PACKAGE_PIN")) {
+        let pin = line.split("PACKAGE_PIN").nth(1).unwrap().split_whitespace().next().unwrap();
+        let std = line.split("IOSTANDARD").nth(1).unwrap().split_whitespace().next().unwrap();
+        let want = match pkg[pin].0.as_str() {
+            "13" | "33" => "LVCMOS33",
+            "34" | "35" => "LVCMOS18",
+            b => panic!("{pin} in bank {b}, which the ZedBoard does not give user pins"),
+        };
+        assert_eq!(std, want, "{line}");
+    }
+}
+
 /// A counter on each board: v2 front end to `.bit`, using the board's own
 /// pin file.
 #[test]
