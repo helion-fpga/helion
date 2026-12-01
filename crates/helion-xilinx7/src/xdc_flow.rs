@@ -837,7 +837,7 @@ pub fn run_with_io(
     let ramb36 = built.brams.iter().filter(|b| b.kind == crate::pack::BramKind::Ramb36e1).count();
     let summary = json_object(&[
             ("lut", built.luts.len() as f64),
-            ("lut_rt", carry_route_throughs(built) as f64),
+            ("lut_rt", carry_route_throughs(built).len() as f64),
             ("ff", built.ffs.len() as f64),
             ("carry", built.carries.len() as f64),
             ("ramb36", ramb36 as f64),
@@ -902,7 +902,8 @@ fn json_object(fields: &[(&str, f64)]) -> String {
 /// "Slice LUTs" leaves these route-throughs out (the rung 4 design: 30 CARRY4
 /// and 12 LUT1 in its 37), so comparisons with it subtract them. A LUT that
 /// also drives a constant DI from O5 still counts (an incrementer's chain).
-fn carry_route_throughs(p: &crate::pack::Packed7) -> usize {
+/// Returns the LUTs' names (the utilization view leaves them out too, G103).
+pub fn carry_route_throughs(p: &crate::pack::Packed7) -> std::collections::HashSet<String> {
     let tie = |n: &str| match n {
         "0" | "gnd" | "GND" | "$false" | "const0" => Some(0u64),
         "1" | "vcc" | "VCC" | "$true" | "const1" => Some(1),
@@ -936,7 +937,8 @@ fn carry_route_throughs(p: &crate::pack::Packed7) -> usize {
             });
             identity && readers.get(l.output_net.as_str()).is_some_and(|&(s, o)| s > 0 && o == 0)
         })
-        .count()
+        .map(|l| l.name.clone())
+        .collect()
 }
 
 #[cfg(test)]
