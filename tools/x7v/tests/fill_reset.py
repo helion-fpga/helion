@@ -52,6 +52,7 @@ def main() -> int:
     ap.add_argument("--work", default=None)
     a = ap.parse_args()
     work = a.work or tempfile.mkdtemp(prefix="x7v_fill_reset_")
+    os.makedirs(work, exist_ok=True)
     bitf = a.bit
     if bitf is None:
         bitf = os.path.join(work, "fill25.bit")

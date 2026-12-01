@@ -117,6 +117,7 @@ def main() -> int:
     ap.add_argument("--work", default=None)
     a = ap.parse_args()
     work = a.work or tempfile.mkdtemp(prefix="x7v_ramb36_unisim_")
+    os.makedirs(work, exist_ok=True)
     model = os.path.join(work, "model.v")
     open(model, "w").write(VERILOG_MODEL)
     glbl = os.path.join(work, "glbl_cosim.v")

@@ -45,6 +45,7 @@ def main() -> int:
     ap.add_argument("--work", default=None)
     a = ap.parse_args()
     work = a.work or tempfile.mkdtemp(prefix="x7v_ramb36_cosim_")
+    os.makedirs(work, exist_ok=True)
     subprocess.run([sys.executable, os.path.join(HERE, "ramb36_gen.py"), work], check=True, capture_output=True)
     glbl = os.path.join(work, "glbl_cosim.v")
     open(glbl, "w").write(GLBL)
