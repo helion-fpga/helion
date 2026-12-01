@@ -4089,3 +4089,132 @@ on this toolchain, as recorded by the verilate-mul lane).
   chain's route behavior end-to-end with x7v on the
   cluster (needs DeepSeek/cluster, not runnable from
   this VM).
+
+## OLED S3 packing legality status (this lane, Nov 30, 2026)
+
+Release blocker from DeepSeek's qualification of fm/release-4.5-rc
+(684166f3): 5 tests fail on the OLED design, all with
+`route: no wire for load SLICE_X29Y41.S3 (net cc5_s7)`. Bisect pins
+all 7 failures (these 5 plus 2 CDC tests, DeepSeek's) to
+fm/qor-size-4.5 (07251415); they pass on base ce268e05 and on
+fm/qor-speed.
+
+### Diagnosis
+
+S0-S3 are site-internal carry pins (`route.rs`, `is_site_internal_pin`):
+they have no fabric wire, so the LUT driving an S net must sit in the
+same slice as the carry it feeds. Four S nets on OLED violate that,
+all one bug class (a shared S driver that can sit in only one slice):
+
+- `cc5_s7` feeds S3 of both `u_cc5_c1` (tx adder) and `u_cc8_c1`
+  (scroll increment); `cc5_s8` feeds S0 of both `u_cc5_c2` and
+  `u_cc8_c2`; `cc4_s0` feeds S0 of both `u_cc4_c0` (data_idx
+  increment) and `u_cc7_c0`. The resynthesis 4-cut sharing
+  (`helion-ir/src/fraig.rs`, `rewrite_aig_4cut`, the "share identical
+  4-cuts" step) merges identical S LUTs of two chains into one net;
+  place co-locates the survivor with only one carry (its `s_slot`
+  map in `place.rs` is keyed by net, last writer wins). Proven by a
+  probe test: the synth'd Design has no `cc8_s7_lut` and
+  `u_cc8_c1.S3 = cc5_s7`.
+- `const0` feeds S3 of `u_cc6_c1` and the D of three FFs; the FF loop
+  in `place.rs` claims the shared const-0 LUT into an FF slice
+  before the s_slot branch runs. Proven by place instrumentation:
+  `u_const0` claimed by `glyph_q_7_reg` into SLICE_X5Y39 while
+  s_slot says SLICE_X2Y38 (the carry's slice).
+
+The mechanism is NOT the suspected fusions: the chains involved are
+plain adders/increments, and the sharing step was wired into the v2
+flow by the resynthesis lane (0d043f58, on the line but not on base
+ce268e05), which is exactly the bisect. The SAT sweep has the same
+hole in principle (its `has_non_lut_load` guard only requires the
+representative to be a LUT, which a merged S LUT is); the packer fix
+below makes that moot for correctness.
+
+### Fix
+
+`split_shared_carry_s_luts` in `crates/helion-xilinx7/src/pack.rs`,
+run in `pack()` before `fracture_adder_luts`: for every carry S net,
+if its driving LUT feeds S pins on two or more carries, or is
+claimed by an earlier place phase (FF D net, MUXF I0/I1 net), the
+first carry keeps the original LUT and every other carry gets a
+clone (same init, same inputs, fresh output net, deterministic
+`__srep{n}` names) that the s_slot branch co-places with it. A
+clone feeds only its carry's S pins. Sharing one LUT across bits of
+the SAME carry stays shared (legal: one slice). No change to
+route.rs, place.rs, or timing/place/route code; no CDC code touched.
+
+### Guard test
+
+`crates/helion-xilinx7/tests/oled_carry_s_split.rs`:
+`oled_shared_carry_s_inputs_are_split_by_pack` synths the OLED
+design, packs it, asserts no S net feeds two carries and no
+S-driving LUT is FF-D/MUXF claimed, then places and routes (578
+nets). It FAILS on the pre-fix tree (stash proof:
+`S net cc5_s8 feeds S pins on 2 carries: [("u_cc5_c2", 0),
+("u_cc8_c2", 0)]`) and PASSES after the fix.
+
+### LUT table (packed / effective, before -> after)
+
+The added LUTs are legality, not savings lost: a shared S net
+cannot route, so the pre-fix counts were unroutable. The fusion
+savings survive (Pico 1405 is still far below the pre-fusion base).
+iir is proven end to end as a second design: pre-fix route fails
+`no wire for load SLICE_X81Y82.S3 (net cc0_s23)`, post-fix it
+clears all S loads. Pico/dsp deltas are the same proven class
+(cross-carry S sharing), not individually route-verified.
+
+| Design | Before | After | Vivado | Ratio (packed) |
+|--------|--------|-------|--------|----------------|
+| oled (zedboard_oled_demo) | 318 | 322 | - | - |
+| rot_mm | 135 / 135 | 135 / 135 | 199 (ABC) | - |
+| carry | 42 / 42 | 42 / 42 | 44 (ABC) | - |
+| mmcm | 155 / 39 | 155 / 39 | 37 | 1.05x eff |
+| hamming | 84 / 84 | 84 / 84 | - | - |
+| iir | 174 / 174 | 176 / 176 | - | - |
+| dsp_wide_regs | 1110 / 1110 | 1130 / 1130 | - | - |
+| popcount | 63 / 63 | 63 / 63 | 53 | 1.19x |
+| serv | 98 / 67 | 98 / 67 | - | - |
+| dsp_comb | 82 / 70 | 83 / 71 | - | - |
+| mask_gen | 95 / 95 | 95 / 95 | - | - |
+| pico | 1371 / 1341 | 1405 / 1375 | 877 | 1.60x (was 1.56x) |
+| ibex | 5334 / 5081 | 5336 / 5083 | 3532 | 1.51x |
+
+Depths and MUXF counts unchanged everywhere. The muxf_flow pins
+were updated for the five moved designs with a comment recording
+the legality correction.
+
+### Verification (this lane branch, fixed tree)
+
+- 5 OLED tests pass: runs_family `oled_run_*` 4/4
+  (`oled-s3-runs-after.log`, 176.69s) and cli
+  `headless_lone_sv_with_xdc_on_a_7series_part` 1/1
+  (`oled-s3-cli-after.log`, 118.09s).
+- Guard test passes on the final code (`oled-s3-guard-final.log`,
+  packed 322, 578 nets routed, 118.75s).
+- Guards: helion-sv 500/0, helion-sim 66/0, helion-vhdl 62/0,
+  helion-lib 20/0, helion-ir 45/0, helion-xilinx7 lib 171/4 (the
+  known environmental 4: ps7 clocked_ports, ps7 sdf_takes_slow_corner,
+  timing ps7_ends, xdevice exact_search), muxf_flow 2/0,
+  vhdl_carry_flow 4/0.
+- The 2 CDC tests still fail exactly as before (DeepSeek's, not
+  this lane): `helion-sta` cdc 20 passed, 2 failed
+  (`single_ff_sync_flagged` at cdc/mod.rs:76,
+  `multibit_bus_single_ff` at cdc/mod.rs:113, same report_cdc
+  assertion); no CDC code was touched.
+
+### Residuals
+
+- iir does not route end to end even post-fix, for a separate
+  pre-existing reason: a DSP48E1 blackbox whose CARRYCASCIN is fed
+  by `cc2_s26` fails BFS (`net cc2_s26 unroutable to
+  DSP48_X0Y1.CARRYCASCIN`). The DSP load exists pre-fix too (the S
+  failure masks it there); it is DSP/front-end territory, not this
+  lane, and not one of the 7 qualification failures.
+- A front-end guard in the resynthesis sharing step (do not merge
+  LUTs whose outputs drive Carry4 S pins on different carries)
+  would stop the merges at the source; not done here, the packer
+  fix makes it unnecessary for correctness and the sharing is
+  load-bearing for QoR elsewhere.
+- Disk quota was hit mid-lane (Nov 30, 2026): freed 43G by deleting
+  the target/ build cache of three completed, pushed lanes
+  (resynth, pico-mux, area-recov); source untouched.
