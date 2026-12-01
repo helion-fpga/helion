@@ -380,7 +380,7 @@ pub fn from_routed(part: &str, design: &Design, dev: &Device, p: &PlacedEcp5, ro
     v.mark_missing("board", "Helion's board table (boards/*.xdc) has no ECP5 board");
     view_fill::fill_schematic(
         &mut v,
-        Err("the helion-sv front end that builds ECP5 designs bit-blasts while it elaborates and keeps no word-level netlist"),
+        Err("this run was handed only the synthesized netlist, so it has no elaborated netlist"),
         design,
         |c, pins| view_fill::primitive_name(c, pins, ["TRELLIS_FF", "TRELLIS_IO", "TRELLIS_IO", "DCCA", "DP16KD", "MULT18X18D", "CCU2C"]),
         view_fill::is_output_pin,

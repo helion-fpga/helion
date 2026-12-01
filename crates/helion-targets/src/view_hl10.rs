@@ -9,8 +9,12 @@
 //!   interconnect wires the router put it on; a net with no wire is a
 //!   direct neighbour connection.
 //! - **Usage**: occupied logic elements per CLB; interconnect wires in use
-//!   per tile by direction against `TRACKS` per direction.
-//! - **Timing**: the run's routed analysis (`helion-sta`), every endpoint.
+//!   per tile by direction against the wires that tile drives
+//!   ([`wire_capacity`]).
+//! - **Timing**: the run's routed analysis (`helion-sta`), every endpoint
+//!   with the run's XDC adjustments.
+//! - **Power**: the HL10 model's class totals split over the tiles by the
+//!   model's own rule (fixed power per used resource).
 //!
 //! HL10 has no clock regions and Helion keeps no board pin file for it;
 //! both are named in [`ImplView::missing`].
@@ -26,7 +30,7 @@ use helion_pack::NetSrc;
 use helion_route::Routed;
 
 use crate::view::{
-    CellPlacement, ClockNet, ClockUtilization, EndpointSlack, ImplView, IoPin, IoPlan, Overflow, PowerBlock, PowerEstimate, Provenance, ResourceRow, RoutedNet, Stage, TileClass, TileUsage, TimingPath,
+    TilePower, CellPlacement, ClockNet, ClockUtilization, EndpointSlack, ImplView, IoPin, IoPlan, Overflow, PowerBlock, PowerEstimate, Provenance, ResourceRow, RoutedNet, Stage, TileClass, TileUsage, TimingPath,
     TimingSummary, ViewTile, WireHop,
 };
 use crate::{Family, view_drc, view_fill};
@@ -38,6 +42,37 @@ pub struct Hl10Reports<'a> {
     pub timing: Option<&'a helion_sta::TimingResult>,
     pub clocks: &'a [helion_sta::Clock],
     pub power: Option<&'a helion_sta::PowerReport>,
+    /// The constraints the run's timing applied (IO delays, uncertainty,
+    /// exceptions); each endpoint's slack gets the same adjustment.
+    pub xdc: Option<&'a helion_sta::Constraints>,
+}
+
+/// Why the HL10 view has one hold figure and no hold per endpoint.
+pub const HOLD_ONE_FIGURE: &str = "the HL10 timing model computes hold once for the design: the shortest clock to Q plus routed pad connection against the hold requirement; it keeps no early arrival per endpoint, so the view has the design's hold slack and no hold path or per-endpoint hold";
+
+/// Interconnect wires tile `(x, y)` drives, `(east and west, north and
+/// south)`: `TRACKS` per direction that has a wire on the track router's
+/// grid (the CLB array and its ring of pad tiles). A wire joins two CLBs,
+/// or a pad tile and the CLB beside it; corners have none.
+pub fn wire_capacity(dev: &Device, x: u32, y: u32) -> (u32, u32) {
+    let (x0, y0) = (dev.clb_x0.saturating_sub(1), dev.clb_y0.saturating_sub(1));
+    let (x1, y1) = (x0 + dev.interior_cols + 1, y0 + dev.interior_rows + 1);
+    let on = |x: u32, y: u32| (x0..=x1).contains(&x) && (y0..=y1).contains(&y);
+    let clb = |x: u32, y: u32| x > x0 && x < x1 && y > y0 && y < y1;
+    let inward = |x: u32, y: u32| match (x == x0, x == x1, y == y0, y == y1) {
+        (false, false, true, false) => Some(tk::N),
+        (false, false, false, true) => Some(tk::S),
+        (true, false, false, false) => Some(tk::E),
+        (false, true, false, false) => Some(tk::W),
+        _ => None,
+    };
+    let exists = |dir: u32| {
+        tk::step(x, y, dir).is_some_and(|(nx, ny)| {
+            on(x, y) && on(nx, ny) && (clb(x, y) || inward(x, y) == Some(dir)) && (clb(nx, ny) || inward(nx, ny) == Some(tk::opposite(dir))) && (clb(x, y) || clb(nx, ny))
+        })
+    };
+    let n = |a: u32, b: u32| (exists(a) as u32 + exists(b) as u32) * tk::TRACKS;
+    (n(tk::E, tk::W), n(tk::N, tk::S))
 }
 
 /// The view of a routed HL10 run.
@@ -162,22 +197,24 @@ pub fn from_routed(design: &Design, routed: &Routed, dev: &Device, rep: &Hl10Rep
     }
     let mut usage = Vec::new();
     for t in &v.tiles {
-        // The router's grid: the CLB array and the ring of pad tiles around it.
-        let routable = tr.active && matches!(t.class, TileClass::Logic | TileClass::Io);
         let (uh, uv) = wires.get(&(t.x, t.y)).copied().unwrap_or((0, 0));
+        let (ch, cv) = wire_capacity(dev, t.x, t.y);
         usage.push(TileUsage {
             x: t.x,
             y: t.y,
             sites_used: site_use.get(t.name.as_str()).map(|s| s.len() as u32).unwrap_or(0),
             sites_capacity: t.sites.len() as u32,
-            // shortcut: every routable tile is given both directions' full track count; an edge tile has fewer wires. Upgrade when the router exports its wire list per tile.
-            overflow: routable.then_some(Overflow { h_used: uh, h_capacity: 2 * tk::TRACKS, v_used: uv, v_capacity: 2 * tk::TRACKS }),
+            overflow: (tr.active && ch + cv > 0).then_some(Overflow { h_used: uh, h_capacity: ch, v_used: uv, v_capacity: cv }),
         });
     }
     v.usage = usage;
     v.set_provenance(
         "usage",
-        Provenance::new("helion-route tracks", format!("occupied logic elements and pads per tile; interconnect wires a net occupies in the tile, east/west and north/south apart, against {} wires per direction pair ({} tracks each way); a wire carries one net, so a routed design is never over capacity", 2 * tk::TRACKS, tk::TRACKS), SCOPE),
+        Provenance::new(
+            "helion-route tracks",
+            format!("occupied logic elements and pads per tile; interconnect wires a net occupies leaving the tile, east/west and north/south apart, against the wires the tile drives: {} tracks per direction that has a neighbour on the router's grid (a CLB drives four directions, a pad tile one, a corner none); a wire carries one net, so a routed design is never over capacity", tk::TRACKS),
+            SCOPE,
+        ),
     );
     if tr.active {
         view_fill::fill_congestion(&mut v, "helion-route tracks", crate::view_xilinx7::CONGESTION_THRESHOLD_PCT);
@@ -222,10 +259,27 @@ pub fn from_routed(design: &Design, routed: &Routed, dev: &Device, rep: &Hl10Rep
             let clock = t.clocks.first().map(|c| c.name.clone()).unwrap_or_default();
             let site_of: HashMap<&str, &str> = v.cells.iter().map(|c| (c.cell.as_str(), c.site.as_str())).collect();
             let graph = helion_sta::graph_timing_routed(design, routed, rep.clocks);
+            let pads: HashSet<&str> = k.iobs.iter().map(|io| io.cell.as_str()).collect();
+            let period = rep.clocks.first().map(|c| c.period_ps).unwrap_or(req as u64);
+            // The run's slack of an endpoint with this arrival: its XDC adjustments applied
+            // the way the run applied them to its worst path (`None`: a pad path the exceptions drop).
+            let slack = |arrival: i64, pad: bool| -> Option<i64> {
+                let Some(x) = rep.xdc else { return Some(req - arrival) };
+                if pad && (!x.false_paths.is_empty() || x.clock_groups_false_path() || x.arcs_disabled()) {
+                    return None;
+                }
+                let mut r = t.clone();
+                (r.setup_ps, r.r2r_ps, r.iob_ps) = (arrival, arrival, if pad { arrival } else { 0 });
+                helion_sta::apply_xdc_delays(&mut r, x, period);
+                Some(r.wns_ps)
+            };
             let endpoints: Vec<EndpointSlack> = graph
                 .iter()
                 .flat_map(|g| &g.endpoint_arrivals)
-                .map(|e| EndpointSlack { endpoint: e.cell.clone(), slack_ps: req - e.arrival_ps, clock: clock.clone(), site: site_of.get(e.cell.as_str()).map(|s| s.to_string()), x: Some(e.x), y: Some(e.y) })
+                .filter_map(|e| {
+                    let s = slack(e.arrival_ps, pads.contains(e.cell.as_str()))?;
+                    Some(EndpointSlack { endpoint: e.cell.clone(), slack_ps: s, clock: clock.clone(), site: site_of.get(e.cell.as_str()).map(|s| s.to_string()), x: Some(e.x), y: Some(e.y) })
+                })
                 .collect();
             if graph.is_none() {
                 v.mark_missing("endpoint-slack", "this design was not routed from its full connection list, so only the worst register and pad paths were timed");
@@ -236,8 +290,8 @@ pub fn from_routed(design: &Design, routed: &Routed, dev: &Device, rep: &Hl10Rep
                 tns_ps: t.tns_ps,
                 whs_ps: Some(t.hold_slack_ps),
                 ths_ps: Some(t.hold_slack_ps.min(0)),
-                failing_endpoints: graph.as_ref().map(|g| g.failing).unwrap_or(usize::from(t.wns_ps < 0)),
-                total_endpoints: graph.as_ref().map(|g| g.endpoints).unwrap_or(t.endpoints),
+                failing_endpoints: if graph.is_some() { endpoints.iter().filter(|e| e.slack_ps < 0).count() } else { usize::from(t.wns_ps < 0) },
+                total_endpoints: if graph.is_some() { endpoints.len() } else { t.endpoints },
                 worst_path,
                 worst_hold_path: None,
                 endpoints,
@@ -247,10 +301,11 @@ pub fn from_routed(design: &Design, routed: &Routed, dev: &Device, rep: &Hl10Rep
                 "timing",
                 Provenance::new(
                     "helion-sta",
-                    "routed analysis with the HL10T model: every path of the packed connection list, each connection as it was routed; WNS and TNS carry the XDC adjustments (IO delays, uncertainty, exceptions), endpoint slacks are period minus arrival before them; hold is the shortest clock-to-Q plus route against the hold requirement, one figure for the design",
+                    "routed analysis with the HL10T model: every path of the packed connection list, each connection as it was routed; WNS, TNS and every endpoint's slack carry the run's XDC adjustments (IO delays, uncertainty, jitter, latency, derates, exceptions), applied to each endpoint's arrival as the run applies them to its worst path; hold is the shortest clock-to-Q plus route against the hold requirement, one figure for the design",
                     SCOPE,
                 ),
             );
+            v.mark_missing("hold-endpoints", HOLD_ONE_FIGURE);
         }
         None => v.mark_missing("timing", if rep.clocks.is_empty() { "no clock is constrained (no create_clock)" } else { "the design has no flop, so no timed endpoint" }),
     }
@@ -331,18 +386,24 @@ pub fn from_routed(design: &Design, routed: &Routed, dev: &Device, rep: &Hl10Rep
                     block("DSP", p.dsp, p.dsp_uw),
                     block("Device static", 0, p.static_uw),
                 ],
-                tiles: Vec::new(),
+                tiles: power_tiles(&v, dev, p),
                 method: format!("helion-sta report_power: fixed microwatts per MHz per used resource at {} MHz, scaled by V squared ({} mV) and a leakage term ({} C); no toggle rate and no per-net activity in this model", p.f_mhz, p.voltage_mv, p.temperature_c),
             });
-            v.set_provenance("power", Provenance::new("helion-sta report_power", "per-class totals from the placed design's resource counts", SCOPE));
-            v.mark_missing("power-tiles", "the HL10 power model totals each resource class for the whole design and attributes nothing to a tile");
+            v.set_provenance(
+                "power",
+                Provenance::new(
+                    "helion-sta report_power",
+                    "per-class totals from the placed design's resource counts; per tile, each class total split over its resources by the model's own rule (logic per logic element, clocks per flop, signals per driven net at its driver, I/O, block RAM and DSP per used site, static by each site's used or unused leakage weight)",
+                    SCOPE,
+                ),
+            );
         }
         None => v.mark_missing("power", "the HL10 power model returned no power: the design has no clock frequency or no placed logic"),
     }
     v.mark_missing("board", "Helion's board table (boards/*.xdc) has no HL10 board");
     view_fill::fill_schematic(
         &mut v,
-        Err("the helion-sv front end that builds HL10 designs bit-blasts while it elaborates and keeps no word-level netlist"),
+        Err("this run was handed only the synthesized netlist, so it has no elaborated netlist"),
         design,
         |c, pins| view_fill::primitive_name(c, pins, ["HFF", "IOB", "IOB", "CLKBUF", "RAM18", "MAC27", "CARRY4"]),
         view_fill::is_output_pin,
@@ -352,3 +413,47 @@ pub fn from_routed(design: &Design, routed: &Routed, dev: &Device, rep: &Hl10Rep
     view_drc::fill(&mut v);
     v
 }
+
+/// The HL10 power model's totals split over the tiles. The model charges
+/// a fixed amount per used resource of each class, so a tile's share of a
+/// class is its count of that class over the design's.
+fn power_tiles(v: &ImplView, dev: &Device, p: &helion_sta::PowerReport) -> Vec<TilePower> {
+    let xy: HashMap<&str, (u32, u32)> = v.tiles.iter().map(|t| (t.name.as_str(), (t.x, t.y))).collect();
+    let tile_of = |cell: &str| v.cells.iter().find(|c| c.cell == cell).and_then(|c| xy.get(c.tile.as_deref()?).copied());
+    let mut per: BTreeMap<(u32, u32), f64> = BTreeMap::new();
+    let mut split = |uw: i64, at: Vec<(u32, u32)>| {
+        let share = uw as f64 / 1000.0 / at.len().max(1) as f64;
+        for t in at {
+            *per.entry(t).or_default() += share;
+        }
+    };
+    let of_kind = |kind: &str| -> Vec<(u32, u32)> { v.cells.iter().filter(|c| c.kind == kind).filter_map(|c| xy.get(c.tile.as_deref()?).copied()).collect() };
+    // One logic element per BLE site, whether its LUT, its flop or both are used.
+    let ble: std::collections::BTreeSet<(&str, &str)> = v.cells.iter().filter(|c| c.kind == "LUT" || c.kind == "FF").filter_map(|c| Some((c.site.as_str(), c.tile.as_deref()?))).collect();
+    split(p.logic_uw, ble.into_iter().filter_map(|(_, t)| xy.get(t).copied()).collect());
+    split(p.clocks_uw, of_kind("FF"));
+    split(p.signals_uw, v.nets.iter().filter_map(|n| tile_of(n.driver.as_deref()?.rsplit_once('.')?.0)).collect());
+    split(p.io_uw, of_kind("IOB"));
+    split(p.bram_uw, of_kind("RAM18"));
+    split(p.dsp_uw, of_kind("MAC27"));
+    // shortcut: static weights copy helion_sta::report_power's per-site leakage (used/unused: logic element 4/1, pad 20/5, RAM 80/40, DSP 120/50, CLK spine 20); keep in step if that model changes.
+    let used: HashMap<(u32, u32), usize> = v.usage.iter().map(|u| ((u.x, u.y), u.sites_used as usize)).collect();
+    let mut weights: Vec<((u32, u32), i64)> = Vec::new();
+    for s in dev.clb_sites() {
+        let u = used.get(&(s.x, s.y)).copied().unwrap_or(0).min(dev.n_ble as usize) as i64;
+        weights.push(((s.x, s.y), u * 4 + (dev.n_ble as i64 - u)));
+    }
+    for (sites, (on, off)) in [(dev.iob_sites_all(), (20, 5)), (dev.bram_sites().collect(), (80, 40)), (dev.dsp_sites().collect(), (120, 50))] {
+        for s in sites {
+            weights.push(((s.x, s.y), if used.get(&(s.x, s.y)).is_some_and(|&n| n > 0) { on } else { off }));
+        }
+    }
+    let spine: Vec<_> = dev.clk_sites().collect();
+    weights.extend(spine.iter().map(|s| ((s.x, s.y), 20 / spine.len().max(1) as i64)));
+    let total: i64 = weights.iter().map(|w| w.1).sum::<i64>().max(1);
+    for (t, w) in weights {
+        *per.entry(t).or_default() += p.static_uw as f64 / 1000.0 * w as f64 / total as f64;
+    }
+    per.into_iter().map(|((x, y), mw)| TilePower { x, y, mw }).collect()
+}
+
