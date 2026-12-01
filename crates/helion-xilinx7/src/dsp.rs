@@ -146,8 +146,9 @@ pub fn tie_lines(placed: &Placed7, nets: &[crate::route::RoutedNet7], device: &D
         let Some(pd) = placed.dsps.iter().find(|p| p.name == d.name) else { continue };
         for (pin, value) in &d.ties {
             let v = fabric_value(pin, *value).unwrap_or(*value);
-            // Routed as a tie-off net (`bram::tie0_endpoints`).
-            if !v && placed.tie_eps.iter().any(|(_, s, p, drv)| !drv && *s == pd.site && p == pin) {
+            // Routed as a tie-off net (`bram::tie0_endpoints` for 0,
+            // `bram::tie1_endpoints` for 1): the net carries the value.
+            if placed.tie_eps.iter().any(|(_, s, p, drv)| !drv && *s == pd.site && p == pin) {
                 continue;
             }
             lines.extend(crate::bram::tie(device, rq, &routed, &pd.site, pin, v, pin)?);
