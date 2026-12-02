@@ -261,6 +261,8 @@ pub struct PlacedPll {
     pub ref_net: String,
     /// Output clock nets.
     pub out_nets: Vec<String>,
+    /// Connected pins as `(EHXPLLL pin, net)`, from packing.
+    pub pins: Vec<(String, String)>,
     /// PLL site address.
     pub site: SiteAddr,
 }
@@ -1049,6 +1051,7 @@ pub fn place(device: &Device, packed: &PackedEcp5) -> Result<PlacedEcp5, String>
             name: pll.name.clone(),
             ref_net: pll.ref_net.clone(),
             out_nets,
+            pins: pll.pins.clone(),
             site,
         });
     }
