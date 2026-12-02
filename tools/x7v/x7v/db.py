@@ -142,6 +142,13 @@ class Db:
             for k, bits in list(out.items()):
                 if k.endswith((".AREG_0", ".BREG_0")):
                     out[k[:-1] + "1"] = tuple(SegBit(b.minor, b.bit, b.minor == 27) for b in bits)
+        if tile_type in ("BRAM_L", "BRAM_R"):
+            # X-Ray has no field for it: a synchronous FIFO's data width, as a
+            # code of the halves' width (2: 0, 4: 1, 9: 2, 18: 3, 36: 4) in
+            # frame 27 bits 172-174 beside EN_SYN (171). Vivado 2017.3 sets it
+            # with EN_SYN only (tests/bram_ext_gen.py fifo_probe: 8 of 8 FIFOs).
+            for i in range(3):
+                out[f"{tile_type}.FIFO_SYNC_WIDTH[{i}]"] = (SegBit(27, 172 + i, True),)
         return out
 
     @lru_cache(maxsize=None)
