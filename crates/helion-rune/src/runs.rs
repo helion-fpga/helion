@@ -1905,6 +1905,8 @@ fn synth_prj_source(path: &PathBuf) -> Result<Synthesized, String> {
     let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
     let mut prj = helion_proj::load_prj(&text)?;
     let _ = helion_proj::expand_ip_packages(&mut prj, path)?;
+    // Covers the single-file early return below too (G159).
+    let _defines = crate::runs_family::SvDefines::set(&prj.verilog_defines);
     let mut rtl: Vec<PathBuf> = Vec::new();
     for s in &prj.sources {
         let resolved = helion_proj::resolve_prj_path(path, s);
@@ -1938,7 +1940,7 @@ fn synth_prj_source(path: &PathBuf) -> Result<Synthesized, String> {
         .map(|(a, b)| (a.as_str(), b.as_str()))
         .collect();
     let params: std::collections::HashMap<String, u128> = std::collections::HashMap::new();
-    let opts = helion_sv::SvCompileOpts::default();
+    let opts = helion_sv::SvCompileOpts { defines: prj.verilog_defines.clone(), ..Default::default() };
     // The v2 front end first; the first-generation one for what it does
     // not support.
     let paths: Vec<&std::path::Path> = rtl.iter().map(|p| p.as_path()).collect();
@@ -2662,6 +2664,30 @@ pub(crate) fn drc_item_from(v: &helion_drc::DrcViolation) -> DrcItem {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// G159: a project's `set_property verilog_define` selects the
+    /// `ifdef side in the IDE's synthesis, with or without `top`, and is
+    /// gone again for the next project that does not set it.
+    #[test]
+    fn project_verilog_define_reaches_synthesis() {
+        let dir = std::env::temp_dir().join(format!("helion-g159-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("t.sv"),
+            "module t(input logic a, input logic b, output logic y);\n`ifdef G159_ON\n  assign y = a ^ b;\n`else\n  assign y = 1'b0;\n`endif\nendmodule\n",
+        )
+        .unwrap();
+        let luts = |prj: &str| {
+            let p = dir.join("t.prj");
+            std::fs::write(&p, prj).unwrap();
+            let (d, _) = synth_prj_source(&p).unwrap();
+            d.cells.iter().filter(|c| matches!(c.kind, helion_ir::CellKind::Lut6 { init } if init != 0 && init != u64::MAX)).count()
+        };
+        assert_eq!(luts("part HL10T-C32-1\nread_sv t.sv\n"), 0, "without the define y is a constant (no logic LUT)");
+        assert_eq!(luts("part HL10T-C32-1\nread_sv t.sv\nset_property verilog_define G159_ON=1 [current_fileset]\n"), 1, "single file, no top");
+        assert_eq!(luts("part HL10T-C32-1\nread_sv t.sv\ntop t\nset_property verilog_define G159_ON [current_fileset]\n"), 1, "with top");
+        assert_eq!(luts("part HL10T-C32-1\nread_sv t.sv\n"), 0, "the define does not leak into the next run");
+    }
 
     #[test]
     fn prj_constraints_are_read_from_the_project_file() {

@@ -2550,6 +2550,8 @@ fn synth_hdl_path(path: &std::path::Path) -> Result<helion_ir::Design, String> {
 fn synth_prj_path(path: &std::path::Path) -> Result<helion_ir::Design, String> {
     let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
     let mut prj = helion_proj::load_prj(&text)?;
+    // Covers every return below (G159).
+    let _defines = crate::runs_family::SvDefines::set(&prj.verilog_defines);
     let _ = helion_proj::expand_ip_packages(&mut prj, path)?;
     let src_paths: Vec<std::path::PathBuf> = prj
         .sources
@@ -2592,7 +2594,7 @@ fn synth_prj_path(path: &std::path::Path) -> Result<helion_ir::Design, String> {
         .map(|(a, b)| (a.as_str(), b.as_str()))
         .collect();
     let params: HashMap<String, u128> = HashMap::new();
-    let opts = Default::default();
+    let opts = helion_sv::SvCompileOpts { defines: prj.verilog_defines.clone(), ..Default::default() };
     // The v2 front end first; the first-generation one for what it does
     // not support.
     let paths: Vec<&std::path::Path> = rtl.iter().map(|p| p.as_path()).collect();

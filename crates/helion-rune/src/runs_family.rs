@@ -279,16 +279,37 @@ pub fn is_xilinx7(part: &str) -> bool {
 
 /// HDL sources, constraint files and top of a run source: a `.prj` lists
 /// them; a single HDL file uses its sibling `<stem>.xdc`.
-fn xdc_inputs(source: &Path) -> Result<(Vec<PathBuf>, Vec<PathBuf>, Option<String>), String> {
+/// A project's sources, XDC files, top and `verilog_define`s.
+type XdcInputs = (Vec<PathBuf>, Vec<PathBuf>, Option<String>, Vec<(String, String)>);
+
+fn xdc_inputs(source: &Path) -> Result<XdcInputs, String> {
     if source.extension().is_some_and(|e| e.eq_ignore_ascii_case("prj")) {
         let text = std::fs::read_to_string(source).map_err(|e| format!("{}: {e}", source.display()))?;
         let prj = helion_proj::load_prj(&text)?;
         let res = |v: &[String]| v.iter().map(|s| helion_proj::resolve_prj_path(source, s)).collect::<Vec<_>>();
         let xdc: Vec<PathBuf> = res(&prj.constraint_files).into_iter().filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("xdc"))).collect();
-        return Ok((res(&prj.sources), xdc, prj.top));
+        return Ok((res(&prj.sources), xdc, prj.top, prj.verilog_defines));
     }
     let xdc = source.with_extension("xdc");
-    Ok((vec![source.to_path_buf()], if xdc.is_file() { vec![xdc] } else { Vec::new() }, None))
+    Ok((vec![source.to_path_buf()], if xdc.is_file() { vec![xdc] } else { Vec::new() }, None, Vec::new()))
+}
+
+/// The project's `verilog_define`s for the v2 front end on this thread,
+/// cleared again on drop so they never leak into the next run (G159).
+pub(crate) struct SvDefines;
+
+impl SvDefines {
+    pub(crate) fn set(defs: &[(String, String)]) -> Self {
+        let owned: Vec<String> = defs.iter().map(|(k, v)| if v.is_empty() { k.clone() } else { format!("{k}={v}") }).collect();
+        helion_sv::set_sv_defines(&owned.iter().map(String::as_str).collect::<Vec<_>>());
+        SvDefines
+    }
+}
+
+impl Drop for SvDefines {
+    fn drop(&mut self) {
+        helion_sv::set_sv_defines(&[]);
+    }
 }
 
 /// Utilization of a packed 7-series design against the device's sites.
@@ -364,7 +385,8 @@ fn x7_timing(b: &helion_targets::xdc_flow::Built) -> TimingState {
 pub fn run_xdc_synth(source: &Path, part: &str, send: &dyn Fn(String, MsgSev)) -> Result<RunArtifacts, String> {
     use helion_targets::xdc_flow_types::Backend;
     let part = helion_targets::canonical_part(part);
-    let (srcs, _, top) = xdc_inputs(source)?;
+    let (srcs, _, top, defines) = xdc_inputs(source)?;
+    let _defines = SvDefines::set(&defines);
     if srcs.is_empty() {
         return Err(format!("{}: no HDL sources", source.display()));
     }
@@ -392,7 +414,8 @@ pub fn run_xdc_synth(source: &Path, part: &str, send: &dyn Fn(String, MsgSev)) -
 /// die with every placed primitive, and the netlist for the schematic.
 pub fn run_xdc_flow(source: &Path, part: &str, out_dir: &Path, send: &dyn Fn(String, MsgSev)) -> Result<RunArtifacts, String> {
     let part = helion_targets::canonical_part(part);
-    let (srcs, xdcs, top) = xdc_inputs(source)?;
+    let (srcs, xdcs, top, defines) = xdc_inputs(source)?;
+    let _defines = SvDefines::set(&defines);
     if srcs.is_empty() {
         return Err(format!("{}: no HDL sources", source.display()));
     }
