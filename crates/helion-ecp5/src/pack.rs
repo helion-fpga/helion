@@ -774,6 +774,35 @@ fn pack_io(
     })
 }
 
+/// An `INITVAL_xx` value as up to 320 bits, least significant first: hex
+/// (`0x...`, `320'h...`) or binary (`320'b...`, or 320 bare `0`/`1`s).
+fn initval_bits(v: &str) -> Result<Vec<bool>, String> {
+    let t: String = v.trim().chars().filter(|&c| c != '_').collect();
+    let (digits, radix) = if let Some((_, rest)) = t.split_once('\'') {
+        match rest.chars().next() {
+            Some('h' | 'H') => (rest[1..].to_string(), 16),
+            Some('b' | 'B') => (rest[1..].to_string(), 2),
+            _ => return Err(format!("'{v}' is not a hex or binary literal")),
+        }
+    } else if let Some(h) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        (h.to_string(), 16)
+    } else if t.len() == 320 && t.chars().all(|c| c == '0' || c == '1') {
+        (t.clone(), 2)
+    } else {
+        (t.clone(), 16)
+    };
+    let per = if radix == 16 { 4 } else { 1 };
+    let mut bits = Vec::new();
+    for c in digits.chars().rev() {
+        let d = c.to_digit(radix).ok_or_else(|| format!("'{v}' has a bad digit '{c}'"))?;
+        bits.extend((0..per).map(|b| d >> b & 1 == 1));
+    }
+    if bits.iter().skip(320).any(|&b| b) {
+        return Err(format!("'{v}' is wider than 320 bits"));
+    }
+    Ok(bits)
+}
+
 /// Pack a `Bram18` or `DP16KD`/`PDPW16KD` cell into `PackedEcp5Ram`.
 fn pack_ram(name: &str, attrs: &Attrs) -> Result<PackedEcp5Ram, String> {
     let mut init = Vec::new();
@@ -785,30 +814,39 @@ fn pack_ram(name: &str, attrs: &Attrs) -> Result<PackedEcp5Ram, String> {
             }
             let w = u64::from_str_radix(t, 16)
                 .map_err(|_| format!("ecp5 pack: RAM {name}: INIT word '{t}' is not hex"))?;
+            if w > 0x1ff {
+                return Err(format!("ecp5 pack: RAM {name}: INIT word '{t}' is wider than the EBR's 9-bit word"));
+            }
             init.push(w);
         }
     }
-    for i in 0..0x40u8 {
-        let key = format!("INITVAL_{i:02X}");
-        if let Some(v) = attrs.get(&key) {
-            let clean = v
-                .trim()
-                .strip_prefix("0x")
-                .or_else(|| v.trim().strip_prefix("0X"))
-                .unwrap_or(v.trim());
-            let hex_only: String = clean.chars().filter(|c| c.is_ascii_hexdigit()).collect();
-            if !hex_only.is_empty() {
-                let low = u64::from_str_radix(&hex_only[hex_only.len().saturating_sub(16)..], 16)
-                    .map_err(|_| format!("ecp5 pack: RAM {name}: bad {key}"))?;
-                init.push(low);
+    // DP16KD INITVAL_00..3F (G155): 320 bits each, sixteen 20-bit groups of
+    // two 9-bit words and 2 pad bits, as nextpnr-ecp5 reads them. Before,
+    // only the low 64 bits of each were kept, as one word.
+    if (0..0x40u8).any(|i| attrs.get(&format!("INITVAL_{i:02X}")).is_some()) {
+        if !init.is_empty() {
+            return Err(format!("ecp5 pack: RAM {name}: both INIT and INITVAL_xx are set"));
+        }
+        init = vec![0u64; EBR_BITS / 9];
+        for i in 0..0x40usize {
+            let key = format!("INITVAL_{i:02X}");
+            let Some(v) = attrs.get(&key) else { continue };
+            let bits = initval_bits(v).map_err(|e| format!("ecp5 pack: RAM {name}: {key}: {e}"))?;
+            for j in 0..16 {
+                for k in 0..18 {
+                    if bits.get(20 * j + k).copied().unwrap_or(false) {
+                        init[i * 32 + j * 2 + k / 9] |= 1 << (k % 9);
+                    }
+                }
             }
         }
     }
-    if init.len() * 64 > EBR_BITS {
+    if init.len() > EBR_BITS / 9 {
         return Err(format!(
-            "ecp5 pack: RAM {name}: INIT is {} bits, exceeding one DP16KD (18Kb); \
+            "ecp5 pack: RAM {name}: INIT has {} words, more than one DP16KD's {} 9-bit words (18Kb); \
              split the memory across multiple blocks",
-            init.len() * 64
+            init.len(),
+            EBR_BITS / 9
         ));
     }
     let mode = attrs
@@ -2097,11 +2135,37 @@ mod tests {
     fn ram_init_too_big_is_loud_error() {
         let mut d = Design::new("r");
         d.add_cell("big", CellKind::Bram18);
-        // 289 words x 64 bits = 18496 bits > 18432 (DP16KD).
-        let init = vec!["1"; 289].join(",");
+        // 2049 9-bit words > 2048 (DP16KD).
+        let init = vec!["1"; 2049].join(",");
         d.set_cell_attr("big", "INIT", init).unwrap();
         let e = pack(&d).unwrap_err();
         assert!(e.contains("DP16KD"), "unexpected error: {e}");
+    }
+
+    /// Guard (G155): a DP16KD's INITVAL_xx is read whole, as nextpnr-ecp5
+    /// does: 16 groups of two 9-bit words per 320-bit value.
+    #[test]
+    fn dp16kd_initval_fills_the_whole_image() {
+        let mut d = Design::new("r");
+        d.add_cell("rom", CellKind::BlackBox { module: intern("DP16KD") });
+        // Group 0: words 0x155, 0x0AA; group 1: words 0x1FF, 0x001; pad
+        // bits 18, 19 set and ignored.
+        let v00 = format!("320'h{}{:08X}", "0".repeat(72), (0x3FFu64 << 20) | (0x3 << 18) | (0xAA << 9) | 0x155);
+        d.set_cell_attr("rom", "INITVAL_00", v00).unwrap();
+        // The last group of the last INITVAL: words 2046 and 2047.
+        let v3f = format!("0x{:05X}{}", (0x0F0u64 << 9) | 0x00F, "0".repeat(75));
+        d.set_cell_attr("rom", "INITVAL_3F", v3f).unwrap();
+        let p = pack(&d).unwrap();
+        let w = &p.rams[0].init;
+        assert_eq!(w.len(), 2048);
+        assert_eq!(&w[..5], &[0x155, 0x0AA, 0x1FF, 0x001, 0]);
+        assert_eq!((w[2046], w[2047]), (0x00F, 0x0F0));
+        assert_eq!(w.iter().filter(|&&x| x != 0).count(), 6);
+        // A word wider than 9 bits in the generic INIT list is refused.
+        let mut d = Design::new("r");
+        d.add_cell("rom", CellKind::Bram18);
+        d.set_cell_attr("rom", "INIT", "1,200").unwrap();
+        assert!(pack(&d).unwrap_err().contains("9-bit"));
     }
 
     #[test]
