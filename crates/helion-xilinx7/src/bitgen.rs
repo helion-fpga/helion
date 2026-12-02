@@ -91,6 +91,12 @@ pub fn fasm_to_bit(text: &str, part: &str, design: &str) -> Result<BitgenReport,
         .iter()
         .filter_map(|l| layout.alias(&l.tile, BlockType::ClbIoClk).map(|a| a.tile_type).or_else(|| layout.tile_type(&l.tile).map(str::to_string)))
         .collect();
+    // G94: a pip X-Ray lists as a bit-less `always` ppip but Vivado sets a bit
+    // for (zynq7 CLK_HROW_TOP_R CK_INT_*) takes its measured bits instead.
+    let measured = |t: &str, ppip_line: &str| {
+        let f = ppip_line.split_whitespace().next().unwrap_or("");
+        crate::device::measured_segbits(&root, t).is_some_and(|m| m.lines().any(|l| l.split_whitespace().next() == Some(f)))
+    };
     let mut segbits = SegBitsDb::new();
     for t in &types {
         let lower = t.to_lowercase();
@@ -103,9 +109,14 @@ pub fn fasm_to_bit(text: &str, part: &str, design: &str) -> Result<BitgenReport,
         if let Some(extra) = crate::dsp::extra_segbits(t).or_else(|| crate::srl::extra_segbits(t)) {
             segbits.add_segbits(t, BlockType::ClbIoClk, &extra).map_err(|e| format!("{e:?}"))?;
         }
+        if let Some(extra) = crate::device::measured_segbits(&root, t) {
+            segbits.add_segbits(t, BlockType::ClbIoClk, &extra).map_err(|e| format!("{e:?}"))?;
+        }
         let pp = root.join(format!("ppips_{lower}.db"));
         if pp.is_file() {
-            segbits.add_ppips(t, &std::fs::read_to_string(&pp).map_err(|e| e.to_string())?).map_err(|e| format!("{e:?}"))?;
+            let text = std::fs::read_to_string(&pp).map_err(|e| e.to_string())?;
+            let text: String = text.lines().filter(|l| !measured(t, l)).map(|l| format!("{l}\n")).collect();
+            segbits.add_ppips(t, &text).map_err(|e| format!("{e:?}"))?;
         }
     }
     // Pseudo-pips of the tile's own type (`always` / `default` / `hint` in
@@ -116,7 +127,7 @@ pub fn fasm_to_bit(text: &str, part: &str, design: &str) -> Result<BitgenReport,
     for t in &own_types {
         let pp = root.join(format!("ppips_{}.db", t.to_lowercase()));
         if let Ok(text) = std::fs::read_to_string(&pp) {
-            for l in text.lines() {
+            for l in text.lines().filter(|l| !measured(t, l)) {
                 if let Some(name) = l.split_whitespace().next() {
                     bitless.insert(name.to_string());
                 }
