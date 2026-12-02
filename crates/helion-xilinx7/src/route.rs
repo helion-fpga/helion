@@ -472,6 +472,15 @@ pub fn route(placed: &Placed7, device: &dyn RouteQuery) -> Result<Routed7, Strin
         } else {
             add_ep(iob.net.clone(), site.to_string(), "O", false);
         }
+        // Tristate pad (G172): T through OLOGIC T1/TQ, the pad input from I.
+        if let Some((t, o)) = packed.iob_tri.get(&iob.name) {
+            if let Some(t) = t {
+                add_ep(t.clone(), site.to_string(), "T", false);
+            }
+            if let Some(o) = o {
+                add_ep(o.clone(), site.to_string(), "I", true);
+            }
+        }
     }
     let mut clock_spine_nets: HashSet<String> = HashSet::new();
     for bufg in &packed.bufgs {
@@ -560,6 +569,17 @@ pub fn route(placed: &Placed7, device: &dyn RouteQuery) -> Result<Routed7, Strin
             if !ddr.is_input {
                 add_ep(n.clone(), site.to_string(), "OQ", true);
             }
+        }
+        // G172 plasma: the ODDR's data inputs and its inverted clock (Vivado
+        // routes CLKB from the same leaf clock through IOI_OCLKM). CE and
+        // R/S stay unrouted: tied, as Vivado leaves them.
+        if !ddr.is_input {
+            for (n, pin) in [(&ddr.d1_net, "D1"), (&ddr.d2_net, "D2")] {
+                if let Some(n) = n {
+                    add_ep(n.clone(), site.to_string(), pin, false);
+                }
+            }
+            add_ep(ddr.c_net.clone(), site.to_string(), "CLKB", false);
         }
     }
     for ser in &packed.serdes {

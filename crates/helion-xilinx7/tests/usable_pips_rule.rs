@@ -5,8 +5,8 @@
 //! the raw Project X-Ray files, read here without `device.rs`: a pip of an
 //! alias tile (`_SING`) counts as having bits only if the alias type's
 //! feature exists and every one of its bits lies inside the tile's window of
-//! the alias tile. The one standing exception is a DSP input wired straight
-//! to its site pin (G35). The rule Helion had before (every pip of a type
+//! the alias tile. The standing exceptions are a DSP input wired straight
+//! to its site pin (G35) and an OLOGIC CLKB fed by its IOI_OCLKM (G172). The rule Helion had before (every pip of a type
 //! without a segbits file is usable) must fail the same check.
 //!
 //! Requires the X-Ray zynq7 database (`HELION_XILINX_DB`, see `device.rs`).
@@ -149,6 +149,7 @@ fn allowed(f: &PipFacts) -> bool {
                 || !f.frames
                 || (!f.alias_bits.is_empty() && f.alias_bits.iter().all(|&b| b))
                 || dsp_fixed_input(f)
+                || Device::ioi_oclkm_clkb_pip(&f.ty, &f.dst, &f.src)
         }
     }
 }
