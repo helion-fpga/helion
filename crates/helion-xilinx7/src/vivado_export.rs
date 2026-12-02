@@ -46,11 +46,18 @@ pub struct VivadoFiles {
 /// `<base>_routes.tcl` for `tcl_fixed`: one `{net {pips}}` entry per net
 /// Helion routed through pips, in Vivado's net names. Returns the text and
 /// the number of routed nets the export has no name for (must be 0).
+/// A clock buffer's output stays with Vivado's clock router: Helion's spine
+/// pips skip nodes a route string must name (Vivado: "Did not find node
+/// resource ... downhill from ... BUFGCTRL0_O" on blinky's clk_bufg).
 pub fn fixed_routes(f: &VivadoFiles, routed: &crate::route::Routed7) -> (String, usize) {
     let mut s = String::from("# Helion's routes for FIXED_ROUTE: {net {{tile src_wire dst_wire} ...}}. Generated; do not edit.\nset helion_routes {\n");
     let mut unnamed = 0;
+    let clocks: HashSet<&str> = routed.placed.packed.bufgs.iter().map(|b| b.out_net.as_str()).collect();
     for rn in &routed.nets {
         let crate::route::RouteKind::Pips(pips) = &rn.kind else { continue };
+        if clocks.contains(rn.net.as_str()) {
+            continue;
+        }
         let Some(name) = f.net_names.get(&rn.net) else {
             unnamed += 1;
             continue;
@@ -1043,8 +1050,11 @@ mod tests {
             nets: vec![
                 RoutedNet7 { net: "q".into(), kind: RouteKind::Pips(vec![pip("INT_L_X2Y3", "LOGIC_OUTS4", "NR1BEG0"), pip("INT_L_X2Y4", "NR1END0", "IMUX_L5")]) },
                 RoutedNet7 { net: "clk_bufg".into(), kind: RouteKind::ClockSpine },
+                // A BUFG output Helion routed with pips is still Vivado's to route.
+                RoutedNet7 { net: "clk_bufg".into(), kind: RouteKind::Pips(vec![pip("CLK_BUFG_BOT_R_X87Y48", "CLK_BUFG_BUFGCTRL0_O", "CLK_BUFG_CK_GCLK0")]) },
                 RoutedNet7 { net: "not_exported".into(), kind: RouteKind::Pips(vec![pip("INT_L_X0Y0", "A", "B")]) },
             ],
+            placed: placed.clone(),
             ..Default::default()
         };
         let (text, unnamed) = fixed_routes(&f, &routed);
