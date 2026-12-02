@@ -346,7 +346,9 @@ def sv_ports(rtl: list[str], top: str) -> list["Port"]:
     ports = []
     cur_dir, cur_rng = None, None
     for item in m.group(1).split(","):
-        item = item.strip()
+        # A port initializer (`output logic sda = 1'b1`) is not part of the
+        # declaration: without this the port was silently left out (G167).
+        item = re.sub(r"\s*=.*$", "", item.strip(), flags=re.S)
         mm = re.match(r"(input|output|inout)?\s*(?:wire|logic|reg)?\s*(?:signed\s*)?(\[\s*(\d+)\s*:\s*(\d+)\s*\])?\s*(\w+)$", item)
         if not mm:
             continue
