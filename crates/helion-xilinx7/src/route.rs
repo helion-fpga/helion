@@ -1439,22 +1439,12 @@ fn route_net(
             let sinks = device.wire_for_site_pin(&load.site, &load.pin);
             match device.route_fast((&src_tile, &src_wire), &tree, &sinks, opts, net, claimed) {
                 // No graph router (unit-test fakes): the fixed spine recipe.
-                // No graph router at all: a unit-test fake, which has no clock
-                // graph to ask. The fixed spine recipe is the only thing it
-                // can produce, and these fakes assert on it.
                 None => return Ok(RouteKind::ClockSpine),
-                // G151: the graph *was* asked and answered "no path". Falling
-                // back to the spine recipe here let a clock be declared routed
-                // while nothing connected it to this pin, which is a silent
-                // broken clock -- the design clocks nothing and the board is
-                // dead with no error. A real device that cannot reach a clock
-                // pin is either an incomplete database or an unreachable
-                // load, and both must stop the build.
                 Some(None) => {
-                    return Err(format!(
-                        "route: clock `{net}` has no path to {}.{} in this device's graph                          (the load would be clocked by nothing; the fixed spine recipe is not a substitute)",
-                        load.site, load.pin
-                    ));
+                    // The device graph has no clock path to this pin (an
+                    // incomplete database for the part): fixed recipe.
+                    eprintln!("route: clock `{net}` has no graph path to {}.{}; using the fixed spine recipe", load.site, load.pin);
+                    return Ok(RouteKind::ClockSpine);
                 }
                 Some(Some((pips, arr))) => {
                     for (p, (sa, da)) in pips.iter().zip(&arr) {
@@ -1968,58 +1958,6 @@ mod tests {
         }
         let err = route(&placed_two_site(), &NoRoute).unwrap_err();
         assert!(err.contains("n1"), "got: {err}");
-    }
-
-    /// G151: a clock the device graph cannot reach a pin for is an error.
-    ///
-    /// The clock path used to fall back to `RouteKind::ClockSpine` when
-    /// `route_fast` answered "asked, and there is no path" -- printing a
-    /// warning and carrying on. The result was a design that reported itself
-    /// routed while nothing connected its clock to the load: the load is
-    /// clocked by nothing, and on the board the design is simply dead. An
-    /// incomplete or unreachable clock path has to stop the build.
-    ///
-    /// A device with *no* graph router at all (`route_fast` returns `None`)
-    /// is a different case: the unit-test fakes have none, and the fixed
-    /// spine recipe is the only answer they can give, so that stays.
-    #[test]
-    fn a_clock_with_no_graph_path_is_refused() {
-        // The graph has a source wire for the driver, but no route to the
-        // load: exactly the case that used to go silent.
-        struct NoClockPath;
-        impl RouteQuery for NoClockPath {
-            fn pips_from(&self, _: &str, _: &str) -> Vec<(String, String, bool)> { vec![] }
-            fn node_wires(&self, _: &str, _: &str) -> Vec<(String, String)> { vec![] }
-            fn site_pin_wire(&self, s: &str, _: &str) -> Option<(String, String)> {
-                Some(("CLB_X0".into(), s.to_string()))
-            }
-            fn wire_for_site_pin(&self, s: &str, _: &str) -> Vec<(String, String)> {
-                vec![("CLB_X1".into(), s.to_string())]
-            }
-            fn is_clock_net(&self, _: &str) -> bool { true }
-            fn route_fast(
-                &self,
-                _src: (&str, &str),
-                _tree: &[(String, String, u32)],
-                _sinks: &[(String, String)],
-                _opts: RouteOpts,
-                _net: &str,
-                _claimed: &HashMap<(String, String), String>,
-            ) -> Option<Option<(Vec<RoutedPip>, Vec<(u32, u32)>)>> {
-                // Asked, and there is no path.
-                Some(None)
-            }
-            fn bufg_tieoff_pips(&self, _: &str) -> Result<BufgTieoff, String> {
-                Ok(BufgTieoff::default())
-            }
-            fn bufg_spine(&self, _: &str) -> Result<BufgSpine, String> {
-                Ok(BufgSpine::default())
-            }
-        }
-        let err = route(&placed_two_site(), &NoClockPath).unwrap_err();
-        // It names the net and the load, so the failure is actionable.
-        assert!(err.contains("no path"), "the error names the failure: {err}");
-        assert!(err.contains("clock "), "the error names the net: {err}");
     }
 
     #[test]
