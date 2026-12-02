@@ -278,6 +278,9 @@ pub struct EbrBlock {
     pub ce_b_mux: String,
     pub rst_a_mux: String,
     pub rst_b_mux: String,
+    pub regmode_a: String,
+    pub regmode_b: String,
+    pub resetmode: String,
 }
 
 impl EbrBlock {
@@ -313,6 +316,9 @@ impl EbrBlock {
             ce_b_mux: "CEB".to_string(),
             rst_a_mux: "INV".to_string(),
             rst_b_mux: "INV".to_string(),
+            regmode_a: "NOREG".to_string(),
+            regmode_b: "NOREG".to_string(),
+            resetmode: "SYNC".to_string(),
         }
     }
 }
@@ -1039,9 +1045,9 @@ impl<'a> Emitter<'a> {
             ));
         }
         for (p, v) in [
-            ("REGMODE_A", "NOREG"),
-            ("REGMODE_B", "NOREG"),
-            ("RESETMODE", "ASYNC"),
+            ("REGMODE_A", ebr.regmode_a.as_str()),
+            ("REGMODE_B", ebr.regmode_b.as_str()),
+            ("RESETMODE", ebr.resetmode.as_str()),
             ("ASYNC_RESET_RELEASE", "ASYNC"),
             ("GSR", "DISABLED"),
         ] {
@@ -1622,6 +1628,9 @@ fn build_ebrs(
         eb.write_mode_b = ram.writemode_b.clone();
         eb.csdecode_a = ram.csdecode_a;
         eb.csdecode_b = ram.csdecode_b;
+        eb.regmode_a = ram.regmode_a.clone();
+        eb.regmode_b = ram.regmode_b.clone();
+        eb.resetmode = ram.resetmode.clone();
         // nextpnr's write_bram (G154): a connected clock, write enable or
         // reset passes through; an unconnected one is tied high at its CIB
         // wire (the router's tie-off) and inverted here, so it reads low. A
@@ -1650,12 +1659,29 @@ fn build_dsps(
     for dsp in &placed.dsps {
         let what = format!("DSP {}", dsp.name);
         let tile_key = tile_key_of(device, &dsp.site, &what)?;
-        out.push(DspBlock::plain_multiply(
-            tile_key,
-            dsp.site.site.clone(),
-            dsp.site.bel_col,
-            dsp.site.bel_row,
-        ));
+        let mut b = DspBlock::plain_multiply(tile_key, dsp.site.site.clone(), dsp.site.bel_col, dsp.site.bel_row);
+        // The multiplier's registers, from its parameters or a mapped
+        // DSP48E1 (G155); before, every MULT18X18D was emitted unregistered.
+        let regs = placed.packed.dsps.iter().find(|d| d.name == dsp.name).map(|d| d.regs.as_slice()).unwrap_or(&[]);
+        for (k, v) in regs {
+            let f = match k.as_str() {
+                "REG_INPUTA_CLK" => &mut b.reg_inputa_clk,
+                "REG_INPUTA_CE" => &mut b.reg_inputa_ce,
+                "REG_INPUTA_RST" => &mut b.reg_inputa_rst,
+                "REG_INPUTB_CLK" => &mut b.reg_inputb_clk,
+                "REG_INPUTB_CE" => &mut b.reg_inputb_ce,
+                "REG_INPUTB_RST" => &mut b.reg_inputb_rst,
+                "REG_INPUTC_CLK" => &mut b.reg_inputc_clk,
+                "REG_PIPELINE_CLK" => &mut b.reg_pipeline_clk,
+                "REG_PIPELINE_CE" => &mut b.reg_pipeline_ce,
+                "REG_PIPELINE_RST" => &mut b.reg_pipeline_rst,
+                "REG_OUTPUT_CLK" => &mut b.reg_output_clk,
+                "REG_OUTPUT_RST" => &mut b.reg_output_rst,
+                _ => return Err(format!("textcfg: {what}: register setting {k}={v} is not emitted")),
+            };
+            *f = v.clone();
+        }
+        out.push(b);
     }
     Ok(out)
 }

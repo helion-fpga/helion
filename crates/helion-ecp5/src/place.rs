@@ -1866,10 +1866,12 @@ mod tests {
                 PackedEcp5Dsp {
                     name: "mult0".into(),
                     pins: vec![("A0".into(), "a".into()), ("B0".into(), "b".into()), ("P0".into(), "p0".into())],
+                    regs: vec![],
                 },
                 PackedEcp5Dsp {
                     name: "mult1".into(),
                     pins: vec![("A0".into(), "a".into()), ("B0".into(), "b".into()), ("P0".into(), "p1".into())],
+                    regs: vec![],
                 },
             ],
             ..Default::default()
