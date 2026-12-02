@@ -149,6 +149,13 @@ class Db:
             k = f"{tile_type}.SLICEM_X0.DOUTMUX.MC31"
             if k in out:
                 out[k] = tuple(b for b in out[k] if (b.minor, b.bit, b.value) != (30, 10, True))
+        if tile_type in ("BRAM_L", "BRAM_R"):
+            # X-Ray has no field for it: a synchronous FIFO's data width, as a
+            # code of the halves' width (2: 0, 4: 1, 9: 2, 18: 3, 36: 4) in
+            # frame 27 bits 172-174 beside EN_SYN (171). Vivado 2017.3 sets it
+            # with EN_SYN only (tests/bram_ext_gen.py fifo_probe: 8 of 8 FIFOs).
+            for i in range(3):
+                out[f"{tile_type}.FIFO_SYNC_WIDTH[{i}]"] = (SegBit(27, 172 + i, True),)
         return out
 
     @lru_cache(maxsize=None)

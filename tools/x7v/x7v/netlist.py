@@ -288,8 +288,8 @@ class Extractor:
                 if self.fab.site_pin_dir(stype, pin) == "OUT":
                     site_out = True
                     s = self.site_at(tile, si)
-                    if stype == "RAMBFIFO36E1":
-                        pass  # a RAMB36's outputs are its RAMB18 halves' (bram.py)
+                    if stype == "RAMBFIFO36E1" and not pin.startswith(("SBITERR", "DBITERR", "ECCPARITY", "RDCOUNT12", "WRCOUNT12")):
+                        pass  # a RAMB36's outputs are its RAMB18 halves' (bram.py), but for pins only it has
                     elif stype == "TIEOFF":
                         sources.append(("const", 0 if pin == "HARD0" else 1, f"{tile}/{pin}"))
                     else:
@@ -727,7 +727,7 @@ def to_verilog(nl: Netlist, module: str = "extracted") -> str:
     for p in sorted(nl.ports_out):
         out.append(f"assign {p} = {nl.ports_out[p]};")
     out.append("endmodule")
-    if any(l.startswith("x7v_ramb18 ") for l in nl.lines):
+    if any(l.startswith(("x7v_ramb18 ", "x7v_ramb36 ", "x7v_fifo ")) for l in nl.lines):
         out.append(_BRAM_VERILOG)
     if any(l.startswith("x7v_dsp48e1 ") for l in nl.lines):
         out.append(_DSP_VERILOG)
