@@ -962,7 +962,9 @@ impl<'a> Emitter<'a> {
         let pio = io.pio.trellis_name();
         let base = format!("{}_{}", io.dir.trellis_name(), io.io_type);
         self.add_enum(&io.pio_tile_key, &format!("{pio}.BASE_TYPE"), &base)?;
-        self.add_enum(&io.pic_tile_key, &format!("{pio}.BASE_TYPE"), &base)?;
+        if io.pic_tile_key != io.pio_tile_key {
+            self.add_enum(&io.pic_tile_key, &format!("{pio}.BASE_TYPE"), &base)?;
+        }
         self.add_enum(
             &io.pio_tile_key,
             &format!("{pio}.PULLMODE"),
@@ -1500,48 +1502,39 @@ fn build_luts(
     Ok(out)
 }
 
-/// Adjacent PIC tile key for a PIO site: same numeric suffix, `PIO` ->
-/// `PIC`, one step inward from the chip edge. (Verified: all 104 PIO tile
-/// entries of the LFE5U-85F resolve this way.)
-fn pic_tile_key(
-    device: &Device,
-    site: &place::SiteAddr,
-    what: &str,
-) -> Result<String, String> {
-    let pic_type = site
-        .tile_type
-        .strip_prefix("PIO")
-        .map(|rest| format!("PIC{rest}"))
-        .ok_or_else(|| {
-            format!(
-                "textcfg: {what}: PIO tile type {} has no PIC counterpart",
-                site.tile_type
-            )
-        })?;
-    let (row, col) = (site.tile_row, site.tile_col);
-    let (pr, pc) = if row == 0 {
-        (row + 1, col)
-    } else if row == 95 {
-        (row - 1, col)
-    } else if col == 0 {
-        (row, col + 1)
-    } else if col == 126 {
-        (row, col - 1)
-    } else {
-        return Err(format!(
-            "textcfg: {what}: PIO tile at R{row}C{col} is on no chip edge"
-        ));
+/// The tiles holding a pad's PIO config and its PIC config: nextpnr-ecp5's
+/// `get_pio_tile` / `get_pic_tile`. `(row, col)` is the pad's position in
+/// `iodb.json`. On the top and bottom edges a PIOB lives one column right of
+/// its PIOA (G156); on the left and right edges all four PIOs share the
+/// `PIC?1` tile one row down, and the PIC config of C and D is two rows down.
+fn io_tiles(device: &Device, row: u32, col: u32, pio: char, what: &str) -> Result<(String, String), String> {
+    let find = |r: u32, c: u32, types: &[&str]| -> Result<String, String> {
+        device
+            .tiles_at(r, c)
+            .iter()
+            .map(|&i| &device.tiles()[i])
+            .find(|t| types.contains(&t.tile_type.as_str()))
+            .map(|t| t.key.clone())
+            .ok_or_else(|| format!("textcfg: {what}: no {types:?} tile at R{r}C{c}"))
     };
-    let tiles = device.tiles();
-    device
-        .tiles_at(pr, pc)
-        .iter()
-        .map(|&i| &tiles[i])
-        .find(|t| t.tile_type == pic_type)
-        .map(|t| t.key.clone())
-        .ok_or_else(|| {
-            format!("textcfg: {what}: no PIC tile {pic_type} at R{pr}C{pc}")
-        })
+    let (last_row, last_col) = (crate::device::GRID_ROWS - 1, crate::device::GRID_COLS - 1);
+    let side_pic = |prefix: &str, cd: &str| -> Result<String, String> {
+        if matches!(pio, 'A' | 'B') {
+            find(row, col, &[&format!("PIC{prefix}0"), &format!("PIC{prefix}0_DQS2")])
+        } else {
+            find(row + 2, col, &[&format!("PIC{prefix}2"), &format!("PIC{prefix}2_DQS1"), cd])
+        }
+    };
+    let side_pio = |prefix: &str| find(row + 1, col, &[&format!("PIC{prefix}1"), &format!("PIC{prefix}1_DQS0"), &format!("PIC{prefix}1_DQS3")]);
+    match (pio, row, col) {
+        ('A', 0, _) => Ok((find(0, col, &["PIOT0"])?, find(1, col, &["PICT0"])?)),
+        ('B', 0, _) => Ok((find(0, col + 1, &["PIOT1"])?, find(1, col + 1, &["PICT1"])?)),
+        ('A', r, _) if r == last_row => find(r, col, &["PICB0", "EFB0_PICB0", "EFB2_PICB0", "SPICB0"]).map(|t| (t.clone(), t)),
+        ('B', r, _) if r == last_row => find(r, col + 1, &["PICB1", "EFB1_PICB1", "EFB3_PICB1"]).map(|t| (t.clone(), t)),
+        (_, _, 0) => Ok((side_pio("L")?, side_pic("L", "MIB_CIB_LR")?)),
+        (_, _, c) if c == last_col => Ok((side_pio("R")?, side_pic("R", "MIB_CIB_LR_A")?)),
+        _ => Err(format!("textcfg: {what}: no PIO{pio} on the chip edge at R{row}C{col}")),
+    }
 }
 
 /// Build the IO payloads: the port's IO type from the pack worker
@@ -1564,8 +1557,8 @@ fn build_ios(
             crate::pack::IoDir::In => IoDir::Input,
             crate::pack::IoDir::Out => IoDir::Output,
         };
-        let pio_tile_key = tile_key_of(device, &io.site, &what)?;
-        let pic_tile_key = pic_tile_key(device, &io.site, &what)?;
+        let (row, col) = route::pad_rc(device, &placed.package, &io.pin).map_err(|e| format!("textcfg: {what}: {e}"))?;
+        let (pio_tile_key, pic_tile_key) = io_tiles(device, row, col, io.site.site.as_bytes()[3] as char, &what)?;
         out.push(PlacedIo {
             pio_tile_key,
             pic_tile_key,

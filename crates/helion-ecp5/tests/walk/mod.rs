@@ -111,10 +111,12 @@ impl Db {
     }
 
     /// What drives `w` when no arc does: its hardwired sources, or a mux's
-    /// default input. `Err` for a mux output with no arc and no default
-    /// (a floating wire).
+    /// default input. `Err` for a mux output with no arc, no default and
+    /// no hardwire (a floating wire); an unselected mux on a hardwired wire
+    /// (a PIC's input-delay mux on `JDIA`) leaves the hardwire driving.
     pub fn hard_sources(&self, w: &W) -> Result<Vec<W>, ()> {
         let mut out = Vec::new();
+        let mut floating = false;
         let at = |r: i32, c: i32, x: &Rel| -> Option<W> { (r + x.0 >= 0 && c + x.1 >= 0).then(|| ((r + x.0) as u32, (c + x.1) as u32, x.2.clone())) };
         for &(dr, dc) in &self.offsets {
             let (r, c) = (w.0 as i32 - dr, w.1 as i32 - dc);
@@ -127,10 +129,13 @@ impl Db {
                 out.extend(h.fixed.get(&key).into_iter().flatten().filter_map(|x| at(r, c, x)));
                 match h.mux_default.get(&key) {
                     Some(Some(d)) => out.extend(at(r, c, d)),
-                    Some(None) => return Err(()),
+                    Some(None) => floating = true,
                     None => {}
                 }
             }
+        }
+        if out.is_empty() && floating {
+            return Err(());
         }
         Ok(out)
     }
