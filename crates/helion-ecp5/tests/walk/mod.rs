@@ -71,6 +71,10 @@ struct TypeHard {
 pub struct Db {
     dev: &'static Device,
     types: HashMap<String, TypeHard>,
+    /// Hardwires into chip-wide `G_J...` wires (a PLL output feeding the
+    /// DCC muxes' `G_JULCPLL0CLKOP`), by name: Trellis names them once for
+    /// the whole chip, so a tile far from the mux can drive them.
+    global_fixed: HashMap<String, Vec<W>>,
     /// Every offset a driven wire is written with.
     offsets: HashSet<(i32, i32)>,
 }
@@ -107,7 +111,20 @@ impl Db {
             }
             types.insert(tt.to_string(), h);
         }
-        Db { dev, types, offsets }
+        let mut global_fixed: HashMap<String, Vec<W>> = HashMap::new();
+        for t in dev.tiles() {
+            for (k, srcs) in &types[&t.tile_type].fixed {
+                if k.2.starts_with("G_J") {
+                    for x in srcs {
+                        let (r, c) = (t.row as i32 + x.0, t.col as i32 + x.1);
+                        if r >= 0 && c >= 0 {
+                            global_fixed.entry(k.2.clone()).or_default().push((r as u32, c as u32, x.2.clone()));
+                        }
+                    }
+                }
+            }
+        }
+        Db { dev, types, offsets, global_fixed }
     }
 
     /// What drives `w` when no arc does: its hardwired sources, or a mux's
@@ -206,6 +223,9 @@ impl Db {
             let tap = g.taps.keys().find(|k| k[1..].parse() == Ok(*c))?;
             let s = g.spines.get(&format!("{}{}", quad()?, &tap[1..]))?;
             return ((s.y, s.x) != (*r, *c)).then(|| (s.y, s.x, n.clone()));
+        }
+        if n.starts_with("G_J") {
+            return self.global_fixed.get(n).and_then(|v| v.first()).cloned();
         }
         if let Some(i) = n.strip_prefix("G_HPRX") {
             let q = quad()?;

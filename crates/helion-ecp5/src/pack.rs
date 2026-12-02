@@ -249,6 +249,10 @@ pub struct PackedEcp5Pll {
     pub phasedir_net: Option<String>,
     pub phasestep_net: Option<String>,
     pub phaseloadreg_net: Option<String>,
+    /// Connected pins as `(EHXPLLL pin, net)`, for the router (`PLLB`
+    /// aliases `REFERENCECLK`/`I` -> `CLKI`, `PLLOUTGLOBAL`/`PLLOUTCORE`/`O`
+    /// -> `CLKOP`).
+    pub pins: Vec<(String, String)>,
     /// All cell attributes, sorted by name (divider & phase parameters).
     pub params: Vec<(String, String)>,
 }
@@ -560,10 +564,10 @@ pub fn pack(netlist: &NetlistIr) -> Result<PackedEcp5, String> {
     // their driver, so the router has a real net to route.
     for v in [false, true] {
         let tied = |n: &String| const_value(n) == Some(v);
-        let any = out.rams.iter().flat_map(|r| &r.pins).chain(out.dsps.iter().flat_map(|d| &d.pins)).chain(out.alu54s.iter().flat_map(|a| &a.pins)).any(|(_, n)| tied(n));
+        let any = out.rams.iter().flat_map(|r| &r.pins).chain(out.dsps.iter().flat_map(|d| &d.pins)).chain(out.alu54s.iter().flat_map(|a| &a.pins)).chain(out.plls.iter().flat_map(|p| &p.pins)).any(|(_, n)| tied(n));
         if any {
             let net = consts.net(v, &mut out);
-            for (_, n) in out.rams.iter_mut().flat_map(|r| &mut r.pins).chain(out.dsps.iter_mut().flat_map(|d| &mut d.pins)).chain(out.alu54s.iter_mut().flat_map(|a| &mut a.pins)) {
+            for (_, n) in out.rams.iter_mut().flat_map(|r| &mut r.pins).chain(out.dsps.iter_mut().flat_map(|d| &mut d.pins)).chain(out.alu54s.iter_mut().flat_map(|a| &mut a.pins)).chain(out.plls.iter_mut().flat_map(|p| &mut p.pins)) {
                 if tied(n) {
                     *n = net.clone();
                 }
@@ -1058,6 +1062,7 @@ fn pack_pll(
             .net_on(name, "PHASELOADREG")
             .map(|s| resolve(s).to_string()),
         params,
+        pins: Vec::new(),
     })
 }
 
@@ -1070,7 +1075,19 @@ fn pack_ecp5_blackbox(
     out: &mut PackedEcp5,
 ) -> Result<(), String> {
     if module.starts_with("PLLB") || module.starts_with("EHXPLL") {
-        out.plls.push(pack_pll(name, module, pins, attrs)?);
+        let mut pll = pack_pll(name, module, pins, attrs)?;
+        pll.pins = cell_pins
+            .into_iter()
+            .map(|(p, n)| {
+                let p = match p.as_str() {
+                    "REFERENCECLK" | "I" => "CLKI".to_string(),
+                    "PLLOUTGLOBAL" | "PLLOUTCORE" | "O" => "CLKOP".to_string(),
+                    _ => p,
+                };
+                (p, n)
+            })
+            .collect();
+        out.plls.push(pll);
         return Ok(());
     }
     match module {
