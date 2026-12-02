@@ -2061,11 +2061,16 @@ fn place_muxf_trees(
         site_tile.insert(site.clone(), tile.clone());
         let bels = site_bels.entry(site.clone()).or_default();
 
-        let Some(&f7a) = f7_by_out.get(m8.i0_net.as_str()) else {
+        // F8MUX passes F7AMUX (the A/B pair) when BX = 1 and F7BMUX (C/D)
+        // when BX = 0, and a MUXF8 is O = S ? I1 : I0: I1's F7 goes to the
+        // A/B pair, I0's to C/D. Proven on silicon by a Vivado-built probe
+        // (tools/x7v/tests/muxf8_probe.sv: 0 mismatches this way, 7,613 the
+        // other, G169).
+        let Some(&f7a) = f7_by_out.get(m8.i1_net.as_str()) else {
             return Err(format!(
                 "place: {} selects from `{}`, which is not the output of a MUXF7; \
                  a MUXF8 combines the two F7 muxes of its own slice",
-                m8.name, m8.i0_net
+                m8.name, m8.i1_net
             ));
         };
         {
@@ -2094,11 +2099,11 @@ fn place_muxf_trees(
                 },
             );
         }
-        let Some(&f7b) = f7_by_out.get(m8.i1_net.as_str()) else {
+        let Some(&f7b) = f7_by_out.get(m8.i0_net.as_str()) else {
             return Err(format!(
                 "place: {} selects from `{}`, which is not the output of a MUXF7; \
                  a MUXF8 combines the two F7 muxes of its own slice",
-                m8.name, m8.i1_net
+                m8.name, m8.i0_net
             ));
         };
         {

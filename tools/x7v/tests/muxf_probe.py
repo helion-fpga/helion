@@ -31,9 +31,10 @@ PROBES = [("muxf7_probe", "X7V_F7_PROBE_BIT"), ("muxf8_probe", "X7V_F8_PROBE_BIT
 
 def verify(bit: str, name: str, work: str) -> str:
     sv = os.path.join(HERE, f"{name}.sv")
+    models = os.path.join(HERE, "muxf_models.sv")  # co-simulation only; Vivado gets the probe alone
     xdc = os.path.join(HERE, f"{name}.xdc")
     env = dict(os.environ, X7V_RTL_SIM="verilator")
-    r = subprocess.run([sys.executable, "-m", "x7v", "--board", "zedboard", "verify", bit, "--rtl", sv, "--top", name,
+    r = subprocess.run([sys.executable, "-m", "x7v", "--board", "zedboard", "verify", bit, "--rtl", sv, models, "--top", name,
                         "--xdc", xdc, "--cycles", "4000", "--workdir", work], cwd=X7V, capture_output=True, text=True, env=env)
     line = next((l.strip() for l in r.stdout.splitlines() if l.strip().startswith(("ok   cosim", "FAIL cosim"))), r.stdout[-500:] + r.stderr[-500:])
     return line
