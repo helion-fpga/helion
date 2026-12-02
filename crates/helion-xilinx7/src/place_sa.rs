@@ -195,20 +195,38 @@ impl TGraph {
                 net = i;
             }
         }
+        // G71: `down` is indexed by net alone, so every sink of a net saw the
+        // *largest* remaining path from that net. A driver feeding one
+        // critical cell and several slack ones therefore gave all of them the
+        // critical cell's weight, which is what made the router unable to
+        // treat a slack branch as slack. `per_sink` keeps the remaining path
+        // from each (net, cell) connection separately, so each sink is
+        // priced by its own downstream depth.
+        let mut per_sink: std::collections::HashMap<(u32, usize), i64> = std::collections::HashMap::new();
         for c in self.cells.iter().rev() {
             let d = c.outs.iter().map(|&o| down[o as usize]).max().unwrap_or(NONE);
             if d > NONE {
                 for &(i, ded) in &c.ins {
                     down[i as usize] = down[i as usize].max(wire(i, c.loc, ded) + c.delay + d);
+                    if !ded {
+                        per_sink.insert((i, site_of(c.loc)), wire(i, c.loc, false) + c.delay + d);
+                    }
                 }
             }
         }
         let ratio = |a: i64, rest: i64| if a > NONE && rest > NONE { ((a + rest) as f64 / dmax as f64).clamp(0.0, 1.0) } else { 0.0 };
         let mut conn = Vec::new();
         for c in &self.cells {
-            let d = c.outs.iter().map(|&o| down[o as usize]).max().unwrap_or(NONE);
             for &(i, _) in c.ins.iter().filter(|x| !x.1) {
-                conn.push(ratio(arr[i as usize], if d > NONE { wire(i, c.loc, false) + c.delay + d } else { NONE }));
+                // This cell's own depth when it is known, else the net's worst.
+                let rest = per_sink
+                    .get(&(i, site_of(c.loc)))
+                    .copied()
+                    .unwrap_or_else(|| {
+                        let d = c.outs.iter().map(|&o| down[o as usize]).max().unwrap_or(NONE);
+                        if d > NONE { wire(i, c.loc, false) + c.delay + d } else { NONE }
+                    });
+                conn.push(ratio(arr[i as usize], rest));
             }
         }
         for &(net, at) in &self.ends {
@@ -909,9 +927,21 @@ pub fn refine(out: &mut Placed7, device: &dyn DeviceQuery) {
             Loc::At(..) => unreachable!("criticality resolves fixed points itself"),
         };
         let (conn, _) = g.criticality(&site_of, &|s: usize| (sites[s].2, sites[s].3));
-        for ((net, _), c) in g.conns().iter().zip(&conn) {
-            let e = net_crit.entry(g.names[*net as usize].clone()).or_insert(0.0);
+        // G71: keep each connection's own criticality for the router, not just
+        // the net's worst. A site identifies a connection's sink; `Loc::At`
+        // (a fixed point such as a pad or block pin) has no slice, so those
+        // connections stay on the per-net value.
+        for ((net, to), c) in g.conns().iter().zip(&conn) {
+            let name = g.names[*net as usize].clone();
+            let e = net_crit.entry(name.clone()).or_insert(0.0);
             *e = e.max(*c as f32);
+            if let Loc::Site(s) = to {
+                // `sites` is (tile, site name, x, y): key on the site name,
+                // which is what the router's endpoints carry.
+                let site = sites[*s].1.clone();
+                let e = out.sink_crit.entry((name, site)).or_insert(0.0);
+                *e = e.max(*c as f32);
+            }
         }
     }
     if debug {
