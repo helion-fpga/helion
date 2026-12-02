@@ -3768,6 +3768,40 @@ fn insert_input_buffers(netlist: &Design, packed: &mut Packed7) -> Result<(), St
         read.insert(b.in_net.clone());
         read.extend(b.in1_net.iter().cloned());
     }
+    // G150: the pad behind an I/O primitive. A port whose net feeds
+    // IDDR/ISERDESE2 D or DDLY, or an IDELAYE2 IDATAIN, gets its IBUF here
+    // (Vivado's IBUF before the IO logic); one feeding ODDR/OSERDESE2 from a
+    // pad is read by it. Without this the port had no IOB, so the placer had
+    // no pad to put the IO logic on and every I/O cell fell back to an
+    // arbitrary row -- and the FASM lost its IOB lines.
+    for d in &packed.iodelays {
+        if let Some(n) = d.data_in_net.as_ref().filter(|_| d.kind == IodelayKind::IdelayE2) {
+            read.insert(n.clone());
+        }
+        if let Some(n) = d.data_out_net.as_deref() {
+            driven.insert(n.to_string());
+        }
+    }
+    for d in &packed.ioddrs {
+        if d.is_input {
+            if let Some(n) = &d.d_net {
+                read.insert(n.clone());
+            }
+        } else {
+            if let Some(n) = &d.q_net {
+                driven.insert(n.clone());
+            }
+        }
+    }
+    for s in &packed.serdes {
+        if s.is_input {
+            if let Some(n) = &s.serial_net {
+                read.insert(n.clone());
+            }
+        } else if let Some(n) = &s.serial_net {
+            driven.insert(n.clone());
+        }
+    }
     // Clock ports already have an IBUF; data loads of the raw port net read
     // its output instead.
     let clock_ibuf: HashMap<String, String> = packed
@@ -3777,6 +3811,7 @@ fn insert_input_buffers(netlist: &Design, packed: &mut Packed7) -> Result<(), St
         .collect();
     let mut rename: HashMap<String, String> = HashMap::new();
     let mut new_iobs = Vec::new();
+    let read_all = read.clone();
     for net in read {
         if driven.contains(&net) {
             continue;
@@ -3808,6 +3843,33 @@ fn insert_input_buffers(netlist: &Design, packed: &mut Packed7) -> Result<(), St
             net: net.clone(),
         });
     }
+    // G150: the output mirror. A value driven *into* a pad by an I/O
+    // primitive (ODDR Q, OSERDESE2 OQ, ODELAYE2 DATAOUT) needs its OBUF in
+    // the packed netlist, so the I/O logic has a pad to sit on and the FASM
+    // carries the IOB lines. A driven net that no cell reads and that names
+    // an output port gets one here.
+    for net in &driven {
+        if read_all.contains(net) {
+            continue;
+        }
+        let Some(port) = netlist.ports.iter().find(|p| p.dir == PortDir::Out && resolve(p.name) == *net) else {
+            continue;
+        };
+        if packed.iobs.iter().any(|i| i.net == *net) {
+            continue;
+        }
+        new_iobs.push(PackedIob {
+            name: format!("obuf_{net}"),
+            loc: port.attrs.get("LOC").map(|s| s.to_string()),
+            iostandard: port.attrs.get("IOSTANDARD").map(|s| s.to_string()).unwrap_or_else(|| "LVCMOS33".to_string()),
+            drive: None,
+            slew: None,
+            port: resolve(port.name).to_string(),
+            dir: IobDir::Out,
+            net: net.clone(),
+        });
+    }
+
     packed.iobs.extend(new_iobs);
     if !rename.is_empty() {
         let r = |n: &mut String| {
