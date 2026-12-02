@@ -632,74 +632,103 @@ pub fn place(packed: &PackedIce) -> Result<PlacedIce, String> {
         }
     }
 
-    // Net -> units, for wirelength.
-    let mut net_units: HashMap<String, Vec<usize>> = HashMap::new();
+    // Nets for wirelength, in name order: the units each one touches.
+    // Nets on more than MAX_FANOUT units (clock, reset) span the design
+    // whatever the placement and are left out of the cost.
+    const MAX_FANOUT: usize = 64;
+    let mut by_name: HashMap<&str, Vec<usize>> = HashMap::new();
     for (ui, u) in units.iter().enumerate() {
         for n in &u.nets {
-            net_units.entry(n.clone()).or_default().push(ui);
+            let m = by_name.entry(n.as_str()).or_default();
+            if m.last() != Some(&ui) {
+                m.push(ui);
+            }
+        }
+    }
+    let mut names: Vec<&str> = by_name.keys().copied().collect();
+    names.sort_unstable();
+    let nets: Vec<Vec<usize>> = names
+        .iter()
+        .map(|n| by_name.remove(n).unwrap_or_default())
+        .filter(|m| (2..=MAX_FANOUT).contains(&m.len()))
+        .collect();
+    let mut unit_nets: Vec<Vec<usize>> = vec![Vec::new(); units.len()];
+    for (ni, m) in nets.iter().enumerate() {
+        for &ui in m {
+            unit_nets[ui].push(ni);
         }
     }
 
-    // 6. Simulated annealing on bounding-box half-perimeter.
-    let cost = |slots: &[Slot]| -> i64 {
-        let mut total = 0i64;
-        for members in net_units.values() {
-            if members.len() < 2 {
-                continue;
-            }
-            let (mut x0, mut x1, mut y0, mut y1) = (99i32, -99i32, 99i32, -99i32);
-            for &ui in members {
-                let s = slots[ui];
-                x0 = x0.min(s.x as i32);
-                x1 = x1.max(s.x as i32);
-                y0 = y0.min(s.y as i32);
-                y1 = y1.max(s.y as i32);
-            }
-            total += (x1 - x0) as i64 + (y1 - y0) as i64;
+    // 6. Simulated annealing on bounding-box half-perimeter, VPR-style:
+    //    moves to any free or taken cell of the unit's domain within a
+    //    range window, incremental cost, temperature and window adapted to
+    //    the acceptance rate. Integer costs and a fixed-seed generator make
+    //    it deterministic.
+    let mut slot_domain: Vec<Option<usize>> = vec![None; 34 * 34 * 8];
+    for (d, free) in domain_free.iter().enumerate() {
+        for &s in free {
+            slot_domain[slot_idx(s)] = Some(d);
         }
-        total
-    };
+    }
+    let movable: Vec<usize> = (0..units.len()).filter(|ui| !carry_slot.contains_key(ui)).collect();
+    let mut st = Anneal::new(&nets, &unit_nets, unit_slot);
     let mut rng = Rng(0x1CE40);
-    let mut cur_cost = cost(&unit_slot);
-    // Iteration budget scales with design size but stays small.
-    let iters = (units.len() * 200).clamp(2000, 60000);
-    let mut temp = 4.0f64;
-    // Units grouped by domain so swaps never cross clock partitions.
-    // Carry-chain units are fixed (their slots are locked); exclude them.
-    let mut domain_units: Vec<Vec<usize>> = vec![Vec::new(); clocks.len()];
-    for (ui, &d) in unit_domain.iter().enumerate() {
-        if carry_slot.contains_key(&ui) {
-            continue;
+    if movable.len() >= 2 && !nets.is_empty() {
+        let moves_per_temp = (movable.len() * 10).max(1000);
+        // Starting temperature: 20 x the spread of random move costs.
+        let mut deltas: Vec<f64> = Vec::new();
+        for _ in 0..movable.len().min(500) {
+            let a = movable[rng.below(movable.len())];
+            let free = &domain_free[unit_domain[a]];
+            let sa = st.slot[a];
+            deltas.push(st.apply(a, free[rng.below(free.len())]) as f64);
+            st.apply(a, sa);
         }
-        domain_units[d].push(ui);
-    }
-    for it in 0..iters {
-        let d = rng.below(clocks.len());
-        if domain_units[d].len() < 2 {
-            continue;
+        let mean = deltas.iter().sum::<f64>() / deltas.len() as f64;
+        let var = deltas.iter().map(|d| (d - mean) * (d - mean)).sum::<f64>() / deltas.len() as f64;
+        let mut temp = 20.0 * var.sqrt();
+        if std::env::var_os("HELION_ICE40_PLACE_LOG").is_some() {
+            eprintln!("place: start wirelength {}, temperature {temp:.2}", st.total);
         }
-        let a = domain_units[d][rng.below(domain_units[d].len())];
-        let b = domain_units[d][rng.below(domain_units[d].len())];
-        if a == b {
-            continue;
-        }
-        unit_slot.swap(a, b);
-        let new_cost = cost(&unit_slot);
-        let delta = new_cost - cur_cost;
-        let accept = delta <= 0
-            || {
-                let p = ((-delta as f64) / temp).exp();
-                (rng.next() % 1000) as f64 / 1000.0 < p
+        let mut range = 33.0f64;
+        while temp > 1e-3 && temp > 0.005 * st.total as f64 / nets.len() as f64 {
+            let mut accepted = 0usize;
+            for _ in 0..moves_per_temp {
+                let a = movable[rng.below(movable.len())];
+                let sa = st.slot[a];
+                let r = range as i32;
+                let x = i32::from(sa.x) + rng.below(2 * r as usize + 1) as i32 - r;
+                let y = i32::from(sa.y) + rng.below(2 * r as usize + 1) as i32 - r;
+                let lc = rng.below(8) as u8;
+                if !(0..34).contains(&x) || !(0..34).contains(&y) {
+                    continue;
+                }
+                let t = Slot { x: x as u8, y: y as u8, lc };
+                if t == sa || slot_domain[slot_idx(t)] != Some(unit_domain[a]) {
+                    continue;
+                }
+                let delta = st.apply(a, t);
+                if delta <= 0 || (rng.next() % 1_000_000) as f64 / 1e6 < exp_neg(delta as f64 / temp) {
+                    accepted += 1;
+                    st.commit(delta);
+                } else {
+                    st.apply(a, sa);
+                }
+            }
+            let rate = accepted as f64 / moves_per_temp as f64;
+            temp *= match rate {
+                r if r > 0.96 => 0.5,
+                r if r > 0.8 => 0.9,
+                r if r > 0.15 => 0.95,
+                _ => 0.8,
             };
-        if accept {
-            cur_cost = new_cost;
-        } else {
-            unit_slot.swap(a, b);
-        }
-        if it % 1000 == 999 && temp > 0.05 {
-            temp *= 0.9;
+            range = (range * (1.0 - 0.44 + rate)).clamp(1.0, 33.0);
         }
     }
+    if std::env::var_os("HELION_ICE40_PLACE_LOG").is_some() {
+        eprintln!("place: {} movable units, {} nets, wirelength {}", movable.len(), nets.len(), st.total);
+    }
+    let unit_slot = st.slot;
 
     // 7. Emit placed cells.
     for (ui, u) in units.iter().enumerate() {
@@ -738,6 +767,102 @@ pub fn place(packed: &PackedIce) -> Result<PlacedIce, String> {
     }
 
     Ok(out)
+}
+
+/// `e^-x` for `x >= 0` as `(1 - x/1024)^1024`: only IEEE add, multiply and
+/// divide, so every platform and build profile gets the same bits (libm's
+/// `exp` need not); close enough for an acceptance probability.
+fn exp_neg(x: f64) -> f64 {
+    let mut y = 1.0 - x / 1024.0;
+    if y <= 0.0 {
+        return 0.0;
+    }
+    for _ in 0..10 {
+        y *= y;
+    }
+    y
+}
+
+/// Index of a logic-cell slot in per-slot tables.
+fn slot_idx(s: Slot) -> usize {
+    (usize::from(s.x) * 34 + usize::from(s.y)) * 8 + usize::from(s.lc)
+}
+
+/// Half-perimeter of the bounding box of `units` at `slots`.
+fn hpwl(units: &[usize], slots: &[Slot]) -> i64 {
+    let (mut x0, mut x1, mut y0, mut y1) = (99i32, -99i32, 99i32, -99i32);
+    for &ui in units {
+        let s = slots[ui];
+        x0 = x0.min(i32::from(s.x));
+        x1 = x1.max(i32::from(s.x));
+        y0 = y0.min(i32::from(s.y));
+        y1 = y1.max(i32::from(s.y));
+    }
+    i64::from(x1 - x0 + y1 - y0)
+}
+
+/// Annealing state: unit slots, the slot -> unit map and per-net costs.
+struct Anneal<'a> {
+    nets: &'a [Vec<usize>],
+    unit_nets: &'a [Vec<usize>],
+    slot: Vec<Slot>,
+    at: Vec<usize>,
+    cost: Vec<i64>,
+    total: i64,
+    trial: Vec<i64>,
+    mark: Vec<u32>,
+    stamp: u32,
+    touched: Vec<usize>,
+}
+
+impl<'a> Anneal<'a> {
+    fn new(nets: &'a [Vec<usize>], unit_nets: &'a [Vec<usize>], slot: Vec<Slot>) -> Self {
+        let mut at = vec![usize::MAX; 34 * 34 * 8];
+        for (ui, &s) in slot.iter().enumerate() {
+            at[slot_idx(s)] = ui;
+        }
+        let cost: Vec<i64> = nets.iter().map(|m| hpwl(m, &slot)).collect();
+        let total = cost.iter().sum();
+        Anneal { nets, unit_nets, slot, at, trial: cost.clone(), cost, total, mark: vec![0; nets.len()], stamp: 0, touched: Vec::new() }
+    }
+
+    /// Move unit `a` to slot `t`, swapping with the unit there; returns the
+    /// cost change. The move stays applied: [`Anneal::commit`] keeps it,
+    /// the reverse move undoes it.
+    fn apply(&mut self, a: usize, t: Slot) -> i64 {
+        let sa = self.slot[a];
+        let b = self.at[slot_idx(t)];
+        self.slot[a] = t;
+        self.at[slot_idx(t)] = a;
+        self.at[slot_idx(sa)] = b;
+        if b != usize::MAX {
+            self.slot[b] = sa;
+        }
+        self.stamp += 1;
+        self.touched.clear();
+        let mut delta = 0;
+        for u in [a, b] {
+            if u == usize::MAX {
+                continue;
+            }
+            for &ni in &self.unit_nets[u] {
+                if self.mark[ni] != self.stamp {
+                    self.mark[ni] = self.stamp;
+                    self.touched.push(ni);
+                    self.trial[ni] = hpwl(&self.nets[ni], &self.slot);
+                    delta += self.trial[ni] - self.cost[ni];
+                }
+            }
+        }
+        delta
+    }
+
+    fn commit(&mut self, delta: i64) {
+        for &ni in &self.touched {
+            self.cost[ni] = self.trial[ni];
+        }
+        self.total += delta;
+    }
 }
 
 #[cfg(test)]
