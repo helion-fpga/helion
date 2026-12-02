@@ -1175,7 +1175,7 @@ impl<'a> DeviceQuery for XDevice<'a> {
 impl<'a> RouteQuery for XDevice<'a> {
     fn note_claims(&self, net: &str, wires: &[(String, String)], claimed_len: usize) {
         let mut cache = self.claim_cache.borrow_mut();
-        if cache.0 + wires.len() != claimed_len && cache.0 != usize::MAX {
+        if cache.0 != usize::MAX && cache.0 + wires.len() != claimed_len {
             // Out of step: let the next search rebuild from the full map.
             cache.0 = usize::MAX;
             return;

@@ -8,7 +8,7 @@ use super::ast::*;
 use super::dag::{Dag, N};
 use super::lower::{Drv, Flat, Latch, Port, Reg, SigInfo};
 use helion_ir::PortDir;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 pub type R<X> = Result<X, String>;
@@ -110,6 +110,18 @@ pub struct VarInfo {
     pub ty: Rc<Ty>,
 }
 
+/// True when `e` is a high-Z value: a `z` literal, a replication of one,
+/// or a concatenation of them. `x` is not `z`: its bits are 0, its xz
+/// flag is set, so the bit-and-xz test below rejects it.
+fn expr_is_all_z(e: &Expr) -> bool {
+    match e {
+        Expr::Num(n) => n.bits.iter().zip(&n.xz).all(|(b, x)| *b && *x),
+        Expr::Repl(_, items) => items.iter().all(expr_is_all_z),
+        Expr::Concat(items) => items.iter().all(expr_is_all_z),
+        _ => false,
+    }
+}
+
 pub struct Elab {
     pub dag: Dag,
     pub scopes: Vec<Scope>,
@@ -137,6 +149,13 @@ pub struct Elab {
     pub hard: Vec<super::lower::Hard>,
     /// Directories of the source files (for `$readmemh`).
     pub src_dirs: Vec<std::path::PathBuf>,
+    /// Signal ids of `inout` ports (top and submodule). Their bits read
+    /// the pad and are never driven through [`Self::drive`].
+    inout_ports: HashSet<u32>,
+    /// Tristate drive of an inout port signal: (data node, drive-enable
+    /// node). The pad is driven with `data` while `oe` is 1; a port with
+    /// no entry is never driven and stays tristated.
+    inout_drv: HashMap<u32, (N, N)>,
 }
 
 impl Elab {
@@ -164,6 +183,8 @@ impl Elab {
             mem: Default::default(),
             hard: Vec::new(),
             src_dirs: Vec::new(),
+            inout_ports: HashSet::new(),
+            inout_drv: HashMap::new(),
         };
         for m in src.modules {
             e.order.push(m.name.clone());
@@ -670,7 +691,11 @@ impl Elab {
             }
             Drv::Input => {
                 let name = s.name.clone();
-                self.err(format!("input '{name}' is assigned inside the design"))
+                if self.inout_ports.contains(&sig) {
+                    self.err(format!("inout port '{name}' is driven outside a continuous assignment: drive it with `oe ? data : 1'bz`"))
+                } else {
+                    self.err(format!("input '{name}' is assigned inside the design"))
+                }
             }
             _ => {
                 let name = super::lower::bit_name(&s.name, s.drv.len() as u32, bit);
@@ -683,6 +708,12 @@ impl Elab {
         let env = &mut super::exec::Env::default();
         let targets = self.static_targets(lhs, sc, env)?;
         let total: u32 = targets.iter().map(|t| t.2).sum();
+        // A continuous assignment to an inout port does not drive the port
+        // signal (its bits read the pad): it records the tristate drive,
+        // (data, output-enable), that lower turns into the IOBUF cell.
+        if targets.iter().any(|(sig, _, _, _)| self.inout_ports.contains(sig)) {
+            return self.inout_assign(&targets, total, rhs, sc, env);
+        }
         let v = match (targets.len(), &targets[0].3) {
             (1, Some(ty)) => self.eval_to_type(rhs, &ty.clone(), sc, env)?,
             _ => self.eval_assign(rhs, total, sc, env)?,
@@ -695,6 +726,59 @@ impl Elab {
                 self.drive(sig, lo + i, Drv::Comb(v, hi + i))?;
             }
         }
+        Ok(())
+    }
+
+    /// Value of one branch of a tristate assignment, evaluated the way
+    /// the whole right-hand side would have been.
+    fn tristate_branch(&mut self, e: &Expr, ty: &Option<Rc<Ty>>, total: u32, sc: usize, env: &mut super::exec::Env) -> R<N> {
+        match ty {
+            Some(ty) => self.eval_to_type(e, &ty.clone(), sc, env),
+            None => self.eval_assign(e, total, sc, env),
+        }
+    }
+
+    /// Record the tristate drive of one inout port from a continuous
+    /// assignment. The assignment must cover the whole port at once and
+    /// the port must have no other driver: the DAG has no wired
+    /// resolution model, so a second driver is an error, not a
+    /// resolution. Only a top-level ternary with a high-Z arm
+    /// (`oe ? data : 1'bz`) is recognized as a tristate; a high-Z
+    /// buried deeper in the expression folds to 0, exactly as it does
+    /// everywhere else in v2.
+    fn inout_assign(&mut self, targets: &[(u32, u32, u32, Option<Rc<Ty>>)], total: u32, rhs: &Expr, sc: usize, env: &mut super::exec::Env) -> R<()> {
+        let Some(&(sig, lo, w, ref ty)) = targets.first() else {
+            return self.err("assignment to an inout port has no target");
+        };
+        let name = self.sigs[sig as usize].name.clone();
+        if targets.len() != 1 || lo != 0 || w != self.sigs[sig as usize].ty.w() {
+            return self.err(format!("partial assignment to inout port '{name}' is not supported: assign the whole port at once"));
+        }
+        if self.inout_drv.contains_key(&sig) {
+            return self.err(format!("'{name}' has more than one driver"));
+        }
+        let (data, oe) = match rhs {
+            Expr::Cond(c, a, b) => {
+                let za = expr_is_all_z(a);
+                let zb = expr_is_all_z(b);
+                if za && zb {
+                    (self.dag.zero(total), self.dag.zero(1))
+                } else if zb {
+                    let data = self.tristate_branch(a, ty, total, sc, env)?;
+                    let cv = self.eval_self(c, sc, env)?;
+                    (data, self.dag.red_or(cv.n))
+                } else if za {
+                    let data = self.tristate_branch(b, ty, total, sc, env)?;
+                    let cv = self.eval_self(c, sc, env)?;
+                    let oe = self.dag.red_or(cv.n);
+                    (data, self.dag.not(oe))
+                } else {
+                    (self.tristate_branch(rhs, ty, total, sc, env)?, self.dag.bit(true))
+                }
+            }
+            _ => (self.tristate_branch(rhs, ty, total, sc, env)?, self.dag.bit(true)),
+        };
+        self.inout_drv.insert(sig, (data, oe));
         Ok(())
     }
 
@@ -929,7 +1013,14 @@ impl Elab {
                     self.sigs[id as usize].init = b.to_vec();
                 }
             }
-            if top && pd.dir == Dir::In {
+            if pd.dir == Dir::Inout {
+                self.inout_ports.insert(id);
+            }
+            if top && matches!(pd.dir, Dir::In | Dir::Inout) {
+                // An inout port reads the pad like an input; its driven
+                // side is recorded separately (see `inout_assign`) and
+                // never lands in `drv`, so reads see the pad, not the
+                // driven value.
                 for b in self.sigs[id as usize].drv.iter_mut() {
                     *b = Drv::Input;
                 }
@@ -1036,12 +1127,15 @@ impl Elab {
         for (name, dir, sig) in ports {
             let w = self.sigs[sig as usize].ty.w();
             match dir {
-                Dir::In => fp.push(Port { name, dir: PortDir::In, w, node: None, sig: Some(sig) }),
+                Dir::In => fp.push(Port { name, dir: PortDir::In, w, node: None, oe: None, sig: Some(sig) }),
                 Dir::Out => {
                     let n = self.dag.read(sig, w);
-                    fp.push(Port { name, dir: PortDir::Out, w, node: Some(n), sig: Some(sig) });
+                    fp.push(Port { name, dir: PortDir::Out, w, node: Some(n), oe: None, sig: Some(sig) });
                 }
-                Dir::Inout => return Err(format!("inout port '{name}' on the top module is not supported")),
+                Dir::Inout => {
+                    let (data, oe) = self.inout_drv.get(&sig).map(|&(d, o)| (Some(d), Some(o))).unwrap_or((None, None));
+                    fp.push(Port { name, dir: PortDir::Inout, w, node: data, oe, sig: Some(sig) });
+                }
             }
         }
         self.build_mems()?;

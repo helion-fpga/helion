@@ -162,17 +162,126 @@ fn lut_ram_cell_by_depth() {
     one(256, "RAM256X1S", "mem[wa]");
 }
 
+/// G66 guard: a falling-edge write builds as LUT RAM with IS_WCLK_INVERTED,
+/// on the root clock (the svcheck RAM models honour the parameter).
 #[test]
-fn two_write_ports_stay_in_flops() {
-    let (d, w) = synth(
-        "module a (input clk, input we, input [5:0] x, y, input [15:0] di, output [15:0] q);
-           logic [15:0] mem [0:63];
-           always_ff @(posedge clk) if (we) begin mem[x] <= di; mem[y] <= ~di; end
-           assign q = mem[x ^ y];
+fn g66_falling_edge_write_is_lut_ram() {
+    let (d, _) = synth(
+        "module lutram_negedge32x8 (input clk, input we, input [4:0] wa, input [7:0] wd, input [4:0] ra, output [7:0] rd);
+           logic [7:0] mem [0:31];
+           initial for (int i = 0; i < 32; i++) mem[i] = 8'(i * 37 + 5);
+           always_ff @(negedge clk) if (we) mem[wa] <= wd;
+           assign rd = mem[ra];
          endmodule",
     );
-    assert!(boxes(&d).is_empty());
-    assert!(w.iter().any(|w| w.contains("built from flops") && w.contains("LUT RAM needs one write port")), "{w:?}");
+    let b = boxes(&d);
+    assert_eq!(b.iter().filter(|(_, m)| m == "RAM32M").count(), 2, "32x8 register file is two RAM32M cells, got {b:?}");
+    assert!(!d.cells.iter().any(|c| matches!(c.kind, CellKind::Hff)));
+    for (cell, _) in b.iter().filter(|(_, m)| m == "RAM32M") {
+        assert_eq!(attr(&d, cell, "IS_WCLK_INVERTED"), Some("1"), "falling-edge LUT RAM inverts WCLK, got {b:?}");
+        assert_eq!(net(&d, cell, "WCLK").as_deref(), Some("clk"), "WCLK stays the root clock");
+    }
+}
+
+/// G66 guard: two write ports build as LUT RAM, not flops. Each port gets
+/// its own copy of the RAM (RAM32M); a per-byte last-writer owner register
+/// picks, per read byte, the copy written most recently, so the second port
+/// wins a same-address conflict and the ports merge byte-wise on a shared
+/// address. This replaces `two_write_ports_stay_in_flops`: the old flop
+/// behaviour was the gap.
+#[test]
+fn g66_two_write_ports_are_lut_ram() {
+    let (d, _) = synth(
+        "module lutram_2wr32x16 (input clk, input we1, input we2, input [4:0] a1, input [4:0] a2, input [4:0] ra, input [7:0] d1, input [7:0] d2, output [15:0] rd);
+           logic [15:0] mem [0:31];
+           initial for (int i = 0; i < 32; i++) mem[i] = 16'(i * 257 + 11);
+           always_ff @(posedge clk) begin
+             if (we1) mem[a1][7:0] <= d1;
+             if (we2) mem[a2][15:8] <= d2;
+           end
+           assign rd = mem[ra];
+         endmodule",
+    );
+    let b = boxes(&d);
+    assert_eq!(b.iter().filter(|(_, m)| m == "RAM32M").count(), 8, "two 32x16 copies are eight RAM32M cells, got {b:?}");
+    let ffs = d.cells.iter().filter(|c| matches!(c.kind, CellKind::Hff)).count();
+    assert_eq!(ffs, 64, "the per-byte owner is 32 addresses x 2 bytes of flops, got {ffs}");
+}
+
+/// G66 guard: a shallow two-write-port memory stays in flops. The dual
+/// LUT RAM construction (two copies plus a per-byte owner register plus a
+/// per-read copy mux) costs more LUTs than flops below depth 16, so the
+/// dual path only runs at depth 16 or deeper. Ibex pins the real case: its
+/// depth-3 RVFI trace arrays took the dual path and cost 68 packed LUTs
+/// and 2 levels of depth.
+#[test]
+fn g66_shallow_two_write_ports_stay_in_flops() {
+    let (d, _) = synth(
+        "module lutram_2wr4x16 (input clk, input we1, input we2, input [1:0] a1, input [1:0] a2, input [1:0] ra, input [7:0] d1, input [7:0] d2, output [15:0] rd);
+           logic [15:0] mem [0:3];
+           initial for (int i = 0; i < 4; i++) mem[i] = 16'(i * 257 + 11);
+           always_ff @(posedge clk) begin
+             if (we1) mem[a1][7:0] <= d1;
+             if (we2) mem[a2][15:8] <= d2;
+           end
+           assign rd = mem[ra];
+         endmodule",
+    );
+    let b = boxes(&d);
+    assert!(b.is_empty(), "a depth-4 two-port memory stays in flops, got {b:?}");
+    assert!(d.cells.iter().any(|c| matches!(c.kind, CellKind::Hff)), "the memory bits are flops");
+}
+
+/// G66 guard: a variable byte part-select write builds as LUT RAM. The
+/// written byte is chosen by sel at run time; the inference expands the
+/// slide into one write-enable per byte lane, so the write lands in the
+/// selected lane only.
+#[test]
+fn g66_variable_part_select_write_is_lut_ram() {
+    let (d, _) = synth(
+        "module lutram_partselect32x16 (input clk, input we, input sel, input [4:0] a, input [4:0] ra, input [7:0] d, output [15:0] rd);
+           logic [15:0] mem [0:31];
+           initial for (int i = 0; i < 32; i++) mem[i] = 16'(i * 257 + 11);
+           always_ff @(posedge clk) if (we) mem[a][sel * 8 +: 8] <= d;
+           assign rd = mem[ra];
+         endmodule",
+    );
+    let b = boxes(&d);
+    assert_eq!(b.iter().filter(|(_, m)| m == "RAM32M").count(), 4, "32x16 register file is four RAM32M cells, got {b:?}");
+    assert!(!d.cells.iter().any(|c| matches!(c.kind, CellKind::Hff)));
+}
+
+/// G66 guard: a memory under 64 bits builds as LUT RAM, not flops. A 16 x 1
+/// memory is one RAM32X1S; the unused INIT bits read 0.
+#[test]
+fn g66_small_memory_is_lut_ram() {
+    let (d, _) = synth(
+        "module lutram_small16x1 (input clk, input we, input [3:0] a, input d, output q);
+           logic mem [0:15];
+           initial for (int i = 0; i < 16; i++) mem[i] = 1'((i * 5 + 1) >> 2);
+           always_ff @(posedge clk) if (we) mem[a] <= d;
+           assign q = mem[a];
+         endmodule",
+    );
+    assert_eq!(boxes(&d), vec![("mem_lutram0".to_string(), "RAM32X1S".to_string())]);
+    assert!(!d.cells.iter().any(|c| matches!(c.kind, CellKind::Hff)));
+}
+
+/// G66 robustness guard: a small memory with no write port at all (a ROM)
+/// builds as LUT RAM with its write enable tied off, instead of panicking
+/// on the empty write-port list in `build_lutram`.
+#[test]
+fn g66_rom_without_write_port_is_lut_ram() {
+    let (d, _) = synth(
+        "module rom16x8 (input [3:0] a, output [7:0] q);
+           logic [7:0] rom [0:15];
+           initial for (int i = 0; i < 16; i++) rom[i] = 8'(i * 37 + 5);
+           assign q = rom[a];
+         endmodule",
+    );
+    let b = boxes(&d);
+    assert_eq!(b.iter().filter(|(_, m)| m == "RAM32M").count(), 2, "16x8 ROM is two RAM32M cells, got {b:?}");
+    assert!(!d.cells.iter().any(|c| matches!(c.kind, CellKind::Hff)));
 }
 
 /// G1 guard: PicoRV32's register file is 11 RAM32M, not ~1,000 flops
