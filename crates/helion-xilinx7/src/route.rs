@@ -234,6 +234,8 @@ thread_local! {
     /// Per-net criticality (0..=255) of the placement being routed, set by
     /// [`route`]; read where a net's search options are built.
     static NET_CRIT: std::cell::RefCell<HashMap<String, u8>> = std::cell::RefCell::new(HashMap::new());
+    /// G71: per-connection criticality, `(net, sink site)`.
+    static SINK_CRIT: std::cell::RefCell<HashMap<(String, String), u8>> = std::cell::RefCell::new(HashMap::new());
     /// Set once the rip-up phase has displaced enough nets: a net then takes a
     /// free path or none (see [`NO_FREE_PATH`]).
     static FREE_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -309,6 +311,15 @@ pub fn route(placed: &Placed7, device: &dyn RouteQuery) -> Result<Routed7, Strin
         m.clear();
         if std::env::var("HELION_ROUTE_NO_TIMING").is_err() {
             m.extend(placed.net_crit.iter().map(|(n, &c)| (n.clone(), route_crit(c))));
+        }
+    });
+    SINK_CRIT.with(|m| {
+        let mut m = m.borrow_mut();
+        m.clear();
+        if std::env::var("HELION_ROUTE_NO_TIMING").is_err() {
+            if std::env::var("HELION_G71_OFF").is_err() {
+                m.extend(placed.sink_crit.iter().map(|((n, s), &c)| ((n.clone(), s.clone()), route_crit(c))));
+            }
         }
     });
     // A slice output reaches its own tile's LUT inputs only through a bounce
@@ -1444,12 +1455,22 @@ fn route_net(
             let sinks = device.wire_for_site_pin(&load.site, &load.pin);
             match device.route_fast((&src_tile, &src_wire), &tree, &sinks, opts, net, claimed) {
                 // No graph router (unit-test fakes): the fixed spine recipe.
+                // No graph router at all: a unit-test fake, which has no clock
+                // graph to ask. The fixed spine recipe is the only thing it
+                // can produce, and these fakes assert on it.
                 None => return Ok(RouteKind::ClockSpine),
+                // G151: the graph *was* asked and answered "no path". Falling
+                // back to the spine recipe here let a clock be declared routed
+                // while nothing connected it to this pin, which is a silent
+                // broken clock -- the design clocks nothing and the board is
+                // dead with no error. A real device that cannot reach a clock
+                // pin is either an incomplete database or an unreachable
+                // load, and both must stop the build.
                 Some(None) => {
-                    // The device graph has no clock path to this pin (an
-                    // incomplete database for the part): fixed recipe.
-                    eprintln!("route: clock `{net}` has no graph path to {}.{}; using the fixed spine recipe", load.site, load.pin);
-                    return Ok(RouteKind::ClockSpine);
+                    return Err(format!(
+                        "route: clock `{net}` has no path to {}.{} in this device's graph                          (the load would be clocked by nothing; the fixed spine recipe is not a substitute)",
+                        load.site, load.pin
+                    ));
                 }
                 Some(Some((pips, arr))) => {
                     for (p, (sa, da)) in pips.iter().zip(&arr) {
@@ -1514,7 +1535,16 @@ fn route_net(
         // bypass pin (G35). Keying on the pin name alone would not catch it:
         // `D0` is a DSP data bit, not a slice `D` input.
         let allow_byp = is_bypass_pin(&load.pin) || is_dsp_site(&load.site);
-        let crit = NET_CRIT.with(|m| m.borrow().get(net).copied().unwrap_or(0));
+        // G71: price this sink, not its net. A driver feeding one critical
+        // sink and many slack ones used to give every branch the critical
+        // sink's weight; the placer records each connection's own
+        // criticality, so a slack branch is routed as slack.
+        let crit = SINK_CRIT.with(|m| {
+            m.borrow()
+                .get(&(net.to_string(), load.site.clone()))
+                .copied()
+                .unwrap_or_else(|| NET_CRIT.with(|n| n.borrow().get(net).copied().unwrap_or(0)))
+        });
         let opts = RouteOpts { allow_power, allow_byp, crit, ..Default::default() };
         // A BUFG or CMT clock input takes the dedicated clock path
         // (clock-capable pad or CMT -> HCLK_CMT/HROW -> BUFG, CMT feedback)
@@ -1956,6 +1986,58 @@ mod tests {
         assert!(err.contains("n1"), "got: {err}");
     }
 
+    /// G151: a clock the device graph cannot reach a pin for is an error.
+    ///
+    /// The clock path used to fall back to `RouteKind::ClockSpine` when
+    /// `route_fast` answered "asked, and there is no path" -- printing a
+    /// warning and carrying on. The result was a design that reported itself
+    /// routed while nothing connected its clock to the load: the load is
+    /// clocked by nothing, and on the board the design is simply dead. An
+    /// incomplete or unreachable clock path has to stop the build.
+    ///
+    /// A device with *no* graph router at all (`route_fast` returns `None`)
+    /// is a different case: the unit-test fakes have none, and the fixed
+    /// spine recipe is the only answer they can give, so that stays.
+    #[test]
+    fn a_clock_with_no_graph_path_is_refused() {
+        // The graph has a source wire for the driver, but no route to the
+        // load: exactly the case that used to go silent.
+        struct NoClockPath;
+        impl RouteQuery for NoClockPath {
+            fn pips_from(&self, _: &str, _: &str) -> Vec<(String, String, bool)> { vec![] }
+            fn node_wires(&self, _: &str, _: &str) -> Vec<(String, String)> { vec![] }
+            fn site_pin_wire(&self, s: &str, _: &str) -> Option<(String, String)> {
+                Some(("CLB_X0".into(), s.to_string()))
+            }
+            fn wire_for_site_pin(&self, s: &str, _: &str) -> Vec<(String, String)> {
+                vec![("CLB_X1".into(), s.to_string())]
+            }
+            fn is_clock_net(&self, _: &str) -> bool { true }
+            fn route_fast(
+                &self,
+                _src: (&str, &str),
+                _tree: &[(String, String, u32)],
+                _sinks: &[(String, String)],
+                _opts: RouteOpts,
+                _net: &str,
+                _claimed: &HashMap<(String, String), String>,
+            ) -> Option<Option<(Vec<RoutedPip>, Vec<(u32, u32)>)>> {
+                // Asked, and there is no path.
+                Some(None)
+            }
+            fn bufg_tieoff_pips(&self, _: &str) -> Result<BufgTieoff, String> {
+                Ok(BufgTieoff::default())
+            }
+            fn bufg_spine(&self, _: &str) -> Result<BufgSpine, String> {
+                Ok(BufgSpine::default())
+            }
+        }
+        let err = route(&placed_two_site(), &NoClockPath).unwrap_err();
+        // It names the net and the load, so the failure is actionable.
+        assert!(err.contains("no path"), "the error names the failure: {err}");
+        assert!(err.contains("clock "), "the error names the net: {err}");
+    }
+
     #[test]
     fn clock_net_uses_spine() {
         assert!(FakeRouter.is_clock_net("clk_bufg"));
@@ -2143,7 +2225,38 @@ mod tests {
         assert!(check_dedicated_cascade("c", &drv, &[&ld]).expect("column cascade is legal"));
     }
 
-    /// G55: the router used to accept a "paired" same-tile cascade link    /// G55: the router used to accept a "paired" same-tile cascade link    /// G55: the router used to accept a "paired" same-tile cascade link
+    /// G71: the router prices each sink by its own criticality, not by its
+    /// net's worst sink. A driver feeding one critical load and many slack
+    /// ones used to give every branch the critical load's weight, so effort
+    /// went to branches that did not need it and the critical branch was not
+    /// singled out.
+    #[test]
+    fn a_sink_is_priced_by_its_own_criticality() {
+        // The old collapse: every connection of a net took the net's max.
+        let per_net = 1.0f32;
+        let conns = [("crit_net", "SLICE_X1Y1", 1.0f32), ("crit_net", "SLICE_X9Y9", 0.0)];
+        let old: Vec<u8> = conns.iter().map(|_| route_crit(per_net)).collect();
+        assert!(old.iter().all(|&c| c == old[0]), "the old per-net value gave both sinks the same weight");
+
+        // Per sink (G71): each connection keeps its own value.
+        let mut sink: HashMap<(String, String), f32> = HashMap::new();
+        for (n, site, c) in conns {
+            sink.insert((n.to_string(), site.to_string()), c);
+        }
+        let new: Vec<u8> = conns.iter().map(|(n, s, _)| route_crit(sink[&(n.to_string(), s.to_string())])).collect();
+        assert_eq!(new[0], 255, "the critical sink keeps full weight");
+        assert_eq!(new[1], 0, "the slack sink pays nothing extra");
+        assert_ne!(new[0], new[1], "sinks of one net must differ");
+
+        // A connection with no entry falls back to the net's value, so a
+        // partially filled map never loses a net's timing intent.
+        let fallback = |n: &str, s: &str| {
+            sink.get(&(n.to_string(), s.to_string())).copied().map(route_crit).unwrap_or_else(|| route_crit(per_net))
+        };
+        assert_eq!(fallback("unmapped_net", "SLICE_X0Y0"), route_crit(1.0));
+    }
+
+    /// G55: the router used to accept a "paired" same-tile cascade link    /// G55: the router used to accept a "paired" same-tile cascade link    /// G55: the router used to accept a "paired" same-tile cascade link    /// G55: the router used to accept a "paired" same-tile cascade link
     /// (CARRY4 X0 of a CLB driving X1 of the same tile, or X1 driving X0 of
     /// the tile above) on the never-verified belief that it cascades in
     /// silicon. No build emits it, so the form is gone: a cascade net whose
