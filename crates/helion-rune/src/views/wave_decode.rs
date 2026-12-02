@@ -675,22 +675,22 @@ fn decoder_card(s: &AppState, k: usize, d: &Decoder, t: &VivadoTheme) -> El {
                         .font(VivadoTheme::FONT_TITLE)
                         .color(t.text),
                 )
-                .child(
-                    el().grow(1.0).min_w(0.0).child(
-                        text(status.0.clone())
-                            .key(format!("wave-dec-{id}-status"))
-                            .font(crate::views::cad::FONT_PIN)
-                            .color(status.1)
-                            .truncate()
-                            .help_when_truncated(status.0),
-                    ),
-                )
+                .child(el().grow(1.0))
                 .child(
                     small_btn(format!("wave-dec-{id}-remove"), "✕", t, None, move |s| {
                         remove_decoder(s, id)
                     })
                     .label(format!("Remove {} decoder", d.kind.label())),
                 ),
+        )
+        // The status (span count, or what still needs mapping) gets its own
+        // full-width line and wraps, so a long hint is never cut off.
+        .child(
+            text(status.0)
+                .key(format!("wave-dec-{id}-status"))
+                .font(crate::views::cad::FONT_PIN)
+                .color(status.1)
+                .wrap(),
         );
     for (r, role) in d.kind.roles().iter().enumerate() {
         card = card.child(
