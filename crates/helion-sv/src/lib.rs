@@ -23328,9 +23328,9 @@ fn synth_rtl_inner(rtl: &Rtl, is_top: bool) -> Result<Design, String> {
         // Coverage: a capped module still gets its small whole-RHS
         // multiplies as LUTs (the same lowering step 1 applies), instead
         // of a DSP per NBA or a dropped assign. Wide forms keep the
-        // emit_mac27 behaviour below; embedded (mux-wrapped) multiplies
-        // in a capped module are not spliced here, so they keep the DSP
-        // path, as before.
+        // emit_mac27 behaviour below, except a mux-wrapped form, which
+        // the DSP emitter cannot wire (it would drop the select), so it
+        // lowers to LUTs here through the Mux arm (G128 residual).
         let cap_wmap = ug901::mul_wmap(&rtl_owned);
         let mut cap_tag = 0usize;
         for (lhs, bit, rhs) in &rtl_owned.nbas {
@@ -27795,12 +27795,129 @@ endmodule
         }
     }
 
-    // NOTE (G128, still open): a mux-wrapped wide MAC (`q <= sel ? a*b + c
-    // : 0`) is not covered here. The gate now refuses Mux roots, so it no
-    // longer gets a DSP that drops the select, but the whole-mul matcher
-    // has no Mux arm, so a capped module still drops the assignment
-    // instead of lowering it. Fixing that needs a Mux arm in the matcher
-    // plus the cap exemption, which is a follow-up, not this row.
+    // G128 residual: a mux-wrapped wide MAC (`q = sel ? a*b + c : 0`).
+    // Before the Mux arm the matcher returned None, so the module capped
+    // on the mux-wrapped MAC itself and the cap path dropped the
+    // assignment (q undriven, 0 cells). The Mux arm exempts the module
+    // from the cap and lowers the form to LUTs: the MAC to a temp bus,
+    // then a per-bit AND with the select.
+    #[test]
+    fn g128_mux_wrapped_mac_16x16_lowers_to_luts_with_values() {
+        let src = r#"
+module t(input [15:0] a, input [15:0] b, input [31:0] c, input sel, output [31:0] q);
+  assign q = sel ? a * b + c : 0;
+endmodule
+"#;
+        let mut d = synth_sv(src, "t.sv").expect("synth");
+        assert_eq!(d.attrs.get("FLATTEN_CAP"), None, "the mux-wrapped MAC must not cap the module");
+        let (luts, carry4s, hffs, dsps) = g126_counts(&d);
+        assert_eq!(dsps, 0, "mux-wrapped wide MAC must not use a DSP (it would drop the select)");
+        assert_eq!(hffs, 0, "combinational mux-wrapped MAC has no flops");
+        assert_eq!(luts, 320, "mux-wrapped wide MAC is 320 LUTs, got {luts}");
+        assert_eq!(carry4s, 68, "mux-wrapped wide MAC is 68 Carry4, got {carry4s}");
+        g126_bit_blast_ports(&mut d);
+        let mut sim = helion_sim::Sim::new(&d);
+        for (a, b, c, sel) in [
+            (3u64, 5u64, 7u64, 1u64),
+            (3u64, 5u64, 7u64, 0u64),
+            (0x1234u64, 0x5678u64, 0x1111u64, 1u64),
+            (0x1234u64, 0x5678u64, 0x1111u64, 0u64),
+            (0xffffu64, 0xffffu64, 0xffff_ffffu64, 1u64),
+        ] {
+            g126_drive(&mut sim, "a", 16, a);
+            g126_drive(&mut sim, "b", 16, b);
+            g126_drive(&mut sim, "c", 32, c);
+            g126_drive(&mut sim, "sel", 1, sel);
+            let got = g126_sample(&sim, "q", 32).expect("q must be driven");
+            let want = if sel == 1 {
+                a.wrapping_mul(b).wrapping_add(c) & 0xffff_ffff
+            } else {
+                0
+            };
+            assert_eq!(got, want, "mux MAC: sel={sel} {a}*{b} + {c} = {want:#x}, sim gave {got:#x}");
+        }
+    }
+
+    #[test]
+    fn g128_mux_wrapped_mac_16x16_in_capped_module_has_values() {
+        // The module is capped by the leftover `r` cone, but the
+        // mux-wrapped wide MAC `q` must still lower to LUTs in the cap
+        // path instead of being dropped with the module.
+        let src = r#"
+module m(input [15:0] a, input [15:0] b, input [31:0] c, input sel,
+  input [15:0] x, input [15:0] y, input [15:0] z, input [15:0] w, input [31:0] v,
+  output [31:0] q, output [31:0] r);
+  assign q = sel ? a * b + c : 0;
+  assign r = (x * y) + (z * w) + v;
+endmodule
+"#;
+        let mut d = synth_sv(src, "m.sv").expect("synth");
+        assert_eq!(d.attrs.get("FLATTEN_CAP"), Some("1"), "the leftover cone must still cap the module");
+        let (luts, carry4s, hffs, dsps) = g126_counts(&d);
+        assert_eq!(dsps, 0, "capped mux-wrapped wide MAC must not use a DSP");
+        assert_eq!(hffs, 0, "capped mux-wrapped wide MAC has no flops");
+        assert_eq!(luts, 320, "capped mux-wrapped wide MAC is 320 LUTs, got {luts}");
+        assert_eq!(carry4s, 68, "capped mux-wrapped wide MAC is 68 Carry4, got {carry4s}");
+        g126_bit_blast_ports(&mut d);
+        let mut sim = helion_sim::Sim::new(&d);
+        for (a, b, c, sel) in [
+            (3u64, 5u64, 7u64, 1u64),
+            (3u64, 5u64, 7u64, 0u64),
+            (0x1234u64, 0x5678u64, 0x1111u64, 1u64),
+            (0x1234u64, 0x5678u64, 0x1111u64, 0u64),
+            (0xffffu64, 0xffffu64, 0xffff_ffffu64, 1u64),
+        ] {
+            g126_drive(&mut sim, "a", 16, a);
+            g126_drive(&mut sim, "b", 16, b);
+            g126_drive(&mut sim, "c", 32, c);
+            g126_drive(&mut sim, "sel", 1, sel);
+            let got = g126_sample(&sim, "q", 32).expect("q must be driven");
+            let want = if sel == 1 {
+                a.wrapping_mul(b).wrapping_add(c) & 0xffff_ffff
+            } else {
+                0
+            };
+            assert_eq!(got, want, "capped mux MAC: sel={sel} {a}*{b} + {c} = {want:#x}, sim gave {got:#x}");
+        }
+    }
+
+    #[test]
+    fn g128_mux_wrapped_mac_swapped_16x16_has_values() {
+        // The swapped data mux (`sel ? 0 : a*b + c`) is the same form
+        // with the select inverted: `!sel ? bit : 0`. It must lower to
+        // LUTs with exact values, not be dropped.
+        let src = r#"
+module t(input [15:0] a, input [15:0] b, input [31:0] c, input sel, output [31:0] q);
+  assign q = sel ? 0 : a * b + c;
+endmodule
+"#;
+        let mut d = synth_sv(src, "t.sv").expect("synth");
+        assert_eq!(d.attrs.get("FLATTEN_CAP"), None, "the swapped mux-wrapped MAC must not cap the module");
+        let (luts, _, hffs, dsps) = g126_counts(&d);
+        assert_eq!(dsps, 0, "swapped mux-wrapped wide MAC must not use a DSP");
+        assert_eq!(hffs, 0, "combinational swapped mux-wrapped MAC has no flops");
+        assert!(luts > 0, "swapped mux-wrapped wide MAC must lower to LUTs, got {luts}");
+        g126_bit_blast_ports(&mut d);
+        let mut sim = helion_sim::Sim::new(&d);
+        for (a, b, c, sel) in [
+            (3u64, 5u64, 7u64, 1u64),
+            (3u64, 5u64, 7u64, 0u64),
+            (0x1234u64, 0x5678u64, 0x1111u64, 1u64),
+            (0x1234u64, 0x5678u64, 0x1111u64, 0u64),
+        ] {
+            g126_drive(&mut sim, "a", 16, a);
+            g126_drive(&mut sim, "b", 16, b);
+            g126_drive(&mut sim, "c", 32, c);
+            g126_drive(&mut sim, "sel", 1, sel);
+            let got = g126_sample(&sim, "q", 32).expect("q must be driven");
+            let want = if sel == 0 {
+                a.wrapping_mul(b).wrapping_add(c) & 0xffff_ffff
+            } else {
+                0
+            };
+            assert_eq!(got, want, "swapped mux MAC: sel={sel} {a}*{b} + {c} = {want:#x}, sim gave {got:#x}");
+        }
+    }
 
     #[test]
     fn cov_cap_path_small_mac_maps_to_luts() {
