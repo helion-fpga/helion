@@ -1028,9 +1028,21 @@ fn timing_graph<'a>(
     for l in &packed.luts {
         let Some(&(site, bel)) = lut_at.get(l.name.as_str()) else { continue };
         let Some(at) = loc(site, bel) else { continue };
-        let ins = l.input_nets.iter().flatten().map(|n| (id(n), false)).collect();
-        let outs = std::iter::once(&l.output_net).chain(packed.lut62_o5.get(&l.name)).map(|n| id(n)).collect();
-        cells.push(TCell { ins, outs, loc: at, delay: LUT_PS as i64 });
+        // A LUT6_2 is two cells: each output reads only its own pins (a
+        // shared pin list makes loops the logic does not have).
+        match packed.lut62_o5.get(&l.name).filter(|o| **o != format!("{}__o5", l.name)) {
+            Some(o5) => {
+                let (p6, p5) = crate::pack::lut62_pins(l);
+                for (pins, out) in [(p6, &l.output_net), (p5, o5)] {
+                    let ins = (0..6).filter(|&k| pins[k]).filter_map(|k| l.input_nets[k].as_deref()).map(|n| (id(n), false)).collect();
+                    cells.push(TCell { ins, outs: vec![id(out)], loc: at, delay: LUT_PS as i64 });
+                }
+            }
+            None => {
+                let ins = l.input_nets.iter().flatten().map(|n| (id(n), false)).collect();
+                cells.push(TCell { ins, outs: vec![id(&l.output_net)], loc: at, delay: LUT_PS as i64 });
+            }
+        }
     }
     for c in &packed.carries {
         let Some(at) = carry_at.get(c.name.as_str()).and_then(|s| loc(s, "")) else { continue };

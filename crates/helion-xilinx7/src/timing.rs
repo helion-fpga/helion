@@ -760,23 +760,27 @@ pub fn analyze_clocks_async(
 }
 
 /// G72: each LUT6_2's O5 output as a LUT of its own, `{host}/O5`, on the
-/// host's site and BEL (inputs I0..I4, INIT[31:0]), so every pass finds
-/// the O5 net's driver; `arrival` charges it the O5 arcs.
+/// host's site and BEL (INIT[31:0]), so every pass finds the O5 net's
+/// driver; `arrival` charges it the O5 arcs. Each half keeps only the
+/// pins it depends on (`pack::lut62_pins`).
 fn with_o5_luts(routed: &Routed7) -> Routed7 {
     let mut r = routed.clone();
     let p = &mut r.placed;
     let add: Vec<_> = crate::pack::paired_o5(&p.packed)
         .filter_map(|(h, o5)| {
-            let l = p.packed.luts.iter().find(|l| l.name == h)?;
+            let i = p.packed.luts.iter().position(|l| l.name == h)?;
             let pl = p.luts.iter().find(|l| l.name == h)?;
+            let l = &p.packed.luts[i];
+            // Each output reads only the pins its half depends on.
+            let (o6_pins, o5_pins) = crate::pack::lut62_pins(l);
+            let keep = |on: [bool; 6]| std::array::from_fn(|k| l.input_nets[k].clone().filter(|_| on[k]));
             let (name, init) = (format!("{h}/O5"), l.init & 0xFFFF_FFFF);
-            let mut input_nets = l.input_nets.clone();
-            input_nets[5] = None;
-            let packed = crate::pack::PackedLut { name: name.clone(), init, input_nets, output_net: o5.to_string() };
-            Some((packed, crate::place::PlacedLut { name, init, ..pl.clone() }))
+            let packed = crate::pack::PackedLut { name: name.clone(), init, input_nets: keep(o5_pins), output_net: o5.to_string() };
+            Some((i, keep(o6_pins), packed, crate::place::PlacedLut { name, init, ..pl.clone() }))
         })
         .collect();
-    for (a, b) in add {
+    for (i, o6_ins, a, b) in add {
+        p.packed.luts[i].input_nets = o6_ins;
         p.packed.luts.push(a);
         p.luts.push(b);
     }
@@ -2026,6 +2030,37 @@ mod tests {
     /// switching (299 ps beside 124 ps on the same LUT4); the last arrival
     /// still pays `LUT_PS`. Guards the G124/G7 fix that replaced one LUT delay
     /// for every input.
+    /// G72: a LUT6_2's two outputs are timed apart. The pair shares pins p
+    /// (O5 reads it) and x (O6 reads it), and x is made from O5 by another
+    /// LUT, so one cell reading both pins would be a loop the logic does not
+    /// have. O5 is charged its own arc, and the LUT reading O5 the xMUX arc.
+    #[test]
+    fn lut62_outputs_are_timed_on_their_own_pins() {
+        let ff = |name: &str, d: &str, q: &str| crate::pack::PackedFf {
+            name: name.into(), d_net: d.into(), q_net: q.into(), clk_net: "clk".into(),
+            ce_net: None, sr_net: None, init: false, srval: false, sr_async: false,
+        };
+        let pff = |name: &str, bel: &str| crate::place::PlacedFf { name: name.into(), tile: "CLBLL_L_X0Y0".into(), site: "SLICE_X0Y0".into(), bel: bel.into() };
+        let plut = |name: &str, x: i32| crate::place::PlacedLut { name: name.into(), init: 0, tile: format!("CLBLL_L_X{x}Y0"), site: format!("SLICE_X{x}Y0"), bel: "A6LUT".into() };
+        let mut r = Routed7::default();
+        let p = &mut r.placed;
+        p.packed.ffs = vec![ff("s", "qt", "p"), ff("t", "y", "qt")];
+        p.ffs = vec![pff("s", "BFF"), pff("t", "CFF")];
+        p.packed.luts = vec![
+            // O6 (INIT[63:32]) = I1 = x, O5 (INIT[31:0]) = I0 = p.
+            crate::pack::PackedLut { name: "h".into(), init: 0xCCCC_CCCC_AAAA_AAAA, input_nets: [Some("p".into()), Some("x".into()), None, None, None, None], output_net: "y".into() },
+            crate::pack::PackedLut { name: "m".into(), init: 2, input_nets: [Some("o5".into()), None, None, None, None, None], output_net: "x".into() },
+        ];
+        p.luts = vec![plut("h", 0), plut("m", 2)];
+        p.packed.dual_luts.insert("h".into());
+        p.packed.lut62_o5.insert("h".into(), "o5".into());
+        let a = analyze_clocks(&r, &|_| Some(10_000)).expect("no loop through a LUT6_2");
+        let step = |what: &str| a.worst_path.iter().position(|s| s.what.starts_with(what)).unwrap_or_else(|| panic!("{what} not in {:?}", a.worst_path));
+        let (o5, m) = (step("h/O5 (LUT"), step("m (LUT"));
+        let arc = |i: usize| a.worst_path[i].arrival_ps - a.worst_path[i - 1].arrival_ps - a.worst_path[i].wire_ps;
+        assert_eq!((arc(o5), arc(m)), (LUT_O5_PS[0], LUT_XMUX_PS), "{:?}", a.worst_path);
+    }
+
     #[test]
     fn a_lut_charges_the_second_input() {
         let ff = |name: &str, d: &str, q: &str| crate::pack::PackedFf {
