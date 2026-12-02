@@ -8,8 +8,9 @@
 //! `<prefix>_helion_endpoints.tsv`: clock, endpoint, site, slack (ps); and
 //! `<prefix>_helion_worst.tsv`: the worst path, one step a line (arrival,
 //! routed wire into the step, what); and `<prefix>_helion_resources.tsv`:
-//! the view's utilization rows (G103), with the carry route-through LUTs
-//! the rows leave out and the exported netlist keeps as LUT cells.
+//! the view's utilization rows (G103), with what the export changes: the
+//! carry route-through LUTs the rows leave out and the export keeps as LUT
+//! cells, and the constant LUTs the export ties off.
 
 use std::fmt::Write;
 
@@ -41,8 +42,34 @@ fn main() {
     for row in &v.resources {
         let _ = writeln!(r, "{}\t{}\t{}", row.name, row.used, row.available);
     }
-    let rt = helion_targets::xdc_flow::carry_route_throughs(&b.routed.placed.packed).len();
-    let _ = writeln!(r, "carry route-through LUTs\t{rt}\t0");
+    // The export is not the view's netlist cell for cell: it keeps the carry
+    // route-through LUTs as LUT cells and ties constant LUTs off (no cell).
+    // Count both, by physical LUT (site, letter) as Vivado does, from the
+    // export's own placement, so a comparison of Vivado's utilization of the
+    // export can tell counting from netlist differences.
+    let rt = helion_targets::xdc_flow::carry_route_throughs(&b.routed.placed.packed);
+    let view: std::collections::HashSet<(String, char)> =
+        b.routed.placed.luts.iter().filter(|l| !rt.contains(&l.name)).map(|l| (l.site.clone(), l.bel.chars().next().unwrap_or('A'))).collect();
+    let (mut loc, mut bel) = (std::collections::HashMap::new(), std::collections::HashMap::new());
+    for l in std::fs::read_to_string(format!("{prefix}.xdc")).unwrap().lines() {
+        let f: Vec<&str> = l.split_whitespace().collect();
+        if let ["set_property", k @ ("LOC" | "BEL"), v, "[get_cells", c] = f[..] {
+            let m = if k == "LOC" { &mut loc } else { &mut bel };
+            m.insert(c.trim_end_matches(']').to_string(), v.to_string());
+        }
+    }
+    let export: std::collections::HashSet<(String, char)> = bel
+        .iter()
+        .filter(|(_, v)| v.len() == 5 && v.ends_with("LUT"))
+        .filter_map(|(c, v)| Some((loc.get(c)?.clone(), v.chars().next()?)))
+        .collect();
+    let export_slices: std::collections::HashSet<&String> = loc.values().filter(|s| s.starts_with("SLICE")).collect();
+    let tied: Vec<&(String, char)> = view.difference(&export).collect();
+    let tied_slices: std::collections::HashSet<&String> = tied.iter().map(|p| &p.0).filter(|s| !export_slices.contains(s)).collect();
+    let _ = writeln!(r, "carry route-through LUTs\t{}\t0", rt.len());
+    let _ = writeln!(r, "export LUTs the view leaves out\t{}\t0", export.difference(&view).count());
+    let _ = writeln!(r, "view LUTs the export ties off\t{}\t0", tied.len());
+    let _ = writeln!(r, "view slices the export ties off\t{}\t0", tied_slices.len());
     std::fs::write(format!("{prefix}_helion_resources.tsv"), r).unwrap();
     eprintln!("timing_dump: {} endpoints, WNS {} ps", t.endpoint_slacks.len(), t.wns_ps);
 }
