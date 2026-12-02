@@ -41,6 +41,9 @@ pub struct VivadoFiles {
     pub tcl_fixed: String,
     /// Helion net -> the net name in the exported Verilog.
     pub net_names: HashMap<String, String>,
+    /// Helion nets the export ties to a constant (a LUT with no signal
+    /// input): Vivado drives their loads from its own tie-offs.
+    pub tied: HashSet<String>,
 }
 
 /// `<base>_routes.tcl` for `tcl_fixed`: one `{net {pips}}` entry per net
@@ -48,14 +51,16 @@ pub struct VivadoFiles {
 /// the number of routed nets the export has no name for (must be 0).
 /// A clock buffer's output stays with Vivado's clock router: Helion's spine
 /// pips skip nodes a route string must name (Vivado: "Did not find node
-/// resource ... downhill from ... BUFGCTRL0_O" on blinky's clk_bufg).
+/// resource ... downhill from ... BUFGCTRL0_O" on blinky's clk_bufg), and so
+/// do the loads of a net the export ties to a constant (`tied`: no such net
+/// in Vivado's netlist, "no net const0" on the OLED demo).
 pub fn fixed_routes(f: &VivadoFiles, routed: &crate::route::Routed7) -> (String, usize) {
     let mut s = String::from("# Helion's routes for FIXED_ROUTE: {net {{tile src_wire dst_wire} ...}}. Generated; do not edit.\nset helion_routes {\n");
     let mut unnamed = 0;
     let clocks: HashSet<&str> = routed.placed.packed.bufgs.iter().map(|b| b.out_net.as_str()).collect();
     for rn in &routed.nets {
         let crate::route::RouteKind::Pips(pips) = &rn.kind else { continue };
-        if clocks.contains(rn.net.as_str()) {
+        if clocks.contains(rn.net.as_str()) || f.tied.contains(&rn.net) {
             continue;
         }
         let Some(name) = f.net_names.get(&rn.net) else {
@@ -151,6 +156,7 @@ struct Out {
     body: String,
     place: String,
     unplaced: Vec<String>,
+    tied: HashSet<String>,
 }
 
 impl Out {
@@ -244,6 +250,7 @@ pub fn export(
         body: String::new(),
         place: String::new(),
         unplaced: Vec::new(),
+        tied: HashSet::new(),
     };
 
     // Ports: names from the source netlist, widths from the bits Helion
@@ -330,6 +337,7 @@ pub fn export(
             if pins.is_empty() {
                 // A constant: Vivado ties it off; there is no cell to place.
                 let _ = writeln!(o.body, "  assign {y} = 1'b{};", init & 1);
+                o.tied.insert(out_net);
                 continue;
             }
             let c = o.cell(&cell);
@@ -779,7 +787,7 @@ pub fn export(
         t
     };
     let net_names = o.names.map.iter().filter_map(|(k, v)| k.strip_prefix("n:").map(|n| (n.to_string(), v.clone()))).collect();
-    Ok(VivadoFiles { verilog: v, xdc: x, tcl: script(1), tcl_noroute: script(0), tcl_fixed: script(2), net_names })
+    Ok(VivadoFiles { verilog: v, xdc: x, tcl: script(1), tcl_noroute: script(0), tcl_fixed: script(2), net_names, tied: o.tied })
 }
 
 /// Source-netlist pins of each cell: cell -> [(pin, net)].
@@ -964,6 +972,8 @@ mod tests {
         let mut packed = Packed7::default();
         // A dual LUT: O6 = a ^ q (propagate), O5 = a (generate).
         packed.luts.push(lut(0x6666_6666_AAAA_AAAA, [Some("a"), Some("q"), None, None, None, None], "s0"));
+        // A LUT with no signal input: a constant the export ties off.
+        packed.luts.push(lut(0, [None; 6], "const0"));
         packed.dual_luts.insert("s0_lut".into());
         packed.carries.push(PackedCarry {
             name: "c0".into(),
@@ -1053,6 +1063,7 @@ mod tests {
                 // A BUFG output Helion routed with pips is still Vivado's to route.
                 RoutedNet7 { net: "clk_bufg".into(), kind: RouteKind::Pips(vec![pip("CLK_BUFG_BOT_R_X87Y48", "CLK_BUFG_BUFGCTRL0_O", "CLK_BUFG_CK_GCLK0")]) },
                 RoutedNet7 { net: "not_exported".into(), kind: RouteKind::Pips(vec![pip("INT_L_X0Y0", "A", "B")]) },
+                RoutedNet7 { net: "const0".into(), kind: RouteKind::Pips(vec![pip("CLBLM_L_X12Y17", "CLBLM_IMUX5", "CLBLM_L_A6")]) },
             ],
             placed: placed.clone(),
             ..Default::default()
@@ -1060,6 +1071,7 @@ mod tests {
         let (text, unnamed) = fixed_routes(&f, &routed);
         assert!(text.contains("  {q {{INT_L_X2Y3 LOGIC_OUTS4 NR1BEG0} {INT_L_X2Y4 NR1END0 IMUX_L5}}}\n"), "{text}");
         assert!(!text.contains("clk_bufg"), "clock spines stay with Vivado's router");
+        assert!(v.contains("assign const0 = 1'b0;") && !text.contains("const0"), "a tied net is Vivado's to drive: {text}");
         assert_eq!(unnamed, 1, "a routed net the export never named is counted");
     }
 }
