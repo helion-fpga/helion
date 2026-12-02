@@ -393,6 +393,14 @@ pub struct Placed7 {
     /// the worst of its connections; see `place_sa`). The router lets
     /// critical nets pay less for congested wires (G71).
     pub net_crit: HashMap<String, f32>,
+    /// G71: the same criticality per *connection*, `(net, site)`, because a
+    /// net's sinks are not equally critical. `net_crit` kept only the worst
+    /// connection of each net, so a driver feeding one critical sink and
+    /// twenty slack ones gave every branch the critical sink's weight, and
+    /// the router spent its effort on branches that did not need it. The
+    /// router prices each sink from this map and falls back to `net_crit`
+    /// when a connection has no entry.
+    pub sink_crit: HashMap<(String, String), f32>,
 }
 
 /// FF control set: CLK, CE, SR nets and SR mode. Slice-wide in 7-series.
