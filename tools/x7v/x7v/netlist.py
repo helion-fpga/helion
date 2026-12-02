@@ -510,7 +510,7 @@ def model_slice(x: Extractor, s: Site, nl: Netlist):
         L.append(f"wire {n('F7A')} = {X('A')} ? {n('A')} : {n('B')};")
         L.append(f"wire {n('F7B')} = {X('C')} ? {n('C')} : {n('D')};")
         L.append(f"wire {n('F8')} = {X('B')} ? {n('F7A')} : {n('F7B')};")
-        x.warnings.append(f"{s.name}: F7/F8 mux used (polarity not yet validated against Vivado)")
+        # F7/F8 polarity is validated against Vivado's silicon encoding by tests/muxf_probe.py (G169).
     # flip-flops
     ffs = [c for c in LETTERS if any(f.startswith(f"{c}FF") for f in F)]
     ff5 = [c for c in LETTERS if any(f.startswith(f"{c}5FF") for f in F)]
