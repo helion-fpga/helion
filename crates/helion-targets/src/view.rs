@@ -335,8 +335,8 @@ pub fn congestion_level(grid: &BTreeMap<(u32, u32), (u32, u32)>, threshold_pct: 
 /// pair), against the wires of that direction it can drive or hold. Only
 /// the 7-series has a vendor cut-point: the floor of Vivado's routed
 /// congestion table ("less than 85% congestion are not reported"). The
-/// other families have no vendor metric, so each takes the same 15% of
-/// headroom on its own per-track measure; their congested test designs
+/// other families have no vendor metric: iCE40 and ECP5 thresholds are
+/// measured ceilings on their own per-track measure, HL10 keeps 85%; their congested test designs
 /// (`family_congestion`, and HL10 in `helion-rune`) show each reaches it.
 pub fn congestion_threshold_pct(family: Family) -> f32 {
     congestion_threshold(family).0
@@ -346,8 +346,8 @@ pub fn congestion_threshold_pct(family: Family) -> f32 {
 pub fn congestion_threshold(family: Family) -> (f32, &'static str) {
     match family {
         Family::Xilinx7 => (85.0, "the floor of Vivado's routed congestion table"),
-        Family::Ice40 => (85.0, "no vendor metric; Vivado's 85% floor on iCE40's own per-track measure (span wires driven in the tile against those it can drive)"),
-        Family::Ecp5 => (85.0, "no vendor metric; Vivado's 85% floor on ECP5's own per-track measure (span wires driven at the position against those its muxes can drive)"),
+        Family::Ice40 => (20.0, "measured on a congested test design: the hottest 2x2 window's span use tops out at 20% vertical and 28% horizontal in nextpnr-ice40's routing (300 to 600 registers, routing each arc 5 to 8.5 times) and in Helion's (200 to 600 registers route, at 23 to 27% horizontal and 19 to 21% vertical), so 20% is the fabric's routable limit on this per-track measure"),
+        Family::Ecp5 => (85.0, "measured on a congested test design: Helion's routing fills the hottest tile to 89% and a 2x2 window to 87% at 80 registers, and 100 registers do not route, so 85% is the routable limit on this per-track measure (Helion's router only: nextpnr-ecp5 is not installed here to compare)"),
         Family::Helion => (85.0, "Helion's own architecture; Vivado's 85% floor on HL10's per-track measure (tracks held per direction pair, a track carries one net)"),
     }
 }

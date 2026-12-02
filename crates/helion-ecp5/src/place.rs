@@ -51,7 +51,7 @@
 //!   mirror): LUT4s carry `input_nets`/`output_net`/`alu`, FFs carry
 //!   `d_net`/`q_net`/`clk_net`, carry chains are `alu_chains`, RAMs are
 //!   `rams` (9-bit INIT words, no width attributes: v1 places them
-//!   `DATA_WIDTH` 9/9), DSPs are `MULT18X18D` (`a`/`b`/`c`/`p` nets), PLLs
+//!   `DATA_WIDTH` 9/9), RAMs and DSPs carry their `(pin, net)` lists, PLLs
 //!   carry `ref_net`/`out_net`, IOs carry their PIO site coordinates, and
 //!   `clks` (ClockBuf cells) join the global-clock list after the FF
 //!   clocks.
@@ -233,8 +233,8 @@ pub struct PlacedEbr {
     pub name: String,
     /// Parameters (carried from packing).
     pub params: EbrParams,
-    /// Nets touching the block.
-    pub nets: Vec<String>,
+    /// Connected pins as `(DP16KD pin, net)`, from packing.
+    pub pins: Vec<(String, String)>,
     /// EBR site address.
     pub site: SiteAddr,
 }
@@ -246,8 +246,8 @@ pub struct PlacedDsp {
     pub name: String,
     /// Kind.
     pub kind: DspKind,
-    /// Nets touching the block.
-    pub nets: Vec<String>,
+    /// Connected pins as `(bel pin, net)`, from packing.
+    pub pins: Vec<(String, String)>,
     /// DSP bel site address.
     pub site: SiteAddr,
 }
@@ -261,6 +261,8 @@ pub struct PlacedPll {
     pub ref_net: String,
     /// Output clock nets.
     pub out_nets: Vec<String>,
+    /// Connected pins as `(EHXPLLL pin, net)`, from packing.
+    pub pins: Vec<(String, String)>,
     /// PLL site address.
     pub site: SiteAddr,
 }
@@ -1012,45 +1014,26 @@ pub fn place(device: &Device, packed: &PackedEcp5) -> Result<PlacedEcp5, String>
                 width_a: u32::from(ram.data_width_a),
                 width_b: u32::from(ram.data_width_b),
             },
-            nets: Vec::new(),
+            pins: ram.pins.clone(),
             site,
         });
     }
     let mut dsp_slices = group_dsp_slices(pools.remove(&SiteClass::Dsp).unwrap_or_default());
     for dsp in &packed.dsps {
         let site = alloc_dsp(&mut dsp_slices, DspKind::Mult18x18, &dsp.name)?;
-        let mut nets = vec![dsp.a_net.clone(), dsp.b_net.clone()];
-        if let Some(c) = &dsp.c_net {
-            nets.push(c.clone());
-        }
-        nets.push(dsp.p_net.clone());
         out.dsps.push(PlacedDsp {
             name: dsp.name.clone(),
             kind: DspKind::Mult18x18,
-            nets,
+            pins: dsp.pins.clone(),
             site,
         });
     }
     for alu in &packed.alu54s {
         let site = alloc_dsp(&mut dsp_slices, DspKind::Alu54, &alu.name)?;
-        let mut nets = Vec::new();
-        for n in [
-            &alu.ma_net,
-            &alu.mb_net,
-            &alu.c_net,
-            &alu.cin_net,
-            &alu.co_net,
-            &alu.r_net,
-        ]
-        .into_iter()
-        .flatten()
-        {
-            nets.push(n.clone());
-        }
         out.dsps.push(PlacedDsp {
             name: alu.name.clone(),
             kind: DspKind::Alu54,
-            nets,
+            pins: alu.pins.clone(),
             site,
         });
     }
@@ -1068,6 +1051,7 @@ pub fn place(device: &Device, packed: &PackedEcp5) -> Result<PlacedEcp5, String>
             name: pll.name.clone(),
             ref_net: pll.ref_net.clone(),
             out_nets,
+            pins: pll.pins.clone(),
             site,
         });
     }
@@ -1881,19 +1865,13 @@ mod tests {
             dsps: vec![
                 PackedEcp5Dsp {
                     name: "mult0".into(),
-                    a_net: "a".into(),
-                    b_net: "b".into(),
-                    c_net: None,
-                    p_net: "p0".into(),
-                    ..Default::default()
+                    pins: vec![("A0".into(), "a".into()), ("B0".into(), "b".into()), ("P0".into(), "p0".into())],
+                    regs: vec![],
                 },
                 PackedEcp5Dsp {
                     name: "mult1".into(),
-                    a_net: "a".into(),
-                    b_net: "b".into(),
-                    c_net: None,
-                    p_net: "p1".into(),
-                    ..Default::default()
+                    pins: vec![("A0".into(), "a".into()), ("B0".into(), "b".into()), ("P0".into(), "p1".into())],
+                    regs: vec![],
                 },
             ],
             ..Default::default()

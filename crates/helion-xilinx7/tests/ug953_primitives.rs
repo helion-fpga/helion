@@ -33,6 +33,9 @@ fn add_blackbox(d: &mut Design, name: &str, module: &str) {
 #[test]
 fn ug953_mmcm_and_pll_pack_place_route_fasm() {
     let mut d = Design::new("cmt_top");
+    // CLKIN from a clock-capable pin: a net nothing drives is refused (G137).
+    d.add_port("clk_in", PortDir::In);
+    d.set_loc("clk_in", "E3").unwrap();
     add_blackbox(&mut d, "u_mmcm", "MMCME2_ADV");
     d.set_cell_attr("u_mmcm", "BANDWIDTH", "HIGH").unwrap();
     d.set_cell_attr("u_mmcm", "CLKIN1_PERIOD", "10.0").unwrap(); // 100 MHz
@@ -92,6 +95,9 @@ fn ug953_mmcm_and_pll_pack_place_route_fasm() {
 #[test]
 fn ug953_fractional_mmcm_with_bufg_feedback() {
     let mut d = Design::new("cmt_frac");
+    // CLKIN from a clock-capable pin: a net nothing drives is refused (G137).
+    d.add_port("clk_in", PortDir::In);
+    d.set_loc("clk_in", "E3").unwrap();
     add_blackbox(&mut d, "u_mmcm", "MMCME2_ADV");
     d.set_cell_attr("u_mmcm", "CLKIN1_PERIOD", "10.0").unwrap();
     d.set_cell_attr("u_mmcm", "CLKFBOUT_MULT_F", "10.5").unwrap();
@@ -128,6 +134,11 @@ fn ug953_fractional_mmcm_with_bufg_feedback() {
 #[test]
 fn ug953_ramb36e1_and_ramb18e1_cascade_and_init_frames() {
     let mut d = Design::new("bram_top");
+    // Write enables from pins: a net nothing drives is refused (G137).
+    for (p, pin) in [("we0", "A8"), ("web7", "C11")] {
+        d.add_port(p, PortDir::In);
+        d.set_loc(p, pin).unwrap();
+    }
     add_blackbox(&mut d, "u_ram36_lo", "RAMB36E1");
     d.set_cell_attr("u_ram36_lo", "RAM_MODE", "SDP").unwrap();
     d.set_cell_attr("u_ram36_lo", "READ_WIDTH_A", "72").unwrap();
@@ -175,11 +186,13 @@ fn ug953_ramb36e1_and_ramb18e1_cascade_and_init_frames() {
     assert_eq!(x0, x1, "cascaded RAMB36E1 must share column X");
     assert_eq!(y1, y0 + 1, "cascaded RAMB36E1 must have Y1 == Y0 + 1");
 
-    // RAMB36E1 pins split bit-interleaved over the tile's two RAMB18
-    // halves; until that is written the flow refuses it by name rather
-    // than emit features X-Ray does not have.
-    let err = backend.route(&placed).unwrap_err();
-    assert!(err.contains("RAMB36E1 pin routing is not supported"), "got: {err}");
+    // RAMB36E1 pins route over the tile's two RAMB18 halves (G11) and the
+    // cascade pair reaches FASM.
+    let routed = backend.route(&placed).expect("RAMB36E1 cascade routes");
+    let bs = backend.bitstream(&routed).expect("RAMB36E1 cascade writes a bitstream");
+    for b in &placed.brams[..2] {
+        assert!(bs.fasm.iter().any(|l| l.starts_with(&format!("{}.", b.tile))), "no FASM for {} in {}", b.name, b.tile);
+    }
 
     // A RAMB18E1 alone goes all the way, under X-Ray's feature names.
     let mut d18 = Design::new("bram18_top");
@@ -291,6 +304,13 @@ fn ug953_dsp48e1_preadder_patdet_and_column_cascade() {
 #[test]
 fn ug953_io_primitives_iddr_oddr_serdes_iodelay_clock_buffers() {
     let mut d = Design::new("io_top");
+    // Every input from a pin: a net nothing drives is refused (G137). Each
+    // clock buffer takes its own clock-capable pin (bank 35 SRCC/MRCC P pins;
+    // BUFIO and BUFR both take E2, in their own region).
+    for (p, pin) in [("u_bufg_in", "E3"), ("u_bufgce_in", "D5"), ("u_bufgctrl_in", "F4"), ("u_bufio_in", "E2"), ("pad_in", "C2"), ("iddr_d", "A8"), ("oddr_d1", "C11"), ("oddr_d2", "C10")] {
+        d.add_port(p, PortDir::In);
+        d.set_loc(p, pin).unwrap();
+    }
 
     // Clock buffers: BUFG, BUFGCE, BUFGCTRL, BUFIO, BUFR
     for (name, prim) in [
@@ -301,7 +321,8 @@ fn ug953_io_primitives_iddr_oddr_serdes_iodelay_clock_buffers() {
         ("u_bufr", "BUFR"),
     ] {
         add_blackbox(&mut d, name, prim);
-        d.connect(&format!("{name}_in"), name, "I0");
+        let input = if name == "u_bufr" { "u_bufio_in".to_string() } else { format!("{name}_in") };
+        d.connect(&input, name, "I0");
         d.connect(&format!("{name}_out"), name, "O");
     }
     d.set_cell_attr("u_bufr", "BUFR_DIVIDE", "4").unwrap();
@@ -451,6 +472,8 @@ fn ug953_srl16e_srlc32e_carry4_muxf7_muxf8_and_bitstream() {
     d.connect("q31_casc", "u_srl16", "D");
     d.connect("q16", "u_srl16", "Q");
 
+    d.add_port("clk_raw", PortDir::In);
+    d.set_loc("clk_raw", "E3").unwrap();
     add_blackbox(&mut d, "u_bufg", "BUFG");
     d.connect("clk_raw", "u_bufg", "I");
     d.connect("clk_g", "u_bufg", "O");
@@ -507,15 +530,24 @@ fn ug953_srl16e_srlc32e_carry4_muxf7_muxf8_and_bitstream() {
     assert!(text.contains(".DLUT.SRL"), "got:\n{text}");
     assert!(text.contains(".DLUT.SMALL"), "got:\n{text}");
     assert!(text.contains(".CLUT.SRL"), "got:\n{text}");
-    assert!(text.contains(".F7AMUX.IN_USE"), "got:\n{text}");
-    assert!(text.contains(".F7BMUX.IN_USE"), "got:\n{text}");
-    assert!(text.contains(".F8MUX.IN_USE"), "got:\n{text}");
+    // The slice output muxes take the wide muxes out (X-Ray has no
+    // F7AMUX/F8MUX feature of their own).
+    assert!(text.contains(".AOUTMUX.F7"), "got:\n{text}");
+    assert!(text.contains(".COUTMUX.F7"), "got:\n{text}");
+    assert!(text.contains(".BOUTMUX.F8"), "got:\n{text}");
     assert!(text.contains(".PRECYINIT.C1"), "got:\n{text}");
     assert!(text.contains(".PRECYINIT.CIN"), "got:\n{text}");
     assert!(text.contains(".CARRY4.ACY0"), "got:\n{text}");
 
     let lines = parse_fasm(&text).expect("parse slice FASM");
     assert!(!lines.is_empty());
+    // Every line encodes with the part's real database: the wide muxes and
+    // carry chains included.
+    // shortcut: SRLs are still placed on a placeholder tile, so their lines are left out here; assert r.rejected.is_empty() once G53 (fm/claude-srl) lands.
+    let r = helion_xilinx7::bitgen::fasm_to_bit(&text, "xc7a35tcsg324-1", "slice_prims").expect("encode");
+    let srl_tile = format!("{}.", placed.srls[0].tile);
+    let bad: Vec<&String> = r.rejected.iter().filter(|l| !l.starts_with(&srl_tile)).collect();
+    assert!(bad.is_empty(), "lines the encoder could not place: {bad:?}");
 
     let store = FrameStore::new(&[0, 1]);
     let payload = store.fdri_payload();

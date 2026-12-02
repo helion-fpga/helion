@@ -9,9 +9,16 @@
 //!   computing `S[i] ^ carry[i]`; the dedicated CCU2 carry computes
 //!   `S[i] ? carry[i] : DI[i]` (Xilinx MUXCY semantics, preserved
 //!   bit-for-bit).
-//! - `Bram18` → `DP16KD` (the INIT payload is carried for the bitstream
-//!   worker; config bits are its job).
-//! - `Mac27` → `MULT18X18D`.
+//! - `Bram18e1` (RAMB18E1) → `DP16KD`: widths, write modes, output
+//!   register and `INIT_xx`/`INITP_xx` (see `ramb18e1_to_dp16kd`); a
+//!   `Bram18` with only Helion's comma-list `INIT` is a ROM image.
+//! - `Dsp48e1`/`Mac27` → `MULT18X18D` for `P = A * B` with its registers
+//!   (see `dsp48e1_to_mult18`). Configurations with no ECP5 equivalent are
+//!   refused by name.
+//! - `DP16KD`, `PDPW16KD`, `MULT18X18D`, `ALU54B` black boxes keep every
+//!   connected pin with its net (a `PDPW16KD` renamed onto DP16KD pins as
+//!   nextpnr does) for the router; a pin tied to `vcc`/`gnd` gets the
+//!   shared constant LUT as its driver.
 //! - `BlackBox` `PLLB*`/`EHXPLL*` → PLL with divider parameters passed
 //!   through.
 //! - `IobIn`/`IobOut` → PIO sites resolved through the Trellis package pin
@@ -172,9 +179,14 @@ pub struct PackedEcp5Ram {
     /// 3-bit chip-select decode (`CSDECODE_A`, `CSDECODE_B`).
     pub csdecode_a: u8,
     pub csdecode_b: u8,
-    /// Cascade net chaining multiple EBR blocks.
-    pub cascade_in: Option<String>,
-    pub cascade_out: Option<String>,
+    /// Connected pins as `(DP16KD pin, net)`; a `PDPW16KD`'s pins are
+    /// renamed onto the DP16KD the way nextpnr-ecp5 does.
+    pub pins: Vec<(String, String)>,
+    /// Output register per port (`"NOREG"`, `"OUTREG"`).
+    pub regmode_a: String,
+    pub regmode_b: String,
+    /// `"SYNC"` (the DP16KD default) or `"ASYNC"`.
+    pub resetmode: String,
 }
 
 impl Default for PackedEcp5Ram {
@@ -189,8 +201,10 @@ impl Default for PackedEcp5Ram {
             writemode_b: "READBEFOREWRITE".to_string(),
             csdecode_a: 0,
             csdecode_b: 0,
-            cascade_in: None,
-            cascade_out: None,
+            pins: Vec::new(),
+            regmode_a: "NOREG".to_string(),
+            regmode_b: "NOREG".to_string(),
+            resetmode: "SYNC".to_string(),
         }
     }
 }
@@ -206,30 +220,20 @@ impl PackedEcp5Ram {
 #[derive(Clone, Debug, Default)]
 pub struct PackedEcp5Dsp {
     pub name: String,
-    pub a_net: String,
-    pub b_net: String,
-    pub c_net: Option<String>,
-    pub p_net: String,
-    /// Dedicated shift-register cascade nets (`SRIA` -> `SROA`, `SRIB` -> `SROB`, `ROUTC`).
-    pub sria_net: Option<String>,
-    pub sroa_net: Option<String>,
-    pub srib_net: Option<String>,
-    pub srob_net: Option<String>,
-    pub routp_net: Option<String>,
+    /// Connected pins as `(MULT18X18D pin, net)`, one per bit (`A0`..`A17`,
+    /// `P0`..`P35`, `SROA0`, ...).
+    pub pins: Vec<(String, String)>,
+    /// Register settings (`REG_INPUTA_CLK` = `CLK0`, ...), from the
+    /// MULT18X18D's parameters or a DSP48E1's `AREG`/`BREG`/`MREG`/`PREG`.
+    pub regs: Vec<(String, String)>,
 }
 
 /// A packed `ALU54B` 54-bit DSP ALU/accumulator block.
 #[derive(Clone, Debug, Default)]
 pub struct PackedEcp5Alu54 {
     pub name: String,
-    /// Feeding `MULT18X18D` product nets (`MA`/`MB` or `ROUTC`).
-    pub ma_net: Option<String>,
-    pub mb_net: Option<String>,
-    pub c_net: Option<String>,
-    /// Dedicated 54-bit accumulator cascade input (`CIN`) and output (`CO` / `CASC`).
-    pub cin_net: Option<String>,
-    pub co_net: Option<String>,
-    pub r_net: Option<String>,
+    /// Connected pins as `(ALU54B pin, net)`, one per bit (`MA0`, `R0`, ...).
+    pub pins: Vec<(String, String)>,
     /// 56-bit pattern words (`MCPAT`, `MASKPAT`, `MASK01`, `RNDPAT`).
     pub mcpat: u64,
     pub maskpat: u64,
@@ -257,6 +261,10 @@ pub struct PackedEcp5Pll {
     pub phasedir_net: Option<String>,
     pub phasestep_net: Option<String>,
     pub phaseloadreg_net: Option<String>,
+    /// Connected pins as `(EHXPLLL pin, net)`, for the router (`PLLB`
+    /// aliases `REFERENCECLK`/`I` -> `CLKI`, `PLLOUTGLOBAL`/`PLLOUTCORE`/`O`
+    /// -> `CLKOP`).
+    pub pins: Vec<(String, String)>,
     /// All cell attributes, sorted by name (divider & phase parameters).
     pub params: Vec<(String, String)>,
 }
@@ -423,6 +431,19 @@ pub fn pack(netlist: &NetlistIr) -> Result<PackedEcp5, String> {
         ..Default::default()
     };
     let mut consts = ConstDrivers::default();
+    // Every cell's connected pins, `(pin, net)` sorted, for the hard blocks
+    // whose pins the router routes one by one.
+    let mut by_cell: HashMap<Spur, Vec<(String, String)>> = HashMap::new();
+    for n in &netlist.nets {
+        for e in &n.endpoints {
+            by_cell.entry(e.cell).or_default().push((resolve(e.pin).to_string(), resolve(n.name).to_string()));
+        }
+    }
+    let hard_pins = |cell: Spur| -> Vec<(String, String)> {
+        let mut v = by_cell.get(&cell).cloned().unwrap_or_default();
+        v.sort();
+        v
+    };
     // Carry4 cells are collected first: chains reference each other via
     // CI/CO[3] regardless of cell order; emission happens after the loop.
     let mut carry_cells: Vec<Carry4Data> = Vec::new();
@@ -514,10 +535,22 @@ pub fn pack(netlist: &NetlistIr) -> Result<PackedEcp5, String> {
                 });
             }
             CellKind::Bram18 | CellKind::Bram18e1 { .. } => {
-                out.rams.push(pack_ram(resolve(cell.name), &cell.attrs)?);
+                let p = hard_pins(cell.name);
+                let xilinx = !p.is_empty() || cell.attrs.map.keys().any(|k| k.starts_with("INIT_") || k.starts_with("INITP_") || k.ends_with("_WIDTH_A"));
+                if xilinx {
+                    out.rams.push(ramb18e1_to_dp16kd(resolve(cell.name), &cell.kind, &cell.attrs, p)?);
+                } else {
+                    // Helion's own ROM form: a comma list of 9-bit words.
+                    out.rams.push(pack_ram(resolve(cell.name), &cell.attrs)?);
+                }
             }
             CellKind::Mac27 | CellKind::Dsp48e1 { .. } => {
-                out.dsps.push(pack_dsp(resolve(cell.name), &pins, &cell.attrs)?);
+                let name = resolve(cell.name);
+                let (mapped, regs, mut sx) = dsp48e1_to_mult18(name, &cell.kind, &cell.attrs, hard_pins(cell.name))?;
+                let mut dsp = pack_dsp(name, mapped, &cell.attrs)?;
+                dsp.regs = regs;
+                out.dsps.push(dsp);
+                out.luts.append(&mut sx);
             }
             CellKind::Carry4 => {
                 carry_cells.push(parse_carry4(resolve(cell.name), &pins, netlist)?);
@@ -527,6 +560,7 @@ pub fn pack(netlist: &NetlistIr) -> Result<PackedEcp5, String> {
                     resolve(cell.name),
                     resolve(*module),
                     &pins,
+                    hard_pins(cell.name),
                     &cell.attrs,
                     &mut out,
                 )?;
@@ -536,6 +570,21 @@ pub fn pack(netlist: &NetlistIr) -> Result<PackedEcp5, String> {
                     "ecp5 pack: ILA {} unsupported on the ECP5 backend v1",
                     resolve(cell.name)
                 ));
+            }
+        }
+    }
+
+    // Hard-block pins tied to a constant get the shared constant LUT as
+    // their driver, so the router has a real net to route.
+    for v in [false, true] {
+        let tied = |n: &String| const_value(n) == Some(v);
+        let any = out.rams.iter().flat_map(|r| &r.pins).chain(out.dsps.iter().flat_map(|d| &d.pins)).chain(out.alu54s.iter().flat_map(|a| &a.pins)).chain(out.plls.iter().flat_map(|p| &p.pins)).any(|(_, n)| tied(n));
+        if any {
+            let net = consts.net(v, &mut out);
+            for (_, n) in out.rams.iter_mut().flat_map(|r| &mut r.pins).chain(out.dsps.iter_mut().flat_map(|d| &mut d.pins)).chain(out.alu54s.iter_mut().flat_map(|a| &mut a.pins)).chain(out.plls.iter_mut().flat_map(|p| &mut p.pins)) {
+                if tied(n) {
+                    *n = net.clone();
+                }
             }
         }
     }
@@ -739,6 +788,203 @@ fn pack_io(
     })
 }
 
+/// A RAMB18E1 (or the older `Bram18` with Xilinx pins) as a DP16KD (G155).
+///
+/// Each true-dual-port side maps onto the same DP16KD port, with one width
+/// for reading and writing (1, 2, 4, 9 or 18). Address bits below the
+/// word size are ones the RAMB18E1 ignores and are left off; data and
+/// parity interleave as DP16KD bytes (`DI0..7`, `DIP0`, `DI8..15`, `DIP1`
+/// -> `DIA0..17`); at 18 bits both byte write enables must be one net, which
+/// drives `WE` with the DP16KD byte enables (`AD0`, `AD1`) high. `EN` is the
+/// clock enable, `RSTRAM` the synchronous output reset, `DO*_REG` the
+/// output register (`REGCE` its enable, `RSTREG` its reset when `RSTRAM`
+/// is unused). WRITE_FIRST, READ_FIRST and NO_CHANGE are WRITETHROUGH,
+/// READBEFOREWRITE and NORMAL. `INIT_xx`/`INITP_xx` become the DP16KD
+/// image: 9-bit word `m` is data byte `m` with parity bit `m` on top, the
+/// layout both blocks use at every width. Anything else (SDP mode, a port
+/// reading and writing at different widths, byte-wise write enables, a
+/// nonzero `SRVAL`/`INIT_A/B`, cascade pins) is refused by name.
+fn ramb18e1_to_dp16kd(name: &str, kind: &CellKind, attrs: &Attrs, pins: Vec<(String, String)>) -> Result<PackedEcp5Ram, String> {
+    let bad = |what: String| format!("ecp5 pack: RAMB18E1 {name}: {what} has no DP16KD equivalent");
+    let attr_u8 = |k: &str| attrs.get(k).and_then(|v| v.trim().trim_matches('"').parse::<u8>().ok()).unwrap_or(0);
+    let widths = match kind {
+        CellKind::Bram18e1 { read_width_a, read_width_b, write_width_a, write_width_b } => [(*read_width_a, *write_width_a), (*read_width_b, *write_width_b)],
+        _ => [(attr_u8("READ_WIDTH_A"), attr_u8("WRITE_WIDTH_A")), (attr_u8("READ_WIDTH_B"), attr_u8("WRITE_WIDTH_B"))],
+    };
+    if let Some(m) = attrs.get("RAM_MODE").map(|v| v.trim().trim_matches('"').to_ascii_uppercase()).filter(|m| m != "TDP") {
+        return Err(bad(format!("RAM_MODE {m}")));
+    }
+    let net = |pin: &str| pins.iter().find(|(p, _)| p == pin).map(|(_, n)| n.clone());
+    let zero = |n: &Option<String>| n.as_deref().is_none_or(|n| const_value(n) == Some(false) || n == "const0");
+    let mut ram = PackedEcp5Ram { name: name.to_string(), ..Default::default() };
+    let mut used: HashSet<String> = HashSet::new();
+    let mut out: Vec<(String, String)> = Vec::new();
+    for (side, (rw, ww)) in ["A", "B"].into_iter().zip(widths) {
+        let (addr, di, dip, dout, dop, clk, en, we, rstram, rstreg, regce) = if side == "A" {
+            ("ADDRARDADDR", "DIADI", "DIPADIP", "DOADO", "DOPADOP", "CLKARDCLK", "ENARDEN", "WEA", "RSTRAMARSTRAM", "RSTREGARSTREG", "REGCEAREGCE")
+        } else {
+            ("ADDRBWRADDR", "DIBDI", "DIPBDIP", "DOBDO", "DOPBDOP", "CLKBWRCLK", "ENBWREN", "WEBWE", "RSTRAMB", "RSTREGB", "REGCEB")
+        };
+        let w = match (rw, ww) {
+            (0, w) | (w, 0) => w,
+            (r, w) if r == w => w,
+            (r, w) => return Err(bad(format!("port {side} reading {r} bits and writing {w}"))),
+        };
+        // Map a RAMB18E1 pin onto a DP16KD pin, if it is connected.
+        macro_rules! take {
+            ($pin:expr, $to:expr) => {{
+                let pin: String = $pin;
+                if let Some(n) = net(&pin) {
+                    out.push(($to, n));
+                }
+                used.insert(pin);
+            }};
+        }
+        if w == 0 {
+            continue;
+        }
+        let low = match w {
+            1 => 0,
+            2 => 1,
+            4 => 2,
+            9 => 3,
+            18 => 4,
+            w => return Err(bad(format!("port {side} width {w}"))),
+        };
+        if side == "A" { ram.data_width_a = w } else { ram.data_width_b = w }
+        for k in 0..14 {
+            if k >= low {
+                take!(format!("{addr}{k}"), format!("AD{side}{k}"));
+            } else {
+                used.insert(format!("{addr}{k}"));
+            }
+        }
+        let data: Vec<(String, u8)> = match w {
+            18 => (0..8).map(|k| (format!("{di}{k}"), k)).chain([(format!("{dip}0"), 8)]).chain((8..16).map(|k| (format!("{di}{k}"), k + 1))).chain([(format!("{dip}1"), 17)]).collect(),
+            9 => (0..8).map(|k| (format!("{di}{k}"), k)).chain([(format!("{dip}0"), 8)]).collect(),
+            w => (0..w).map(|k| (format!("{di}{k}"), k)).collect(),
+        };
+        for (pin, k) in &data {
+            take!(pin.clone(), format!("DI{side}{k}"));
+            take!(pin.replacen(di, dout, 1).replacen(dip, dop, 1), format!("DO{side}{k}"));
+        }
+        take!(clk.into(), format!("CLK{side}"));
+        take!(en.into(), format!("CE{side}"));
+        // Write enables: one per byte at 18 bits, all one net below.
+        let wes: Vec<Option<String>> = (0..4).map(|k| net(&format!("{we}{k}"))).collect();
+        for k in 0..4 {
+            used.insert(format!("{we}{k}"));
+        }
+        // Every write enable bit must be the first one's net: the DP16KD
+        // byte enables are not driven per byte here. WE2/WE3 may be unused.
+        let same = |n: &Option<String>| *n == wes[0] || (zero(n) && zero(&wes[0]));
+        if wes[..2].iter().any(|n| !same(n)) || wes[2..].iter().any(|n| !zero(n) && !same(n)) {
+            return Err(bad(format!("port {side}: separate byte write enables ({we}0..{we}3 on different nets)")));
+        }
+        if let Some(n) = &wes[0] {
+            out.push((format!("WE{side}"), n.clone()));
+        }
+        if w == 18 {
+            // DP16KD byte enables, both on: the whole word is written.
+            out.push((format!("AD{side}0"), "vcc".into()));
+            out.push((format!("AD{side}1"), "vcc".into()));
+        }
+        // Output reset and register.
+        let reg = attrs.get(&format!("DO{side}_REG")).is_some_and(|v| v.trim().trim_matches('"') == "1");
+        let (rr, rg) = (net(rstram), net(rstreg));
+        used.insert(rstram.into());
+        used.insert(rstreg.into());
+        let rst = match (zero(&rr), zero(&rg) || !reg) {
+            (true, true) => None,
+            (false, true) => rr,
+            (true, false) => rg,
+            (false, false) if rr == rg => rr,
+            _ => return Err(bad(format!("port {side}: RSTRAM and RSTREG on different nets"))),
+        };
+        if let Some(n) = rst {
+            out.push((format!("RST{side}"), n));
+        }
+        if reg {
+            if side == "A" { ram.regmode_a = "OUTREG".into() } else { ram.regmode_b = "OUTREG".into() }
+            take!(regce.into(), format!("OCE{side}"));
+        } else {
+            used.insert(regce.into());
+        }
+        let mode = attrs.get(&format!("WRITE_MODE_{side}")).map(|v| v.trim().trim_matches('"').to_ascii_uppercase()).unwrap_or_else(|| "WRITE_FIRST".into());
+        let wm = match mode.as_str() {
+            "WRITE_FIRST" => "WRITETHROUGH",
+            "READ_FIRST" => "READBEFOREWRITE",
+            "NO_CHANGE" => "NORMAL",
+            m => return Err(bad(format!("WRITE_MODE_{side} {m}"))),
+        };
+        if side == "A" { ram.writemode_a = wm.into() } else { ram.writemode_b = wm.into() }
+        for k in [format!("SRVAL_{side}"), format!("INIT_{side}")] {
+            if let Some(v) = attrs.get(&k) {
+                if initval_bits(v).map_err(|e| format!("ecp5 pack: RAMB18E1 {name}: {k}: {e}"))?.iter().any(|&b| b) {
+                    return Err(bad(format!("a nonzero {k} (DP16KD outputs start and reset at 0)")));
+                }
+            }
+        }
+    }
+    if let Some((pin, _)) = pins.iter().find(|(p, _)| !used.contains(p)) {
+        return Err(bad(format!("pin {pin}")));
+    }
+    // INIT_00..3F (16384 data bits) and INITP_00..07 (2048 parity bits).
+    let mut words = vec![0u64; EBR_BITS / 9];
+    for (prefix, n, parity) in [("INIT_", 0x40usize, false), ("INITP_", 0x08, true)] {
+        for i in 0..n {
+            let key = format!("{prefix}{i:02X}");
+            let Some(v) = attrs.get(&key) else { continue };
+            let bits = initval_bits(v).map_err(|e| format!("ecp5 pack: RAMB18E1 {name}: {key}: {e}"))?;
+            if bits.iter().skip(256).any(|&b| b) {
+                return Err(format!("ecp5 pack: RAMB18E1 {name}: {key} is wider than 256 bits"));
+            }
+            for (j, _) in bits.iter().enumerate().take(256).filter(|(_, b)| **b) {
+                let bit = i * 256 + j;
+                if parity {
+                    words[bit] |= 1 << 8;
+                } else {
+                    words[bit / 8] |= 1 << (bit % 8);
+                }
+            }
+        }
+    }
+    if words.iter().any(|&w| w != 0) {
+        ram.init = words;
+    }
+    ram.pins = out;
+    Ok(ram)
+}
+
+/// An `INITVAL_xx` value as up to 320 bits, least significant first: hex
+/// (`0x...`, `320'h...`) or binary (`320'b...`, or 320 bare `0`/`1`s).
+fn initval_bits(v: &str) -> Result<Vec<bool>, String> {
+    let t: String = v.trim().chars().filter(|&c| c != '_').collect();
+    let (digits, radix) = if let Some((_, rest)) = t.split_once('\'') {
+        match rest.chars().next() {
+            Some('h' | 'H') => (rest[1..].to_string(), 16),
+            Some('b' | 'B') => (rest[1..].to_string(), 2),
+            _ => return Err(format!("'{v}' is not a hex or binary literal")),
+        }
+    } else if let Some(h) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        (h.to_string(), 16)
+    } else if t.len() == 320 && t.chars().all(|c| c == '0' || c == '1') {
+        (t.clone(), 2)
+    } else {
+        (t.clone(), 16)
+    };
+    let per = if radix == 16 { 4 } else { 1 };
+    let mut bits = Vec::new();
+    for c in digits.chars().rev() {
+        let d = c.to_digit(radix).ok_or_else(|| format!("'{v}' has a bad digit '{c}'"))?;
+        bits.extend((0..per).map(|b| d >> b & 1 == 1));
+    }
+    if bits.iter().skip(320).any(|&b| b) {
+        return Err(format!("'{v}' is wider than 320 bits"));
+    }
+    Ok(bits)
+}
+
 /// Pack a `Bram18` or `DP16KD`/`PDPW16KD` cell into `PackedEcp5Ram`.
 fn pack_ram(name: &str, attrs: &Attrs) -> Result<PackedEcp5Ram, String> {
     let mut init = Vec::new();
@@ -750,30 +996,39 @@ fn pack_ram(name: &str, attrs: &Attrs) -> Result<PackedEcp5Ram, String> {
             }
             let w = u64::from_str_radix(t, 16)
                 .map_err(|_| format!("ecp5 pack: RAM {name}: INIT word '{t}' is not hex"))?;
+            if w > 0x1ff {
+                return Err(format!("ecp5 pack: RAM {name}: INIT word '{t}' is wider than the EBR's 9-bit word"));
+            }
             init.push(w);
         }
     }
-    for i in 0..0x40u8 {
-        let key = format!("INITVAL_{i:02X}");
-        if let Some(v) = attrs.get(&key) {
-            let clean = v
-                .trim()
-                .strip_prefix("0x")
-                .or_else(|| v.trim().strip_prefix("0X"))
-                .unwrap_or(v.trim());
-            let hex_only: String = clean.chars().filter(|c| c.is_ascii_hexdigit()).collect();
-            if !hex_only.is_empty() {
-                let low = u64::from_str_radix(&hex_only[hex_only.len().saturating_sub(16)..], 16)
-                    .map_err(|_| format!("ecp5 pack: RAM {name}: bad {key}"))?;
-                init.push(low);
+    // DP16KD INITVAL_00..3F (G155): 320 bits each, sixteen 20-bit groups of
+    // two 9-bit words and 2 pad bits, as nextpnr-ecp5 reads them. Before,
+    // only the low 64 bits of each were kept, as one word.
+    if (0..0x40u8).any(|i| attrs.get(&format!("INITVAL_{i:02X}")).is_some()) {
+        if !init.is_empty() {
+            return Err(format!("ecp5 pack: RAM {name}: both INIT and INITVAL_xx are set"));
+        }
+        init = vec![0u64; EBR_BITS / 9];
+        for i in 0..0x40usize {
+            let key = format!("INITVAL_{i:02X}");
+            let Some(v) = attrs.get(&key) else { continue };
+            let bits = initval_bits(v).map_err(|e| format!("ecp5 pack: RAM {name}: {key}: {e}"))?;
+            for j in 0..16 {
+                for k in 0..18 {
+                    if bits.get(20 * j + k).copied().unwrap_or(false) {
+                        init[i * 32 + j * 2 + k / 9] |= 1 << (k % 9);
+                    }
+                }
             }
         }
     }
-    if init.len() * 64 > EBR_BITS {
+    if init.len() > EBR_BITS / 9 {
         return Err(format!(
-            "ecp5 pack: RAM {name}: INIT is {} bits, exceeding one DP16KD (18Kb); \
+            "ecp5 pack: RAM {name}: INIT has {} words, more than one DP16KD's {} 9-bit words (18Kb); \
              split the memory across multiple blocks",
-            init.len() * 64
+            init.len(),
+            EBR_BITS / 9
         ));
     }
     let mode = attrs
@@ -818,6 +1073,13 @@ fn pack_ram(name: &str, attrs: &Attrs) -> Result<PackedEcp5Ram, String> {
         }
         Ok(wm)
     };
+    let parse_enum = |key: &str, def: &str, ok: &[&str]| -> Result<String, String> {
+        let v = attrs.get(key).unwrap_or(def).trim().trim_matches('"').to_ascii_uppercase();
+        if !ok.contains(&v.as_str()) {
+            return Err(format!("ecp5 pack: RAM {name}: invalid {key}='{v}' (expected one of {ok:?})"));
+        }
+        Ok(v)
+    };
     let writemode_a = parse_wm("WRITEMODE_A")?;
     let writemode_b = parse_wm("WRITEMODE_B")?;
     let parse_cs = |key: &str| -> Result<u8, String> {
@@ -840,13 +1102,16 @@ fn pack_ram(name: &str, attrs: &Attrs) -> Result<PackedEcp5Ram, String> {
         writemode_b,
         csdecode_a: parse_cs("CSDECODE_A")?,
         csdecode_b: parse_cs("CSDECODE_B")?,
-        cascade_in: None,
-        cascade_out: None,
+        pins: Vec::new(),
+        regmode_a: parse_enum("REGMODE_A", "NOREG", &["NOREG", "OUTREG"])?,
+        regmode_b: parse_enum("REGMODE_B", "NOREG", &["NOREG", "OUTREG"])?,
+        resetmode: parse_enum("RESETMODE", "SYNC", &["SYNC", "ASYNC"])?,
     })
 }
 
-/// Pack a `Mac27` or `MULT18X18D` cell into `PackedEcp5Dsp`.
-fn pack_dsp(name: &str, pins: &PinIndex, attrs: &Attrs) -> Result<PackedEcp5Dsp, String> {
+/// Pack a `Mac27`/`Dsp48e1` (pins already renamed) or `MULT18X18D` cell
+/// into `PackedEcp5Dsp`.
+fn pack_dsp(name: &str, pins: Vec<(String, String)>, attrs: &Attrs) -> Result<PackedEcp5Dsp, String> {
     for (attr, what) in [("WIDTH_A", "A"), ("WIDTH_B", "B")] {
         if let Some(v) = attrs.get(attr) {
             let w: u32 = v.trim().parse().map_err(|_| {
@@ -860,31 +1125,169 @@ fn pack_dsp(name: &str, pins: &PinIndex, attrs: &Attrs) -> Result<PackedEcp5Dsp,
             }
         }
     }
-    let need = |pin: &str, alt: &str| {
-        pins.net_on(name, pin)
-            .or_else(|| pins.net_on(name, alt))
-            .map(|s| resolve(s).to_string())
-            .ok_or_else(|| format!("ecp5 pack: DSP {name} has no {pin} net"))
+    let regs = attrs
+        .map
+        .iter()
+        .filter(|(k, _)| k.starts_with("REG_") && (k.ends_with("_CLK") || k.ends_with("_CE") || k.ends_with("_RST")))
+        .map(|(k, v)| (k.clone(), v.trim().trim_matches('"').to_ascii_uppercase()))
+        .collect();
+    Ok(PackedEcp5Dsp { name: name.to_string(), pins, regs })
+}
+
+/// A DSP48E1 (or the older `Mac27`) as a MULT18X18D (G155): `P = A * B`,
+/// the only OPMODE/ALUMODE the multiplier alone computes, with each of
+/// `AREG`, `BREG`, `MREG`, `PREG` (0 or 1) as its input, pipeline or output
+/// register on `CLK0`. A takes bits 0..17: bits 18..29 unused or zero make
+/// it unsigned, all on A17's net make it signed (`SIGNEDA`); B is the
+/// DSP48E1's signed 18 bits (`SIGNEDB` high). P takes bits 0..35, and a
+/// used P36..47 (the product's sign extension) is driven from P35 through
+/// a LUT. The registers' enables must share one net (or be unused: always
+/// enabled), as must their resets. A bare `A`, `B` or `P` pin is bit 0.
+/// Anything else (an adder, cascades, the pre-adder, a non-constant
+/// OPMODE/ALUMODE/INMODE pin, two-stage input registers) is refused by name.
+fn dsp48e1_to_mult18(name: &str, kind: &CellKind, attrs: &Attrs, pins: Vec<(String, String)>) -> Result<(Vec<(String, String)>, Vec<(String, String)>, Vec<PackedEcp5Lut>), String> {
+    let bad = |what: String| format!("ecp5 pack: DSP48E1 {name}: {what} has no MULT18X18D equivalent");
+    if let CellKind::Dsp48e1 { opmode, alumode } = kind {
+        if *opmode & 0x7f != 0b000_0101 || *alumode != 0 {
+            return Err(bad(format!("OPMODE {opmode:07b} with ALUMODE {alumode:04b} (only P = A*B, OPMODE 0000101 ALUMODE 0000, maps)")));
+        }
+    }
+    let attr = |k: &str, def: &str| attrs.get(k).map(|v| v.trim().trim_matches('"').to_ascii_uppercase()).unwrap_or_else(|| def.to_string());
+    for (k, def, ok) in [("USE_MULT", "MULTIPLY", "MULTIPLY"), ("USE_DPORT", "FALSE", "FALSE"), ("A_INPUT", "DIRECT", "DIRECT"), ("B_INPUT", "DIRECT", "DIRECT"), ("USE_SIMD", "ONE48", "ONE48")] {
+        let v = attr(k, def);
+        if v != ok {
+            return Err(bad(format!("{k} {v}")));
+        }
+    }
+    let net = |pin: &str| pins.iter().find(|(p, _)| p == pin).map(|(_, n)| n.clone());
+    let zero = |n: &Option<String>| n.as_deref().is_none_or(|n| const_value(n) == Some(false) || n == "const0");
+    let mut used: HashSet<&str> = HashSet::new();
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut luts = Vec::new();
+    // A bare bus name is bit 0.
+    let bit = |bus: &str, k: u32| net(&format!("{bus}{k}")).or_else(|| if k == 0 { net(bus) } else { None });
+    for bus in ["A", "B"] {
+        for k in 0..18 {
+            if let Some(n) = bit(bus, k) {
+                out.push((format!("{bus}{k}"), n));
+            }
+        }
+    }
+    let upper: Vec<Option<String>> = (18..30).map(|k| net(&format!("A{k}"))).collect();
+    let signed_a = if upper.iter().all(&zero) {
+        false
+    } else if upper.iter().all(|n| n.is_some() && *n == net("A17")) {
+        true
+    } else {
+        return Err(bad("an A operand wider than 18 bits (A18..A29 neither zero nor A17's sign)".to_string()));
     };
-    Ok(PackedEcp5Dsp {
-        name: name.to_string(),
-        a_net: need("A", "A0")?,
-        b_net: need("B", "B0")?,
-        c_net: pins
-            .net_on(name, "C")
-            .or_else(|| pins.net_on(name, "C0"))
-            .map(|s| resolve(s).to_string()),
-        p_net: need("P", "P0")?,
-        sria_net: pins.net_on(name, "SRIA").map(|s| resolve(s).to_string()),
-        sroa_net: pins.net_on(name, "SROA").map(|s| resolve(s).to_string()),
-        srib_net: pins.net_on(name, "SRIB").map(|s| resolve(s).to_string()),
-        srob_net: pins.net_on(name, "SROB").map(|s| resolve(s).to_string()),
-        routp_net: pins.net_on(name, "ROUTC").map(|s| resolve(s).to_string()),
-    })
+    out.push(("SIGNEDA".into(), if signed_a { "vcc" } else { "gnd" }.into()));
+    out.push(("SIGNEDB".into(), "vcc".into()));
+    for k in 0..36 {
+        if let Some(n) = bit("P", k) {
+            out.push((format!("P{k}"), n));
+        }
+    }
+    let sign_ext: Vec<String> = (36..48).filter_map(|k| net(&format!("P{k}"))).collect();
+    if !sign_ext.is_empty() {
+        let p35 = net("P35").unwrap_or_else(|| {
+            let n = format!("{name}$p35");
+            out.push(("P35".into(), n.clone()));
+            n
+        });
+        for (i, n) in sign_ext.into_iter().enumerate() {
+            luts.push(PackedEcp5Lut { name: format!("{name}$sx{i}"), init: 0xAAAA, input_nets: [Some(p35.clone()), None, None, None], output_net: n, paired_ff: None, alu: None });
+        }
+    }
+    for p in pins.iter().map(|(p, _)| p.as_str()) {
+        if matches!(bus_bit(p), ("A" | "B" | "P", _)) {
+            used.insert(p);
+        }
+    }
+    // Registers: one clock, one enable net, one reset net.
+    let mut regs = Vec::new();
+    let mut ces = Vec::new();
+    let mut rsts = Vec::new();
+    for (k, reg, ce, rst) in [("AREG", "REG_INPUTA_CLK", "CEA2", "RSTA"), ("BREG", "REG_INPUTB_CLK", "CEB2", "RSTB"), ("MREG", "REG_PIPELINE_CLK", "CEM", "RSTM"), ("PREG", "REG_OUTPUT_CLK", "CEP", "RSTP")] {
+        // The IR's DSP48E1 cells state their registers; an absent one is off
+        // (as the 7-series packer reads them).
+        match attr(k, "0").as_str() {
+            "0" => {}
+            "1" => {
+                regs.push((reg.to_string(), "CLK0".to_string()));
+                ces.push(net(ce));
+                rsts.push(net(rst));
+            }
+            v => return Err(bad(format!("{k}={v}"))),
+        }
+    }
+    for p in ["CEA1", "CEA2", "CEB1", "CEB2", "CEM", "CEP", "RSTA", "RSTB", "RSTM", "RSTP", "CLK"] {
+        used.insert(p);
+    }
+    if !regs.is_empty() {
+        let clk = net("CLK").ok_or_else(|| bad("a register with no CLK".to_string()))?;
+        out.push(("CLK0".into(), clk));
+        let ce = ces.iter().find(|n| n.is_some()).cloned().flatten();
+        if ces.iter().any(|n| n.is_some() && *n != ce) {
+            return Err(bad("registers with different clock enables".to_string()));
+        }
+        out.push(("CE0".into(), ce.unwrap_or_else(|| "vcc".into())));
+        let rst = rsts.iter().find(|n| !zero(n)).cloned().flatten();
+        if rsts.iter().any(|n| !zero(n) && *n != rst) {
+            return Err(bad("registers with different resets".to_string()));
+        }
+        if let Some(r) = rst {
+            out.push(("RST0".into(), r));
+        }
+    }
+    if let Some((p, _)) = pins.iter().find(|(p, n)| !used.contains(p.as_str()) && !zero(&Some(n.clone()))) {
+        return Err(bad(format!("pin {p}")));
+    }
+    Ok((out, regs, luts))
+}
+
+/// `(base, bit)` of a bus pin name: `"ADA13"` -> `("ADA", Some(13))`.
+fn bus_bit(pin: &str) -> (&str, Option<u32>) {
+    let base = pin.trim_end_matches(|c: char| c.is_ascii_digit());
+    (base, pin[base.len()..].parse().ok())
+}
+
+/// A `PDPW16KD` pin as the `DP16KD` pins it drives: nextpnr-ecp5's
+/// `pack_ebr` renaming (`RST` resets both ports). Other names pass through
+/// for the router to refuse by name.
+fn pdpw16kd_pins(pin: &str) -> Vec<String> {
+    let one = |p: String| vec![p];
+    match bus_bit(pin) {
+        ("DI", Some(i)) if i < 18 => one(format!("DIA{i}")),
+        ("DI", Some(i)) => one(format!("DIB{}", i - 18)),
+        ("DO", Some(i)) if i < 18 => one(format!("DOB{i}")),
+        ("DO", Some(i)) => one(format!("DOA{}", i - 18)),
+        ("BE", Some(i)) => one(format!("ADA{i}")),
+        ("ADW", Some(i)) => one(format!("ADA{}", i + 5)),
+        ("ADR", Some(i)) => one(format!("ADB{i}")),
+        ("CSW", Some(i)) => one(format!("CSA{i}")),
+        ("CSR", Some(i)) => one(format!("CSB{i}")),
+        ("CLKW", None) => one("CLKA".into()),
+        ("CLKR", None) => one("CLKB".into()),
+        ("CEW", None) => one("CEA".into()),
+        ("CER", None) => one("CEB".into()),
+        ("OCER", None) => one("OCEB".into()),
+        ("RST", None) => vec!["RSTA".into(), "RSTB".into()],
+        _ => one(pin.to_string()),
+    }
+}
+
+/// The constant a net name stands for (`vcc`/`1`/`$true`, `gnd`/`0`/`$false`).
+fn const_value(net: &str) -> Option<bool> {
+    match net {
+        "1" | "vcc" | "VCC" | "$true" => Some(true),
+        "0" | "gnd" | "GND" | "$false" => Some(false),
+        _ => None,
+    }
 }
 
 /// Pack an `ALU54B` 54-bit DSP ALU/accumulator block.
-fn pack_alu54(name: &str, pins: &PinIndex, attrs: &Attrs) -> Result<PackedEcp5Alu54, String> {
+fn pack_alu54(name: &str, pins: Vec<(String, String)>, attrs: &Attrs) -> Result<PackedEcp5Alu54, String> {
     let parse_pat = |key: &str, def: u64| -> Result<u64, String> {
         let Some(v) = attrs.get(key) else {
             return Ok(def);
@@ -908,24 +1311,7 @@ fn pack_alu54(name: &str, pins: &PinIndex, attrs: &Attrs) -> Result<PackedEcp5Al
     }
     Ok(PackedEcp5Alu54 {
         name: name.to_string(),
-        ma_net: pins
-            .net_on(name, "MA")
-            .or_else(|| pins.net_on(name, "A"))
-            .map(|s| resolve(s).to_string()),
-        mb_net: pins
-            .net_on(name, "MB")
-            .or_else(|| pins.net_on(name, "B"))
-            .map(|s| resolve(s).to_string()),
-        c_net: pins.net_on(name, "C").map(|s| resolve(s).to_string()),
-        cin_net: pins.net_on(name, "CIN").map(|s| resolve(s).to_string()),
-        co_net: pins
-            .net_on(name, "CO")
-            .or_else(|| pins.net_on(name, "CASC"))
-            .map(|s| resolve(s).to_string()),
-        r_net: pins
-            .net_on(name, "R")
-            .or_else(|| pins.net_on(name, "P"))
-            .map(|s| resolve(s).to_string()),
+        pins,
         mcpat: parse_pat("MCPAT", 0)?,
         maskpat: parse_pat("MASKPAT", 0)?,
         mask01: parse_pat("MASK01", 0)?,
@@ -1010,6 +1396,7 @@ fn pack_pll(
             .net_on(name, "PHASELOADREG")
             .map(|s| resolve(s).to_string()),
         params,
+        pins: Vec::new(),
     })
 }
 
@@ -1017,11 +1404,24 @@ fn pack_ecp5_blackbox(
     name: &str,
     module: &str,
     pins: &PinIndex,
+    cell_pins: Vec<(String, String)>,
     attrs: &Attrs,
     out: &mut PackedEcp5,
 ) -> Result<(), String> {
     if module.starts_with("PLLB") || module.starts_with("EHXPLL") {
-        out.plls.push(pack_pll(name, module, pins, attrs)?);
+        let mut pll = pack_pll(name, module, pins, attrs)?;
+        pll.pins = cell_pins
+            .into_iter()
+            .map(|(p, n)| {
+                let p = match p.as_str() {
+                    "REFERENCECLK" | "I" => "CLKI".to_string(),
+                    "PLLOUTGLOBAL" | "PLLOUTCORE" | "O" => "CLKOP".to_string(),
+                    _ => p,
+                };
+                (p, n)
+            })
+            .collect();
+        out.plls.push(pll);
         return Ok(());
     }
     match module {
@@ -1031,15 +1431,18 @@ fn pack_ecp5_blackbox(
                 a.set("MODE", module);
             }
             let mut ram = pack_ram(name, &a)?;
-            ram.cascade_in = pins.net_on(name, "CASI").map(|s| resolve(s).to_string());
-            ram.cascade_out = pins.net_on(name, "CASO").map(|s| resolve(s).to_string());
+            ram.pins = if module == "PDPW16KD" {
+                cell_pins.into_iter().flat_map(|(p, n)| pdpw16kd_pins(&p).into_iter().map(move |q| (q, n.clone()))).collect()
+            } else {
+                cell_pins
+            };
             out.rams.push(ram);
         }
         "MULT18X18D" => {
-            out.dsps.push(pack_dsp(name, pins, attrs)?);
+            out.dsps.push(pack_dsp(name, cell_pins, attrs)?);
         }
         "ALU54B" => {
-            out.alu54s.push(pack_alu54(name, pins, attrs)?);
+            out.alu54s.push(pack_alu54(name, cell_pins, attrs)?);
         }
         "DCUA" => {
             let dcu_idx: u8 = attrs
@@ -2028,11 +2431,37 @@ mod tests {
     fn ram_init_too_big_is_loud_error() {
         let mut d = Design::new("r");
         d.add_cell("big", CellKind::Bram18);
-        // 289 words x 64 bits = 18496 bits > 18432 (DP16KD).
-        let init = vec!["1"; 289].join(",");
+        // 2049 9-bit words > 2048 (DP16KD).
+        let init = vec!["1"; 2049].join(",");
         d.set_cell_attr("big", "INIT", init).unwrap();
         let e = pack(&d).unwrap_err();
         assert!(e.contains("DP16KD"), "unexpected error: {e}");
+    }
+
+    /// Guard (G155): a DP16KD's INITVAL_xx is read whole, as nextpnr-ecp5
+    /// does: 16 groups of two 9-bit words per 320-bit value.
+    #[test]
+    fn dp16kd_initval_fills_the_whole_image() {
+        let mut d = Design::new("r");
+        d.add_cell("rom", CellKind::BlackBox { module: intern("DP16KD") });
+        // Group 0: words 0x155, 0x0AA; group 1: words 0x1FF, 0x001; pad
+        // bits 18, 19 set and ignored.
+        let v00 = format!("320'h{}{:08X}", "0".repeat(72), (0x3FFu64 << 20) | (0x3 << 18) | (0xAA << 9) | 0x155);
+        d.set_cell_attr("rom", "INITVAL_00", v00).unwrap();
+        // The last group of the last INITVAL: words 2046 and 2047.
+        let v3f = format!("0x{:05X}{}", (0x0F0u64 << 9) | 0x00F, "0".repeat(75));
+        d.set_cell_attr("rom", "INITVAL_3F", v3f).unwrap();
+        let p = pack(&d).unwrap();
+        let w = &p.rams[0].init;
+        assert_eq!(w.len(), 2048);
+        assert_eq!(&w[..5], &[0x155, 0x0AA, 0x1FF, 0x001, 0]);
+        assert_eq!((w[2046], w[2047]), (0x00F, 0x0F0));
+        assert_eq!(w.iter().filter(|&&x| x != 0).count(), 6);
+        // A word wider than 9 bits in the generic INIT list is refused.
+        let mut d = Design::new("r");
+        d.add_cell("rom", CellKind::Bram18);
+        d.set_cell_attr("rom", "INIT", "1,200").unwrap();
+        assert!(pack(&d).unwrap_err().contains("9-bit"));
     }
 
     #[test]
@@ -2052,11 +2481,12 @@ mod tests {
         d.connect("pbus", "u_mac0", "P");
         let p = pack(&d).unwrap();
         assert_eq!(p.dsps.len(), 1);
-        let dsp = &p.dsps[0];
-        assert_eq!(dsp.a_net, "abus");
-        assert_eq!(dsp.b_net, "bbus");
-        assert_eq!(dsp.c_net, None);
-        assert_eq!(dsp.p_net, "pbus");
+        // A bare bus name is bit 0 of the MULT18X18D port; A is unsigned
+        // (nothing above bit 17), B signed.
+        let pins: Vec<(&str, &str)> = p.dsps[0].pins.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+        for want in [("A0", "abus"), ("B0", "bbus"), ("P0", "pbus"), ("SIGNEDA", "$const$0"), ("SIGNEDB", "$const$1")] {
+            assert!(pins.contains(&want), "{want:?} in {pins:?}");
+        }
     }
 
     #[test]

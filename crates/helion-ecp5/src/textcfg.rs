@@ -276,6 +276,11 @@ pub struct EbrBlock {
     pub we_b_mux: String,
     pub ce_a_mux: String,
     pub ce_b_mux: String,
+    pub rst_a_mux: String,
+    pub rst_b_mux: String,
+    pub regmode_a: String,
+    pub regmode_b: String,
+    pub resetmode: String,
 }
 
 impl EbrBlock {
@@ -309,6 +314,11 @@ impl EbrBlock {
             we_b_mux: "WEB".to_string(),
             ce_a_mux: "CEA".to_string(),
             ce_b_mux: "CEB".to_string(),
+            rst_a_mux: "INV".to_string(),
+            rst_b_mux: "INV".to_string(),
+            regmode_a: "NOREG".to_string(),
+            regmode_b: "NOREG".to_string(),
+            resetmode: "SYNC".to_string(),
         }
     }
 }
@@ -958,7 +968,9 @@ impl<'a> Emitter<'a> {
         let pio = io.pio.trellis_name();
         let base = format!("{}_{}", io.dir.trellis_name(), io.io_type);
         self.add_enum(&io.pio_tile_key, &format!("{pio}.BASE_TYPE"), &base)?;
-        self.add_enum(&io.pic_tile_key, &format!("{pio}.BASE_TYPE"), &base)?;
+        if io.pic_tile_key != io.pio_tile_key {
+            self.add_enum(&io.pic_tile_key, &format!("{pio}.BASE_TYPE"), &base)?;
+        }
         self.add_enum(
             &io.pio_tile_key,
             &format!("{pio}.PULLMODE"),
@@ -1033,9 +1045,9 @@ impl<'a> Emitter<'a> {
             ));
         }
         for (p, v) in [
-            ("REGMODE_A", "NOREG"),
-            ("REGMODE_B", "NOREG"),
-            ("RESETMODE", "ASYNC"),
+            ("REGMODE_A", ebr.regmode_a.as_str()),
+            ("REGMODE_B", ebr.regmode_b.as_str()),
+            ("RESETMODE", ebr.resetmode.as_str()),
             ("ASYNC_RESET_RELEASE", "ASYNC"),
             ("GSR", "DISABLED"),
         ] {
@@ -1044,8 +1056,8 @@ impl<'a> Emitter<'a> {
         for (p, v) in [
             ("CLKAMUX", ebr.clk_a_mux.as_str()),
             ("CLKBMUX", ebr.clk_b_mux.as_str()),
-            ("RSTAMUX", "INV"),
-            ("RSTBMUX", "INV"),
+            ("RSTAMUX", ebr.rst_a_mux.as_str()),
+            ("RSTBMUX", ebr.rst_b_mux.as_str()),
             ("WEAMUX", ebr.we_a_mux.as_str()),
             ("WEBMUX", ebr.we_b_mux.as_str()),
             ("CEAMUX", ebr.ce_a_mux.as_str()),
@@ -1496,48 +1508,39 @@ fn build_luts(
     Ok(out)
 }
 
-/// Adjacent PIC tile key for a PIO site: same numeric suffix, `PIO` ->
-/// `PIC`, one step inward from the chip edge. (Verified: all 104 PIO tile
-/// entries of the LFE5U-85F resolve this way.)
-fn pic_tile_key(
-    device: &Device,
-    site: &place::SiteAddr,
-    what: &str,
-) -> Result<String, String> {
-    let pic_type = site
-        .tile_type
-        .strip_prefix("PIO")
-        .map(|rest| format!("PIC{rest}"))
-        .ok_or_else(|| {
-            format!(
-                "textcfg: {what}: PIO tile type {} has no PIC counterpart",
-                site.tile_type
-            )
-        })?;
-    let (row, col) = (site.tile_row, site.tile_col);
-    let (pr, pc) = if row == 0 {
-        (row + 1, col)
-    } else if row == 95 {
-        (row - 1, col)
-    } else if col == 0 {
-        (row, col + 1)
-    } else if col == 126 {
-        (row, col - 1)
-    } else {
-        return Err(format!(
-            "textcfg: {what}: PIO tile at R{row}C{col} is on no chip edge"
-        ));
+/// The tiles holding a pad's PIO config and its PIC config: nextpnr-ecp5's
+/// `get_pio_tile` / `get_pic_tile`. `(row, col)` is the pad's position in
+/// `iodb.json`. On the top and bottom edges a PIOB lives one column right of
+/// its PIOA (G156); on the left and right edges all four PIOs share the
+/// `PIC?1` tile one row down, and the PIC config of C and D is two rows down.
+fn io_tiles(device: &Device, row: u32, col: u32, pio: char, what: &str) -> Result<(String, String), String> {
+    let find = |r: u32, c: u32, types: &[&str]| -> Result<String, String> {
+        device
+            .tiles_at(r, c)
+            .iter()
+            .map(|&i| &device.tiles()[i])
+            .find(|t| types.contains(&t.tile_type.as_str()))
+            .map(|t| t.key.clone())
+            .ok_or_else(|| format!("textcfg: {what}: no {types:?} tile at R{r}C{c}"))
     };
-    let tiles = device.tiles();
-    device
-        .tiles_at(pr, pc)
-        .iter()
-        .map(|&i| &tiles[i])
-        .find(|t| t.tile_type == pic_type)
-        .map(|t| t.key.clone())
-        .ok_or_else(|| {
-            format!("textcfg: {what}: no PIC tile {pic_type} at R{pr}C{pc}")
-        })
+    let (last_row, last_col) = (crate::device::GRID_ROWS - 1, crate::device::GRID_COLS - 1);
+    let side_pic = |prefix: &str, cd: &str| -> Result<String, String> {
+        if matches!(pio, 'A' | 'B') {
+            find(row, col, &[&format!("PIC{prefix}0"), &format!("PIC{prefix}0_DQS2")])
+        } else {
+            find(row + 2, col, &[&format!("PIC{prefix}2"), &format!("PIC{prefix}2_DQS1"), cd])
+        }
+    };
+    let side_pio = |prefix: &str| find(row + 1, col, &[&format!("PIC{prefix}1"), &format!("PIC{prefix}1_DQS0"), &format!("PIC{prefix}1_DQS3")]);
+    match (pio, row, col) {
+        ('A', 0, _) => Ok((find(0, col, &["PIOT0"])?, find(1, col, &["PICT0"])?)),
+        ('B', 0, _) => Ok((find(0, col + 1, &["PIOT1"])?, find(1, col + 1, &["PICT1"])?)),
+        ('A', r, _) if r == last_row => find(r, col, &["PICB0", "EFB0_PICB0", "EFB2_PICB0", "SPICB0"]).map(|t| (t.clone(), t)),
+        ('B', r, _) if r == last_row => find(r, col + 1, &["PICB1", "EFB1_PICB1", "EFB3_PICB1"]).map(|t| (t.clone(), t)),
+        (_, _, 0) => Ok((side_pio("L")?, side_pic("L", "MIB_CIB_LR")?)),
+        (_, _, c) if c == last_col => Ok((side_pio("R")?, side_pic("R", "MIB_CIB_LR_A")?)),
+        _ => Err(format!("textcfg: {what}: no PIO{pio} on the chip edge at R{row}C{col}")),
+    }
 }
 
 /// Build the IO payloads: the port's IO type from the pack worker
@@ -1560,8 +1563,8 @@ fn build_ios(
             crate::pack::IoDir::In => IoDir::Input,
             crate::pack::IoDir::Out => IoDir::Output,
         };
-        let pio_tile_key = tile_key_of(device, &io.site, &what)?;
-        let pic_tile_key = pic_tile_key(device, &io.site, &what)?;
+        let (row, col) = route::pad_rc(device, &placed.package, &io.pin).map_err(|e| format!("textcfg: {what}: {e}"))?;
+        let (pio_tile_key, pic_tile_key) = io_tiles(device, row, col, io.site.site.as_bytes()[3] as char, &what)?;
         out.push(PlacedIo {
             pio_tile_key,
             pic_tile_key,
@@ -1625,6 +1628,23 @@ fn build_ebrs(
         eb.write_mode_b = ram.writemode_b.clone();
         eb.csdecode_a = ram.csdecode_a;
         eb.csdecode_b = ram.csdecode_b;
+        eb.regmode_a = ram.regmode_a.clone();
+        eb.regmode_b = ram.regmode_b.clone();
+        eb.resetmode = ram.resetmode.clone();
+        // nextpnr's write_bram (G154): a connected clock, write enable or
+        // reset passes through; an unconnected one is tied high at its CIB
+        // wire (the router's tie-off) and inverted here, so it reads low. A
+        // PDPW16KD's WEA/WEB are not tied and stay pass-through.
+        let mux = |p: &str| {
+            let tied = !ebr.pins.iter().any(|(q, _)| q == p) && !(ram.mode == "PDPW16KD" && p.starts_with("WE"));
+            if tied { "INV".to_string() } else { p.to_string() }
+        };
+        eb.clk_a_mux = mux("CLKA");
+        eb.clk_b_mux = mux("CLKB");
+        eb.we_a_mux = mux("WEA");
+        eb.we_b_mux = mux("WEB");
+        eb.rst_a_mux = mux("RSTA");
+        eb.rst_b_mux = mux("RSTB");
         out.push(eb);
     }
     Ok(out)
@@ -1639,12 +1659,29 @@ fn build_dsps(
     for dsp in &placed.dsps {
         let what = format!("DSP {}", dsp.name);
         let tile_key = tile_key_of(device, &dsp.site, &what)?;
-        out.push(DspBlock::plain_multiply(
-            tile_key,
-            dsp.site.site.clone(),
-            dsp.site.bel_col,
-            dsp.site.bel_row,
-        ));
+        let mut b = DspBlock::plain_multiply(tile_key, dsp.site.site.clone(), dsp.site.bel_col, dsp.site.bel_row);
+        // The multiplier's registers, from its parameters or a mapped
+        // DSP48E1 (G155); before, every MULT18X18D was emitted unregistered.
+        let regs = placed.packed.dsps.iter().find(|d| d.name == dsp.name).map(|d| d.regs.as_slice()).unwrap_or(&[]);
+        for (k, v) in regs {
+            let f = match k.as_str() {
+                "REG_INPUTA_CLK" => &mut b.reg_inputa_clk,
+                "REG_INPUTA_CE" => &mut b.reg_inputa_ce,
+                "REG_INPUTA_RST" => &mut b.reg_inputa_rst,
+                "REG_INPUTB_CLK" => &mut b.reg_inputb_clk,
+                "REG_INPUTB_CE" => &mut b.reg_inputb_ce,
+                "REG_INPUTB_RST" => &mut b.reg_inputb_rst,
+                "REG_INPUTC_CLK" => &mut b.reg_inputc_clk,
+                "REG_PIPELINE_CLK" => &mut b.reg_pipeline_clk,
+                "REG_PIPELINE_CE" => &mut b.reg_pipeline_ce,
+                "REG_PIPELINE_RST" => &mut b.reg_pipeline_rst,
+                "REG_OUTPUT_CLK" => &mut b.reg_output_clk,
+                "REG_OUTPUT_RST" => &mut b.reg_output_rst,
+                _ => return Err(format!("textcfg: {what}: register setting {k}={v} is not emitted")),
+            };
+            *f = v.clone();
+        }
+        out.push(b);
     }
     Ok(out)
 }
@@ -1732,6 +1769,17 @@ pub(crate) fn build_design(
     device: &Device,
 ) -> Result<EmitDesign, String> {
     let mut arcs = Vec::new();
+    // Global clocks: the DCC input, PCLK, spine and tap muxes, and each
+    // load's clock mux (G153: these were never written).
+    for clock in &routed.clocks {
+        for seg in std::iter::once(&clock.dcc_input).chain(&clock.spine).chain(&clock.slices) {
+            arcs.push(EmitArc {
+                tile_key: seg.tile_key.clone(),
+                sink: seg.dst.clone(),
+                source: seg.src.clone(),
+            });
+        }
+    }
     for net in &routed.nets {
         for seg in &net.segments {
             // Empty `bits` is the `-` default input: the arc is still

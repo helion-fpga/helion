@@ -16,7 +16,7 @@
 //!   delay and the Trellis speed grade 6 data (`helion_ecp5::timing`).
 //!
 //! What the ECP5 flow does not have is named in [`ImplView::missing`]:
-//! routed block RAM and DSP pins, a power model, a board.
+//! a power model, a board.
 //!
 //! No em dashes anywhere.
 
@@ -41,9 +41,6 @@ pub const CLOCK_REGIONS: &str = "clock region is the global clock quadrant (UL, 
 /// How ECP5 control sets are formed, and why the enable and set/reset
 /// columns are empty.
 pub const CONTROL_SETS: &str = "placed flops grouped by clock: every ECP5 flop Helion builds is a plain D flop with its slice's CE and LSR unused (synthesis folds enables and synchronous resets into the LUT before D, and the packer refuses an asynchronous reset, a reset or enable pin and a falling-edge clock), so the enable, set/reset and set/reset kind columns are empty";
-
-/// Why no routed net lists a block RAM or DSP pin.
-pub const NO_HARD_BLOCK_PINS: &str = "the helion-ecp5 router models LUT, flop, pad and clock pins only: block RAM (DP16KD) and DSP (MULT18X18D, ALU54B) pins are placed and configured but not routed, so no net lists them and their clock pins are not clock loads";
 
 fn tile_name(row: u32, col: u32) -> String {
     format!("R{row}C{col}")
@@ -191,11 +188,17 @@ pub fn from_routed(part: &str, design: &Design, dev: &Device, p: &PlacedEcp5, ro
     let hop = |s: &RoutedSegment| WireHop { tile: tile_name(s.tile_row, s.tile_col), wire: s.dst.clone(), pip: Some((s.src.clone(), s.dst.clone())), is_pseudo: false };
     let clock_hops: HashMap<&str, Vec<WireHop>> =
         routed.clocks.iter().map(|c| (c.net.as_str(), std::iter::once(&c.dcc_input).chain(&c.spine).chain(&c.slices).map(hop).collect())).collect();
+    // Block RAM and DSP pins come from the router, which walks each one to
+    // the fabric: its driver and sinks name them.
+    let hard_at: HashMap<&str, &SiteAddr> = p.ebrs.iter().map(|e| (e.name.as_str(), &e.site)).chain(p.dsps.iter().map(|d| (d.name.as_str(), &d.site))).collect();
+    let is_hard = |pin: &str| pin.split_once('.').is_some_and(|(c, _)| hard_at.contains_key(c));
     let mut seen: HashSet<&str> = HashSet::new();
     let mut nets = Vec::new();
     for n in &routed.nets {
         seen.insert(n.name.as_str());
-        let (driver, loads) = pins.get(n.name.as_str()).cloned().unwrap_or_default();
+        let (mut driver, mut loads) = pins.get(n.name.as_str()).cloned().unwrap_or_default();
+        driver = driver.or(n.driver.clone().filter(|d| is_hard(d)));
+        loads.extend(n.sinks.iter().filter(|s| is_hard(&s.load)).map(|s| s.load.clone()));
         let (kind, hops) = match (clock_hops.get(n.name.as_str()), n.kind) {
             (Some(h), _) => ("clock-spine", h.clone()),
             (None, NetKind::Carry) => ("cascade-dedicated", Vec::new()),
@@ -215,11 +218,8 @@ pub fn from_routed(part: &str, design: &Design, dev: &Device, p: &PlacedEcp5, ro
     v.nets = nets;
     v.set_provenance(
         "routing",
-        Provenance::new("helion-ecp5 route", "each routed net's programmed arcs (source wire to destination wire in a tile); a global clock is its DCC input, spine and slice arcs; carry nets are dedicated cascades; driver and loads from the placed LUTs, flops, pads and clock buffers", SCOPE),
+        Provenance::new("helion-ecp5 route", "each routed net's programmed arcs (source wire to destination wire in a tile); a global clock is its DCC input, spine and slice arcs; carry nets are dedicated cascades; driver and loads from the placed LUTs, flops, pads and clock buffers, and the block RAM and DSP pins the router connected (a pin on a dedicated cascade wire is a load with no arcs)", SCOPE),
     );
-    if !p.ebrs.is_empty() || !p.dsps.is_empty() {
-        v.mark_missing("hard-block-pins", NO_HARD_BLOCK_PINS);
-    }
 
     // Usage.
     let mut site_use: HashMap<&str, HashSet<&str>> = HashMap::new();
@@ -302,9 +302,10 @@ pub fn from_routed(part: &str, design: &Design, dev: &Device, p: &PlacedEcp5, ro
         .map(|n| {
             let mut regions = BTreeSet::new();
             let mut loads = 0;
-            for f in p.ffs.iter().filter(|f| f.clk == *n) {
+            let hard_clk = routed.nets.iter().filter(|r| r.name == *n).flat_map(|r| &r.sinks).filter_map(|s| hard_at.get(s.load.split_once('.')?.0).copied());
+            for site in p.ffs.iter().filter(|f| f.clk == *n).map(|f| &f.site).chain(hard_clk) {
                 loads += 1;
-                if let Some(r) = region_of.get(tile_name(f.site.tile_row, f.site.tile_col).as_str()).filter(|r| !r.is_empty()) {
+                if let Some(r) = region_of.get(tile_name(site.tile_row, site.tile_col).as_str()).filter(|r| !r.is_empty()) {
                     regions.insert(r.to_string());
                     *by_region.entry(r.to_string()).or_insert(0) += 1;
                 }
@@ -313,7 +314,7 @@ pub fn from_routed(part: &str, design: &Design, dev: &Device, p: &PlacedEcp5, ro
         })
         .collect();
     v.clocks = Some(ClockUtilization { clocks: nets, loads_by_region: by_region, bufgs_used: p.clocks.len(), bufgs_available: c.dcc_bels });
-    v.set_provenance("clocks", Provenance::new("helion-ecp5 place", "nets clocking a flop, their flops by global clock quadrant, and the DCC the placer assigned; period from the constraint on the net or on its pad (0 = unconstrained); block RAM and DSP clock pins are not routed by this flow, so they are not loads", SCOPE));
+    v.set_provenance("clocks", Provenance::new("helion-ecp5 place", "nets clocking a flop, their flops by global clock quadrant, and the DCC the placer assigned; period from the constraint on the net or on its pad (0 = unconstrained); a block RAM or DSP clock pin on the net is a load too", SCOPE));
 
     // Timing over the routed netlist with Trellis's speed grade 6 delays.
     let (cells, unknown) = timing_cells(p, routed);
@@ -469,18 +470,30 @@ pub fn timing_cells(p: &PlacedEcp5, routed: &RoutedEcp5) -> (Vec<TCell>, usize) 
 mod tests {
     use super::*;
 
-    /// Guard (G117): a run with a block RAM names why no net lists its pins.
+    /// Guard (G117, G143): a block RAM's routed pins are on its nets, as
+    /// loads and as a driver.
     #[test]
-    fn a_block_ram_run_names_why_its_pins_are_not_on_nets() {
+    fn a_block_ram_run_lists_its_pins_on_nets() {
         use helion_backend::Backend;
         let mut d = Design::new("ram_only");
+        d.add_cell("u_k", helion_ir::CellKind::Lut6 { init: u64::MAX });
+        d.connect("k", "u_k", "O");
         d.add_cell("u_dp", helion_ir::CellKind::BlackBox { module: helion_ir::intern("DP16KD") });
+        d.connect("k", "u_dp", "ADA5");
+        d.connect("q", "u_dp", "DOA0");
+        d.add_cell("u_q", helion_ir::CellKind::Lut6 { init: 0xAAAA_AAAA_AAAA_AAAA });
+        d.connect("q", "u_q", "I0");
+        d.connect("y", "u_q", "O");
         let b = helion_ecp5::Ecp5Backend::open("LFE5U-85F").unwrap();
         let placed = b.place(&b.pack(&d).unwrap()).unwrap();
         let routed = b.route(&placed).unwrap();
         let v = from_routed("LFE5U-85F", &d, b.device(), &placed, &routed, &[]);
-        assert_eq!(v.missing.get("hard-block-pins").map(String::as_str), Some(NO_HARD_BLOCK_PINS));
+        assert!(!v.missing.contains_key("hard-block-pins"));
         assert!(v.cells.iter().any(|c| c.kind == "EBR"), "the block RAM is placed");
+        let net = |n: &str| v.nets.iter().find(|x| x.net == n).unwrap();
+        assert!(net("k").loads.contains(&"u_dp.ADA5".to_string()), "{:?}", net("k"));
+        assert_eq!(net("q").driver.as_deref(), Some("u_dp.DOA0"));
+        assert!(!net("k").hops.is_empty() && !net("q").hops.is_empty());
     }
 
     /// Guard (G113): every routed load of the timing graph has its path

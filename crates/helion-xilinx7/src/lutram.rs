@@ -1,6 +1,8 @@
 //! LUT RAM (distributed RAM) in SLICEM sites: `RAM32M`, `RAM64M`,
 //! `RAM32X1S`/`D`, `RAM64X1S`/`D`, `RAM128X1S`/`D` and `RAM256X1S`, from
-//! pack to FASM. Each primitive takes one SLICEM of its own.
+//! pack to FASM. Each primitive takes one SLICEM of its own, except two
+//! `RAM32X1D` sharing a write port, which share one (the first on D/C,
+//! the second on B/A; see `co_pack_shared_write_ports`).
 //!
 //! The slice image of each primitive (which LUT holds what, site pins,
 //! features) is the one Vivado 2017.3 builds on the xc7z020, read from its
@@ -40,7 +42,9 @@ const SETUP_DI_PS: u32 = 453;
 const SETUP_WA_PS: u32 = 362;
 const SETUP_WA78_PS: u32 = 633;
 
-/// A packed LUT RAM primitive as the SLICEM it fills.
+/// A packed LUT RAM primitive as the SLICEM it fills (or the half of
+/// one it fills, when a `RAM32X1D` shares its write port with another;
+/// see `co_pack_shared_write_ports`).
 #[derive(Clone, Debug)]
 pub struct PackedLutRam {
     pub name: String,
@@ -58,12 +62,17 @@ pub struct PackedLutRam {
     pub init: [Option<u64>; 4],
 }
 
-/// A placed LUT RAM.
+/// A placed LUT RAM: one SLICEM site, which it may share with a second
+/// `RAM32X1D` on the same write port (see `co_pack_shared_write_ports`).
+/// `aliases` holds the names of the further packed RAMs sharing the
+/// site, so the annealer still sees one run per site and moves the pair
+/// whole; `site_of` resolves an alias to this entry.
 #[derive(Clone, Debug)]
 pub struct PlacedLutRam {
     pub name: String,
     pub tile: String,
     pub site: String,
+    pub aliases: Vec<String>,
 }
 
 pub fn is_lutram(module: &str) -> bool {
@@ -252,8 +261,115 @@ pub fn pack(name: &str, module: &str, pins: &PinIndex, attrs: &Attrs) -> Result<
     Ok(r)
 }
 
-/// Place every LUT RAM in a SLICEM of its own, nearest `(x, y)` first.
-pub fn place(packed: &crate::pack::Packed7, device: &dyn DeviceQuery, (x, y): (i32, i32), used: &mut HashSet<String>) -> Result<Vec<PlacedLutRam>, String> {
+/// Write-port identity of a `RAM32X1D`: `(clock, write-enable net,
+/// write-address nets, data net)`. Two RAMs with the same key write the
+/// same data at the same address on the same clock, so they may share
+/// one SLICEM: the slice has one CLK pin and one CE pin, while the
+/// address and data reach separate LUT pins.
+///
+/// The write LUT is the odd letter (`D`, or `B` once the second RAM of
+/// a pair has moved there); the read LUT is the even letter (`C`, or
+/// `A`). That is the port table of `pack` (`D` reads at `A`, `C` at
+/// `DPRA`) plus the `D` -> `B`, `C` -> `A` move below.
+type WriteKey = (String, String, Vec<String>, String);
+
+fn write_lut(r: &PackedLutRam) -> Option<char> {
+    ['B', 'D']
+        .into_iter()
+        .find(|&l| r.init[(l as u8 - b'A') as usize].is_some())
+}
+
+fn write_key(r: &PackedLutRam) -> Option<WriteKey> {
+    if r.module != "RAM32X1D" {
+        return None;
+    }
+    let w = write_lut(r)?;
+    let net = |p: &str| r.ins.iter().find(|x| x.0 == p).map(|x| x.1.clone());
+    let wa: Vec<String> = (1..=5)
+        .map(|i| net(&format!("{w}{i}")))
+        .collect::<Option<Vec<_>>>()?;
+    Some((r.clk.clone(), net("CE")?, wa, net(&format!("{w}X"))?))
+}
+
+/// Move a `RAM32X1D` from the D/C LUTs to the B/A LUTs of its SLICEM:
+/// every pin, feature and INIT slot follows the letter (`D` -> `B`,
+/// `C` -> `A`). The name, module and nets do not change, so the Vivado
+/// export still emits one cell per primitive and the annealer still
+/// sees one cell per run.
+fn move_to_upper_luts(r: &mut PackedLutRam) {
+    debug_assert_eq!(r.module, "RAM32X1D");
+    let map_pin = |p: &str| -> String {
+        let mut c = p.chars();
+        match (c.next(), c.next(), c.next()) {
+            (Some('D'), Some(d), None) if d.is_ascii_digit() || d == 'X' => format!("B{d}"),
+            (Some('C'), Some(d), None) if d.is_ascii_digit() || d == 'X' => format!("A{d}"),
+            _ => p.to_string(),
+        }
+    };
+    for (pin, _, _) in &mut r.ins {
+        *pin = map_pin(pin);
+    }
+    for (pin, _, reads, _) in &mut r.outs {
+        if pin.len() == 1 {
+            *pin = match pin.as_str() {
+                "D" => "B".to_string(),
+                "C" => "A".to_string(),
+                _ => pin.clone(),
+            };
+        }
+        for p in reads.iter_mut() {
+            *p = map_pin(p);
+        }
+    }
+    for f in &mut r.features {
+        if let Some(rest) = f.strip_prefix("DLUT") {
+            *f = format!("BLUT{rest}");
+        } else if let Some(rest) = f.strip_prefix("CLUT") {
+            *f = format!("ALUT{rest}");
+        }
+    }
+    // A holds the old C image, B the old D image; C and D are free.
+    r.init = [r.init[2], r.init[3], None, None];
+}
+
+/// Pair `RAM32X1D` primitives that share a write port into one SLICEM:
+/// the first of a pair keeps D/C, the second moves to B/A (see
+/// `move_to_upper_luts`). A third RAM on the same write port, or one
+/// with a different write port, is left alone and takes a SLICEM of its
+/// own. Runs in `pack` after the cell loop, before the clock spine
+/// rewires the clock nets (the rewire renames the clock net the same
+/// way for both members of a pair, so pairing before it is safe).
+pub fn co_pack_shared_write_ports(lutrams: &mut [PackedLutRam]) {
+    let keys: Vec<Option<WriteKey>> = lutrams.iter().map(write_key).collect();
+    let mut used: HashSet<usize> = HashSet::new();
+    for i in 0..lutrams.len() {
+        if used.contains(&i) {
+            continue;
+        }
+        let Some(k) = &keys[i] else { continue };
+        let Some(j) =
+            (i + 1..lutrams.len()).find(|&j| !used.contains(&j) && keys[j].as_ref() == Some(k))
+        else {
+            continue;
+        };
+        move_to_upper_luts(&mut lutrams[j]);
+        used.insert(i);
+        used.insert(j);
+    }
+}
+
+/// Place every LUT RAM in a SLICEM, nearest `(x, y)` first. Two
+/// `RAM32X1D` sharing a write port share one SLICEM when their letters
+/// are disjoint (the first uses D/C, the second B/A after
+/// `co_pack_shared_write_ports`); the placed entry carries the second
+/// name in `aliases`, so the annealer still sees one run per site and
+/// moves the pair whole. Returns one entry per site, not per primitive.
+pub fn place(
+    packed: &crate::pack::Packed7,
+    device: &dyn DeviceQuery,
+    (x, y): (i32, i32),
+    used: &mut HashSet<String>,
+) -> Result<Vec<PlacedLutRam>, String> {
     if packed.lutrams.is_empty() {
         return Ok(Vec::new());
     }
@@ -265,22 +381,52 @@ pub fn place(packed: &crate::pack::Packed7, device: &dyn DeviceQuery, (x, y): (i
         .map(|(t, s, gx, gy)| ((gx - x).abs() + (gy - y).abs(), t, s))
         .collect();
     free.sort();
-    if free.len() < packed.lutrams.len() {
-        return Err(format!("place: {} LUT RAMs need SLICEM sites, {} are free", packed.lutrams.len(), free.len()));
+    // Sites taken, nearest first: (tile, site, letters used, write key).
+    let mut sites: Vec<(String, String, HashSet<char>, Option<WriteKey>)> = Vec::new();
+    let mut out: Vec<PlacedLutRam> = Vec::new();
+    let mut next_free = 0usize;
+    for r in &packed.lutrams {
+        let letters: HashSet<char> = r
+            .init
+            .iter()
+            .enumerate()
+            .filter(|(_, i)| i.is_some())
+            .map(|(k, _)| (b'A' + k as u8) as char)
+            .collect();
+        let key = write_key(r);
+        // Nearest site already holding this write port with free letters.
+        let at = sites
+            .iter()
+            .position(|(_, _, taken, k)| key.is_some() && *k == key && letters.is_disjoint(taken));
+        match at {
+            Some(i) => {
+                sites[i].2.extend(letters);
+                out[i].aliases.push(r.name.clone());
+            }
+            None => {
+                let Some((_, tile, site)) = free.get(next_free).cloned() else {
+                    return Err(format!("place: no free SLICEM site for LUT RAM {}", r.name));
+                };
+                next_free += 1;
+                used.insert(site.clone());
+                sites.push((tile.clone(), site.clone(), letters, key));
+                out.push(PlacedLutRam {
+                    name: r.name.clone(),
+                    tile,
+                    site,
+                    aliases: Vec::new(),
+                });
+            }
+        }
     }
-    Ok(packed
-        .lutrams
-        .iter()
-        .zip(free)
-        .map(|(r, (_, tile, site))| {
-            used.insert(site.clone());
-            PlacedLutRam { name: r.name.clone(), tile, site }
-        })
-        .collect())
+    Ok(out)
 }
 
 fn site_of<'a>(placed: &'a Placed7, name: &str) -> Option<&'a PlacedLutRam> {
-    placed.lutrams.iter().find(|p| p.name == name)
+    placed
+        .lutrams
+        .iter()
+        .find(|p| p.name == name || p.aliases.iter().any(|a| a == name))
 }
 
 /// Routing endpoints: `(net, site, site pin, is_driver)`.

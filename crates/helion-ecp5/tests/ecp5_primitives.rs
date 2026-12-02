@@ -125,24 +125,29 @@ fn ecp5_dcua_extrefb_ddrdll_dqsbufm_iologic_gearing_e2e() {
 fn ecp5_dsp_mult18_alu54b_cascade_ebr_pdpw16kd_pll_dphase_sysconfig() {
     let mut d = Design::new("dsp_ebr_pll_sys");
 
-    // 2x MULT18X18D feeding ALU54B in the same sysDSP slice
+    // 2x MULT18X18D feeding ALU54B in the same sysDSP slice: operands from
+    // logic, the shift-register cascade and the products on dedicated wires
+    for (net, init) in [("a0", 1u64), ("b0", 0), ("a1", 1), ("b1", 1)] {
+        d.add_cell(&format!("u_k{net}"), CellKind::Lut6 { init: init * u64::MAX });
+        d.connect(net, &format!("u_k{net}"), "O");
+    }
     add_bb(&mut d, "u_m0", "MULT18X18D");
     d.connect("a0", "u_m0", "A0");
     d.connect("b0", "u_m0", "B0");
     d.connect("p0", "u_m0", "P0");
-    d.connect("sroa0", "u_m0", "SROA");
+    d.connect("sroa0", "u_m0", "SROA0");
 
     add_bb(&mut d, "u_m1", "MULT18X18D");
-    d.connect("sroa0", "u_m1", "SRIA");
+    d.connect("sroa0", "u_m1", "SRIA0");
     d.connect("a1", "u_m1", "A0");
     d.connect("b1", "u_m1", "B0");
     d.connect("p1", "u_m1", "P0");
 
     add_bb(&mut d, "u_alu", "ALU54B");
     d.set_cell_attr("u_alu", "RESETMODE", "SYNC").unwrap();
-    d.connect("p0", "u_alu", "MA");
-    d.connect("p1", "u_alu", "MB");
-    d.connect("acc_out", "u_alu", "R");
+    d.connect("p0", "u_alu", "MA0");
+    d.connect("p1", "u_alu", "MB0");
+    d.connect("acc_out", "u_alu", "R0");
 
     // PDPW16KD (width 36) and DP16KD (width 18, WRITETHROUGH)
     add_bb(&mut d, "u_pdp", "PDPW16KD");
@@ -166,6 +171,10 @@ fn ecp5_dsp_mult18_alu54b_cascade_ebr_pdpw16kd_pll_dphase_sysconfig() {
     d.set_cell_attr("u_pll", "CLKOS_DIV", "16").unwrap();
     d.set_cell_attr("u_pll", "DPHASE_SOURCE", "ENABLED")
         .unwrap();
+    for net in ["clki", "psel0", "pstep"] {
+        d.add_cell(&format!("u_k{net}"), CellKind::Lut6 { init: 0 });
+        d.connect(net, &format!("u_k{net}"), "O");
+    }
     d.connect("clki", "u_pll", "CLKI");
     d.connect("clkop", "u_pll", "CLKOP");
     d.connect("clkos", "u_pll", "CLKOS");
@@ -200,6 +209,21 @@ fn ecp5_dsp_mult18_alu54b_cascade_ebr_pdpw16kd_pll_dphase_sysconfig() {
     assert_eq!(placed.dsps[2].site.site, "ALU54_3");
 
     let routed = backend.route(&placed).unwrap();
+    // The DSP pins are routed (G143): operands through the fabric, the
+    // cascade and the products into the ALU on their dedicated wires.
+    let net = |n: &str| routed.nets.iter().find(|r| r.name == n).unwrap();
+    let sink = |n: &str, load: &str| net(n).sinks.iter().find(|s| s.load == load).map(|s| s.segments.len());
+    for (n, load) in [("a0", "u_m0.A0"), ("b0", "u_m0.B0"), ("a1", "u_m1.A0"), ("b1", "u_m1.B0")] {
+        assert!(sink(n, load).is_some_and(|k| k > 0), "{load} is not routed from {n}");
+    }
+    // The PLL's inputs are routed too (G157).
+    for (n, load) in [("clki", "u_pll.CLKI"), ("psel0", "u_pll.PHASESEL0"), ("pstep", "u_pll.PHASESTEP")] {
+        assert!(sink(n, load).is_some_and(|k| k > 0), "{load} is not routed from {n}");
+    }
+    for (n, drv, load) in [("sroa0", "u_m0.SROA0", "u_m1.SRIA0"), ("p0", "u_m0.P0", "u_alu.MA0"), ("p1", "u_m1.P0", "u_alu.MB0")] {
+        assert_eq!(net(n).driver.as_deref(), Some(drv));
+        assert_eq!(sink(n, load), Some(0), "{load} rides a dedicated wire from {drv}");
+    }
     let bs = backend.bitstream(&routed).unwrap();
     let cfg = &bs.textcfg;
 
