@@ -288,8 +288,8 @@ class Extractor:
                 if self.fab.site_pin_dir(stype, pin) == "OUT":
                     site_out = True
                     s = self.site_at(tile, si)
-                    if stype == "RAMBFIFO36E1":
-                        pass  # a RAMB36's outputs are its RAMB18 halves' (bram.py)
+                    if stype == "RAMBFIFO36E1" and not pin.startswith(("SBITERR", "DBITERR", "ECCPARITY", "RDCOUNT12", "WRCOUNT12")):
+                        pass  # a RAMB36's outputs are its RAMB18 halves' (bram.py), but for pins only it has
                     elif stype == "TIEOFF":
                         sources.append(("const", 0 if pin == "HARD0" else 1, f"{tile}/{pin}"))
                     else:
