@@ -3119,7 +3119,8 @@ fn pack_muxf(cell_name: &str, kind: MuxfKind, pins: &PinIndex) -> Result<PackedM
 /// must sit in the same slice as the carry it feeds. Two shapes break
 /// that, and both route-fail with `route: no wire for load SLICE_*.S{j}`:
 ///
-/// 1. One LUT output feeds S pins on two carries. The resynthesis 4-cut
+/// 1. One LUT output feeds two S pins (of two carries, or two bits of one
+///    carry: each S{j} reads only its own letter's LUT, G168). The resynthesis 4-cut
 ///    sharing merges identical S LUTs of two chains into one net (OLED:
 ///    `cc5_s7` feeds S3 of both `u_cc5_c1` and `u_cc8_c1`, `cc5_s8` both
 ///    `u_cc5_c2` and `u_cc8_c2`, `cc4_s0` both `u_cc4_c0` and `u_cc7_c0`);
@@ -3220,23 +3221,22 @@ fn split_shared_carry_s_luts(packed: &mut Packed7) {
         };
         let stolen = claimed.contains(s);
         let use_list = &uses[s];
-        // Group this net's uses by carry, in carry order. Sharing one
-        // LUT across bits of the SAME carry is legal (one slice), so a
-        // sole carry with an unclaimed LUT needs no clone at all.
-        let mut by_carry: Vec<(usize, Vec<usize>)> = Vec::new();
+        // One clone per S pin. A bit's S reads only the O6 of the LUT at
+        // its own letter (A6LUT for S0, B6LUT for S1, ...), so one LUT can
+        // never feed two S pins, not even of the same carry: the HDMI
+        // demo's comparator `3'(h_cnt / 10'd80)` had the constant-1 LUT
+        // on S0 and S1 of one carry, the placer parked it at one letter,
+        // the other letter stayed unprogrammed and read S = 0 on silicon,
+        // cutting the chain (wrong colour bars and I2C ROM, G168). The
+        // original stays with its first use only, and only when no
+        // earlier place phase claims it.
+        let mut first = true;
         for &(ci, j) in use_list {
-            match by_carry.last_mut() {
-                Some((c, js)) if *c == ci => js.push(j),
-                _ => by_carry.push((ci, vec![j])),
-            }
-        }
-        for (cpos, (ci, js)) in by_carry.iter().enumerate() {
-            if by_carry.len() == 1 && !stolen {
+            if first && !stolen {
+                first = false;
                 continue;
             }
-            if cpos == 0 && !stolen {
-                continue;
-            }
+            first = false;
             let orig = &packed.luts[li];
             rep += 1;
             let mut name = format!("{}__srep{rep}", orig.name);
@@ -3257,9 +3257,7 @@ fn split_shared_carry_s_luts(packed: &mut Packed7) {
                 input_nets: orig.input_nets.clone(),
                 output_net: net.clone(),
             });
-            for &j in js {
-                rewires.push((*ci, j, net.clone()));
-            }
+            rewires.push((ci, j, net));
         }
     }
     for (ci, j, net) in rewires {
