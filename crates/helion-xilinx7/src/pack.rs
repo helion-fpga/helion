@@ -4157,7 +4157,7 @@ fn insert_clock_spine(netlist: &Design, packed: &mut Packed7) -> Result<(), Stri
     // same global buffer as the flops).
     let mut clk_nets: Vec<String> = Vec::new();
     let hard_clks = packed.brams.iter().flat_map(|b| [&b.clka_net, &b.clkb_net]).chain(packed.dsps.iter().map(|d| &d.clk_net)).flatten();
-    for n in packed.ffs.iter().map(|f| &f.clk_net).chain(hard_clks).chain(packed.lutrams.iter().map(|r| &r.clk)) {
+    for n in packed.ffs.iter().map(|f| &f.clk_net).chain(hard_clks).chain(packed.lutrams.iter().map(|r| &r.clk)).chain(packed.srls.iter().map(|s| &s.clk_net)) {
         if !clk_nets.contains(n) {
             clk_nets.push(n.clone());
         }
