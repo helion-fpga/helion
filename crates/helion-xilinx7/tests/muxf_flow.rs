@@ -191,9 +191,15 @@ fn muxf_flow() {
     // (on top of the G66 tip 48182599): rot_mm 199, mask_gen 128,
     // pico 1398 (MUXF 1), ibex 5443 (MUXF 142); effective pico
     // 1368, ibex 5190. The table below carries those numbers.
+    // G128 lane (Dec 1, 2026): nested same-valued sync resets share
+    // one SR pin, so the per-bit clear mux in front of D disappears.
+    // edge_cnt 38/22/1/0 to 22/6/1/0 (Vivado 5 LUTs). The 16 per-bit
+    // clear muxes are gone and the count CE shares out_v's clear|rise
+    // LUT again; see g128-causes.md for the guard history.
     let cases: &[(&str, &str, &str, (usize, usize, usize, usize))] = &[
         ("rot_mm", "ip/h_rot_mm/h_rot_mm.v", "h_rot_mm", (199, 199, 3, 0)),
         ("carry", "tools/x7v/tests/micro_vhdl/carry_add_sub_cmp.vhd", "top", (42, 42, 1, 0)),
+        ("edge_cnt", "ip/h_edge_cnt/h_edge_cnt.v", "h_edge_cnt", (22, 6, 1, 0)),
         ("mmcm", "examples/zedboard_mmcm.sv", "zedboard_mmcm", (149, 33, 3, 0)),
         ("hamming", "ip/h_hamming/h_hamming.v", "h_hamming", (84, 84, 8, 0)),
         ("iir", "ip/h_iir_biquad/h_iir_biquad.v", "h_iir_biquad", (176, 176, 1, 0)),
@@ -254,6 +260,7 @@ fn probe_one(name: &str, paths: &str, top: &str) {
 fn muxf_probe() {
     unsafe { std::env::set_var("HELION_DEFINES", "VERILATOR") };
     probe_one("rot_mm", "ip/h_rot_mm/h_rot_mm.v", "h_rot_mm");
+    probe_one("edge_cnt", "ip/h_edge_cnt/h_edge_cnt.v", "h_edge_cnt");
     probe_one(
         "carry",
         "tools/x7v/tests/micro_vhdl/carry_add_sub_cmp.vhd",

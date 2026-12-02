@@ -3,8 +3,10 @@
 // it is not Xilinx's simulation library. Covered: true dual port (RAM_MODE
 // "TDP"), widths 1/2/4/9/18/36 per port (read and write widths may differ),
 // byte write enables, WRITE_FIRST / READ_FIRST / NO_CHANGE, INIT_xx / INITP_xx
-// contents, INIT_A/B and SRVAL_A/B (RSTRAM), no output register (DOx_REG 0).
-// Not covered: SDP, ECC, cascade, DOx_REG 1, RSTREG. Writes from both ports
+// contents, INIT_A/B and SRVAL_A/B (RSTRAM), the output register (DOx_REG 1
+// with REGCE and RSTREG, RSTREG_PRIORITY) and the output latch it follows,
+// and SDP 72-bit (read on A, write on B, the word riding both ports' pins).
+// Not covered: ECC, cascade, other SDP shapes. Writes from both ports
 // to one address on one edge leave either value, as on the device.
 module RAMB36E1 #(
   parameter integer READ_WIDTH_A = 0,
@@ -218,8 +220,25 @@ module RAMB36E1 #(
 );
   reg [32767:0] d;
   reg [4095:0] p;
-  reg [35:0] qa, qb;
+  reg [71:0] qa, qb, la, lb;
   integer k;
+  // Data and parity bits of a port width, and the lowest address bit used.
+  function integer dw(input integer w); dw = w < 9 ? w : w / 9 * 8; endfunction
+  function integer pw(input integer w); pw = w < 9 ? 0 : w / 9; endfunction
+  function integer lo(input integer w); lo = w == 1 ? 0 : w == 2 ? 1 : w == 4 ? 2 : w == 9 ? 3 : w == 18 ? 4 : w == 36 ? 5 : 6; endfunction
+
+  // The address field is ADDR[14:lo]; bit 15 is the cascade select, not
+  // part of the address (UG473: connect High when not cascading).
+  function integer aw(input integer w, input [15:0] a);
+    aw = ({16'b0, a} >> lo(w)) & ((1 << (15 - lo(w))) - 1);
+  endfunction
+  // SDP 72-bit: the read word rides both ports (low half on A, high on B).
+  wire sdp72 = (RAM_MODE == "SDP") && (READ_WIDTH_A == 72);
+  // The 72-bit SDP word's init/reset, in latch layout: data[63:0] at
+  // [63:0], parity[7:0] at [71:64]; INIT_A/SRVAL_A hold the word's low
+  // 36 bits (data[31:0], parity[3:0]), INIT_B/SRVAL_B its high 36.
+  wire [71:0] init_a = sdp72 ? {INIT_B[35:32], INIT_A[35:32], INIT_B[31:0], INIT_A[31:0]} : {36'b0, INIT_A};
+  wire [71:0] srval_a = sdp72 ? {SRVAL_B[35:32], SRVAL_A[35:32], SRVAL_B[31:0], SRVAL_A[31:0]} : {36'b0, SRVAL_A};
   initial begin
     d[0 +: 256] = INIT_00;
     d[256 +: 256] = INIT_01;
@@ -365,28 +384,26 @@ module RAMB36E1 #(
     p[3328 +: 256] = INITP_0D;
     p[3584 +: 256] = INITP_0E;
     p[3840 +: 256] = INITP_0F;
-    qa = {0'b0, INIT_A};
-    qb = {0'b0, INIT_B};
+    qa = init_a;
+    qb = {36'b0, INIT_B};
+    la = init_a;
+    lb = {36'b0, INIT_B};
   end
-  // Data and parity bits of a port width, and the lowest address bit used.
-  function integer dw(input integer w); dw = w < 9 ? w : w / 9 * 8; endfunction
-  function integer pw(input integer w); pw = w < 9 ? 0 : w / 9; endfunction
-  function integer lo(input integer w); lo = w == 1 ? 0 : w == 2 ? 1 : w == 4 ? 2 : w == 9 ? 3 : w == 18 ? 4 : w == 36 ? 5 : 6; endfunction
-
   assign {CASCADEOUTA, CASCADEOUTB, DBITERR, SBITERR} = 4'b0;
   assign ECCPARITY = 8'b0;
   assign RDADDRECC = 9'b0;
   // Port A.
   integer a_ra, a_wa, a_j, a_pos;
   reg a_hit;
-  reg [35:0] a_v;
-  always @(posedge CLKARDCLK) if (ENARDEN) begin
-    a_ra = ADDRARDADDR >> lo(READ_WIDTH_A);
-    a_wa = ADDRARDADDR >> lo(WRITE_WIDTH_A);
+  reg [71:0] a_v;
+  always @(posedge CLKARDCLK) begin
+    if (ENARDEN) begin
+    a_ra = aw(READ_WIDTH_A, ADDRARDADDR);
+    a_wa = aw(WRITE_WIDTH_A, ADDRARDADDR);
     a_hit = 1'b0;
     for (k = 0; k < 4; k = k + 1) if (k < (WRITE_WIDTH_A < 18 ? 1 : WRITE_WIDTH_A / 9) && WEA[k]) a_hit = 1'b1;
     // The word read, with this edge's write in it for WRITE_FIRST.
-    a_v = 36'b0;
+    a_v = 72'b0;
     for (k = 0; k < dw(READ_WIDTH_A); k = k + 1) begin
       a_pos = a_ra * dw(READ_WIDTH_A) + k;
       a_j = a_pos - a_wa * dw(WRITE_WIDTH_A);
@@ -403,28 +420,70 @@ module RAMB36E1 #(
       else
         a_v[dw(READ_WIDTH_A) + k] = p[a_pos];
     end
-    if (RSTRAMARSTRAM) qa <= {0'b0, SRVAL_A};
-    else if (WRITE_MODE_A != "NO_CHANGE" || !a_hit) qa <= a_v;
+    // RSTRAM resets the output latch, not the output register.
+    if (RSTRAMARSTRAM) la <= srval_a;
+    else if (WRITE_MODE_A != "NO_CHANGE" || !a_hit) la <= a_v;
     // Write, after the read (non-blocking: the other port reads the old word).
     for (k = 0; k < dw(WRITE_WIDTH_A); k = k + 1)
       if (WEA[WRITE_WIDTH_A < 18 ? 0 : k / 8]) d[a_wa * dw(WRITE_WIDTH_A) + k] <= DIADI[k];
     for (k = 0; k < pw(WRITE_WIDTH_A); k = k + 1)
       if (WEA[WRITE_WIDTH_A < 18 ? 0 : k]) p[a_wa * pw(WRITE_WIDTH_A) + k] <= DIPADIP[k];
+    end
+    // The output register captures the latch when REGCE is set; RSTREG
+    // resets it to SRVAL, and RSTREG_PRIORITY picks which wins.
+    if (DOA_REG != 0) begin
+      if (RSTREG_PRIORITY_A == "RSTREG") begin
+        if (RSTREGARSTREG) qa <= srval_a;
+        else if (REGCEAREGCE) qa <= la;
+      end else if (REGCEAREGCE) begin
+        qa <= RSTREGARSTREG ? srval_a : la;
+      end
+    end
   end
-  assign DOADO = qa & ((36'h1 << dw(READ_WIDTH_A)) - 1);
-  assign DOPADOP = (qa >> dw(READ_WIDTH_A)) & ((36'h1 << pw(READ_WIDTH_A)) - 1);
+  // The output is the latch, or the output register where DOx_REG is set.
+  wire [71:0] a_out = DOA_REG != 0 ? qa : la;
+  assign DOADO = a_out & ((72'h1 << dw(READ_WIDTH_A)) - 1);
+  assign DOPADOP = (a_out >> dw(READ_WIDTH_A)) & ((72'h1 << pw(READ_WIDTH_A)) - 1);
 
   // Port B.
   integer b_ra, b_wa, b_j, b_pos;
   reg b_hit;
-  reg [35:0] b_v;
-  always @(posedge CLKBWRCLK) if (ENBWREN) begin
-    b_ra = ADDRBWRADDR >> lo(READ_WIDTH_B);
-    b_wa = ADDRBWRADDR >> lo(WRITE_WIDTH_B);
+  reg [71:0] b_v;
+  always @(posedge CLKBWRCLK) begin
+    if (sdp72) begin
+      // SDP 72-bit: the B port writes the full word (low half from DIADI,
+      // high half from DIBDI), and its output pins carry the high half of
+      // the word read on port A. The read data follows the A latch, so the
+      // B output holds exactly when the A read holds.
+      b_wa = aw(WRITE_WIDTH_B, ADDRBWRADDR);
+      if (ENBWREN) begin
+        for (k = 0; k < 32; k = k + 1)
+          if (WEBWE[k / 8]) d[b_wa * 64 + k] <= DIADI[k];
+        for (k = 0; k < 32; k = k + 1)
+          if (WEBWE[4 + k / 8]) d[b_wa * 64 + 32 + k] <= DIBDI[k];
+        for (k = 0; k < 4; k = k + 1)
+          if (WEBWE[k]) p[b_wa * 8 + k] <= DIPADIP[k];
+        for (k = 0; k < 4; k = k + 1)
+          if (WEBWE[4 + k]) p[b_wa * 8 + 4 + k] <= DIPBDIP[k];
+      end
+      // The B output register captures the high half of the A latch:
+      // data[63:32] and parity[7:4].
+      if (DOB_REG != 0) begin
+        if (RSTREG_PRIORITY_B == "RSTREG") begin
+          if (RSTREGB) qb <= {36'b0, SRVAL_B};
+          else if (REGCEB) qb <= {36'b0, la[71:68], la[63:32]};
+        end else if (REGCEB) begin
+          qb <= RSTREGB ? {36'b0, SRVAL_B} : {36'b0, la[71:68], la[63:32]};
+        end
+      end
+    end else begin
+    if (ENBWREN) begin
+    b_ra = aw(READ_WIDTH_B, ADDRBWRADDR);
+    b_wa = aw(WRITE_WIDTH_B, ADDRBWRADDR);
     b_hit = 1'b0;
     for (k = 0; k < 4; k = k + 1) if (k < (WRITE_WIDTH_B < 18 ? 1 : WRITE_WIDTH_B / 9) && WEBWE[k]) b_hit = 1'b1;
     // The word read, with this edge's write in it for WRITE_FIRST.
-    b_v = 36'b0;
+    b_v = 72'b0;
     for (k = 0; k < dw(READ_WIDTH_B); k = k + 1) begin
       b_pos = b_ra * dw(READ_WIDTH_B) + k;
       b_j = b_pos - b_wa * dw(WRITE_WIDTH_B);
@@ -441,15 +500,33 @@ module RAMB36E1 #(
       else
         b_v[dw(READ_WIDTH_B) + k] = p[b_pos];
     end
-    if (RSTRAMB) qb <= {0'b0, SRVAL_B};
-    else if (WRITE_MODE_B != "NO_CHANGE" || !b_hit) qb <= b_v;
+    // RSTRAM resets the output latch, not the output register.
+    if (RSTRAMB) lb <= {36'b0, SRVAL_B};
+    else if (WRITE_MODE_B != "NO_CHANGE" || !b_hit) lb <= b_v;
     // Write, after the read (non-blocking: the other port reads the old word).
     for (k = 0; k < dw(WRITE_WIDTH_B); k = k + 1)
       if (WEBWE[WRITE_WIDTH_B < 18 ? 0 : k / 8]) d[b_wa * dw(WRITE_WIDTH_B) + k] <= DIBDI[k];
     for (k = 0; k < pw(WRITE_WIDTH_B); k = k + 1)
       if (WEBWE[WRITE_WIDTH_B < 18 ? 0 : k]) p[b_wa * pw(WRITE_WIDTH_B) + k] <= DIPBDIP[k];
+    end
+    // The output register captures the latch when REGCE is set; RSTREG
+    // resets it to SRVAL, and RSTREG_PRIORITY picks which wins.
+    if (DOB_REG != 0) begin
+      if (RSTREG_PRIORITY_B == "RSTREG") begin
+        if (RSTREGB) qb <= {36'b0, SRVAL_B};
+        else if (REGCEB) qb <= lb;
+      end else if (REGCEB) begin
+        qb <= RSTREGB ? {36'b0, SRVAL_B} : lb;
+      end
+    end
+    end
   end
-  assign DOBDO = qb & ((36'h1 << dw(READ_WIDTH_B)) - 1);
-  assign DOPBDOP = (qb >> dw(READ_WIDTH_B)) & ((36'h1 << pw(READ_WIDTH_B)) - 1);
+  // In SDP 72-bit mode the B pins carry the high half of the A read word:
+  // 32 data bits and 4 parity bits.
+  wire [35:0] b_out = sdp72 ? (DOB_REG != 0 ? qb[35:0] : {la[71:68], la[63:32]}) : (DOB_REG != 0 ? qb[35:0] : lb[35:0]);
+  wire [5:0] b_dw = sdp72 ? 32 : dw(READ_WIDTH_B);
+  wire [5:0] b_pw = sdp72 ? 4 : pw(READ_WIDTH_B);
+  assign DOBDO = b_out & ((36'h1 << b_dw) - 1);
+  assign DOPBDOP = (b_out >> b_dw) & ((36'h1 << b_pw) - 1);
 
 endmodule
