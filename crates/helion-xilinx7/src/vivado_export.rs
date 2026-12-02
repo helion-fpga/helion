@@ -278,7 +278,9 @@ pub fn export(
     }
 
     // Every net an exported cell drives, before any name is handed out.
-    let lut5: HashMap<&str, String> = packed.dual_luts.iter().map(|n| (n.as_str(), format!("{n}__o5"))).collect();
+    // O5 net of each dual LUT: `{name}__o5` for a Carry4 DI dual, the
+    // absorbed LUT's own net for a general LUT6_2 pair (G72).
+    let lut5: HashMap<&str, String> = packed.dual_luts.iter().map(|n| (n.as_str(), packed.lut62_o5.get(n).cloned().unwrap_or_else(|| format!("{n}__o5")))).collect();
     for l in &packed.luts {
         o.driven.insert(l.output_net.clone());
     }
@@ -310,7 +312,8 @@ pub fn export(
         let (site, bel) = lut_at.get(l.name.as_str()).map(|&(s, b)| (Some(s), Some(b))).unwrap_or((None, None));
         let halves: Vec<(String, Option<bool>, String, Option<String>)> = if let Some(o5) = lut5.get(l.name.as_str()) {
             vec![
-                (l.name.clone(), Some(true), l.output_net.clone(), bel.map(str::to_string)),
+                // A paired LUT may use I5 for O6 alone; unused, it reads 1.
+                (l.name.clone(), if l.input_nets[5].is_some() { None } else { Some(true) }, l.output_net.clone(), bel.map(str::to_string)),
                 (format!("{}__lut5", l.name), Some(false), o5.clone(), bel.map(|b| b.replace("6LUT", "5LUT"))),
             ]
         } else {

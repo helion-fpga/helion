@@ -605,6 +605,7 @@ pub fn run_with_io(
         packed.lutrams.iter().map(|r| r.init.iter().flatten().count()).sum::<usize>(),
         packed.iobs.len()
     );
+    say!(log, "zedbit: {} LUT6_2 pairs (two LUTs in one site, O6 + O5)", crate::pack::paired_o5(&packed).count());
     let mut missing = Vec::new();
     let mut iob_keys: HashMap<String, String> = HashMap::new();
     for iob in packed.iobs.iter_mut() {
