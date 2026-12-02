@@ -172,6 +172,9 @@ fn muxf_flow() {
     // pairs per LUT6. Moved packed counts: mmcm 155 to 149, pico 1405
     // to 1388, ibex 5336 to 5342 (6 cells shift MUXF to LUT there,
     // total cells flat); net minus 17 packed across the table.
+    // G78 rework (Dec 2, 2026): the two-phase reduction grouping
+    // folds the leftover pair into a reduction LUT. Moved packed
+    // counts: mmcm 149 to 147 (effective 33 to 31).
     // G139 lane (Dec 1, 2026): the MUXF pass promoted trees a slice
     // cannot build (a MUXF7 input is only the O6 of the two LUTs
     // beside it; no routing wire into I0/I1), so Vivado refused pico
@@ -200,7 +203,7 @@ fn muxf_flow() {
         ("rot_mm", "ip/h_rot_mm/h_rot_mm.v", "h_rot_mm", (199, 199, 3, 0)),
         ("carry", "tools/x7v/tests/micro_vhdl/carry_add_sub_cmp.vhd", "top", (42, 42, 1, 0)),
         ("edge_cnt", "ip/h_edge_cnt/h_edge_cnt.v", "h_edge_cnt", (22, 6, 1, 0)),
-        ("mmcm", "examples/zedboard_mmcm.sv", "zedboard_mmcm", (149, 33, 3, 0)),
+        ("mmcm", "examples/zedboard_mmcm.sv", "zedboard_mmcm", (147, 31, 3, 0)),
         ("hamming", "ip/h_hamming/h_hamming.v", "h_hamming", (84, 84, 8, 0)),
         ("iir", "ip/h_iir_biquad/h_iir_biquad.v", "h_iir_biquad", (176, 176, 1, 0)),
         ("dsp_wide_regs", "tools/svcheck/tests_hard/dsp_wide_regs.sv", "dsp_wide_regs", (1130, 1130, 1, 0)),
@@ -219,12 +222,10 @@ fn muxf_flow() {
             mmcm_effective = got.1;
         }
     }
-    // G78 close (plan line 322): the standalone 64-bit `!=` cannot reach
-    // the plan's 13 LUTs (128 inputs need at least 22 LUT6s; see the
-    // g78_neq64_maps_to_28_luts proof), so the row closes on the
-    // effective ratio instead: mmcm effective LUTs, carry route-throughs
-    // excluded, against Vivado 37 must be at most 1.5x. On this tree it
-    // is 33, or 0.89x.
+    // G78 extra guard (the row closes on the standalone 64-bit `!=`
+    // mapping in v2_xilinx_mapping.rs, 26 LUTs): mmcm effective LUTs,
+    // carry route-throughs excluded, against Vivado 37 must be at most
+    // 1.5x. On this tree it is 31, or 0.84x.
     assert!(
         mmcm_effective * 2 <= 37 * 3,
         "G78: mmcm effective {mmcm_effective} LUTs vs Vivado 37 is over 1.5x"

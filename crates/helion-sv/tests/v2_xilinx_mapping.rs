@@ -141,24 +141,27 @@ fn rot_mm_mapper_luts_and_depth() {
     assert!(s.luts <= 199, "h_rot_mm {} LUTs (was 1,301)", s.luts);
 }
 
-/// G78: a 64-bit `!=` maps to at most 28 LUTs. The balancer groups six
+/// G78: a 64-bit `!=` maps to at most 26 LUTs. The balancer groups six
 /// supergate leaves (three XNOR pairs) so the mapper emits one LUT6 per
-/// three pairs; before the fix it was 37 LUTs at depth 4, after it is 28
-/// at depth 3. The plan's 13 is not reachable for a standalone 64-bit
-/// `!=`: 128 distinct inputs at 6 pins per LUT6 need at least 22 LUTs
-/// just to touch every input, and the three-pair grouping plus the
-/// reduction tree costs 28. The row therefore closes on the effective
-/// ratio instead (plan line 322): see the mmcm check in muxf_flow.rs,
-/// 33 effective LUTs against Vivado 37, or 0.89x.
+/// three pairs: 21 pair LUTs for 63 pairs, and the leftover pair folds
+/// into a reduction LUT with four pair outputs instead of taking its
+/// own LUT, so the reduction is 5 LUTs (4 first-level plus the final)
+/// and the total is 26 at depth 3. Before the fix it was 37 LUTs at
+/// depth 4 (two pairs per LUT6), then 28 when only the pair layer
+/// grouped and the binary reduction above it wasted two LUTs on
+/// two-input ANDs. The plan's 13 is not reachable for a standalone
+/// 64-bit `!=`: 128 distinct inputs at 6 pins per LUT6 need at least
+/// 22 LUTs just to touch every input. The mmcm effective ratio in
+/// muxf_flow.rs is an extra guard on the same row, not the close.
 #[test]
-fn g78_neq64_maps_to_28_luts() {
+fn g78_neq64_maps_to_26_luts() {
     let d = synth(
         "module t(input logic [63:0] a, b, output logic y); assign y = (a != b); endmodule",
         "t",
     );
     let n = count(&d, |k| matches!(k, CellKind::Lut6 { .. }));
     assert_eq!(carries(&d), 0, "a 64-bit != uses no carry chain");
-    assert!(n <= 28, "64-bit != is {n} LUTs (was 37)");
+    assert!(n <= 26, "64-bit != is {n} LUTs (was 37)");
     assert!(d.max_lut_depth() <= 3, "64-bit != is depth {} (was 4)", d.max_lut_depth());
 }
 
@@ -1324,6 +1327,9 @@ fn addsub_with_different_operands_stays_two_chains() {
 /// with the sub chain fused away.
 /// G78 (Dec 1, 2026): the 32-bit equality groups three XNOR pairs per
 /// LUT, so the total moved 86 to 81 with the carry count unchanged.
+/// G78 rework (Dec 2, 2026): the two-phase reduction grouping folds
+/// the leftover pair into a reduction LUT instead of costing a LUT of
+/// its own, so the total moved 81 to 80, carry count unchanged.
 #[test]
 fn addsub_mux_with_comparisons_is_one_fused_carry_chain() {
     let mut d = synth(
@@ -1338,7 +1344,7 @@ fn addsub_mux_with_comparisons_is_one_fused_carry_chain() {
     assert_eq!(carries(&d), 26, "fused add/sub plus comparisons Carry4");
     assert_eq!(
         count(&d, |k| matches!(k, CellKind::Lut6 { .. })),
-        81,
+        80,
         "fused add/sub plus comparisons LUTs (unfused control is 118)"
     );
     bit_blast_ports(&mut d);
