@@ -26,6 +26,18 @@ use std::collections::{HashMap, HashSet};
 pub trait DeviceQuery {
     /// `(tile, site)` for a package pin, e.g. `"E3"`.
     fn iob_site_for_pin(&self, pin: &str) -> Option<(String, String)>;
+    /// The I/O logic that serves a pad. `iob_site` is the pad's IOB site
+    /// (`IOB_X1Y68`); `prefix` is `"ILOGIC"`, `"OLOGIC"` or `"IDELAY"`.
+    ///
+    /// G150: a pad's logic sits at the pad's own X and Y, in the IOI tile
+    /// above its IOB tile, so `IOB_X1Y68` is served by `ILOGIC_X1Y68` in
+    /// `RIOI3_X43Y67`. It must never come from a package-wide pattern: a
+    /// BUFIO clocks only the I/O logic of its own region, so logic on some
+    /// other pad's sites is clocked by nothing.
+    fn io_logic_site(&self, iob_site: &str, prefix: &str) -> Option<(String, String)> {
+        let _ = (iob_site, prefix);
+        None
+    }
     /// A BUFGCTRL site: `(tile, site)`.
     fn bufg_site(&self) -> Option<(String, String)>;
     /// All BUFGCTRL sites `(tile, site)` in deterministic order.
@@ -526,6 +538,57 @@ pub fn parse_site_xy(site: &str) -> Option<(i32, i32)> {
 /// Enforces column alignment for `CARRY4`, `DSP48E1`, and `RAMB36E1` cascades,
 /// `SLICEM`-only placement for `SRL16E`/`SRLC32E`, and I/O bank legality for
 /// `IDDR`/`ODDR`/`ISERDESE2`/`OSERDESE2`/`IDELAYE2`/`ODELAYE2`/`IDELAYCTRL`.
+/// G150: the next free `BUFIO`/`BUFR` site, with the tile that holds it.
+///
+/// These live in the `HCLK_IOI3` tiles at the left and right edges, four per
+/// tile. The placer used to invent `BUFIO_X0Y0` in `HCLK_IOI3_X43Y78`: that
+/// site does not exist and that tile holds no BUFIO (the real sites are
+/// `BUFIO_X1Y4`..`X1Y7` in `HCLK_IOI3_X113Y78`). A BUFIO clocks only the
+/// I/O logic of its own region, so it shares an edge with its loads; the
+/// router refuses a buffer that cannot reach them.
+fn io_clkbuf_site(
+    device: &dyn DeviceQuery,
+    used: &HashSet<String>,
+    prefix: &str,
+    near: Option<(i32, i32)>,
+) -> Result<(String, String), String> {
+    let mut tried = 0usize;
+    let mut best: Option<(i64, String, String)> = None;
+    for side in [1, 0] {
+        for idx in 0..16 {
+            let site = format!("{prefix}_X{side}Y{idx}");
+            let Some((tile, _)) = device.site_tile(&site) else { continue };
+            tried += 1;
+            if used.contains(&site) {
+                continue;
+            }
+            // Prefer the buffer nearest the I/O logic it clocks: a BUFIO
+            // only reaches its own clock region, so the row matters, not the
+            // site index. The nearest free region is the best guess and the
+            // router rejects it if it is still out of reach.
+            let d = match near.and_then(|_| device.tile_xy(&tile)) {
+                Some((tx, ty)) => match near {
+                    Some((nx, ny)) => {
+                        let (dx, dy) = ((tx - nx) as i64, (ty - ny) as i64);
+                        dx * dx + dy * dy
+                    }
+                    None => 0,
+                },
+                None => 0,
+            };
+            if best.as_ref().map(|(bd, _, _)| d < *bd).unwrap_or(true) {
+                best = Some((d, tile, site));
+            }
+        }
+    }
+    match best {
+        Some((_, tile, site)) => Ok((tile, site)),
+        None => Err(format!(
+            "place: no free {prefix} site on this part ({tried} candidate sites, all taken or absent)"
+        )),
+    }
+}
+
 pub fn place(packed: &Packed7, device: &dyn DeviceQuery) -> Result<Placed7, String> {
     place_with_pools(packed, device, (device.ramb18_sites(), device.ramb36_sites(), device.dsp_sites()))
 }
@@ -618,13 +681,27 @@ pub fn place_with_pools(
     }
 
     // 2. Clock buffers (BUFG / BUFGCE / BUFGCTRL / BUFIO / BUFR).
+    // G150: a BUFIO/BUFR must sit in the clock region of the I/O logic it
+    // clocks, so pick the region nearest the pads: the mean position of the
+    // design's IOBs (the IOI logic sits just inside them).
+    let iob_near: Option<(i32, i32)> = {
+        let pts: Vec<(i32, i32)> = net_to_iob
+            .values()
+            .filter_map(|(t, _, _)| device.tile_xy(t))
+            .collect();
+        if pts.is_empty() {
+            None
+        } else {
+            let n = pts.len() as i32;
+            Some((pts.iter().map(|p| p.0).sum::<i32>() / n, pts.iter().map(|p| p.1).sum::<i32>() / n))
+        }
+    };
     let bufg_candidates = device.bufg_sites();
     for (idx, bufg) in packed.bufgs.iter().enumerate() {
         match bufg.kind {
             crate::pack::ClockBufKind::Bufio => {
-                let bank = bufg.bank.as_deref().unwrap_or("35");
-                let site = format!("BUFIO_X0Y{}", idx % 4);
-                let tile = format!("HCLK_IOI3_X43Y{}", if bank == "35" { 78 } else { 26 });
+                let _ = idx;
+                let (tile, site) = io_clkbuf_site(device, &used_sites, "BUFIO", iob_near)?;
                 used_sites.insert(site.clone());
                 out.bufgs.push(PlacedBufg {
                     name: bufg.name.clone(),
@@ -633,9 +710,8 @@ pub fn place_with_pools(
                 });
             }
             crate::pack::ClockBufKind::Bufr => {
-                let bank = bufg.bank.as_deref().unwrap_or("35");
-                let site = format!("BUFR_X0Y{}", idx % 4);
-                let tile = format!("HCLK_IOI3_X43Y{}", if bank == "35" { 78 } else { 26 });
+                let _ = idx;
+                let (tile, site) = io_clkbuf_site(device, &used_sites, "BUFR", iob_near)?;
                 used_sites.insert(site.clone());
                 out.bufgs.push(PlacedBufg {
                     name: bufg.name.clone(),
@@ -1614,10 +1690,18 @@ fn place_io_primitives(
         if d.kind == IodelayKind::IdelayCtrl {
             continue;
         }
+        // G150: the pad side of the delay. For IDELAYE2 the data comes *from*
+        // the pad (IDATAIN); for ODELAYE2 it goes *to* it (DATAOUT). Reading
+        // only the input net left every ODELAY with no pad, on the synthetic
+        // row `next_io_y`.
+        let pad_net = match d.kind {
+            IodelayKind::IdelayE2 => d.data_in_net.as_deref(),
+            _ => d.data_out_net.as_deref().or(d.data_in_net.as_deref()),
+        };
         let (bank, x, y) = resolve_io_coord(
             d.loc.as_deref(),
             d.bank.as_deref(),
-            d.data_in_net.as_deref(),
+            pad_net,
             &mut next_io_y,
         )?;
         if let Some(prev_bank) = group_bank.get(&d.iodelay_group) {
@@ -1703,11 +1787,30 @@ fn place_io_primitives(
             &mut next_io_y,
         )?;
         let prefix = if ddr.is_input { "ILOGIC" } else { "OLOGIC" };
-        while used_sites.contains(&format!("{prefix}_X{x}Y{y}")) {
-            y += 1;
-        }
-        let site = format!("{prefix}_X{x}Y{y}");
-        let tile = io_site_tile(&site, "IDDR/ODDR")?;
+        // G150: an IDDR/ODDR sits on the I/O logic of its own pad, so a
+        // BUFIO of that pad's region can clock it. The pad's IOB site gives
+        // the column and row; the site and its tile both come from the
+        // device rather than from a `LIOI3_X0Y<n>` pattern.
+        let (tile, site) = match pad_net
+            .and_then(|n| net_to_iob.get(n))
+            .map(|(_, site, _)| site.clone())
+            .or_else(|| ddr.loc.as_deref().and_then(|pin| device.iob_site_for_pin(pin)).map(|(_, site)| site))
+        {
+            Some(iob_site) => device.io_logic_site(&iob_site, prefix).ok_or_else(|| {
+                format!(
+                    "place: no {prefix} site for IDDR/ODDR {} at its pad {iob_site}",
+                    ddr.name
+                )
+            })?,
+            None => {
+                while used_sites.contains(&format!("{prefix}_X{x}Y{y}")) {
+                    y += 1;
+                }
+                let site = format!("{prefix}_X{x}Y{y}");
+                let tile = io_site_tile(&site, "IDDR/ODDR")?;
+                (tile, site)
+            }
+        };
         used_sites.insert(site.clone());
         out.ioddrs.push(PlacedIoddr {
             name: ddr.name.clone(),
@@ -1716,6 +1819,19 @@ fn place_io_primitives(
             site,
             bank,
         });
+    }
+
+    // G150: an IODELAY's data net -> the delay's name, so a SERDES fed
+    // through a delay finds the pad row that delay already sits on (an input
+    // SERDES: pad -> IDELAYE2.DATAOUT -> DDLY; an output one: OQ ->
+    // ODELAYE2.ODATAIN -> pad).
+    let mut iodelay_out: HashMap<&str, &str> = HashMap::new();
+    for d in &packed.iodelays {
+        for n in [d.data_out_net.as_deref(), d.data_in_net.as_deref()] {
+            if let Some(n) = n {
+                iodelay_out.insert(n, d.name.as_str());
+            }
+        }
     }
 
     // 4. Place ISERDESE2 / OSERDESE2, enforcing Master/Slave pair co-location in the same IOI3 tile.
@@ -1742,6 +1858,61 @@ fn place_io_primitives(
             s.serial_net.as_deref(),
             &mut next_io_y,
         )?;
+        let prefix = if s.is_input { "ILOGIC" } else { "OLOGIC" };
+        // G150: a SERDES sits on the I/O logic of its own pad. A BUFIO only
+        // clocks the I/O logic of its own region, so anywhere else it is
+        // clocked by nothing -- which is what placing it wherever produced
+        // (an ISERDES on ILOGIC_X1Y5 for the pad at IOB_X1Y68).
+        // The pad can come three ways: the SERDES' own LOC, a net whose IOB
+        // the packer kept, or the delay it reads its data through.
+        let pad_iob = s
+            .loc
+            .as_deref()
+            .and_then(|pin| device.iob_site_for_pin(pin))
+            .map(|(_, site)| site)
+            .or_else(|| {
+                s.serial_net
+                    .as_deref()
+                    .and_then(|n| net_to_iob.get(n))
+                    .map(|(_, site, _)| site.clone())
+            })
+            .or_else(|| {
+                s.serial_net
+                    .as_deref()
+                    .and_then(|n| iodelay_out.get(n).copied())
+                    .and_then(|name| out.iodelays.iter().find(|d| d.name == name))
+                    .map(|d| d.site.clone())
+            });
+        if let Some(iob_site) = pad_iob.as_deref() {
+            let (_, site) = device.io_logic_site(iob_site, prefix).ok_or_else(|| {
+                format!("place: no {prefix} site for SERDES {} at its pad {iob_site}", s.name)
+            })?;
+            let (x, y) = crate::xdevice::parse_site_xy_generic(&site).ok_or_else(|| {
+                format!("place: cannot read the coordinates of {prefix} site {site}")
+            })?;
+            // Both halves of a MASTER/SLAVE pair must be in the pad's tile.
+            // I/O tiles pair rows as (odd, even) -- 67 and 68 share
+            // RIOI3_X43Y67, 69 starts the next tile -- so the MASTER takes
+            // the pair's odd row and the SLAVE the even one.
+            let y = y - (1 - y.rem_euclid(2));
+            let (tile, site) = device
+                .io_logic_site(&format!("IOB_X1Y{y}"), prefix)
+                .ok_or_else(|| format!("place: no {prefix} site on the pad tile of {iob_site}"))?;
+            used_sites.insert(site.clone());
+            master_coords.insert(i, (bank.clone(), x, y));
+            placed_serdes.insert(
+                i,
+                PlacedSerdes {
+                    name: s.name.clone(),
+                    is_input: s.is_input,
+                    tile,
+                    site,
+                    bank,
+                    serdes_mode: s.serdes_mode.clone(),
+                },
+            );
+            continue;
+        }
         // A MASTER and its SLAVE must share one I/O tile (G150). The tiles
         // pair Y as (odd, even): RIOI3_X43Y3 holds ILOGIC_X1Y3 and
         // ILOGIC_X1Y4, RIOI3_X43Y5 holds X1Y5 and X1Y6. So the master takes
