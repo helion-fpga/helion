@@ -170,9 +170,14 @@ verifies PASS.
   UG473 (`x7v_ramb18`, emitted into the extracted netlist). A RAMB36 is
   those two halves: the tile wires its RAMB36 pins to them bit-interleaved
   (`DOADO[2k]` lower half, `DOADO[2k+1]` upper) with a shared address, so
-  the RAMB36 site itself drives nothing. FIFO, ECC, cascade, the RAMB36
-  1-bit mode, per-byte write enables and WRITE_FIRST with unequal read and
-  write widths are reported as extraction errors, not guessed. Address
+  the RAMB36 site itself drives nothing, but for its ECC and FIFO36-only
+  pins. A RAMB36 in the 1-bit mode (SDP included), with ECC or in a cascade
+  is one array (`x7v_ramb36`), and a synchronous FIFO18E1 / FIFO36E1 is
+  `x7v_fifo`; both checked against Xilinx's unisim models
+  (`tests/bram_ext_unisim.py`, `tests/fifo_unisim.py`) and on Vivado's
+  builds of `tests/bram_ext_gen.py`'s probes (`tests/bram_ext_cosim.py`).
+  An asynchronous or first-word fall-through FIFO is reported as an
+  extraction error, not guessed. Address
   buses routed through the tile cascade wires (`BRAM_CASCINBOT_*` pips)
   need `CASCOUT_ARD/BWR_ACTIVE` in the driving tile below, as Vivado always
   sets it. Block RAM content frames carry no ECC (Vivado writes word 50 as 0).
