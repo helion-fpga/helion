@@ -2203,7 +2203,13 @@ fn place_f7_inputs(
     out_luts: &mut Vec<PlacedLut>,
     lut_owner: &mut HashMap<String, String>,
 ) -> Result<(), String> {
-    for (net, letter) in [(&f7.i0_net, letters.0), (&f7.i1_net, letters.1)] {
+    // The slice's F7AMUX passes the A6LUT when AX = 1 and the B6LUT when
+    // AX = 0 (F7BMUX: C6LUT / D6LUT on CX), and a MUXF7 is O = S ? I1 : I0,
+    // so I1's LUT takes the first letter and I0's the second. Proven on
+    // silicon by a Vivado-built probe (tools/x7v/tests/muxf_probe.py): the
+    // other way round, every wide mux Helion built selected the wrong
+    // input, which scrambled the HDMI demo's I2C ROM (G169).
+    for (net, letter) in [(&f7.i1_net, letters.0), (&f7.i0_net, letters.1)] {
         let Some(&li) = lut_by_output.get(net.as_str()) else {
             return Err(format!(
                 "place: {} {site} selects from `{net}`, which is not the output of any LUT; \
@@ -2273,10 +2279,12 @@ mod tests {
             s_net: "s".into(),
             o_net: o.into(),
         };
-        // Both muxes select from the same LUT output `shared`.
+        // Both muxes select from the same LUT output `shared` on I0; their
+        // I1 LUTs are private, so `shared` is the only conflict whichever
+        // input is placed first.
         let packed = Packed7 {
-            luts: vec![lut("shared_lut", "shared"), lut("other_lut", "other")],
-            muxfs: vec![m7("mux0", "shared", "other", "o0"), m7("mux1", "shared", "other", "o1")],
+            luts: vec![lut("shared_lut", "shared"), lut("other_lut", "other"), lut("other2_lut", "other2")],
+            muxfs: vec![m7("mux0", "shared", "other", "o0"), m7("mux1", "shared", "other2", "o1")],
             ..Default::default()
         };
         let lut_by_output: HashMap<&str, usize> =
@@ -2335,7 +2343,8 @@ mod tests {
             &mut Vec::new(),
         )
         .expect_err("a MUXF input that is not a LUT must be refused");
-        assert!(err.contains("mux0") && err.contains("not_a_lut"), "must name mux and net: {err}");
+        // I1's LUT is placed first (its letter is the one F7AMUX passes for S = 1, G169).
+        assert!(err.contains("mux0") && (err.contains("not_a_lut") || err.contains("also_not")), "must name mux and net: {err}");
     }
 
     /// G47: two flops on one slice position must be refused, with both names.    /// G47: two flops on one slice position must be refused, with both names.

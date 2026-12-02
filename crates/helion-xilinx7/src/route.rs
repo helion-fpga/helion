@@ -601,11 +601,16 @@ pub fn route(placed: &Placed7, device: &dyn RouteQuery) -> Result<Routed7, Strin
         add_ep(muxf.i0_net.clone(), site.to_string(), "F7F8_I0", false);
         add_ep(muxf.i1_net.clone(), site.to_string(), "F7F8_I1", false);
         let bel = placed.muxfs.iter().find(|p| p.name == muxf.name).map(|p| p.bel.as_str()).unwrap_or("");
-        let out_pin = match bel {
-            "F7BMUX" => "CMUX",
-            "F8MUX" => "BMUX",
-            _ => "AMUX",
+        let (out_pin, sel_pin) = match bel {
+            "F7BMUX" => ("CMUX", "CX"),
+            "F8MUX" => ("BMUX", "BX"),
+            _ => ("AMUX", "AX"),
         };
+        // The select is a fabric net on the slice's bypass pin (AX for
+        // F7AMUX, CX for F7BMUX, BX for F8MUX). It was never routed: each
+        // mux switched on whatever else sat on that pin, a constant or a
+        // neighbour's flop input (the HDMI demo's I2C ROM, G170).
+        add_ep(muxf.s_net.clone(), site.to_string(), sel_pin, false);
         add_ep(muxf.o_net.clone(), site.to_string(), out_pin, true);
     }
     for ibuf in &packed.ibufds_gte2s {
