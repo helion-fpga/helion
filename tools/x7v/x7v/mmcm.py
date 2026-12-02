@@ -508,3 +508,116 @@ RTL_PRIMS = ("// x7v primitive shims for RTL simulation (see x7v/mmcm.py)\n`time
              + VERILOG_MODEL)
 
 PRIM_NAMES = ("MMCME2_BASE", "MMCME2_ADV", "PLLE2_BASE", "PLLE2_ADV", "BUFG", "BUFGCE")
+
+
+def _vhdl_pll(name: str, n: int) -> str:
+    outs = ", ".join(f"CLKOUT{i}" for i in range(n))
+    gens = ";\n    ".join(f"CLKOUT{i}_DIVIDE : integer := 1; CLKOUT{i}_DUTY_CYCLE : real := 0.5; CLKOUT{i}_PHASE : real := 0.0" for i in range(n))
+    return f"""
+library ieee; use ieee.std_logic_1164.all;
+entity {name} is
+  generic (BANDWIDTH : string := "OPTIMIZED"; CLKFBOUT_MULT : integer := 5; CLKFBOUT_PHASE : real := 0.0;
+    CLKIN1_PERIOD : real := 0.0; REF_JITTER1 : real := 0.010; STARTUP_WAIT : string := "FALSE"; DIVCLK_DIVIDE : integer := 1;
+    {gens});
+  port (CLKFBOUT, LOCKED : out std_ulogic; {outs} : out std_ulogic; CLKFBIN, CLKIN1, PWRDWN, RST : in std_ulogic);
+end entity;
+architecture x7v of {name} is
+  type ints is array (0 to {n - 1}) of integer;
+  type reals is array (0 to {n - 1}) of real;
+  constant DIVS : ints := ({", ".join(f"CLKOUT{i}_DIVIDE" for i in range(n))});
+  constant DUTY : reals := ({", ".join(f"CLKOUT{i}_DUTY_CYCLE" for i in range(n))});
+  constant PHASE : reals := ({", ".join(f"CLKOUT{i}_PHASE" for i in range(n))});
+  signal run : boolean := false;
+  signal tin, tref : delay_length := 0 ns;
+  signal co : std_ulogic_vector(0 to {n - 1}) := (others => '0');
+begin
+  CLKFBOUT <= CLKIN1;
+  ({", ".join(f"CLKOUT{i}" for i in range(n))}) <= co;
+  lock : process (CLKIN1, RST, PWRDWN)
+    variable cnt : integer := 0;
+    variable tprev : delay_length := 0 ns;
+  begin
+    if RST /= '0' or PWRDWN /= '0' then
+      cnt := 0; run <= false; LOCKED <= '0';
+    elsif rising_edge(CLKIN1) then
+      if cnt > 0 then tin <= now - tprev; end if;
+      tprev := now;
+      if cnt = {LOCK_CYCLES} then tref <= now; run <= true; LOCKED <= '1'; end if;
+      if cnt <= {LOCK_CYCLES} then cnt := cnt + 1; end if;
+    end if;
+  end process;
+  outs : for k in 0 to {n - 1} generate
+    process
+      variable tv, tn : real;  -- ns
+      constant O8 : integer := integer(real(DIVS(k)) * 8.0);
+      constant HH : integer := integer(DUTY(k) * real(DIVS(k)) * 2.0);
+      constant PP : real := PHASE(k);
+      variable p8 : integer;
+    begin
+      wait until run;
+      tv := real(tin / 1 ps) / 1000.0 * real(DIVCLK_DIVIDE) / real(CLKFBOUT_MULT);
+      if PP < 0.0 then p8 := integer((PP + 360.0) / 360.0 * real(DIVS(k)) * 8.0); else p8 := integer(PP / 360.0 * real(DIVS(k)) * 8.0); end if;
+      tn := real(tref / 1 ps) / 1000.0 + {INSERTION_NS} + real(p8) * tv / 8.0;
+      while run loop
+        wait for (tn * 1.0e3) * 1 ps - now;
+        co(k) <= '1';
+        wait for (real(HH) * tv / 2.0 * 1.0e3) * 1 ps;
+        co(k) <= '0';
+        tn := tn + real(O8) * tv / 8.0;
+      end loop;
+    end process;
+  end generate;
+end architecture;
+"""
+
+
+# VHDL side of the shims: a `unisim` library for nvc, so VHDL RTL that
+# instantiates PLLE2_BASE / ODDR / BUFG (the plasma, G172) co-simulates on the
+# same clock model as the netlist. ODDR is unisim's behaviour: D1 on the
+# rising edge, D2 on the falling one (SAME_EDGE: D2 sampled on the rising).
+VHDL_PRIMS = """-- x7v primitive shims for VHDL RTL simulation (see x7v/mmcm.py)
+library ieee; use ieee.std_logic_1164.all;
+package vcomponents is
+  component BUFG port (O : out std_ulogic; I : in std_ulogic); end component;
+  component ODDR
+    generic (DDR_CLK_EDGE : string := "OPPOSITE_EDGE"; INIT : bit := '0'; SRTYPE : string := "SYNC");
+    port (Q : out std_ulogic; C, CE, D1, D2, R, S : in std_ulogic);
+  end component;
+  component PLLE2_BASE
+    generic (BANDWIDTH : string := "OPTIMIZED"; CLKFBOUT_MULT : integer := 5; CLKFBOUT_PHASE : real := 0.0;
+      CLKIN1_PERIOD : real := 0.0; REF_JITTER1 : real := 0.010; STARTUP_WAIT : string := "FALSE"; DIVCLK_DIVIDE : integer := 1;
+""" + ";\n".join(f"      CLKOUT{i}_DIVIDE : integer := 1; CLKOUT{i}_DUTY_CYCLE : real := 0.5; CLKOUT{i}_PHASE : real := 0.0" for i in range(6)) + """);
+    port (CLKFBOUT, LOCKED : out std_ulogic; """ + ", ".join(f"CLKOUT{i}" for i in range(6)) + """ : out std_ulogic;
+      CLKFBIN, CLKIN1, PWRDWN, RST : in std_ulogic);
+  end component;
+end package;
+
+library ieee; use ieee.std_logic_1164.all;
+entity BUFG is port (O : out std_ulogic; I : in std_ulogic); end entity;
+architecture x7v of BUFG is begin O <= I; end architecture;
+
+library ieee; use ieee.std_logic_1164.all;
+entity ODDR is
+  generic (DDR_CLK_EDGE : string := "OPPOSITE_EDGE"; INIT : bit := '0'; SRTYPE : string := "SYNC");
+  port (Q : out std_ulogic; C, CE, D1, D2, R, S : in std_ulogic);
+end entity;
+architecture x7v of ODDR is
+  signal q_i : std_ulogic := to_stdulogic(INIT);
+  signal d2r : std_ulogic := to_stdulogic(INIT);
+begin
+  Q <= q_i;
+  process (C)
+  begin
+    if rising_edge(C) then
+      if R = '1' then q_i <= '0'; elsif S = '1' then q_i <= '1'; elsif CE = '1' then q_i <= D1; d2r <= D2; end if;
+    elsif falling_edge(C) then
+      if R = '1' then q_i <= '0'; elsif S = '1' then q_i <= '1';
+      elsif CE = '1' then
+        if DDR_CLK_EDGE = "OPPOSITE_EDGE" then q_i <= D2; else q_i <= d2r; end if;
+      end if;
+    end if;
+  end process;
+end architecture;
+""" + _vhdl_pll("PLLE2_BASE", 6)
+
+VHDL_PRIM_NAMES = ("PLLE2_BASE", "ODDR", "BUFG")
