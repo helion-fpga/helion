@@ -42,6 +42,22 @@ pub fn default_db_root() -> PathBuf {
     })
 }
 
+/// Clock-tile bits the X-Ray zynq7 database lacks, solved from Vivado 2017.3
+/// specimens (G94; how, in the file's header).
+const ZYNQ7_MEASURED: &str = include_str!("../data/zynq7_clock_segbits.db");
+
+/// The measured `segbits_*.db` lines of `tile_type` for the database family
+/// at `family` (only `zynq7` has any). They add features X-Ray lacks (some
+/// are pips X-Ray lists as bit-less `always` ppips); X-Ray's own segbits win.
+pub fn measured_segbits(family: &Path, tile_type: &str) -> Option<String> {
+    if family.file_name()? != "zynq7" {
+        return None;
+    }
+    let pre = format!("{tile_type}.");
+    let s: String = ZYNQ7_MEASURED.lines().filter(|l| l.starts_with(&pre)).map(|l| format!("{l}\n")).collect();
+    (!s.is_empty()).then_some(s)
+}
+
 /// First candidate that is an existing directory, if any.
 fn first_existing_dir(candidates: &[PathBuf]) -> Option<PathBuf> {
     candidates.iter().find(|p| p.is_dir()).cloned()
@@ -618,6 +634,13 @@ impl Device {
                     .map_err(|e| format!("{}:{}: {e}", seg_path.display(), i + 1))?
                 {
                     tdata.segbits.insert(feat, bits);
+                }
+            }
+        }
+        if let Some(text) = measured_segbits(artix7, name) {
+            for line in text.lines() {
+                if let Some((feat, bits)) = parse_segbits_line(line).map_err(|e| format!("zynq7_clock_segbits.db: {e}"))? {
+                    tdata.segbits.entry(feat).or_insert(bits);
                 }
             }
         }
@@ -1831,5 +1854,41 @@ mod tests {
         assert_eq!(dev.part().frame_count().unwrap(), 9996);
         // The ZedBoard package must resolve.
         assert!(!dev.package_pins.is_empty());
+    }
+
+    /// G94: every measured zynq7 clock feature is one X-Ray's segbits lack
+    /// (X-Ray stays pristine and wins), names a pip of its tile type or an
+    /// `ENABLE_BUFFER` leaf enable, reaches the device model, and leaves its
+    /// pip usable; artix7 gets none of them.
+    #[test]
+    fn measured_clock_bits_fill_only_what_xray_lacks() {
+        let root = default_db_root();
+        if !root.join("zynq7").is_dir() {
+            eprintln!("SKIP: no zynq7 X-Ray database at {}", root.display());
+            return;
+        }
+        assert!(measured_segbits(&root.join("artix7"), "CLK_HROW_TOP_R").is_none());
+        let dev = test_z020_device();
+        let mut n = 0;
+        for line in ZYNQ7_MEASURED.lines() {
+            let Some((feat, bits)) = parse_segbits_line(line).unwrap() else { continue };
+            n += 1;
+            assert!(!bits.is_empty(), "{feat}: no bits");
+            let ty = feat.split('.').next().unwrap();
+            let xray = std::fs::read_to_string(root.join(format!("zynq7/segbits_{}.db", ty.to_lowercase()))).unwrap_or_default();
+            assert!(!xray.lines().any(|l| l.split_whitespace().next() == Some(feat.as_str())), "{feat} is already in X-Ray");
+            assert_eq!(dev.segbits(ty, &feat), Some(bits.as_slice()), "{feat} did not reach the device model");
+            let td = &dev.types[dev.type_ids[ty] as usize];
+            let parts: Vec<&str> = feat.split('.').collect();
+            if parts[1] == "ENABLE_BUFFER" {
+                assert!(td.wire_idx.contains_key(parts[2]), "{feat}: no such wire");
+                continue;
+            }
+            let (d, s) = (td.wire_idx[parts[1]], td.wire_idx[parts[2]]);
+            let pip = td.pips.iter().find(|p| p.dst == d && p.src == s).unwrap_or_else(|| panic!("{feat}: no such pip"));
+            assert!(pip.usable && !pip.is_pseudo, "{feat}: the router cannot use it, or emit would drop it as pseudo");
+        }
+        assert!(n > 0, "zynq7_clock_segbits.db is empty");
+        eprintln!("{n} measured zynq7 clock features, all absent from X-Ray segbits");
     }
 }

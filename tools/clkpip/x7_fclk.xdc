@@ -1,0 +1,5 @@
+set_property -dict {PACKAGE_PIN T22 IOSTANDARD LVCMOS33} [get_ports o]
+create_clock -period 10.000 [get_pins ps7_i/FCLKCLK[0]]
+create_clock -period 10.000 [get_pins ps7_i/FCLKCLK[1]]
+create_clock -period 10.000 [get_pins ps7_i/FCLKCLK[2]]
+create_clock -period 10.000 [get_pins ps7_i/FCLKCLK[3]]
