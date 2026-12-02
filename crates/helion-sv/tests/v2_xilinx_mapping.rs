@@ -147,7 +147,9 @@ fn rot_mm_mapper_luts_and_depth() {
 /// at depth 3. The plan's 13 is not reachable for a standalone 64-bit
 /// `!=`: 128 distinct inputs at 6 pins per LUT6 need at least 22 LUTs
 /// just to touch every input, and the three-pair grouping plus the
-/// reduction tree costs 28.
+/// reduction tree costs 28. The row therefore closes on the effective
+/// ratio instead (plan line 322): see the mmcm check in muxf_flow.rs,
+/// 33 effective LUTs against Vivado 37, or 0.89x.
 #[test]
 fn g78_neq64_maps_to_28_luts() {
     let d = synth(
