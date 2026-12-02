@@ -714,6 +714,13 @@ pub fn analyze_clocks_async(
     period_of: &dyn Fn(&str) -> Option<u32>,
     is_async: &dyn Fn(&str, &str) -> bool,
 ) -> Result<Analysis, String> {
+    let split;
+    let routed = if crate::pack::paired_o5(&routed.placed.packed).next().is_some() {
+        split = with_o5_luts(routed);
+        &split
+    } else {
+        routed
+    };
     let domains = clock_domains(&routed.placed.packed)?;
     // A crossing is timed (G127) when both clocks come from the design's own
     // clock generator: their periods, dividers and phases are then the
@@ -750,6 +757,30 @@ pub fn analyze_clocks_async(
     w.endpoint_slacks = endpoint_slacks;
     w.hold = hold;
     Ok(w)
+}
+
+/// G72: each LUT6_2's O5 output as a LUT of its own, `{host}/O5`, on the
+/// host's site and BEL (inputs I0..I4, INIT[31:0]), so every pass finds
+/// the O5 net's driver; `arrival` charges it the O5 arcs.
+fn with_o5_luts(routed: &Routed7) -> Routed7 {
+    let mut r = routed.clone();
+    let p = &mut r.placed;
+    let add: Vec<_> = crate::pack::paired_o5(&p.packed)
+        .filter_map(|(h, o5)| {
+            let l = p.packed.luts.iter().find(|l| l.name == h)?;
+            let pl = p.luts.iter().find(|l| l.name == h)?;
+            let (name, init) = (format!("{h}/O5"), l.init & 0xFFFF_FFFF);
+            let mut input_nets = l.input_nets.clone();
+            input_nets[5] = None;
+            let packed = crate::pack::PackedLut { name: name.clone(), init, input_nets, output_net: o5.to_string() };
+            Some((packed, crate::place::PlacedLut { name, init, ..pl.clone() }))
+        })
+        .collect();
+    for (a, b) in add {
+        p.packed.luts.push(a);
+        p.luts.push(b);
+    }
+    r
 }
 
 /// Clock nets that end timing paths, each analysed as a domain: those of
@@ -1210,7 +1241,7 @@ fn hold_of<'a>(
     let mut hold_ends: Vec<(&str, &str, String, bool, u32, String)> = Vec::new(); // (net, site, pin, internal, hold, endpoint)
     for pff in &placed.ffs {
         let Some(ff) = packed.ffs.iter().find(|f| f.name == pff.name && f.clk_net == domain) else { continue };
-        let internal_d = matches!(crate::place::ff_d_source(pff, placed), crate::place::FfDSource::LutO6 | crate::place::FfDSource::CarryXor);
+        let internal_d = matches!(crate::place::ff_d_source(pff, placed), crate::place::FfDSource::LutO6 | crate::place::FfDSource::CarryXor | crate::place::FfDSource::LutO5);
         let letter = pff.bel.chars().next().unwrap_or('A');
         let d_pin = if internal_d { format!("{letter}FF_D") } else { format!("{letter}X") };
         // G90: hold depends on the BEL -- a 5FF position holds at 343 ps, the
@@ -1341,9 +1372,11 @@ fn arrival<'a>(
                 continue; // launched by a pad or constant: unconstrained
             }
             let w = route(inn, site, &format!("{letter}{}", k + 1), false);
-            // The arc is slow when this input leaves its driver's slice on AMUX..DMUX.
-            let xmux = matches!(carry_by_net.get(inn.as_str()), Some((_, Some(_)))) || dsp_comb.get(inn.as_str()).is_some_and(|d| d.kind.starts_with("MUXF"));
-            let t = a + w + if xmux { LUT_XMUX_PS } else { LUT_PS };
+            // The arc is slow when this input leaves its driver's slice on
+            // AMUX..DMUX (a LUT6_2's O5 does too); an O5 has its own arcs.
+            let xmux = matches!(carry_by_net.get(inn.as_str()), Some((_, Some(_)))) || dsp_comb.get(inn.as_str()).is_some_and(|d| d.kind.starts_with("MUXF")) || lut_by_out.get(inn.as_str()).is_some_and(|d| d.name.ends_with("/O5"));
+            let arc = if l.name.ends_with("/O5") { LUT_O5_PS[k.min(4)] } else { LUT_PS };
+            let t = a + w + if xmux { LUT_XMUX_PS } else { arc };
             if t > best.0 || best.1.is_empty() {
                 best = (t, p);
                 wire = w;
@@ -1444,7 +1477,7 @@ fn endpoints_of<'a>(
     let mut jobs: Vec<(&str, &str, String, bool, u32, String)> = Vec::new();
     for pff in &placed.ffs {
         let Some(ff) = packed.ffs.iter().find(|f| f.name == pff.name && f.clk_net == domain) else { continue };
-        let internal_d = matches!(crate::place::ff_d_source(pff, placed), crate::place::FfDSource::LutO6 | crate::place::FfDSource::CarryXor);
+        let internal_d = matches!(crate::place::ff_d_source(pff, placed), crate::place::FfDSource::LutO6 | crate::place::FfDSource::CarryXor | crate::place::FfDSource::LutO5);
         let letter = pff.bel.chars().next().unwrap_or('A');
         let d_pin = if internal_d { format!("{letter}FF_D") } else { format!("{letter}X") };
         jobs.push((ff.d_net.as_str(), pff.site.as_str(), d_pin.clone(), internal_d, ff_setup_ps(&pff.bel), format!("{} {d_pin}", ff.name)));
