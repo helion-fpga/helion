@@ -2579,7 +2579,108 @@ pub fn route_on_device(
 ) -> Result<RoutedEcp5, String> {
     let mut router = Router::new(device)?;
     let model = build_model(&router, placed)?;
-    router.route_design(&model)
+    let mut routed = router.route_design(&model)?;
+    let ties = router.tie_offs(placed, &routed)?;
+    routed.config_enums.extend(ties);
+    Ok(routed)
+}
+
+impl Router<'_> {
+    /// Input pins of the hard bel whose pin wires `J{pin}_{bel}` the
+    /// database lists at `(row, col)`.
+    fn bel_inputs(&self, row: u32, col: u32, bel: &str) -> Vec<String> {
+        let suffix = format!("_{bel}");
+        let mut pins: Vec<String> = self
+            .entries_at(row as i32, col as i32)
+            .into_iter()
+            .flat_map(|e| self.graph(e).fixed.iter().map(|(d, _)| d))
+            .filter(|d| (d.dr, d.dc) == (0, 0))
+            .filter_map(|d| d.wire.strip_suffix(&suffix)?.strip_prefix('J').map(str::to_string))
+            .filter(|p| !hard_pin_is_output(bel, p))
+            .collect();
+        pins.sort();
+        pins.dedup();
+        pins
+    }
+
+    /// Tie off the EBR and DSP inputs the design leaves unconnected, as
+    /// nextpnr-ecp5's `write_bram` and `tieoff_dsp_ports` do: the CIB wire
+    /// feeding the pin gets its `CIB.<wire>MUX` constant. A DP16KD's clock,
+    /// write enable, reset and chip selects are tied high (the RAM inverts
+    /// the first three, see the textcfg writer), its enables high, and
+    /// address and data low; a PDPW16KD leaves WEA, WEB and ADA4 alone. A
+    /// DSP's data inputs are tied low; its clocks, enables, resets,
+    /// cascades, signs, sources and opcodes are not. A CIB `JCE` mux can
+    /// only be 1 and a `JCLK`/`JLSR` mux only 0 (high at the pin).
+    fn tie_offs(&mut self, placed: &place::PlacedEcp5, routed: &RoutedEcp5) -> Result<Vec<ConfigEnumSetting>, String> {
+        let used: HashSet<(&str, &str)> = routed
+            .nets
+            .iter()
+            .flat_map(|n| &n.segments)
+            .chain(routed.clocks.iter().flat_map(|c| std::iter::once(&c.dcc_input).chain(&c.spine).chain(&c.slices)))
+            .map(|s| (s.tile_key.as_str(), s.dst.as_str()))
+            .collect();
+        let mut hard: Vec<(&str, &'static str, &place::SiteAddr, &Vec<(String, String)>, bool)> = Vec::new();
+        for e in &placed.ebrs {
+            let pdp = placed.packed.rams.iter().any(|r| r.name == e.name && r.mode == "PDPW16KD");
+            hard.push((&e.name, "EBR", &e.site, &e.pins, pdp));
+        }
+        for d in &placed.dsps {
+            let bel = match d.kind {
+                place::DspKind::Mult18x18 => "MULT18",
+                place::DspKind::Mult9x9 => "MULT9",
+                place::DspKind::Alu54 => "ALU54",
+                place::DspKind::Alu24 => "ALU24",
+            };
+            hard.push((&d.name, bel, &d.site, &d.pins, false));
+        }
+        let mut ties: HashMap<(u32, String), (String, String)> = HashMap::new();
+        let mut out = Vec::new();
+        for (name, bel, site, pins, pdp) in hard {
+            let (row, col) = (site.tile_row, site.bel_col as u32);
+            for pin in self.bel_inputs(row, col, bel) {
+                if pins.iter().any(|(p, _)| *p == pin) {
+                    continue;
+                }
+                let base = pin.trim_end_matches(|c: char| c.is_ascii_digit());
+                let high = match bel {
+                    "EBR" if pdp && matches!(pin.as_str(), "WEA" | "WEB" | "ADA4") => continue,
+                    "EBR" => matches!(base, "CLKA" | "CLKB" | "WEA" | "WEB" | "RSTA" | "RSTB" | "CEA" | "CEB" | "OCEA" | "OCEB" | "CSA" | "CSB"),
+                    _ if ["CLK", "CE", "RST", "SRO", "SRI", "RO", "MA", "MB", "CFB", "CIN", "SOURCE", "SIGNED", "OP"].iter().any(|p| pin.starts_with(p)) => continue,
+                    _ => false,
+                };
+                let what = format!("{name}.{pin}");
+                let end = self.hard_end(row, col, &format!("J{pin}_{bel}"), false).map_err(|e| format!("route: tie-off of {what}: {e}"))?;
+                // A pin only dedicated wiring reaches has no CIB wire to tie.
+                let Some((node, _)) = end.fabric else { continue };
+                let (entry, wire) = self.nodes[node as usize].clone();
+                let kind = wire.trim_end_matches(|c: char| c.is_ascii_digit());
+                if !matches!(kind, "JA" | "JB" | "JC" | "JD" | "JCE" | "JLSR" | "JCLK") {
+                    continue;
+                }
+                let value = match (kind, high) {
+                    ("JCE", true) => "1",
+                    ("JCLK" | "JLSR", true) => "0",
+                    ("JCE" | "JCLK" | "JLSR", false) => return Err(format!("route: tie-off of {what}: CIB wire {wire} cannot be tied low")),
+                    (_, h) => if h { "1" } else { "0" },
+                };
+                let key = self.entry_key[entry as usize].clone();
+                if used.contains(&(key.as_str(), wire.as_str())) {
+                    return Err(format!("route: tie-off of {what} at {key}:{wire}: a routed net already drives that wire"));
+                }
+                match ties.get(&(entry, wire.clone())) {
+                    Some((v, other)) if v != value => return Err(format!("route: {what} and {other} share {key}:{wire} but need ties {value} and {v}")),
+                    Some(_) => continue,
+                    None => {}
+                }
+                let enum_name = format!("CIB.{wire}MUX");
+                self.validate_config_enum(entry, &enum_name, value).map_err(|e| format!("{e} (tie-off of {what})"))?;
+                ties.insert((entry, wire), (value.to_string(), what));
+                out.push(ConfigEnumSetting { tile_key: key, name: enum_name, value: value.to_string() });
+            }
+        }
+        Ok(out)
+    }
 }
 
 #[cfg(test)]
