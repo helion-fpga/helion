@@ -681,6 +681,13 @@ pub fn export(
             .flatten()
             .map(|(k, v)| (k.clone(), if v.contains('\'') { v.clone() } else { format!("{}'h{}", if r.module.starts_with("RAM32X") { 32 } else { 64 }, v.trim_start_matches("0x")) }))
             .collect();
+        // Pack moves the write clock onto the buffered net, as for flops
+        // (pico: WCLK on clk_half while Helion routed clk_half_bufg).
+        for (p, n) in cell_pins.get_mut(&r.name).into_iter().flatten() {
+            if p == "WCLK" {
+                *n = r.clk.clone();
+            }
+        }
         ir_instance(&mut o, &cell_pins, &r.module, &r.name, params, &[])?;
         let id = o.cell(&r.name);
         o.fix(&id, placed.lutrams.iter().find(|x| x.name == r.name).map(|x| x.site.as_str()), None);
