@@ -1732,6 +1732,17 @@ pub(crate) fn build_design(
     device: &Device,
 ) -> Result<EmitDesign, String> {
     let mut arcs = Vec::new();
+    // Global clocks: the DCC input, PCLK, spine and tap muxes, and each
+    // load's clock mux (G153: these were never written).
+    for clock in &routed.clocks {
+        for seg in std::iter::once(&clock.dcc_input).chain(&clock.spine).chain(&clock.slices) {
+            arcs.push(EmitArc {
+                tile_key: seg.tile_key.clone(),
+                sink: seg.dst.clone(),
+                source: seg.src.clone(),
+            });
+        }
+    }
     for net in &routed.nets {
         for seg in &net.segments {
             // Empty `bits` is the `-` default input: the arc is still
