@@ -51,13 +51,16 @@ pub struct VivadoFiles {
 /// the number of routed nets the export has no name for (must be 0).
 /// A net the export ties to a constant (`tied`) is left out: Vivado's
 /// netlist has no such net ("no net const0" on the OLED demo) and Vivado
-/// ties its loads itself.
+/// ties its loads itself. So are Helion's per-tile tie-off nets to block
+/// RAM/DSP pins (`tie0_INT_*`/`tie1_INT_*` from an INT tile's TIEOFF site,
+/// bram.rs): those pins are constants in the export, and Vivado routes
+/// its own GND/VCC to them (960 such nets on bram_fill).
 pub fn fixed_routes(f: &VivadoFiles, routed: &crate::route::Routed7) -> (String, usize) {
     let mut s = String::from("# Helion's routes for FIXED_ROUTE: {net {{tile src_wire dst_wire} ...}}. Generated; do not edit.\nset helion_routes {\n");
     let mut unnamed = Vec::new();
     for rn in &routed.nets {
         let crate::route::RouteKind::Pips(pips) = &rn.kind else { continue };
-        if f.tied.contains(&rn.net) {
+        if f.tied.contains(&rn.net) || rn.net.starts_with("tie0_INT_") || rn.net.starts_with("tie1_INT_") {
             continue;
         }
         let Some(name) = f.net_names.get(&rn.net) else {
@@ -1081,6 +1084,7 @@ mod tests {
                 RoutedNet7 { net: "clk_bufg".into(), kind: RouteKind::ClockSpine },
                 RoutedNet7 { net: "not_exported".into(), kind: RouteKind::Pips(vec![pip("INT_L_X0Y0", "A", "B")]) },
                 RoutedNet7 { net: "const0".into(), kind: RouteKind::Pips(vec![pip("CLBLM_L_X12Y17", "CLBLM_IMUX5", "CLBLM_L_A6")]) },
+                RoutedNet7 { net: "tie0_INT_L_X22Y0".into(), kind: RouteKind::Pips(vec![pip("INT_L_X22Y0", "GND_WIRE", "IMUX_L5")]) },
             ],
             ..Default::default()
         };
@@ -1088,6 +1092,7 @@ mod tests {
         assert!(text.contains("  {q {{INT_L_X2Y3 LOGIC_OUTS4 NR1BEG0} {INT_L_X2Y4 NR1END0 IMUX_L5}}}\n"), "{text}");
         assert!(!text.contains("clk_bufg"), "clock spines stay with Vivado's router");
         assert!(v.contains("assign const0 = 1'b0;") && !text.contains("const0"), "a tied net is Vivado's to drive: {text}");
+        assert!(!text.contains("tie0_INT"), "Helion's tie-off nets are Vivado's GND/VCC: {text}");
         assert_eq!(unnamed, 1, "a routed net the export never named is counted");
         assert!(text.contains("# 1 routed nets not in the export, first ones: not_exported"), "{text}");
     }
