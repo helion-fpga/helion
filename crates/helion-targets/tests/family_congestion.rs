@@ -13,10 +13,11 @@
 //!
 //! | registers | nextpnr-ice40 | nextpnr arcs, routes to finish | Helion iCE40 |
 //! |---|---|---|---|
-//! | 100 | 11% / 10% | 587, 927 | |
-//! | 150 | 13% / 15% | 919, 2180 | 27% / 20% |
-//! | 300 | 23% / 20% | 1871, 9515 | does not route |
-//! | 600 | 28% / 20% | 3877, 32895 | does not route |
+//! | 100 | 11% / 10% | 587, 927 | 16% / 12% |
+//! | 150 | 13% / 15% | 919, 2180 | 20% / 17% (19.8% H) |
+//! | 200 | 18% / 19% | 1269, 4423 | 23% / 19% |
+//! | 300 | 23% / 20% | 1871, 9515 | 24% / 19% |
+//! | 600 | 28% / 20% | 3877, 32895 | 25% / 19% |
 //!
 //! Both routers stop at about 28% H and 20% V however hard they work, so
 //! iCE40's threshold is 20%. On ECP5 (no nextpnr-ecp5 here) Helion's router
@@ -87,11 +88,12 @@ fn check(part: &str, n: usize) {
     assert!(quiet.congestion.iter().all(|c| c.level == 0), "{part}: a counter is not congested: {:?}", quiet.congestion);
 }
 
-// 150 registers: where nextpnr-ice40 starts rerouting (2.4 routes per
-// arc, from 1.6) and Helion's routing reaches the measured ceiling.
+// 200 registers: the smallest size whose hottest 2x2 window clears 20% on
+// Helion's routing with margin (23.4% H; 150 to 180 peak at 17.5 to 19.8%,
+// 190 at 20.6%); nextpnr-ice40 is at 18% / 19% there.
 #[test]
 fn ice40_congested_design_reaches_the_ice40_threshold() {
-    check("ice40-hx8k", 150);
+    check("ice40-hx8k", 200);
 }
 
 // 80 registers: the largest step of 20 that Helion's ECP5 router completes.
