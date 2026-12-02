@@ -198,8 +198,8 @@ fn an_ebr_on_the_global_clock_takes_the_clock_branch() {
 
 /// A pin the build cannot connect is refused by its name, never dropped:
 /// a pin the database does not have, an ALU input that only a multiplier's
-/// dedicated product wire reaches but logic drives, and a RAMB18E1-style
-/// pin with no DP16KD mapping.
+/// dedicated product wire reaches but logic drives, and a RAMB18E1 whose
+/// port has no DP16KD equivalent.
 #[test]
 fn hard_block_pins_that_cannot_route_are_refused_by_name() {
     let b = Ecp5Backend::open("LFE5U-85F").unwrap();
@@ -226,8 +226,10 @@ fn hard_block_pins_that_cannot_route_are_refused_by_name() {
 
     let mut d = Design::new("ramb18");
     lut(&mut d, "u_k", &[], u64::MAX, "k");
-    d.add_cell("u_ram", CellKind::Bram18e1 { read_width_a: 18, read_width_b: 18, write_width_a: 18, write_width_b: 18 });
+    // A RAMB18E1 port reading and writing at different widths (G155: the
+    // rest of RAMB18E1 maps onto a DP16KD).
+    d.add_cell("u_ram", CellKind::Bram18e1 { read_width_a: 18, read_width_b: 18, write_width_a: 9, write_width_b: 18 });
     d.connect("k", "u_ram", "ADDRARDADDR4");
     let e = run(&d);
-    assert!(e.contains("u_ram") && e.contains("ADDRARDADDR4") && e.contains("DP16KD"), "{e}");
+    assert!(e.contains("u_ram") && e.contains("reading 18 bits and writing 9") && e.contains("DP16KD"), "{e}");
 }
