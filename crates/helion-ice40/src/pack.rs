@@ -10,7 +10,7 @@
 //! - `Mac27` and `Ila` are loud errors: HX8K has no DSP blocks and no ILA.
 
 use helion_ir::{intern, resolve, CellKind, Design};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// A packed iCE40 LUT4 (one logic cell, combinational).
 #[derive(Clone, Debug)]
@@ -409,114 +409,240 @@ pub struct PackedIce {
     pub carry_chains: Vec<CarryChain>,
 }
 
-/// Decompose a 6-LUT truth table into LUT4s via Shannon decomposition.
+/// Map a 6-LUT truth table onto LUT4s.
 ///
-/// Returns `(luts, top_output_net)`: the list of LUT4s (with fresh internal
-/// nets) and the net carrying the function output. Uses at most 7 LUT4s;
-/// fewer when the function ignores inputs.
+/// The function is first cut down to the inputs it depends on (an input
+/// wired to the same net as another one is merged into it). Up to four
+/// inputs is one LUT4. Otherwise [`lut4_plan`] picks the cheapest of two
+/// decompositions, recursively: a simple disjoint one, `f = g(h(B), F)`
+/// with `h` one LUT4 over a bound set `B` of 2..4 inputs (it exists when
+/// the columns of `f` over `B` take at most two patterns), and Shannon
+/// expansion on one input. The LUT4s come out in topological order and the
+/// last one drives `{name}$O`; the result is checked against `init` on
+/// every input.
 fn decompose_lut6(name: &str, init: u64, inputs: &[Option<String>; 6]) -> Result<Vec<PackedLut>, String> {
-    // Collect the actually-used input positions.
-    let used: Vec<usize> = (0..6).filter(|&i| inputs[i].is_some()).collect();
-    if used.is_empty() {
-        // Constant function: single LUT4 tied off.
-        let out = (init & 1) != 0;
-        return Ok(vec![PackedLut {
-            name: format!("{name}$const"),
-            init: if out { 0xFFFF } else { 0x0000 },
-            input_nets: [None, None, None, None],
-            output_net: format!("{name}$O"),
-            carry: None,
-        }]);
+    // Variables: distinct nets, in pin order; tt over them.
+    let mut nets: Vec<String> = Vec::new();
+    let mut pos_var = [usize::MAX; 6];
+    for (pos, n) in inputs.iter().enumerate() {
+        if let Some(n) = n {
+            pos_var[pos] = nets.iter().position(|m| m == n).unwrap_or_else(|| {
+                nets.push(n.clone());
+                nets.len() - 1
+            });
+        }
     }
-    if used.len() <= 4 {
-        // Direct map onto one LUT4, remapping the truth table.
-        let mut lut_init: u16 = 0;
-        for n in 0..16u16 {
-            // n's bits address used[0..k]; build the 6-bit address.
-            let mut addr6: u64 = 0;
-            for (k, &pos) in used.iter().enumerate() {
-                if (n >> k) & 1 == 1 {
-                    addr6 |= 1 << pos;
-                }
-            }
-            if (init >> addr6) & 1 == 1 {
-                lut_init |= 1 << n;
+    let nv = nets.len();
+    let mut tt: u64 = 0;
+    for a in 0..(1u64 << nv) {
+        let mut addr6 = 0u64;
+        for pos in 0..6 {
+            if pos_var[pos] != usize::MAX && (a >> pos_var[pos]) & 1 == 1 {
+                addr6 |= 1 << pos;
             }
         }
-        let mut in_nets: [Option<String>; 4] = [None, None, None, None];
-        for (k, &pos) in used.iter().enumerate() {
-            in_nets[k] = inputs[pos].clone();
+        if (init >> addr6) & 1 == 1 {
+            tt |= 1 << a;
         }
-        return Ok(vec![PackedLut {
-            name: format!("{name}$lut"),
-            init: lut_init,
-            input_nets: in_nets,
-            output_net: format!("{name}$O"),
-            carry: None,
-        }]);
     }
-    // Shannon decomposition on the highest used input.
-    // f = sel ? f1 : f0, each cofactor has one fewer input.
-    let sel_pos = used[used.len() - 1];
-    let sel_net = inputs[sel_pos].clone().ok_or_else(|| {
-        format!("ice40: LUT {name} input I{sel_pos} vanished during decomposition")
-    })?;
-    // Cofactor truth tables, with the sel bit compressed out: for each
-    // minterm where f = 1, drop bit sel_pos to get the 5-bit cofactor
-    // address, and set it in c0 (sel = 0) or c1 (sel = 1).
-    let mut c0: u64 = 0;
-    let mut c1: u64 = 0;
-    for a in 0..64u64 {
-        if (init >> a) & 1 == 0 {
+    let mut memo = HashMap::new();
+    let plan = lut4_plan(tt, nv, &mut memo);
+    // Self-check: the LUT4 network computes the function on every input.
+    for a in 0..(1u64 << nv) {
+        let mut out: Vec<bool> = Vec::with_capacity(plan.len());
+        for (lut_init, srcs) in &plan {
+            let mut addr = 0u16;
+            for (k, src) in srcs.iter().enumerate() {
+                let v = match *src {
+                    Src::Var(i) => (a >> i) & 1 == 1,
+                    Src::Node(j) => out[j],
+                };
+                addr |= u16::from(v) << k;
+            }
+            out.push((lut_init >> addr) & 1 == 1);
+        }
+        if out.last().copied() != Some((tt >> a) & 1 == 1) {
+            return Err(format!("ice40: LUT {name}: the LUT4 mapping of INIT {init:#018x} is wrong at input {a:b}"));
+        }
+    }
+    let last = plan.len() - 1;
+    let net_of = |k: usize| if k == last { format!("{name}$O") } else { format!("{name}$d{k}") };
+    Ok(plan
+        .iter()
+        .enumerate()
+        .map(|(k, (lut_init, srcs))| {
+            let mut input_nets: [Option<String>; 4] = Default::default();
+            for (slot, src) in input_nets.iter_mut().zip(srcs) {
+                *slot = Some(match *src {
+                    Src::Var(i) => nets[i].clone(),
+                    Src::Node(j) => net_of(j),
+                });
+            }
+            PackedLut {
+                name: if plan.len() == 1 { format!("{name}$lut") } else { format!("{name}$d{k}") },
+                init: *lut_init,
+                input_nets,
+                output_net: net_of(k),
+                carry: None,
+            }
+        })
+        .collect())
+}
+
+/// A LUT4 input in a [`lut4_plan`]: a variable of the function or an
+/// earlier LUT4 of the plan.
+#[derive(Clone, Copy, Debug)]
+enum Src {
+    Var(usize),
+    Node(usize),
+}
+
+/// LUT4s, in topological order, each its truth table and inputs.
+type Plan = Vec<(u16, Vec<Src>)>;
+
+/// The truth table `tt` over `n` variables (bit `a` is the value at input
+/// `a`) with variable `v` dropped, at `v = val`.
+fn cofactor(tt: u64, n: usize, v: usize, val: bool) -> u64 {
+    let mut out = 0u64;
+    for a in 0..(1u64 << (n - 1)) {
+        let lo = a & ((1 << v) - 1);
+        let full = lo | (u64::from(val) << v) | ((a >> v) << (v + 1));
+        out |= ((tt >> full) & 1) << a;
+    }
+    out
+}
+
+/// Fewest-LUT4 network for `tt` over `n` <= 6 variables (see
+/// [`decompose_lut6`]); memoized on `(tt, n)`.
+fn lut4_plan(tt: u64, n: usize, memo: &mut HashMap<(u64, usize), Plan>) -> Plan {
+    let full = if n == 6 { u64::MAX } else { (1u64 << (1u64 << n)) - 1 };
+    let tt = tt & full;
+    if let Some(p) = memo.get(&(tt, n)) {
+        return p.clone();
+    }
+    // Drop variables the function does not depend on.
+    if let Some(v) = (0..n).find(|&v| cofactor(tt, n, v, false) == cofactor(tt, n, v, true)) {
+        let sub = lut4_plan(cofactor(tt, n, v, false), n - 1, memo);
+        let map: Vec<Src> = (0..n).filter(|&i| i != v).map(Src::Var).collect();
+        let plan = embed(&sub, &map, Vec::new());
+        memo.insert((tt, n), plan.clone());
+        return plan;
+    }
+    if n <= 4 {
+        // One LUT4; inputs above n are tied low, the table is replicated.
+        let mut init = 0u16;
+        for a in 0..16u64 {
+            if (tt >> (a & ((1 << n) - 1))) & 1 == 1 {
+                init |= 1 << a;
+            }
+        }
+        let plan = vec![(init, (0..n).map(Src::Var).collect())];
+        memo.insert((tt, n), plan.clone());
+        return plan;
+    }
+    let mut best: Option<Plan> = None;
+    let keep = |p: Plan, best: &mut Option<Plan>| {
+        if best.as_ref().is_none_or(|b| p.len() < b.len()) {
+            *best = Some(p);
+        }
+    };
+    // Simple disjoint decomposition f = g(h(B), F).
+    for bmask in 0u32..(1 << n) {
+        let bs: Vec<usize> = (0..n).filter(|&i| bmask >> i & 1 == 1).collect();
+        if !(2..=4).contains(&bs.len()) || bs.len() == n {
             continue;
         }
-        let sel = (a >> sel_pos) & 1;
-        let lo = a & ((1 << sel_pos) - 1);
-        let hi = a >> (sel_pos + 1);
-        let ca = lo | (hi << sel_pos);
-        if sel == 0 {
-            c0 |= 1 << ca;
-        } else {
-            c1 |= 1 << ca;
+        let fs: Vec<usize> = (0..n).filter(|&i| bmask >> i & 1 == 0).collect();
+        // Column of each B assignment: f over the F assignments.
+        let col = |b: u64| -> u64 {
+            let mut c = 0u64;
+            for f in 0..(1u64 << fs.len()) {
+                let mut a = 0u64;
+                for (k, &i) in bs.iter().enumerate() {
+                    a |= ((b >> k) & 1) << i;
+                }
+                for (k, &i) in fs.iter().enumerate() {
+                    a |= ((f >> k) & 1) << i;
+                }
+                c |= ((tt >> a) & 1) << f;
+            }
+            c
+        };
+        let cols: Vec<u64> = (0..(1u64 << bs.len())).map(col).collect();
+        let p0 = cols[0];
+        let Some(&p1) = cols.iter().find(|&&c| c != p0) else { continue };
+        if cols.iter().any(|&c| c != p0 && c != p1) {
+            continue;
         }
-    }
-    let mut in0 = inputs.clone();
-    let mut in1 = inputs.clone();
-    in0[sel_pos] = None;
-    in1[sel_pos] = None;
-    let mut luts = decompose_lut6(&format!("{name}$f0"), c0, &in0)?;
-    let out0 = luts
-        .last()
-        .ok_or_else(|| format!("ice40: decomposition of {name}$f0 produced no LUTs"))?
-        .output_net
-        .clone();
-    let mut luts1 = decompose_lut6(&format!("{name}$f1"), c1, &in1)?;
-    let out1 = luts1
-        .last()
-        .ok_or_else(|| format!("ice40: decomposition of {name}$f1 produced no LUTs"))?
-        .output_net
-        .clone();
-    luts.append(&mut luts1);
-    // Mux: sel ? out1 : out0. LUT4(sel, out0, out1) = (sel & out1) | (!sel & out0).
-    // init bit n (n = in_2*4 + in_1*2 + in_0): in_0=sel, in_1=out0, in_2=out1.
-    let mut mux_init: u16 = 0;
-    for n in 0..16u16 {
-        let sel = n & 1;
-        let a = (n >> 1) & 1;
-        let b = (n >> 2) & 1;
-        let o = if sel == 1 { b } else { a };
-        if o == 1 {
-            mux_init |= 1 << n;
+        // h = 1 where the column is p1; g(F, h) = h ? p1 : p0.
+        let mut h_tt = 0u64;
+        for (b, &c) in cols.iter().enumerate() {
+            if c == p1 {
+                h_tt |= 1 << b;
+            }
         }
+        let nf = fs.len();
+        let g_tt = p0 | (p1 << (1u64 << nf));
+        let h = lut4_plan(h_tt, bs.len(), memo);
+        let g = lut4_plan(g_tt, nf + 1, memo);
+        let mut plan = embed(&h, &bs.iter().map(|&i| Src::Var(i)).collect::<Vec<_>>(), Vec::new());
+        let h_out = Src::Node(plan.len() - 1);
+        let mut gmap: Vec<Src> = fs.iter().map(|&i| Src::Var(i)).collect();
+        gmap.push(h_out);
+        plan = embed(&g, &gmap, plan);
+        keep(plan, &mut best);
     }
-    luts.push(PackedLut {
-        name: format!("{name}$mux"),
-        init: mux_init,
-        input_nets: [Some(sel_net), Some(out0), Some(out1), None],
-        output_net: format!("{name}$O"),
-        carry: None,
-    });
-    Ok(luts)
+    // Shannon expansion on one variable: f = v ? f1 : f0.
+    for v in 0..n {
+        let map: Vec<Src> = (0..n).filter(|&i| i != v).map(Src::Var).collect();
+        // A constant cofactor needs no LUT4: the mux table holds it.
+        let (c0, c1) = (cofactor(tt, n, v, false), cofactor(tt, n, v, true));
+        let cfull = (1u64 << (1u64 << (n - 1))) - 1;
+        let konst = |c: u64| (c == 0 || c == cfull).then_some(c != 0);
+        let mut plan = Plan::new();
+        let mut srcs = vec![Src::Var(v)];
+        for c in [c0, c1] {
+            if konst(c).is_none() {
+                plan = embed(&lut4_plan(c, n - 1, memo), &map, plan);
+                srcs.push(Src::Node(plan.len() - 1));
+            }
+        }
+        // Mux LUT4: in_0 = v, then the non-constant cofactors in order.
+        let mut init = 0u16;
+        for a in 0..16u16 {
+            let sel = a & 1 == 1;
+            let mut k = 1;
+            let mut val = |c: u64| konst(c).unwrap_or_else(|| {
+                k += 1;
+                (a >> (k - 1)) & 1 == 1
+            });
+            let (x0, x1) = (val(c0), val(c1));
+            if if sel { x1 } else { x0 } {
+                init |= 1 << a;
+            }
+        }
+        plan.push((init, srcs));
+        keep(plan, &mut best);
+    }
+    let plan = best.expect("Shannon expansion always gives a plan");
+    memo.insert((tt, n), plan.clone());
+    plan
+}
+
+/// Append `sub` to `plan` with its variables mapped through `vars`.
+fn embed(sub: &Plan, vars: &[Src], mut plan: Plan) -> Plan {
+    let base = plan.len();
+    for (init, srcs) in sub {
+        let srcs = srcs
+            .iter()
+            .map(|s| match *s {
+                Src::Var(i) => vars[i],
+                Src::Node(j) => Src::Node(base + j),
+            })
+            .collect();
+        plan.push((*init, srcs));
+    }
+    plan
 }
 
 /// Pack a [`Design`] into iCE40 primitives.

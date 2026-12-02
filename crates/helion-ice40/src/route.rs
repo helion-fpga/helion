@@ -550,6 +550,7 @@ impl<'a> Negotiator<'a> {
     /// Route all nets until no wire is shared.
     fn run(&mut self, nets: &[NetReq]) -> Result<Vec<Vec<Edge>>, String> {
         const MAX_ITERS: usize = 80;
+        let log = std::env::var_os("HELION_ICE40_ROUTE_LOG").is_some();
         let mut routes: Vec<Option<(Vec<Edge>, Vec<NodeId>)>> = vec![None; nets.len()];
         for iter in 0..MAX_ITERS {
             for (i, net) in nets.iter().enumerate() {
@@ -574,12 +575,27 @@ impl<'a> Negotiator<'a> {
                     self.hist[i] += 0.3 * f32::from(*o - 1);
                 }
             }
+            if log {
+                eprintln!("route: pass {iter}: {shared} wire(s) shared");
+            }
             if shared == 0 {
                 return Ok(routes.into_iter().map(|r| r.map(|(e, _)| e).unwrap_or_default()).collect());
             }
             if iter + 1 == MAX_ITERS {
+                let mut at: Vec<String> = Vec::new();
+                for (n, _) in self.occ.iter().enumerate().filter(|&(_, &o)| o > 1).take(4) {
+                    let holders: Vec<&str> = nets
+                        .iter()
+                        .zip(&routes)
+                        .filter(|(_, r)| r.as_ref().is_some_and(|(_, ns)| ns.binary_search(&(n as NodeId)).is_ok()))
+                        .map(|(q, _)| q.name.as_str())
+                        .collect();
+                    let (x, y) = self.router.node_pos(n as NodeId);
+                    at.push(format!("wire {n} near ({x},{y}): {}", holders.join(", ")));
+                }
                 return Err(format!(
-                    "route: congestion not resolved after {MAX_ITERS} negotiation passes: {shared} wire(s) still wanted by more than one net"
+                    "route: congestion not resolved after {MAX_ITERS} negotiation passes: {shared} wire(s) still wanted by more than one net ({})",
+                    at.join("; ")
                 ));
             }
             self.pres_fac *= 1.5;
