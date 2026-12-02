@@ -593,3 +593,103 @@ fn ug953_srl16e_srlc32e_carry4_muxf7_muxf8_and_bitstream() {
     let bit = bitstream::write_bit(&payload, &BitstreamOptions::default()).unwrap();
     assert!(bit.len() > 100);
 }
+
+/// G150: an IDDR on each side of xc7z020 places, routes, and encodes.
+///
+/// The I/O logic of a pad must sit on that pad's own sites, on both banks of
+/// a real part, and the resulting FASM must still encode against the part's
+/// database. `U12` is bank 13 (`IOB_X0Y40`, left edge) and `W20` is bank 33
+/// (`IOB_X1Y42`, right edge), which is the pair of cases the old
+/// `LIOI3_X0Y<n>`-from-a-coordinate naming got wrong on this part.
+#[test]
+fn ug953_iddr_on_both_banks_of_xc7z020_encodes() {
+    let mut d = Design::new("iddr_banks");
+    d.add_port("clk_in", PortDir::In);
+    d.set_loc("clk_in", "Y9").unwrap();
+    for (p, pin) in [("d_left", "U12"), ("d_right", "W20")] {
+        d.add_port(p, PortDir::In);
+        d.set_loc(p, pin).unwrap();
+    }
+    add_blackbox(&mut d, "u_bufg", "BUFG");
+    d.connect("clk_in", "u_bufg", "I");
+    d.connect("clk", "u_bufg", "O");
+    for (name, din) in [("u_iddr_l", "d_left"), ("u_iddr_r", "d_right")] {
+        add_blackbox(&mut d, name, "IDDR");
+        d.set_cell_attr(name, "DDR_CLK_EDGE", "SAME_EDGE").unwrap();
+        d.connect("clk", name, "C");
+        d.connect(din, name, "D");
+        d.connect(&format!("{name}_q1"), name, "Q1");
+        d.connect(&format!("{name}_q2"), name, "Q2");
+    }
+    // The parallel outputs have to be read, or the design has no sinks.
+    for (lo, hi) in [("u_iddr_l_q1", "u_iddr_l_q2"), ("u_iddr_r_q1", "u_iddr_r_q2")] {
+        d.add_port(lo, PortDir::Out);
+        d.add_port(hi, PortDir::Out);
+    }
+    d.set_loc("u_iddr_l_q1", "V12").unwrap();
+    d.set_loc("u_iddr_l_q2", "W12").unwrap();
+    d.set_loc("u_iddr_r_q1", "W21").unwrap();
+    d.set_loc("u_iddr_r_q2", "W22").unwrap();
+
+    let backend = Xilinx7Backend::open("xc7z020").unwrap();
+    let packed = backend.pack(&d).unwrap();
+    let placed = backend.place(&packed).unwrap();
+
+    // Each IDDR is on real I/O logic, and the two are on opposite edges --
+    // bank 13 is `IOB_X0*` and bank 33 is `IOB_X1*`:
+    //   * a site the device really has, in a real I/O tile;
+    //   * one IDDR per edge, so both banks are exercised.
+    let dev = backend.device();
+    let mut edges = std::collections::BTreeSet::new();
+    for i in &placed.ioddrs {
+        assert!(
+            i.site.starts_with("ILOGIC_"),
+            "{} is on {} rather than I/O logic",
+            i.name,
+            i.site
+        );
+        let found = dev
+            .site_by_name(&i.site)
+            .and_then(|(ti, _)| dev.tile(ti))
+            .map(|t| t.name.clone());
+        assert_eq!(found.as_deref(), Some(i.tile.as_str()), "{} site/tile mismatch", i.name);
+        // The site's X is the edge: 0 is the left side, 1 the right.
+        let x: i32 = i
+            .site
+            .trim_start_matches("ILOGIC_X")
+            .split('Y')
+            .next()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or_else(|| panic!("cannot read the X of {}", i.site));
+        edges.insert(x);
+    }
+    assert_eq!(edges.len(), 2, "an IDDR on each edge (bank): {edges:?}");
+    // Each IDDR is on *its own pad's* logic: `U12` is IOB_X0Y40 and `W20`
+    // is IOB_X1Y42, so the sites must be ILOGIC_X0Y40 and ILOGIC_X1Y42. A
+    // free row has to stay free (the job the old `next_io_y` scan did), but
+    // a wrong pad is the bug this guards.
+    let mut got: Vec<&str> = placed.ioddrs.iter().map(|i| i.site.as_str()).collect();
+    got.sort();
+    assert_eq!(got, vec!["ILOGIC_X0Y40", "ILOGIC_X1Y42"], "each IDDR on its pad's logic");
+
+    let routed = backend.route(&placed).unwrap();
+    // FASM -> frames -> .bit against the real part: every line the emitter
+    // produces for these two I/O cells must encode.
+    let bs = backend.bitstream(&routed).expect("emit FASM for the two I/O cells");
+    let text = bs.fasm.join("\n");
+    // Both I/O cells reach the FASM on their own tiles.
+    for i in &placed.ioddrs {
+        assert!(
+            bs.fasm.iter().any(|l| l.starts_with(&format!("{}.", i.tile))),
+            "FASM covers {} on {}",
+            i.name,
+            i.tile
+        );
+    }
+    assert!(text.contains("ILOGIC"), "the I/O logic lines are present");
+    // And every line encodes against the part's real database.
+    let r = helion_xilinx7::bitgen::fasm_to_bit(&text, "xc7z020clg484-1", "iddr_banks")
+        .expect("fasm_to_bit");
+    assert!(r.rejected.is_empty(), "lines the encoder could not place: {:?}", r.rejected);
+    assert!(r.applied > 0, "no FASM features applied");
+}

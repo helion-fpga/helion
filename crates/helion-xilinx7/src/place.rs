@@ -1787,11 +1787,30 @@ fn place_io_primitives(
             &mut next_io_y,
         )?;
         let prefix = if ddr.is_input { "ILOGIC" } else { "OLOGIC" };
-        while used_sites.contains(&format!("{prefix}_X{x}Y{y}")) {
-            y += 1;
-        }
-        let site = format!("{prefix}_X{x}Y{y}");
-        let tile = io_site_tile(&site, "IDDR/ODDR")?;
+        // G150: an IDDR/ODDR sits on the I/O logic of its own pad, so a
+        // BUFIO of that pad's region can clock it. The pad's IOB site gives
+        // the column and row; the site and its tile both come from the
+        // device rather than from a `LIOI3_X0Y<n>` pattern.
+        let (tile, site) = match pad_net
+            .and_then(|n| net_to_iob.get(n))
+            .map(|(_, site, _)| site.clone())
+            .or_else(|| ddr.loc.as_deref().and_then(|pin| device.iob_site_for_pin(pin)).map(|(_, site)| site))
+        {
+            Some(iob_site) => device.io_logic_site(&iob_site, prefix).ok_or_else(|| {
+                format!(
+                    "place: no {prefix} site for IDDR/ODDR {} at its pad {iob_site}",
+                    ddr.name
+                )
+            })?,
+            None => {
+                while used_sites.contains(&format!("{prefix}_X{x}Y{y}")) {
+                    y += 1;
+                }
+                let site = format!("{prefix}_X{x}Y{y}");
+                let tile = io_site_tile(&site, "IDDR/ODDR")?;
+                (tile, site)
+            }
+        };
         used_sites.insert(site.clone());
         out.ioddrs.push(PlacedIoddr {
             name: ddr.name.clone(),
