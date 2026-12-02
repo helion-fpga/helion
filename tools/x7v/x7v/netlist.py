@@ -447,13 +447,16 @@ def model_slice(x: Extractor, s: Site, nl: Netlist):
     L = nl.lines
     unsupported = lutram.check_features(F) + (["LATCH"] if "LATCH" in F else [])
     if unsupported:
-        x.errors.append(f"{s.name}: SRL/latch mode not modelled: {unsupported}")
+        x.errors.append(f"{s.name}: latch mode or LUT RAM features without a RAM LUT: {unsupported}")
     L.append(f"// {s.name} ({s.stype}) @ {s.tile}")
     ram = [c for c in LETTERS if f"{c}LUT.RAM" in F]
     if ram:
         lutram.model(x, s, nl, ram, lambda c: _lut_init(s, c))
+    shift = srl.lut_letters(F)
+    if shift:
+        srl.model(x, s, nl, shift, lambda c: _lut_init(s, c))
     for i, c in enumerate(LETTERS):
-        if c in ram:
+        if c in ram or c in shift:
             continue
         init = _lut_init(s, c)
         ins6, ins5 = [], []
@@ -549,7 +552,9 @@ def model_slice(x: Extractor, s: Site, nl: Netlist):
             continue
         m = sel[0]
         e = {"O6": n(c), "O5": n(c + "_O5"), "XOR": n(c + "_XOR"), "CY": n(c + "_CY"),
-             "F7": n("F7A") if c == "A" else n("F7B"), "F8": n("F8"), f"{c}5Q": n(c + "5Q")}.get(m)
+             "F7": n("F7A") if c == "A" else n("F7B"), "F8": n("F8"), f"{c}5Q": n(c + "5Q"),
+             # The slice's MC31 (the A LUT's Q31) leaves on DMUX.
+             "MC31": n("A_MC31") if c == "D" and "A" in shift else None}.get(m)
         if e is None:
             x.errors.append(f"{s.name}: {c}OUTMUX.{m} not modelled")
             e = "1'bx"
@@ -655,7 +660,7 @@ def model_bufhce(x: Extractor, s: Site, nl: Netlist):
     nl.lines.append(f"wire {n('O')} = ({ce}) === 1'b0 ? 1'b0 : {i};")
 
 
-from . import lutram, ps7  # noqa: E402
+from . import lutram, ps7, srl  # noqa: E402
 from .bram import VERILOG_MODEL as _BRAM_VERILOG, model_ramb18, model_ramb36  # noqa: E402
 from .dsp import VERILOG_MODEL as _DSP_VERILOG, model_dsp48e1  # noqa: E402
 from .mmcm import VERILOG_MODEL as _CMT_VERILOG, model_cmt  # noqa: E402

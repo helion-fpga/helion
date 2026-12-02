@@ -100,7 +100,7 @@ pub fn fasm_to_bit(text: &str, part: &str, design: &str) -> Result<BitgenReport,
                 segbits.add_segbits(t, block, &std::fs::read_to_string(&p).map_err(|e| e.to_string())?).map_err(|e| format!("{e:?}"))?;
             }
         }
-        if let Some(extra) = crate::dsp::extra_segbits(t) {
+        if let Some(extra) = crate::dsp::extra_segbits(t).or_else(|| crate::srl::extra_segbits(t)) {
             segbits.add_segbits(t, BlockType::ClbIoClk, &extra).map_err(|e| format!("{e:?}"))?;
         }
         let pp = root.join(format!("ppips_{lower}.db"));
@@ -143,11 +143,12 @@ pub fn fasm_to_bit(text: &str, part: &str, design: &str) -> Result<BitgenReport,
             }
         }
     }
-    // LUT RAM contents stay out of the ECC: the INIT bits of every LUT in RAM mode.
-    let ram: std::collections::HashSet<(&str, &str)> = lines.iter().filter(|l| l.feature.ends_with("LUT.RAM")).map(|l| (l.tile.as_str(), l.feature.as_str())).collect();
+    // LUT RAM and SRL contents stay out of the ECC: the INIT bits of every
+    // LUT in RAM or SRL mode (Vivado's SRL probe: 8 frames differ otherwise).
+    let ram: std::collections::HashSet<(&str, &str)> = lines.iter().filter(|l| l.feature.ends_with("LUT.RAM") || l.feature.ends_with("LUT.SRL")).map(|l| (l.tile.as_str(), &l.feature[..l.feature.len() - 4])).collect();
     let ram_init: Vec<_> = lines
         .iter()
-        .filter(|l| l.feature.ends_with("LUT.INIT") && ram.contains(&(l.tile.as_str(), format!("{}.RAM", &l.feature[..l.feature.len() - 5]).as_str())))
+        .filter(|l| l.feature.ends_with("LUT.INIT") && ram.contains(&(l.tile.as_str(), &l.feature[..l.feature.len() - 5])))
         .map(|l| {
             let mut all = l.clone();
             all.bit_range = Some((63, 0));

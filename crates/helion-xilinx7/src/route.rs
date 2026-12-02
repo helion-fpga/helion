@@ -408,11 +408,6 @@ pub fn route(placed: &Placed7, device: &dyn RouteQuery) -> Result<Routed7, Strin
         .iter()
         .map(|d| (d.name.as_str(), d.site.as_str()))
         .collect();
-    let srl_site: HashMap<&str, &str> = placed
-        .srls
-        .iter()
-        .map(|s| (s.name.as_str(), s.site.as_str()))
-        .collect();
     let muxf_site: HashMap<&str, &str> = placed
         .muxfs
         .iter()
@@ -575,21 +570,10 @@ pub fn route(placed: &Placed7, device: &dyn RouteQuery) -> Result<Routed7, Strin
             add_ep(n.clone(), site.to_string(), "DATAOUT", true);
         }
     }
-    for srl in &packed.srls {
-        let site = srl_site.get(srl.name.as_str()).copied().unwrap_or("");
-        add_ep(srl.clk_net.clone(), site.to_string(), "CLK", false);
-        if let Some(q31) = &srl.q31_net {
-            add_ep(q31.clone(), site.to_string(), "MC31", true);
-        }
-        // The SRL's data enters on its LUT letter's site pin (AI..DI);
-        // `DI1` is the BEL pin, which has no routing wire.
-        let letter = placed
-            .srls
-            .iter()
-            .find(|p| p.name == srl.name)
-            .and_then(|p| p.bel.chars().next())
-            .unwrap_or('D');
-        add_ep(srl.d_net.clone(), site.to_string(), &format!("{letter}I"), false);
+    // Shift-register LUTs: clock, enable, address, data, Q and a Q31 that
+    // leaves the slice, as site pins (`srl::endpoints`).
+    for (net, site, pin, is_driver) in crate::srl::endpoints(placed)? {
+        add_ep(net, site, &pin, is_driver);
     }
     for muxf in &packed.muxfs {
         let site = muxf_site.get(muxf.name.as_str()).copied().unwrap_or("");

@@ -451,9 +451,10 @@ fn ug953_io_primitives_iddr_oddr_serdes_iodelay_clock_buffers() {
 fn ug953_srl16e_srlc32e_carry4_muxf7_muxf8_and_bitstream() {
     let mut d = Design::new("slice_prims");
 
-    // SRLC32E cascaded into SRL16E. Its data and enable come from pins: a
-    // net nothing drives would float on silicon and is refused by the router.
-    for (p, pin) in [("din", "J15"), ("ce", "L16"), ("s0", "M13"), ("s1", "R15")] {
+    // SRLC32E cascaded into SRL16E. Its data, enable and address come from
+    // pins: a net nothing drives would float on silicon and is refused by the
+    // router (an unconnected SRL address is refused too).
+    for (p, pin) in [("din", "J15"), ("ce", "L16"), ("s0", "M13"), ("s1", "R15"), ("a0", "A8"), ("a1", "C11"), ("a2", "C10"), ("a3", "A10"), ("a4", "D9")] {
         d.add_port(p, PortDir::In);
         d.set_loc(p, pin).unwrap();
     }
@@ -464,6 +465,9 @@ fn ug953_srl16e_srlc32e_carry4_muxf7_muxf8_and_bitstream() {
     d.connect("din", "u_srl32", "D");
     d.connect("q32", "u_srl32", "Q");
     d.connect("q31_casc", "u_srl32", "Q31");
+    for i in 0..5 {
+        d.connect(&format!("a{i}"), "u_srl32", &format!("A{i}"));
+    }
 
     add_blackbox(&mut d, "u_srl16", "SRL16E");
     d.set_cell_attr("u_srl16", "INIT", "16'hCAFE").unwrap();
@@ -471,6 +475,9 @@ fn ug953_srl16e_srlc32e_carry4_muxf7_muxf8_and_bitstream() {
     d.connect("ce", "u_srl16", "CE");
     d.connect("q31_casc", "u_srl16", "D");
     d.connect("q16", "u_srl16", "Q");
+    for i in 0..4 {
+        d.connect(&format!("a{i}"), "u_srl16", &format!("A{i}"));
+    }
 
     d.add_port("clk_raw", PortDir::In);
     d.set_loc("clk_raw", "E3").unwrap();
@@ -514,11 +521,13 @@ fn ug953_srl16e_srlc32e_carry4_muxf7_muxf8_and_bitstream() {
     let packed = backend.pack(&d).unwrap();
     let placed = backend.place(&packed).unwrap();
 
-    // SRLs must land in a CLBLM (SLICEM) tile on D6LUT and C6LUT.
+    // Both SRLs share one CLBLM (SLICEM) slice: one clock and enable. The
+    // SRLC32E sits on A, as only the A LUT's Q31 leaves the slice (on DMUX,
+    // to the SRL16E's DX); the SRL16E takes D (Vivado 2017.3's image, G53).
     assert!(placed.srls[0].tile.starts_with("CLBLM_"));
     assert_eq!(placed.srls[0].site, placed.srls[1].site);
-    assert_eq!(placed.srls[0].bel, "D6LUT");
-    assert_eq!(placed.srls[1].bel, "C6LUT");
+    assert_eq!(placed.srls[0].bel, "A6LUT");
+    assert_eq!(placed.srls[1].bel, "D6LUT");
 
     // MUXF7/MUXF8 tree shares one slice.
     assert_eq!(placed.muxfs[0].site, placed.muxfs[2].site);
@@ -527,9 +536,11 @@ fn ug953_srl16e_srlc32e_carry4_muxf7_muxf8_and_bitstream() {
     let routed = backend.route(&placed).unwrap();
     let bs = backend.bitstream(&routed).unwrap();
     let text = bs.fasm.join("\n");
-    assert!(text.contains(".DLUT.SRL"), "got:\n{text}");
-    assert!(text.contains(".DLUT.SMALL"), "got:\n{text}");
-    assert!(text.contains(".CLUT.SRL"), "got:\n{text}");
+    for f in [".ALUT.SRL", ".ALUT.DI1MUX.AI", ".DOUTMUX.MC31", ".WEMUX.CE", ".DLUT.SRL", ".DLUT.SMALL"] {
+        assert!(text.contains(f), "{f} missing, got:\n{text}");
+    }
+    // SMALL is the SRL16E's (two 16-deep halves); an SRLC32E has none.
+    assert!(!text.contains(".ALUT.SMALL"), "got:\n{text}");
     // The slice output muxes take the wide muxes out (X-Ray has no
     // F7AMUX/F8MUX feature of their own).
     assert!(text.contains(".AOUTMUX.F7"), "got:\n{text}");
@@ -543,11 +554,8 @@ fn ug953_srl16e_srlc32e_carry4_muxf7_muxf8_and_bitstream() {
     assert!(!lines.is_empty());
     // Every line encodes with the part's real database: the wide muxes and
     // carry chains included.
-    // shortcut: SRLs are still placed on a placeholder tile, so their lines are left out here; assert r.rejected.is_empty() once G53 (fm/claude-srl) lands.
     let r = helion_xilinx7::bitgen::fasm_to_bit(&text, "xc7a35tcsg324-1", "slice_prims").expect("encode");
-    let srl_tile = format!("{}.", placed.srls[0].tile);
-    let bad: Vec<&String> = r.rejected.iter().filter(|l| !l.starts_with(&srl_tile)).collect();
-    assert!(bad.is_empty(), "lines the encoder could not place: {bad:?}");
+    assert!(r.rejected.is_empty(), "lines the encoder could not place: {:?}", r.rejected);
 
     let store = FrameStore::new(&[0, 1]);
     let payload = store.fdri_payload();
