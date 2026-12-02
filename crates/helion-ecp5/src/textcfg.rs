@@ -276,6 +276,8 @@ pub struct EbrBlock {
     pub we_b_mux: String,
     pub ce_a_mux: String,
     pub ce_b_mux: String,
+    pub rst_a_mux: String,
+    pub rst_b_mux: String,
 }
 
 impl EbrBlock {
@@ -309,6 +311,8 @@ impl EbrBlock {
             we_b_mux: "WEB".to_string(),
             ce_a_mux: "CEA".to_string(),
             ce_b_mux: "CEB".to_string(),
+            rst_a_mux: "INV".to_string(),
+            rst_b_mux: "INV".to_string(),
         }
     }
 }
@@ -1044,8 +1048,8 @@ impl<'a> Emitter<'a> {
         for (p, v) in [
             ("CLKAMUX", ebr.clk_a_mux.as_str()),
             ("CLKBMUX", ebr.clk_b_mux.as_str()),
-            ("RSTAMUX", "INV"),
-            ("RSTBMUX", "INV"),
+            ("RSTAMUX", ebr.rst_a_mux.as_str()),
+            ("RSTBMUX", ebr.rst_b_mux.as_str()),
             ("WEAMUX", ebr.we_a_mux.as_str()),
             ("WEBMUX", ebr.we_b_mux.as_str()),
             ("CEAMUX", ebr.ce_a_mux.as_str()),
@@ -1625,6 +1629,20 @@ fn build_ebrs(
         eb.write_mode_b = ram.writemode_b.clone();
         eb.csdecode_a = ram.csdecode_a;
         eb.csdecode_b = ram.csdecode_b;
+        // nextpnr's write_bram (G154): a connected clock, write enable or
+        // reset passes through; an unconnected one is tied high at its CIB
+        // wire (the router's tie-off) and inverted here, so it reads low. A
+        // PDPW16KD's WEA/WEB are not tied and stay pass-through.
+        let mux = |p: &str| {
+            let tied = !ebr.pins.iter().any(|(q, _)| q == p) && !(ram.mode == "PDPW16KD" && p.starts_with("WE"));
+            if tied { "INV".to_string() } else { p.to_string() }
+        };
+        eb.clk_a_mux = mux("CLKA");
+        eb.clk_b_mux = mux("CLKB");
+        eb.we_a_mux = mux("WEA");
+        eb.we_b_mux = mux("WEB");
+        eb.rst_a_mux = mux("RSTA");
+        eb.rst_b_mux = mux("RSTB");
         out.push(eb);
     }
     Ok(out)

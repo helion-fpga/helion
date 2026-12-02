@@ -159,6 +159,23 @@ impl Db {
         out
     }
 
+    /// The pins `J<pin>_<bel>` that a `.fixed_conn` drives in the tiles at
+    /// `(r, c)`: the bel's input pins (and a few internal outputs).
+    pub fn bel_sinks(&self, r: u32, c: u32, bel: &str) -> Vec<String> {
+        let suffix = format!("_{bel}");
+        let mut v: Vec<String> = self
+            .dev
+            .tiles_at(r, c)
+            .iter()
+            .flat_map(|&i| self.types[&self.dev.tiles()[i].tile_type].fixed.keys())
+            .filter(|k| (k.0, k.1) == (0, 0))
+            .filter_map(|k| k.2.strip_suffix(&suffix)?.strip_prefix('J').map(str::to_string))
+            .collect();
+        v.sort();
+        v.dedup();
+        v
+    }
+
     /// The global clock network's wires that are one wire under several
     /// names, from `globals.json`: a tile's branch `G_HPBX` is its tap
     /// column's `L_`/`R_HPBX` in the same row (the `taps` column ranges); a
@@ -244,3 +261,19 @@ pub fn pad(d: &mut Design, port: &str, loc: &str, dir: PortDir) {
     d.set_port_attr(port, "LOC", loc).unwrap();
 }
 
+/// The textcfg's `enum:` settings by tile position: `(row, col)` ->
+/// `(name, value)`.
+pub fn enums_of(cfg: &str) -> HashMap<(u32, u32), Vec<(String, String)>> {
+    let mut out: HashMap<(u32, u32), Vec<(String, String)>> = HashMap::new();
+    let mut at = (0, 0);
+    for line in cfg.lines() {
+        if let Some(key) = line.strip_prefix(".tile ") {
+            let name = key.split(':').next().unwrap();
+            let (r, c) = name[name.rfind('R').unwrap() + 1..].split_once('C').unwrap();
+            at = (r.parse().unwrap(), c.parse().unwrap());
+        } else if let Some((n, v)) = line.strip_prefix("enum: ").and_then(|e| e.split_once(' ')) {
+            out.entry(at).or_default().push((n.to_string(), v.to_string()));
+        }
+    }
+    out
+}
