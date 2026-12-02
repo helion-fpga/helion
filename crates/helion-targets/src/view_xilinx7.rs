@@ -330,30 +330,61 @@ pub fn fill_nets(view: &mut ImplView, routed: &Routed7) {
 /// so a tile reads 100% when every track it can drive that way is used and
 /// `used > capacity` is real overuse.
 pub fn fill_usage(view: &mut ImplView, routed: &Routed7, dev: &Device) {
-    let origin = device_origin(dev);
-    let mut used: HashMap<&str, [u32; 4]> = HashMap::new();
+    // shortcut: a clone of the device for its node map (its union-find
+    // compresses paths, so it needs `&mut`); use the backend's own map once
+    // `Xilinx7Backend` exposes it.
+    let nodes = helion_xilinx7::xdevice::build_node_map(&mut dev.clone());
+    let used = track_use(routed, dev, &nodes);
+    let used: HashMap<&str, [u32; 4]> = used.iter().map(|(t, u)| (t.as_str(), *u)).collect();
+    fill_usage_counts(view, &used, dev);
+}
+
+/// Per-track routed wire use: every wire of every node a routed PIP drives,
+/// counted in the tile the wire lies in by its compass direction. A node
+/// that spans four tiles occupies a track in each, as in Vivado's routed
+/// congestion (G104: on Vivado's own routing of hotspot.sv this per-track
+/// count gives Vivado's level and window average per direction).
+pub fn track_use(routed: &Routed7, dev: &Device, nodes: &helion_xilinx7::xdevice::NodeMaps) -> HashMap<String, [u32; 4]> {
+    let (wire_to_node, members, wire_to_tile) = nodes;
+    let mut used_nodes: HashSet<u32> = HashSet::new();
     for n in &routed.nets {
         if let RouteKind::Pips(pips) = &n.kind {
             for p in pips.iter().filter(|p| !p.is_pseudo) {
-                if let Some(d) = compass_direction(&p.dst_wire) {
-                    used.entry(p.tile.as_str()).or_insert([0; 4])[d] += 1;
+                let Some(t) = dev.tile_by_name(&p.tile) else { continue };
+                let Some(wid) = dev.wire_index(t, &p.dst_wire).and_then(|w| dev.wire_id(t, w)) else { continue };
+                if let Some(&nid) = wire_to_node.get(wid as usize).filter(|&&n| n != u32::MAX) {
+                    used_nodes.insert(nid);
                 }
             }
         }
     }
-    // Drivable directional wires per tile type: the destinations of its
-    // fabric PIPs (pseudo PIPs are site pins and bounces, not tracks).
+    let mut used: HashMap<String, [u32; 4]> = HashMap::new();
+    for nid in used_nodes {
+        for &wid in members.get(&nid).map(Vec::as_slice).unwrap_or(&[]) {
+            let Some(&(tile, wi)) = wire_to_tile.get(wid as usize) else { continue };
+            let (Some(t), Some(name)) = (dev.tile(tile), dev.wires(tile).and_then(|w| w.get(wi as usize))) else { continue };
+            if let Some(d) = compass_direction(name) {
+                used.entry(t.name.clone()).or_insert([0; 4])[d] += 1;
+            }
+        }
+    }
+    used
+}
+
+/// [`fill_usage`] from routed wire use already counted per tile name and
+/// compass direction (`[North, East, South, West]`): Helion's own routes, or
+/// another router's (the Vivado dump the G104 comparison reads).
+pub fn fill_usage_counts(view: &mut ImplView, used: &HashMap<&str, [u32; 4]>, dev: &Device) {
+    let origin = device_origin(dev);
+    // Tracks per tile type and direction: every directional wire the tile
+    // holds (a track starting, passing or ending there), the capacity the
+    // per-track use is counted against.
     let mut cap_of_type: HashMap<String, [u32; 4]> = HashMap::new();
     let mut capacity = |idx: usize| -> [u32; 4] {
         let ty = dev.tile_type_name(idx).unwrap_or_default().to_string();
         *cap_of_type.entry(ty).or_insert_with(|| {
-            let wires = dev.wires(idx).unwrap_or(&[]);
-            let mut dst: HashSet<u32> = HashSet::new();
-            for w in wires {
-                dst.extend(dev.pips_from(idx, w).into_iter().filter(|p| !p.is_pseudo).map(|p| p.dst));
-            }
             let mut c = [0u32; 4];
-            for d in dst.into_iter().filter_map(|i| compass_direction(wires.get(i as usize)?)) {
+            for d in dev.wires(idx).unwrap_or(&[]).iter().filter_map(|w| compass_direction(w)) {
                 c[d] += 1;
             }
             c
@@ -394,7 +425,7 @@ pub fn fill_usage(view: &mut ImplView, routed: &Routed7, dev: &Device) {
         "usage",
         Provenance::new(
             "helion-xilinx7 route",
-            "occupied sites per tile; PIP-driven wires per tile counted by the direction they leave in (N, E, S, W by the wire name's first letter; H = E + W, V = N + S) against the wires of that direction a fabric PIP of the tile type can drive, not clamped",
+            "occupied sites per tile; per-track wire use: every wire of every routed node, counted in the tile it lies in by direction (N, E, S, W by the wire name's first letter; H = E + W, V = N + S), against the tile's wires of that direction, not clamped",
             SCOPE,
         ),
     );
@@ -435,7 +466,7 @@ pub fn fill_congestion(view: &mut ImplView) {
         .into_iter()
         .zip(&grids)
         .filter_map(|(dir, g)| {
-            let (level, percent, (x0, y0, x1, y1)) = crate::view::congestion_level(g, threshold, 7)?;
+            let (level, percent, (x0, y0, x1, y1)) = crate::view::congestion_level_aligned(g, threshold, 7)?;
             Some(CongestionWindow { direction: dir, level, percent, from_tile: corner(x0, y0), to_tile: corner(x1, y1), overlap: percent > 100.0 })
         })
         .collect();
@@ -443,7 +474,7 @@ pub fn fill_congestion(view: &mut ImplView) {
         "congestion",
         Provenance::new(
             "helion-xilinx7 route",
-            format!("per compass direction (Vivado's North, East, South, West rows): routed wires leaving each interconnect tile that way against the wires of that direction its PIPs can drive; level = largest 2^l x 2^l window of INT tiles (l <= 7) whose summed use over summed capacity reaches {threshold}% (the floor of Vivado's routed table, \"less than 85% congestion are not reported\"), level 0 reports the hottest single tile; Vivado lists only the directions at or above the floor"),
+            format!("per compass direction (Vivado's North, East, South, West rows): per-track use of each interconnect tile (every routed node's wires in that tile) that way against the tile's wires of that direction; level = largest 2^l x 2^l window of INT tiles (l <= 7) on Vivado's window grid (x aligned from the left, rows from the top) whose summed use over summed capacity reaches {threshold}% (the floor of Vivado's routed table, \"less than 85% congestion are not reported\"), level 0 reports the hottest single tile; Vivado's routed table lists a direction only at level 1 or more. Checked against Vivado's own routing of hotspot.sv (golden_congestion)"),
             SCOPE,
         ),
     );
@@ -1279,8 +1310,9 @@ mod tests {
         for x in 0..8u32 {
             for y in 0..8u32 {
                 v.tiles.push(ViewTile { x, y, class: TileClass::Other, name: format!("INT_L_X{x}Y{y}"), clock_region: String::new(), sites: vec![], io_bank: None });
-                // East is hot in a 4x4 block; the rest are cool.
-                let east = if (2..6).contains(&x) && (2..6).contains(&y) { 90 } else { 10 };
+                // East is hot in a 4x4 block on Vivado's window grid (x from
+                // the left, rows from the top); the rest are cool.
+                let east = if (4..8).contains(&x) && (0..4).contains(&y) { 90 } else { 10 };
                 v.direction_usage.insert((x, y), [(20, 100), (east, 100), (5, 100), (30, 100)]);
             }
         }
@@ -1288,7 +1320,7 @@ mod tests {
         let dirs: Vec<(&str, u8)> = v.congestion.iter().map(|c| (c.direction, c.level)).collect();
         assert_eq!(dirs, vec![("North", 0), ("East", 2), ("South", 0), ("West", 0)]);
         let east = &v.congestion[1];
-        assert_eq!((east.percent, east.from_tile.as_str(), east.to_tile.as_str()), (90.0, "INT_L_X2Y2", "INT_L_X5Y5"));
+        assert_eq!((east.percent, east.from_tile.as_str(), east.to_tile.as_str()), (90.0, "INT_L_X4Y0", "INT_L_X7Y3"));
         assert!(v.congestion[0].percent < CONGESTION_THRESHOLD_PCT, "a cool direction stays under Vivado's reporting floor");
         assert!(v.provenance["congestion"].method.contains("North, East, South, West"));
     }
