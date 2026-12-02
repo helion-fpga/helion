@@ -129,10 +129,14 @@ const KEYWORDS: &[&str] = &[
 
 /// Truth table of one LUT output over its connected pins only (constant pins
 /// folded in, an unconnected pin read as 1 as silicon reads it; `a6` forces
-/// pin 6). Returns (pins used, INIT over them).
-fn lut_function(lut: &PackedLut, a6: Option<bool>) -> (Vec<usize>, u64) {
-    let pins: Vec<usize> =
-        (0..6).filter(|&i| a6.is_none() || i < 5).filter(|&i| lut.input_nets[i].as_deref().is_some_and(|n| is_const(n).is_none())).collect();
+/// pin 6). A net in `live` is a signal even when spelled as a constant: it
+/// comes from a placed constant LUT and Helion routes it. Returns (pins used,
+/// INIT over them).
+fn lut_function(lut: &PackedLut, a6: Option<bool>, live: &HashSet<String>) -> (Vec<usize>, u64) {
+    let pins: Vec<usize> = (0..6)
+        .filter(|&i| a6.is_none() || i < 5)
+        .filter(|&i| lut.input_nets[i].as_deref().is_some_and(|n| is_const(n).is_none() || live.contains(n)))
+        .collect();
     let mut init = 0u64;
     for a in 0..(1u64 << pins.len()) {
         let mut addr = 0u64;
@@ -160,6 +164,9 @@ struct Out {
     place: String,
     unplaced: Vec<String>,
     tied: HashSet<String>,
+    /// `const0`/`const1` nets a placed LUT drives: Helion's router treats
+    /// them as ordinary nets (route.rs `is_const_net`), so they stay wires.
+    live: HashSet<String>,
 }
 
 impl Out {
@@ -179,7 +186,7 @@ impl Out {
     fn net(&mut self, raw: Option<&str>) -> String {
         match raw {
             None | Some("") => "1'b0".into(),
-            Some(n) => match is_const(n) {
+            Some(n) => match is_const(n).filter(|_| !self.live.contains(n)) {
                 Some(v) => format!("1'b{}", v as u8),
                 None => {
                     let raw = if !self.driven.contains(n) && self.driven.contains(&format!("{n}_bufg")) { format!("{n}_bufg") } else { n.to_string() };
@@ -254,6 +261,7 @@ pub fn export(
         place: String::new(),
         unplaced: Vec::new(),
         tied: HashSet::new(),
+        live: HashSet::new(),
     };
 
     // Ports: names from the source netlist, widths from the bits Helion
@@ -322,6 +330,7 @@ pub fn export(
     }
 
     let lut_at: HashMap<&str, (&str, &str)> = placed.luts.iter().map(|l| (l.name.as_str(), (l.site.as_str(), l.bel.as_str()))).collect();
+    o.live = packed.luts.iter().filter(|l| matches!(l.output_net.as_str(), "const0" | "const1") && lut_at.contains_key(l.name.as_str())).map(|l| l.output_net.clone()).collect();
 
     // LUTs.
     for l in &packed.luts {
@@ -335,8 +344,17 @@ pub fn export(
             vec![(l.name.clone(), None, l.output_net.clone(), bel.map(str::to_string))]
         };
         for (cell, a6, out_net, bel) in halves {
-            let (pins, init) = lut_function(l, a6);
+            let (pins, init) = lut_function(l, a6, &o.live);
             let y = o.wire(&out_net);
+            if pins.is_empty() && site.is_some() {
+                // A placed constant LUT (pico's const0 feeds flop D pins):
+                // its pins are open and read 1, so one pin tied high.
+                let c = o.cell(&cell);
+                o.inst("LUT1", &[p("INIT", format!("2'h{}", if init & 1 == 1 { 3 } else { 0 }))], &c, &[p("O", &y), p("I0", "1'b1")]);
+                o.fix(&c, site, bel.as_deref());
+                let _ = writeln!(o.place, "set_property LOCK_PINS {{I0:A6}} [get_cells {c}]");
+                continue;
+            }
             if pins.is_empty() {
                 // A constant: Vivado ties it off; there is no cell to place.
                 let _ = writeln!(o.body, "  assign {y} = 1'b{};", init & 1);
@@ -887,15 +905,21 @@ fn ir_instance(
         }
     }
     let mut conn = Vec::new();
+    // A constant on a hard block or LUT RAM pin stays a constant: Helion ties
+    // those through its own tie nets (tie0_INT_*), never through const0.
+    let input = |o: &mut Out, net: Option<&str>| match net.and_then(is_const) {
+        Some(v) => format!("1'b{}", v as u8),
+        None => o.net(net),
+    };
     for (pin, net) in &scalars {
-        let e = if is_output_pin(prim, pin) { o.onet(Some(net), name, pin) } else { o.net(Some(net)) };
+        let e = if is_output_pin(prim, pin) { o.onet(Some(net), name, pin) } else { input(o, Some(net)) };
         conn.push((pin.clone(), e));
     }
     for (b, bits) in &buses {
         let w = known.iter().find(|(k, _)| k == b).map_or(0, |k| k.1).max(bits.keys().max().map_or(0, |m| m + 1));
         let out = is_output_pin(prim, b);
         let v: Vec<String> = (0..w)
-            .map(|i| if out { o.onet(bits.get(&i).map(|s| s.as_str()), name, &format!("{b}{i}")) } else { o.net(bits.get(&i).map(|s| s.as_str())) })
+            .map(|i| if out { o.onet(bits.get(&i).map(|s| s.as_str()), name, &format!("{b}{i}")) } else { input(o, bits.get(&i).map(|s| s.as_str())) })
             .collect();
         conn.push((b.clone(), bus(&v)));
     }
@@ -950,7 +974,7 @@ mod tests {
         }
         let a = lut(0x1234_5678_9abc_def0, [Some("x"), Some("const0"), Some("const1"), None, None, None], "y");
         let b = lut(0x1234_5678_9abc_def0, [Some("x"), Some("0"), Some("1"), None, None, None], "y");
-        assert_eq!(lut_function(&a, None), lut_function(&b, None));
+        assert_eq!(lut_function(&a, None, &HashSet::new()), lut_function(&b, None, &HashSet::new()));
     }
 
     /// The compacted LUT equals the physical one: connected pins as given,
@@ -969,7 +993,7 @@ mod tests {
             let init = rnd();
             let ins: [Option<&str>; 6] = std::array::from_fn(|_| nets[(rnd() % 4) as usize]);
             let l = lut(init, ins, "y");
-            let (pins, f) = lut_function(&l, None);
+            let (pins, f) = lut_function(&l, None, &HashSet::new());
             for a in 0..64u64 {
                 let phys = (0..6).fold(0u64, |acc, i| {
                     let bit = match ins[i] {
@@ -996,6 +1020,8 @@ mod tests {
         packed.luts.push(lut(0x6666_6666_AAAA_AAAA, [Some("a"), Some("q"), None, None, None, None], "s0"));
         // A LUT with no signal input: a constant the export ties off.
         packed.luts.push(lut(0, [None; 6], "const0"));
+        // A placed one (pico: Helion routes const0/const1 like any net).
+        packed.luts.push(lut(u64::MAX, [None; 6], "const1"));
         packed.dual_luts.insert("s0_lut".into());
         packed.carries.push(PackedCarry {
             name: "c0".into(),
@@ -1011,7 +1037,7 @@ mod tests {
             d_net: "sum0".into(),
             q_net: "q".into(),
             clk_net: "clk_bufg".into(),
-            ce_net: None,
+            ce_net: Some("const1".into()),
             sr_net: Some("a".into()),
             init: false,
             srval: false,
@@ -1044,7 +1070,10 @@ mod tests {
         d.connect("clk_bufg", "ram", "CLKARDCLK");
         packed.bufgs.push(crate::pack::PackedBufg { name: "bufg_clk".into(), in_net: "clk_ibuf".into(), out_net: "clk_bufg".into(), ..Default::default() });
         let placed = Placed7 {
-            luts: vec![PlacedLut { name: "s0_lut".into(), init: 0, tile: "T".into(), site: "SLICE_X1Y1".into(), bel: "B6LUT".into() }],
+            luts: vec![
+                PlacedLut { name: "s0_lut".into(), init: 0, tile: "T".into(), site: "SLICE_X1Y1".into(), bel: "B6LUT".into() },
+                PlacedLut { name: "const1_lut".into(), init: 0, tile: "T".into(), site: "SLICE_X1Y1".into(), bel: "A6LUT".into() },
+            ],
             ffs: vec![PlacedFf { name: "q_reg".into(), tile: "T".into(), site: "SLICE_X1Y1".into(), bel: "BFF".into() }],
             carries: vec![PlacedCarry { name: "c0".into(), tile: "T".into(), site: "SLICE_X1Y1".into() }],
             packed,
@@ -1056,13 +1085,15 @@ mod tests {
         assert!(v.contains("LUT2 #(.INIT(4'h6)) s0_lut (.O(s0), .I0(a_1), .I1(q))"), "{v}");
         assert!(v.contains("LUT2 #(.INIT(4'ha)) s0_lut__lut5 (.O(s0_lut__o5), .I0(a_1), .I1(q))"), "{v}");
         assert!(v.contains(".DI({1'b0, 1'b0, 1'b0, s0_lut__o5})"), "{v}");
-        assert!(v.contains("FDCE #(.INIT(1'b0), .IS_C_INVERTED(1'b1)) q_reg (.C(clk_bufg), .CE(1'b1), .CLR(a_1)"), "{v}");
+        assert!(v.contains("FDCE #(.INIT(1'b0), .IS_C_INVERTED(1'b1)) q_reg (.C(clk_bufg), .CE(const1), .CLR(a_1)"), "{v}");
+        assert!(v.contains("LUT1 #(.INIT(2'h3)) const1_lut (.O(const1), .I0(1'b1));"), "{v}");
         assert!(v.contains("IBUF ib_a (.I(a), .O(a_1))") && v.contains("OBUF ob_y (.I(q), .O(y))"), "{v}");
         assert!(v.contains(".ADDRARDADDR({q, q_rep0, 1'b0, 1'b0, 1'b0, 1'b0, 1'b0, 1'b0, 1'b0, 1'b0, 1'b0, 1'b0, 1'b0, 1'b0})"), "{v}");
         assert!(v.contains(".DOADO({ram__nc_DOADO15,") && v.contains("ram__nc_DOADO1, rd0})") && v.contains(".CLKARDCLK(clk_bufg)"), "{v}");
         let x = &f.xdc;
         for want in [
             "set_property BEL B5LUT [get_cells s0_lut__lut5]",
+            "set_property LOCK_PINS {I0:A6} [get_cells const1_lut]",
             "set_property LOCK_PINS {I0:A1 I1:A2} [get_cells s0_lut]",
             "set_property BEL BFF [get_cells q_reg]\nset_property LOC SLICE_X1Y1 [get_cells q_reg]",
             "set_property BEL CARRY4 [get_cells c0]",
