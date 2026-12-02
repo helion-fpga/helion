@@ -5,7 +5,7 @@
 //! top-level clock inputs.
 
 use helion_ir::{intern, resolve, Attrs, CellKind, Design, PinIndex, PortDir};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// A packed 6-LUT.
 #[derive(Clone, Debug)]
@@ -716,7 +716,8 @@ pub fn pack(netlist: &Design) -> Result<Packed7, String> {
     // is not recognizable as a constant by name alone; pack_dsp must
     // drop it as a cascade all the same, or route tries to drive the
     // dedicated cascade pin from fabric.
-    let const_nets: HashSet<String> = netlist
+    // G163: with each net's value, as a DSP input on one is a tie too.
+    let const_nets: HashMap<String, bool> = netlist
         .cells
         .iter()
         .filter_map(|cell| {
@@ -728,7 +729,7 @@ pub fn pack(netlist: &Design) -> Result<Packed7, String> {
             if (0..6).any(|i| pins.net_on(name, &format!("I{i}")).is_some()) {
                 return None;
             }
-            pins.net_on(name, "O").map(|s| resolve(s).to_string())
+            pins.net_on(name, "O").map(|s| (resolve(s).to_string(), *init != 0))
         })
         .collect();
     let mut out = Packed7::default();
@@ -995,7 +996,7 @@ fn pack_blackbox_primitive(
     netlist: &Design,
     pins: &PinIndex,
     attrs: &Attrs,
-    const_nets: &HashSet<String>,
+    const_nets: &HashMap<String, bool>,
     out: &mut Packed7,
 ) -> Result<(), String> {
     let up = module.to_ascii_uppercase();
@@ -2179,7 +2180,7 @@ fn pack_dsp(
     modes_override: Option<(u8, u8)>,
     pins: &PinIndex,
     attrs: &Attrs,
-    const_nets: &HashSet<String>,
+    const_nets: &HashMap<String, bool>,
 ) -> Result<PackedDsp, String> {
     let (def_opmode, def_alumode) = modes_override.unwrap_or((0b0000101, 0b0000));
     let opmode = attrs
@@ -2344,6 +2345,8 @@ fn pack_dsp(
                     // `const0`/`const1`: the v2 front end's constant-LUT nets.
                     Some("0" | "gnd" | "GND" | "$false" | "const0") if !is_out => ties.push((pin, false)),
                     Some("1" | "vcc" | "VCC" | "$true" | "const1") if !is_out => ties.push((pin, true)),
+                    // G163: a constant LUT under a generated name (`n225`).
+                    Some(n) if !is_out && const_nets.contains_key(n) => ties.push((pin, const_nets[n])),
                     Some(n) => pin_nets.push((pin, n.to_string(), is_out)),
                     None if !is_out => ties.extend(unconnected_value(&pin, opmode, alumode, inmode).map(|v| (pin, v))),
                     None => {}
@@ -2366,7 +2369,7 @@ fn pack_dsp(
             .map(|s| resolve(s).to_string())
             .filter(|n| {
                 !matches!(n.as_str(), "0" | "1" | "gnd" | "GND" | "vcc" | "VCC" | "$false" | "$true" | "const0" | "const1")
-                    && !const_nets.contains(n)
+                    && !const_nets.contains_key(n)
             })
     };
     Ok(PackedDsp {
