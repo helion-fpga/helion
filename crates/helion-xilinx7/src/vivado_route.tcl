@@ -2,7 +2,9 @@
 # Helion's export). A pip is {tile src_wire dst_wire} in X-Ray names; Vivado
 # itself names the nodes, so no node naming is guessed here. The string is
 # the route tree from the driver: a node's last child continues the line,
-# every other child is a `{ ... }` branch.
+# every other child is a `{ ... }` branch. Nodes go by their full tile/wire
+# name: a bare wire name is ambiguous after a long wire (LH6 has a WW4BEG1
+# tap in many tiles, and Vivado took the one at X39 for X3 on zedboard_mmcm).
 proc helion_node {tile wire} {
     set w [get_wires -quiet $tile/$wire]
     if {$w eq ""} { error "helion_route: no wire $tile/$wire" }
@@ -10,7 +12,7 @@ proc helion_node {tile wire} {
 }
 proc helion_walk {n kidsName} {
     upvar $kidsName kids
-    set s [lindex [split $n /] end]
+    set s $n
     set ks [expr {[info exists kids($n)] ? $kids($n) : {}}]
     foreach k [lrange $ks 0 end-1] { append s " \{ [helion_walk $k kids] \}" }
     if {[llength $ks]} { append s " [helion_walk [lindex $ks end] kids]" }
@@ -36,7 +38,8 @@ proc helion_route_string {pips} {
     return "\{ [helion_walk [lindex $roots 0] kids] \}"
 }
 # The edges of a route string, {parent child} by node wire name, sorted:
-# two strings route the same when their edge sets are equal.
+# two strings route the same when their edge sets are equal (a node may be
+# written tile/wire or wire alone).
 proc helion_route_edges {s} {
     set toks [string map {"{" " { " "}" " } "} $s]
     set edges {}
@@ -45,6 +48,7 @@ proc helion_route_edges {s} {
     foreach t $toks {
         if {$t eq "\{"} { lappend stack $prev; continue }
         if {$t eq "\}"} { set prev [lindex $stack end]; set stack [lrange $stack 0 end-1]; continue }
+        set t [lindex [split $t /] end]
         if {$prev ne ""} { lappend edges [list $prev $t] }
         set prev $t
     }
