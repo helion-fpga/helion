@@ -67,13 +67,15 @@
 //!
 //! # IO pads
 //!
-//! Input pads do not use the PIC tile's `JDI{L}` muxes (those are dead ends
-//! in the mux graph). The PIO's IOLOGIC hardwires to the nearest CIB tile's
-//! `JQ` wires (verified against nextpnr-ecp5 textcfg: `arc: V01S0100 JQ0`
-//! with no PIC arcs). The router maps PIOA->JQ0, PIOB->JQ1, PIOC->JQ2,
-//! PIOD->JQ3 in the nearest CIB (stacked at the same row/col for top/bottom
-//! edges, orthogonally adjacent for left/right edges). The PIO->JQ link is
-//! hardwired (no bits); the driver node is the `JQ` wire itself.
+//! A pad is routed like a block RAM pin, from the Trellis database at the
+//! pad's own position (`iodb.json` row and column): an input pad walks
+//! forward from `JPADDI{L}_PIO` through the PIO hardwires (and, on the
+//! left and right edges, the PIC tile's `JDI{L}` mux) to the CIB wire the
+//! fabric reads (top edge: `JQ0` of the CIB below the pad's column, PIOB
+//! one column right; left edge: `JF5`/`JQ5` of the CIB beside it); an
+//! output pad walks back from `PADDO{L}_PIO` to the CIB `JA0`/`JA3` that
+//! feeds it. The output's tristate (`PADDT{L}_PIO`) is tied low at its CIB
+//! wire, as nextpnr-ecp5 does for an unconnected T.
 //!
 //! # Fail-loud contract
 //!
@@ -100,9 +102,9 @@
 //! * Slice wiring assumptions (validated against nextpnr-ecp5 `--textcfg`):
 //!   LUT/FF index `i` (0..7) uses fabric wires `A{i}`..`D{i}` (inputs),
 //!   `F{i}_SLICE` (LUT output), `Q{i}` (FF output); slice `i/2` uses
-//!   `MUXCLK{i/2}`, `MUXLSR{i/2}`, `CE{i/2}`; PIO letter `A`..`D` maps to
-//!   pad wires `JPADDI{L}_PIO` (in) and `J{L}0` (out, muxed in the adjacent
-//!   CIB); PCLK index `p` corresponds to slice wire `G_HPBX{pp}00`.
+//!   `MUXCLK{i/2}`, `MUXLSR{i/2}`, `CE{i/2}`; PIO letter `L` maps to pad
+//!   wires `JPADDI{L}_PIO` (in) and `PADDO{L}_PIO` (out), see IO pads;
+//!   PCLK index `p` corresponds to slice wire `G_HPBX{pp}00`.
 //! * Multi-clock PCLK assignment (`pclk = clock ordinal`) matches
 //!   nextpnr's single-clock reference; the extension to several clocks is
 //!   new but uses validated muxes.
@@ -1012,85 +1014,6 @@ impl Router<'_> {
         })
     }
 
-    /// Driver node for an input pad: the pad-driven wire feeding the
-    /// tile's `JDI{L}` input mux (data-driven: prefers the direct
-    /// `JPADDI{L}_PIO` pad wire, else the IOLOGIC output).
-    fn ioin_driver(&mut self, entry: u32, pio: char, cell_name: &str) -> Result<NodeId, String> {
-        // Input pad: the PIO's IOLOGIC hardwires to the stacked CIB tile's
-        // JQ wires (no configurable mux; nextpnr emits e.g.
-        // `arc: V01S0100 JQ0` with no PIC arcs). Map PIOA->JQ0, PIOB->JQ1,
-        // PIOC->JQ2, PIOD->JQ3.
-        let jq_idx: u32 = match pio {
-            'A' => 0,
-            'B' => 1,
-            'C' => 2,
-            'D' => 3,
-            _ => {
-                return Err(format!(
-                    "route: cell '{cell_name}': unsupported PIO '{pio}' (expected A-D)"
-                ))
-            }
-        };
-        let (r, c) = self.entry_pos[entry as usize];
-        // Find the nearest CIB: stacked at (r,c) for top/bottom edges,
-        // or orthogonally adjacent for left/right edges.
-        let mut cib_entry: Option<u32> = None;
-        for (dr, dc) in [(0, 0), (0, 1), (0, -1), (1, 0), (-1, 0)] {
-            let (nr, nc) = (r as i32 + dr, c as i32 + dc);
-            if nr < 0 || nc < 0 {
-                continue;
-            }
-            if let Some(pos) = self.device.tiles().iter().position(|t| {
-                t.row == nr as u32
-                    && t.col == nc as u32
-                    && t.tile_type.starts_with("CIB")
-            }) {
-                cib_entry = Some(pos as u32);
-                break;
-            }
-        }
-        let cib_entry = cib_entry.ok_or_else(|| {
-            format!("route: cell '{cell_name}': no CIB tile near R{r}C{c}")
-        })?;
-        let jq_wire = format!("JQ{jq_idx}");
-        // The PIO->JQ connection is hardwired (no bits to program); the
-        // driver node is the JQ wire itself. Documented in module docs.
-        self.driver_node(cib_entry, &jq_wire, &format!("input pad {cell_name}"))
-    }
-
-    /// Load node for an output pad: the `J{L}0` wire muxed in a neighboring
-    /// tile (data-driven search over the four orthogonal neighbors).
-    fn ioout_load(&mut self, entry: u32, pio: char, cell_name: &str) -> Result<NodeId, String> {
-        let want = format!("J{pio}0");
-        let (r, c) = self.entry_pos[entry as usize];
-        for (dr, dc) in [(0, 1), (0, -1), (1, 0), (-1, 0)] {
-            let (nr, nc) = (r as i32 + dr, c as i32 + dc);
-            if nr < 0 || nc < 0 {
-                continue;
-            }
-            let entries: Vec<u32> = self
-                .pos_index
-                .get(&(nr as u32, nc as u32))
-                .cloned()
-                .unwrap_or_default();
-            for e2 in entries {
-                let hit = self
-                    .graph(e2)
-                    .muxes
-                    .iter()
-                    .find(|m| {
-                        m.dst_ref.dr == 0 && m.dst_ref.dc == 0 && m.dst_ref.wire == want
-                    })
-                    .map(|m| m.dst_ref.wire.clone());
-                if let Some(w) = hit {
-                    return Ok(self.intern(e2, w));
-                }
-            }
-        }
-        Err(format!(
-            "route: cell '{cell_name}': no adjacent mux driving J{pio}0 for PIO{pio} at R{r}C{c}"
-        ))
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1145,8 +1068,8 @@ impl Router<'_> {
     }
 
     /// One step of the pin walk from `w`: toward its drivers (`back`) or
-    /// its loads, through `.fixed_conn` hardwires and hard-block (MIB)
-    /// muxes. Routing (CIB/PLC) muxes are the A* router's, not the walk's.
+    /// its loads, through `.fixed_conn` hardwires and block-local (MIB,
+    /// PIC, PIO) muxes. Routing (CIB/PLC) muxes are the A* router's.
     fn hard_steps(&self, w: &PosWire, back: bool) -> Vec<(PosWire, Option<MuxRef>)> {
         let mut out = Vec::new();
         let (r, c) = (w.0 as i32, w.1 as i32);
@@ -1172,7 +1095,8 @@ impl Router<'_> {
             let (tr, tc) = (r - dr, c - dc);
             let key = (dr, dc, w.2.clone());
             for e in self.entries_at(tr, tc) {
-                if !self.tile_type_of(e).starts_with("MIB") {
+                let tt = self.tile_type_of(e);
+                if !(tt.starts_with("MIB") || tt.starts_with("PIO") || tt.contains("PIC")) {
                     continue;
                 }
                 let g = self.graph(e);
@@ -1938,10 +1862,17 @@ impl<'a> Router<'a> {
                                         pin.net
                                     ));
                                 }
-                                let node =
-                                    self.ioin_driver(entry, pio, &cell.name)?;
+                                // The pad wire walks through the PIO's
+                                // hardwires (and its PIC input mux) to the
+                                // CIB wire the fabric reads.
+                                let w = format!("JPADDI{pio}_PIO");
+                                let (node, muxes) = self
+                                    .hard_end(cell.tile_row, cell.tile_col, &w, true)?
+                                    .fabric
+                                    .ok_or_else(|| format!("route: input pad {}: {w} reaches no routing wire", cell.name))?;
                                 work.driver =
                                     Some((node, describe(cell, &pin.pin)));
+                                work.head = muxes;
                             }
                             _ => {
                                 return Err(format!(
@@ -1966,9 +1897,13 @@ impl<'a> Router<'a> {
                                 let work = works
                                     .entry(pin.net.as_str())
                                     .or_insert_with(|| NetWork::new(pin.net.as_str()));
-                                let node =
-                                    self.ioout_load(entry, pio, &cell.name)?;
+                                let w = format!("PADDO{pio}_PIO");
+                                let (node, muxes) = self
+                                    .hard_end(cell.tile_row, cell.tile_col, &w, false)?
+                                    .fabric
+                                    .ok_or_else(|| format!("route: output pad {}: {w} is fed by no routing wire", cell.name))?;
                                 work.loads.push((node, describe(cell, &pin.pin)));
+                                work.tails.push((describe(cell, &pin.pin), muxes));
                             }
                             _ => {
                                 return Err(format!(
@@ -2483,17 +2418,18 @@ fn build_model(router: &Router, placed: &place::PlacedEcp5) -> Result<RouteModel
 
     // IOs.
     for io in &placed.ios {
-        let pio = pio_letter_of(&io.site.site, &format!("IO {}", io.name))?;
-        let _ = pio;
+        pio_letter_of(&io.site.site, &format!("IO {}", io.name))?;
         let (kind, pin) = match io.dir {
             crate::pack::IoDir::In => (CellKind::IoIn, "O"),
             crate::pack::IoDir::Out => (CellKind::IoOut, "I"),
         };
+        // The pad's own position (iodb), where its PIO wires are named.
+        let (row, col) = pad_rc(router.device, &placed.package, &io.pin)?;
         cells.push(PlacedCell {
             name: io.name.clone(),
             kind,
-            tile_row: io.site.tile_row,
-            tile_col: io.site.tile_col,
+            tile_row: row,
+            tile_col: col,
             bel: io.site.site.clone(),
             index: 0,
             pins: vec![CellPin {
@@ -2564,6 +2500,16 @@ fn build_model(router: &Router, placed: &place::PlacedEcp5) -> Result<RouteModel
         nets,
         clocks,
     })
+}
+
+/// A package pin's pad position `(row, col)` from `iodb.json`: where the
+/// Trellis database names its PIO wires (`JPADDIA_PIO`, `PADDOB_PIO`).
+pub(crate) fn pad_rc(device: &Device, package: &str, pin: &str) -> Result<(u32, u32), String> {
+    let pp = device
+        .package_pins(package)
+        .and_then(|m| m.get(pin))
+        .ok_or_else(|| format!("pin {pin} is not in package {package}"))?;
+    Ok((pp.row, pp.col))
 }
 
 /// Route a placed ECP5 design on the process-wide device model.
@@ -2678,6 +2624,25 @@ impl Router<'_> {
                 ties.insert((entry, wire), (value.to_string(), what));
                 out.push(ConfigEnumSetting { tile_key: key, name: enum_name, value: value.to_string() });
             }
+        }
+        // An output pad's tristate is tied low (nextpnr's write_io for an
+        // unconnected T): the pad drives.
+        for io in placed.ios.iter().filter(|io| io.dir == crate::pack::IoDir::Out) {
+            let what = format!("output pad {}", io.name);
+            let pio = pio_letter_of(&io.site.site, &what)?;
+            let (row, col) = pad_rc(self.device, &placed.package, &io.pin).map_err(|e| format!("route: {what}: {e}"))?;
+            let (node, _) = self
+                .hard_end(row, col, &format!("PADDT{pio}_PIO"), false)?
+                .fabric
+                .ok_or_else(|| format!("route: {what}: its tristate PADDT{pio}_PIO is fed by no CIB wire to tie"))?;
+            let (entry, wire) = self.nodes[node as usize].clone();
+            let key = self.entry_key[entry as usize].clone();
+            if used.contains(&(key.as_str(), wire.as_str())) {
+                return Err(format!("route: tristate tie of {what} at {key}:{wire}: a routed net already drives that wire"));
+            }
+            let enum_name = format!("CIB.{wire}MUX");
+            self.validate_config_enum(entry, &enum_name, "0")?;
+            out.push(ConfigEnumSetting { tile_key: key, name: enum_name, value: "0".into() });
         }
         Ok(out)
     }
