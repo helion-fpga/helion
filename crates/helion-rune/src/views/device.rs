@@ -215,6 +215,8 @@ pub struct DeviceState {
     pub view_heat: Option<crate::views::contract_views::HeatMap>,
     /// Show the board panel instead of the die (contract-driven parts).
     pub view_board: bool,
+    /// The board panel's unused-pin list is expanded (collapsed by default).
+    pub board_unused_open: bool,
 }
 
 impl Default for DeviceState {
@@ -235,6 +237,7 @@ impl Default for DeviceState {
             bottom: DeviceBottom::IoPorts,
             view_heat: None,
             view_board: false,
+            board_unused_open: false,
         }
     }
 }

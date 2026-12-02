@@ -415,6 +415,27 @@ fn board_body(v: &ImplView, s: &AppState, t: &VivadoTheme) -> El {
             (!free.is_empty()).then(|| format!("{}: {}", g.kind, free.join(" ")))
         })
         .collect();
+    // The unused pins are a click away, one wrapped line per part in a
+    // short scroll box as wide as the board, so a long list never widens
+    // the panel.
+    let free: usize = b.groups.iter().map(|g| g.items.iter().filter(|i| i.port.is_none()).count()).sum();
+    let open = s.device.board_unused_open;
+    let mut unused_box = col().key("device-board-unused").w(bw).min_w(0.0).gap(2.0);
+    if free == 0 {
+        unused_box = unused_box.child(cad::dim("Every board part is used.", t));
+    } else {
+        let label = format!("{} {free} unused board pins ({} parts)", if open { "Hide" } else { "Show" }, unused.len());
+        unused_box = unused_box.child(cad::link("device-board-unused-toggle", &label, t, |s: &mut AppState| {
+            s.device.board_unused_open = !s.device.board_unused_open;
+        }));
+        if open {
+            let mut list = col().w_full().min_w(0.0).gap(2.0);
+            for line in unused {
+                list = list.child(cad::dim(line, t).wrap());
+            }
+            unused_box = unused_box.child(col().key("device-board-unused-list").w_full().min_w(0.0).max_h(120.0).scroll_xy().child(list));
+        }
+    }
     col()
         .key("device-board-panel")
         .grow(1.0)
@@ -423,8 +444,8 @@ fn board_body(v: &ImplView, s: &AppState, t: &VivadoTheme) -> El {
         .gap(4.0)
         .scroll_xy()
         .child(board)
-        .child(cad::dim(off, t).key("device-board-off"))
-        .child(cad::dim(format!("Unused board parts. {}", unused.join(" · ")), t).key("device-board-unused"))
+        .child(col().w(bw).min_w(0.0).child(cad::dim(off, t).wrap().key("device-board-off")))
+        .child(unused_box)
 }
 
 /// Tile size at zoom 1 that shows a `cols` x `rows` die whole in a canvas
@@ -654,6 +675,33 @@ pub fn family_device_pane(s: &AppState, t: &VivadoTheme) -> El {
 #[cfg(test)]
 mod view_tests {
     use super::*;
+
+    /// The unused board pins sit behind one link, collapsed, and once shown
+    /// fit in a short box no wider than the board picture: the old one-line
+    /// list ran far past the board and widened the whole panel.
+    #[test]
+    fn unused_board_pins_are_a_bounded_click_to_reveal_list() {
+        let mut s = crate::init();
+        s.center = crate::state::CenterPane::Device;
+        if let Err(why) = crate::runs_family::seed_xilinx7_view_fixture(&mut s) {
+            eprintln!("skipped: {why}");
+            return;
+        }
+        s.device.view_board = true;
+        let env = rune::Env { system_dark: false, scale: 2.0 };
+        // Tall enough that the board and the list below it are both on screen.
+        let mut rt = rune::Runtime::new(s, crate::view, (1400.0, 2400.0), env);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("device-board-unused-toggle").is_some(), "the board panel offers the unused pins as a link");
+        assert!(rt.find("device-board-unused-list").is_none(), "collapsed until asked for");
+        // What the link's press does (it sits below the fold of the test window).
+        rt.update(|s, _| s.device.board_unused_open = !s.device.board_unused_open);
+        rt.frame(1.0 / 60.0);
+        let (list, _) = rt.presented("device-board-unused-list").expect("opening shows the list");
+        let (board, _) = rt.presented("device-board").expect("board picture");
+        assert!(list[2] <= board[2] + 0.5, "list {list:?} is wider than the board {board:?}");
+        assert!(list[3] <= 120.5, "list {list:?} is taller than its box");
+    }
 
     #[test]
     fn the_fitted_die_is_whole_inside_the_canvas() {
