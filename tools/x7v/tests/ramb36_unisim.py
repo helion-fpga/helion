@@ -88,8 +88,8 @@ module tb;
     .RSTRAMARSTRAM(rsta),.RSTRAMB(rstb),.RSTREGARSTREG(rga),.RSTREGB(rgb),.ADDRARDADDR(aa),.ADDRBWRADDR(ab),.WEA(wa4),.WEBWE({{4'b0,wb4}}),
     .DIADI(da),.DIBDI(db),.DIPADIP(pa),.DIPBDIP(pb),.DOADO(xa),.DOBDO(xb),.DOPADOP(xpa),.DOPBDOP(xpb),
     .CASCADEINA(1'b0),.CASCADEINB(1'b0),.INJECTDBITERR(1'b0),.INJECTSBITERR(1'b0));
-  x7v_ramb36 #({m}) m(.CLKA(clk),.ENA(ena),.RSTRAMA(rsta),.REGCLKA(clk),.REGCEA(cea),.RSTREGA(rga),.WEA(wa4),.ADDRA(aa[14:0]),.DIA(da),.DIPA(pa),
-    .CLKB(clk),.ENB(enb),.RSTRAMB(rstb),.REGCLKB(clk),.REGCEB(ceb),.RSTREGB(rgb),.WEB(wb4),.ADDRB(ab[14:0]),.DIB(db),.DIPB(pb),
+  x7v_ramb36 #({m}) m(.CLKA(clk),.ENA(ena),.RSTRAMA(rsta),.REGCLKA(clk),.REGCEA(cea),.RSTREGA(rga),.WEA(wa4),.ADDRA(aa),.DIA(da),.DIPA(pa),
+    .CLKB(clk),.ENB(enb),.RSTRAMB(rstb),.REGCLKB(clk),.REGCEB(ceb),.RSTREGB(rgb),.WEB({{4'b0,wb4}}),.ADDRB(ab),.DIB(db),.DIPB(pb),
     .DOA(ma),.DOPA(mpa),.DOB(mb),.DOPB(mpb));
   integer t, bad=0;
   initial begin
