@@ -1,0 +1,21 @@
+# G94: zynq7 clock-tile bits Project X-Ray's database lacks, in segbits form.
+# Source: Vivado 2017.3 on xc7z020clg484-1, 245 random-placement specimens
+# (165 x7_clk: seeds 1, 11, 12, 13, tools/vivado-extract clkfuzz.tcl; 80
+# x7_fclk: seeds 21, 22, tools/clkpip/clkspec.tcl). tools/clkpip/specdecode.py
+# found these the only bits x7v could not explain in clock tiles, and
+# tools/clkpip/bitfeat.py matched each to the one predictor that is used
+# exactly when the bit is set, over every sample of the tile type:
+#
+# CLK_HROW_TOP_R CK_INT_* <- CLK*_3/4 (490 samples, set in 96/89/98/94,
+# never otherwise). X-Ray lists these four pips as bit-less `always` ppips.
+CLK_HROW_TOP_R.CLK_HROW_CK_INT_0_0.CLK_HROW_CLK0_3 26_287
+CLK_HROW_TOP_R.CLK_HROW_CK_INT_0_1.CLK_HROW_CLK1_3 27_287
+CLK_HROW_TOP_R.CLK_HROW_CK_INT_1_0.CLK_HROW_CLK0_4 28_287
+CLK_HROW_TOP_R.CLK_HROW_CK_INT_1_1.CLK_HROW_CLK1_4 29_287
+# HCLK_L leaf-buffer enables for the BUFR rows (21315 samples, set in
+# 34/48/49/34, exactly when a pip from HCLK_CK_BUFRCLK<n> is used). X-Ray's
+# spartan7 database names the same bits HCLK_L.ENABLE_BUFFER.HCLK_CK_BUFRCLK<n>.
+HCLK_L.ENABLE_BUFFER.HCLK_CK_BUFRCLK0 00_23
+HCLK_L.ENABLE_BUFFER.HCLK_CK_BUFRCLK1 01_23
+HCLK_L.ENABLE_BUFFER.HCLK_CK_BUFRCLK2 00_31
+HCLK_L.ENABLE_BUFFER.HCLK_CK_BUFRCLK3 01_31

@@ -12,6 +12,10 @@ DEFAULT_ROOT = os.environ.get(
 # Directory holding the database families (zynq7/, artix7/, ...).
 DB_PARENT = os.environ.get("X7V_DB_ROOT", os.path.dirname(DEFAULT_ROOT.rstrip("/")))
 DEFAULT_PART = "xc7z020clg484-1"
+# Clock bits X-Ray's zynq7 database lacks, solved from Vivado 2017.3
+# specimens (G94; the file's header says how). Data only, no Helion code.
+MEASURED_ZYNQ7 = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..",
+                              "crates", "helion-xilinx7", "data", "zynq7_clock_segbits.db")
 
 
 def _yaml_map(path: str) -> dict[str, dict[str, str]]:
@@ -142,6 +146,11 @@ class Db:
             for k, bits in list(out.items()):
                 if k.endswith((".AREG_0", ".BREG_0")):
                     out[k[:-1] + "1"] = tuple(SegBit(b.minor, b.bit, b.minor == 27) for b in bits)
+        if block == "CLB_IO_CLK" and os.path.basename(self.root.rstrip("/")) == "zynq7" and os.path.exists(MEASURED_ZYNQ7):
+            for line in open(MEASURED_ZYNQ7):
+                parts = line.split()
+                if parts and parts[0].startswith(tile_type + ".") and parts[0] not in out:
+                    out[parts[0]] = tuple(_parse_bit(t) for t in parts[1:])
         return out
 
     @lru_cache(maxsize=None)
