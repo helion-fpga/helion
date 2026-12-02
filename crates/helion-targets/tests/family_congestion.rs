@@ -47,7 +47,7 @@ pub fn congested_sv(n: usize) -> String {
 const QUIET: &str = "module congest (input wire clk, input wire rst, output wire q);\n    reg [3:0] c;\n    always @(posedge clk) c <= rst ? 4'd0 : c + 4'd1;\n    assign q = c[3];\nendmodule\n";
 
 fn build(part: &str, sv: &str, tag: &str) -> ImplView {
-    let dir = std::env::temp_dir().join(format!("helion-family-congestion-{}-{tag}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("helion-family-congestion-{}-{part}-{tag}", std::process::id())); // per part: the family tests run in parallel
     std::fs::create_dir_all(&dir).unwrap();
     let src: PathBuf = dir.join("congest.sv");
     std::fs::write(&src, sv).unwrap();
