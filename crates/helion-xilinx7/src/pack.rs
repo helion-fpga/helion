@@ -3587,6 +3587,11 @@ fn pair_lut62(packed: &mut Packed7) {
             by_net.entry(net.as_str()).or_default().push(i);
         }
     }
+    // Flop D nets: a LUT feeding a flop reaches it inside the slice. Only
+    // one LUT of a pair can (the flop of the letter takes O6 or O5; there
+    // is no 5FF placement yet), so two LUTs that both feed flops stay
+    // apart: the second flop would read its D through the fabric.
+    let ff_d: HashSet<&str> = packed.ffs.iter().map(|f| f.d_net.as_str()).collect();
     let mut paired = vec![false; n];
     // Hardest O5 candidates first.
     let mut b_order: Vec<usize> = (0..n).filter(|&i| eligible[i]).collect();
@@ -3617,7 +3622,7 @@ fn pair_lut62(packed: &mut Packed7) {
                 continue;
             }
             let union = inputs[ai].len() + b_ins.iter().filter(|net| !inputs[ai].contains(net)).count();
-            if union > 5 {
+            if union > 5 || (ff_d.contains(b_out.as_str()) && ff_d.contains(packed.luts[ai].output_net.as_str())) {
                 continue;
             }
             if packed.luts[ai]
