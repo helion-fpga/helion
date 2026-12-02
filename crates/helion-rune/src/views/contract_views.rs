@@ -17,7 +17,7 @@
 
 use std::collections::BTreeMap;
 
-use helion_targets::view::{CellPlacement, ImplView, NetlistStage, Stage, TileClass};
+use helion_targets::view::{CellPlacement, DrcViolation, ImplView, NetlistStage, Stage, TileClass};
 
 /// One rendered table: a header and rows of equal width.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
@@ -155,13 +155,14 @@ pub enum Report {
     HighFanout,
     RouteStatus,
     Qor,
+    QorSuggestions,
     ClockInteraction,
     Ssn,
     Ibis,
 }
 
 impl Report {
-    pub const ALL: [Report; 15] = [
+    pub const ALL: [Report; 16] = [
         Report::TimingSummary,
         Report::Utilization,
         Report::Power,
@@ -174,6 +175,7 @@ impl Report {
         Report::HighFanout,
         Report::RouteStatus,
         Report::Qor,
+        Report::QorSuggestions,
         Report::ClockInteraction,
         Report::Ssn,
         Report::Ibis,
@@ -193,6 +195,7 @@ impl Report {
             Report::HighFanout => "High Fanout Nets",
             Report::RouteStatus => "Route Status",
             Report::Qor => "QoR Assessment",
+            Report::QorSuggestions => "QoR Suggestions",
             Report::ClockInteraction => "Clock Interaction",
             Report::Ssn => "SSN",
             Report::Ibis => "IBIS Model",
@@ -221,6 +224,7 @@ pub fn report(view: &ImplView, which: Report) -> Panel {
         Report::HighFanout => high_fanout(view),
         Report::RouteStatus => route_status(view),
         Report::Qor => qor(view),
+        Report::QorSuggestions => qor_suggestions(view),
         Report::ClockInteraction => clock_interaction(view),
         Report::Ssn => Panel::missing(Report::Ssn.title(), io_model_gap(view, "report_ssn needs the vendor's simultaneous-switching (SSO) noise limits per IO standard, drive strength and slew for each bank of the package")),
         Report::Ibis => Panel::missing(Report::Ibis.title(), io_model_gap(view, "write_ibis needs the IBIS buffer models of the IO standards and the package's per-pin RLC parasitics")),
@@ -535,6 +539,106 @@ fn qor(view: &ImplView) -> Panel {
     Panel::table(Report::Qor.title(), tbl).with_note(format!(
         "{review} check(s) to review. Limits: UG949's report_failfast defaults (LUT 70%, FD 50%, LUTRAM+SRL 25%, MUXF7 15%, DSP48 80%, RAMB/FIFO 80%, their average 70%, 24 global buffers, control sets 7.5% of slices, no non-clock net over 10k loads), setup WNS, and UG949's congestion level 5 or more; values from this run's view contract"
     ))
+}
+
+/// QoR suggestions from the run's view contract, for every family that
+/// produces one. Each row is a finding with this run's evidence and an
+/// action the user can take; a Tcl line appears only when the IDE runs it
+/// (`create_clock`, `report_timing`). No gain is estimated: nothing here
+/// measures one. Checks: clock constraints, setup and hold slack, DRC
+/// errors, UG949's fail-fast utilization limits, control sets, high-fanout
+/// nets and routed congestion.
+fn qor_suggestions(view: &ImplView) -> Panel {
+    let title = Report::QorSuggestions.title();
+    if view.resources.is_empty() && view.timing.is_none() {
+        return missing(view, "resources", title);
+    }
+    let mut tbl = Table::new(&["ID", "Severity", "Category", "Finding", "What to do"]);
+    fn add(tbl: &mut Table, id: &str, sev: &str, cat: &str, finding: String, action: String) {
+        tbl.push(&[id, sev, cat, &finding, &action]);
+    }
+    let ns = |ps: i64| format!("{:.3} ns", ps as f64 / 1000.0);
+
+    // Clocks: a clock net with no period is not timed at all.
+    if let Some(cu) = &view.clocks {
+        for c in cu.clocks.iter().filter(|c| c.period_ps == 0) {
+            add(&mut tbl, "RQS_CLK-1", "Critical", "Clocking", format!("Clock {} ({} loads) has no period, so none of its paths are timed", c.name, c.loads), format!("Add to the XDC: create_clock -period <ns> [get_ports {}]", c.name));
+        }
+    }
+    if let Some(cs) = &view.constraints {
+        if cs.clock_ports.is_empty() && cs.clock_objects.is_empty() && view.clocks.as_ref().is_some_and(|c| !c.clocks.is_empty()) {
+            add(&mut tbl, "RQS_CLK-2", "Critical", "Clocking", "The XDC defines no clock".into(), "Add create_clock -period <ns> [get_ports <clock port>] for each input clock".into());
+        }
+    }
+
+    // Setup and hold.
+    if let Some(t) = &view.timing {
+        let wp = t.worst_path.as_ref();
+        let req = wp.map(|p| p.requirement_ps).filter(|r| *r > 0);
+        let path = wp.map(|p| format!("{} -> {} ({})", p.from, p.to, p.clock)).unwrap_or_else(|| "the worst path".into());
+        if t.wns_ps < 0 {
+            let fmax = t.fmax_mhz.map(|f| format!("; reaches {f:.1} MHz")).unwrap_or_default();
+            add(&mut tbl, "RQS_TIMING-1", "Critical", "Timing", format!("Setup fails: WNS {} on {path}, {} of {} endpoints fail, TNS {}{fmax}", ns(t.wns_ps), t.failing_endpoints, t.total_endpoints, ns(t.tns_ps)), "Cut the logic between these two registers (add a pipeline register or simplify the expression), or relax the clock; inspect it with report_timing".into());
+        } else if let Some(r) = req.filter(|r| t.wns_ps * 20 < *r) {
+            add(&mut tbl, "RQS_TIMING-2", "Warning", "Timing", format!("Setup meets with only {} of slack ({:.1}% of the {} period) on {path}", ns(t.wns_ps), 100.0 * t.wns_ps as f64 / r as f64, ns(r)), "Little margin for temperature, voltage and model error; pipeline this path if the design must run on hardware at this clock".into());
+        }
+        if let Some(whs) = t.whs_ps.filter(|w| *w < 0) {
+            let hp = t.worst_hold_path.as_ref().map(|p| format!(" on {} -> {}", p.from, p.to)).unwrap_or_default();
+            add(&mut tbl, "RQS_HOLD-1", "Critical", "Timing", format!("Hold fails: WHS {}{hp}", ns(whs)), "A hold failure breaks the design at any clock speed; check for a clock driven by logic or a gated clock on this path".into());
+        }
+    }
+
+    // DRC errors stop the bitstream.
+    let errors: Vec<&DrcViolation> = view.drc.iter().filter(|d| d.severity == "Error").collect();
+    if let Some(first) = errors.first() {
+        add(&mut tbl, "RQS_DRC-1", "Critical", "DRC", format!("{} DRC error(s); first: {} {}", errors.len(), first.rule, first.message), "Fix these before writing a bitstream; see the Design Rule Check report".into());
+    }
+
+    // UG949 fail-fast utilization limits.
+    let row = |n: &str| view.resources.iter().find(|r| r.name == n);
+    let pct = |n: &str| row(n).filter(|r| r.available > 0).map(|r| 100.0 * r.used / r.available as f64);
+    let util: [(&str, &str, f64, &str); 6] = [
+        ("RQS_UTIL-LUT", "Slice LUTs", 70.0, "Placement gets hard above 70%: share logic, move wide multiplexers and memories into block RAM, or use a bigger part"),
+        ("RQS_UTIL-FF", "Slice Registers", 50.0, "Above 50% registers crowd the slices: drop registers that are never read and share resets and enables"),
+        ("RQS_UTIL-LUTRAM", "LUT as Memory", 25.0, "Move large distributed memories into block RAM"),
+        ("RQS_UTIL-MUXF7", "F7 Muxes", 15.0, "Wide multiplexers use F7/F8 muxes that pin LUT pairs together; register or split them"),
+        ("RQS_UTIL-DSP", "DSPs", 80.0, "Above 80% DSPs force long routes to the last columns; share multipliers over time"),
+        ("RQS_UTIL-BRAM", "Block RAM Tile", 80.0, "Above 80% block RAM forces long routes; merge small memories or use LUT RAM for the smallest"),
+    ];
+    for (id, name, limit, action) in util {
+        if let Some(v) = pct(name).filter(|v| *v > limit) {
+            add(&mut tbl, id, "Warning", "Utilization", format!("{name} at {v:.1}% (UG949 fail-fast limit {limit:.0}%)"), action.into());
+        }
+    }
+
+    // Control sets: one per slice.
+    if let Some(slices) = row("Slice").map(|r| r.available).filter(|n| *n > 0) {
+        let limit = (slices as f64 * 0.075).round() as usize;
+        if view.control_sets.len() > limit {
+            add(&mut tbl, "RQS_CTRL-1", "Warning", "Utilization", format!("{} control sets, over {limit} (7.5% of {slices} slices)", view.control_sets.len()), "Each slice takes one clock/enable/reset set: use fewer distinct resets and clock enables".into());
+        }
+    }
+
+    // High-fanout nets.
+    if let Some(n) = view.high_fanout.iter().filter(|n| !n.is_clock).max_by_key(|n| n.fanout) {
+        if n.fanout > 10_000 {
+            add(&mut tbl, "RQS_FANOUT-1", "Critical", "Timing", format!("Net {} drives {} loads (UG949: none over 10,000)", n.net, n.fanout), "Register it and drive copies of the register into each region of loads".into());
+        } else if n.fanout >= 500 && view.timing.as_ref().is_some_and(|t| t.wns_ps < 0) {
+            add(&mut tbl, "RQS_FANOUT-2", "Warning", "Timing", format!("Net {} drives {} loads while setup fails", n.net, n.fanout), "If it is on the failing path, register it and fan out from copies".into());
+        }
+    }
+
+    // Routed congestion: UG949 level 5 or more hurts routability.
+    if let Some(w) = view.congestion.iter().max_by_key(|c| c.level).filter(|c| c.level >= 5) {
+        add(&mut tbl, "RQS_CONG-1", "Warning", "Congestion", format!("Routed congestion level {} ({} {:.0}%) from {} to {}", w.level, w.direction, w.percent, w.from_tile, w.to_tile), "Spread the logic in that region: a pblock that gives it more area, or less logic feeding it".into());
+    }
+
+    if tbl.is_empty() {
+        let slack = view.timing.as_ref().map(|t| format!("WNS {}", ns(t.wns_ps))).unwrap_or_else(|| "no timing in this run".into());
+        add(&mut tbl, "RQS_NONE", "Info", "Summary", format!("No check found an issue ({slack})"), "Nothing to do".into());
+    }
+    let note = "Each row is computed from this run's view contract; actions name what to change, with Tcl only for commands the IDE runs. No gain is estimated. Limits: UG949's report_failfast defaults and congestion level 5.";
+    Panel::table(title, tbl).with_note(note)
 }
 
 /// Clock interaction from the contract: each timed clock against itself,
@@ -1515,6 +1619,43 @@ mod tests {
 
     /// Guard (G86): on a 7-series view the QoR, clock interaction, SSN and
     /// IBIS pages show 7-series numbers or name the exact missing data.
+    /// Every family with a view gets QoR suggestions from its own run:
+    /// each finding names this run's numbers, and a clean run says so.
+    #[test]
+    fn qor_suggestions_name_this_runs_evidence_for_any_family() {
+        use helion_targets::view::{ClockNet, ClockUtilization, CongestionWindow, ResourceRow};
+        let ids = |v: &ImplView| match report(v, Report::QorSuggestions).body {
+            PanelBody::Table(t) => t.rows.iter().map(|r| (r[0].clone(), r[1].clone(), r[3].clone())).collect::<Vec<_>>(),
+            PanelBody::Missing(why) => panic!("missing: {why}"),
+        };
+        let mut v = sample();
+        let r = |name: &str, used: f64, available: u32| ResourceRow { name: name.into(), depth: 0, used, available };
+        v.resources = vec![r("Slice LUTs", 1_000.0, 53_200), r("Slice", 300.0, 13_300)];
+        v.timing = Some(timed(&[("f0.D", 4_000, "clk", 0, 0)]));
+        let clean = ids(&v);
+        assert_eq!(clean.len(), 1, "{clean:?}");
+        assert_eq!(clean[0].0, "RQS_NONE");
+        assert!(clean[0].2.contains("WNS 4.000 ns"), "{clean:?}");
+
+        v.resources = vec![r("Slice LUTs", 40_000.0, 53_200), r("Slice", 300.0, 13_300), r("Block RAM Tile", 120.0, 140)];
+        v.timing = Some(timed(&[("f0.D", 150, "clk", 0, 0), ("g.D", -350, "clk", 0, 0)]));
+        v.clocks = Some(ClockUtilization { clocks: vec![ClockNet { name: "aux".into(), period_ps: 0, loads: 12, regions: vec![], buffer: None }], loads_by_region: BTreeMap::new(), bufgs_used: 1, bufgs_available: 32 });
+        v.congestion = vec![CongestionWindow { direction: "East", level: 6, percent: 97.0, from_tile: "a".into(), to_tile: "b".into(), overlap: false }];
+        let got = ids(&v);
+        let row = |id: &str| got.iter().find(|r| r.0 == id).unwrap_or_else(|| panic!("no {id} in {got:?}"));
+        assert_eq!(row("RQS_TIMING-1").1, "Critical");
+        assert!(row("RQS_TIMING-1").2.contains("-0.350 ns"), "{got:?}");
+        assert!(row("RQS_CLK-1").2.contains("aux"), "{got:?}");
+        assert!(row("RQS_UTIL-LUT").2.contains("75.2%"), "{got:?}");
+        assert!(row("RQS_UTIL-BRAM").2.contains("85.7%"), "{got:?}");
+        assert!(row("RQS_CONG-1").2.contains("level 6"), "{got:?}");
+        assert!(got.iter().all(|r| r.0 != "RQS_NONE"), "{got:?}");
+
+        let mut ecp = ImplView::empty(Family::Ecp5, "LFE5U-85F", Stage::Routed);
+        ecp.timing = Some(timed(&[("q.D", -20, "clk", 0, 0)]));
+        assert_eq!(ids(&ecp)[0].0, "RQS_TIMING-1", "ECP5 gets the same timing finding");
+    }
+
     #[test]
     fn qor_clock_interaction_ssn_and_ibis_compute_or_name_the_missing_data() {
         use helion_targets::view::{ClockNet, ClockUtilization, CongestionWindow, ResourceRow};

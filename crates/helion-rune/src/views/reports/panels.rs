@@ -669,7 +669,13 @@ pub fn contract_body(s: &AppState, report: crate::views::contract_views::Report,
     let Some(view) = contract_view(s) else {
         return col();
     };
-    contract_panel(&crate::views::contract_views::report(view, report), "reports-contract".into(), t)
+    let panel = contract_panel(&crate::views::contract_views::report(view, report), "reports-contract".into(), t);
+    if report != crate::views::contract_views::Report::Qor {
+        return panel;
+    }
+    // The QoR page shows the assessment and, under it, the suggestions.
+    let sugg = crate::views::contract_views::report(view, crate::views::contract_views::Report::QorSuggestions);
+    col().w_full().gap(12.0).child(panel).child(contract_panel(&sugg, "reports-contract-suggestions".into(), t))
 }
 
 /// Implemented Design: every report of the run's view contract
