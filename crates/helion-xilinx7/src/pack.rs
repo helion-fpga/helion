@@ -701,6 +701,13 @@ pub struct Packed7 {
     /// is correct only for Carry4 duals, and the O6 half must not
     /// assume I5 unconnected for paired LUTs.
     pub lut62_o5: std::collections::BTreeMap<String, String>,
+    /// Tristate pads (IOBUF/OBUFT, G172), by the name of their output IOB
+    /// in `iobs`: the tristate net (IOB T through OLOGIC T1/TQ, 1 = high-Z)
+    /// (None when T is tied to 0) and the pad-input net the fabric reads
+    /// (IOB I), if anything reads it.
+    pub iob_tri: std::collections::BTreeMap<String, (Option<String>, Option<String>)>,
+    /// Pull resistor per IOB name, from the XDC: PULLUP, PULLDOWN or KEEPER.
+    pub iob_pull: std::collections::BTreeMap<String, String>,
 }
 /// Pack a [`Design`] into 7-series packable units.
 ///
@@ -990,6 +997,63 @@ pub fn pack(netlist: &Design) -> Result<Packed7, String> {
     Ok(out)
 }
 
+/// IOBUF / OBUFT (G172): one IOB with its output (I into OLOGIC D1), its
+/// tristate (T into OLOGIC T1, 1 = high-Z) and, for an IOBUF whose O is
+/// read, its input. A T tied to 0 is a plain output and a T tied to 1 a
+/// plain input (or nothing), as Vivado's opt_design leaves them.
+fn pack_iobuf(
+    cell_name: &str,
+    prim: &str,
+    netlist: &Design,
+    pins: &PinIndex,
+    attrs: &Attrs,
+    const_nets: &HashMap<String, bool>,
+    out: &mut Packed7,
+) -> Result<(), String> {
+    let net = |p: &str| pins.net_on(cell_name, p).map(|s| resolve(s).to_string());
+    let pad_pin = if prim == "IOBUF" { "IO" } else { "O" };
+    let port = net(pad_pin).ok_or_else(|| format!("pack: {prim} {cell_name} has no {pad_pin} (pad) net"))?;
+    let port_def = netlist.ports.iter().find(|p| resolve(p.name) == port);
+    let attr = |k: &str| port_def.and_then(|p| p.attrs.get(k)).or_else(|| attrs.get(k)).map(|s| s.to_string());
+    let read = |n: &String| {
+        netlist.nets.iter().any(|x| resolve(x.name) == n && x.endpoints.iter().any(|e| resolve(e.cell) != cell_name))
+    };
+    let o = if prim == "IOBUF" { net("O").filter(read) } else { None };
+    let t = net("T");
+    let t_const = match &t {
+        None => Some(false),
+        Some(t) => const_nets.get(t).copied().or(match t.as_str() {
+            "const0" | "$false" | "GND" | "gnd" => Some(false),
+            "const1" | "$true" | "VCC" | "vcc" => Some(true),
+            _ => None,
+        }),
+    };
+    let iob = |name: String, dir: IobDir, net: String| PackedIob {
+        name,
+        loc: attr("LOC"),
+        iostandard: attr("IOSTANDARD").unwrap_or_else(|| "LVCMOS33".to_string()),
+        drive: if dir == IobDir::Out { attr("DRIVE") } else { None },
+        slew: if dir == IobDir::Out { attr("SLEW") } else { None },
+        port: port.clone(),
+        dir,
+        net,
+    };
+    if t_const == Some(true) {
+        if let Some(o) = o {
+            out.iobs.push(iob(cell_name.to_string(), IobDir::In, o));
+        }
+        return Ok(());
+    }
+    let i = net("I").ok_or_else(|| format!("pack: {prim} {cell_name} has no I net"))?;
+    out.iobs.push(iob(cell_name.to_string(), IobDir::Out, i));
+    // T tied to 0: always driven, no tristate to route.
+    let t = t.filter(|_| t_const.is_none());
+    if t.is_some() || o.is_some() {
+        out.iob_tri.insert(cell_name.to_string(), (t, o));
+    }
+    Ok(())
+}
+
 fn pack_blackbox_primitive(
     cell_name: &str,
     module: &str,
@@ -1001,6 +1065,7 @@ fn pack_blackbox_primitive(
 ) -> Result<(), String> {
     let up = module.to_ascii_uppercase();
     match up.as_str() {
+        "IOBUF" | "OBUFT" => pack_iobuf(cell_name, &up, netlist, pins, attrs, const_nets, out)?,
         "MMCME2_ADV" | "MMCME2_BASE" => {
             out.cmts
                 .push(pack_cmt(cell_name, CmtKind::MmcmE2Adv, pins, attrs)?);
@@ -4207,10 +4272,10 @@ fn insert_clock_spine(netlist: &Design, packed: &mut Packed7) -> Result<(), Stri
         .iter()
         .flat_map(|b| [b.in_net.clone(), b.out_net.clone()])
         .collect();
+    // CMT outputs: the feedback stays direct; a CLKOUT that clocks logic
+    // with no BUFG of its own gets one below, as Vivado's synthesis inserts.
+    let cmt_outs: HashSet<String> = packed.cmts.iter().flat_map(|c| c.clkout_nets.iter().flatten().cloned()).collect();
     for cmt in &packed.cmts {
-        for out in cmt.clkout_nets.iter().flatten() {
-            buffered.insert(out.clone());
-        }
         if let Some(fb) = &cmt.clkfbout_net {
             buffered.insert(fb.clone());
         }
@@ -4220,7 +4285,9 @@ fn insert_clock_spine(netlist: &Design, packed: &mut Packed7) -> Result<(), Stri
     // same global buffer as the flops).
     let mut clk_nets: Vec<String> = Vec::new();
     let hard_clks = packed.brams.iter().flat_map(|b| [&b.clka_net, &b.clkb_net]).chain(packed.dsps.iter().map(|d| &d.clk_net)).flatten();
-    for n in packed.ffs.iter().map(|f| &f.clk_net).chain(hard_clks).chain(packed.lutrams.iter().map(|r| &r.clk)).chain(packed.srls.iter().map(|s| &s.clk_net)) {
+    // An ODDR/IDDR on a CMT output shares the logic's BUFG (G172 plasma: ODDR C).
+    let io_clks = packed.ioddrs.iter().map(|d| &d.c_net).filter(|n| cmt_outs.contains(*n));
+    for n in packed.ffs.iter().map(|f| &f.clk_net).chain(hard_clks).chain(packed.lutrams.iter().map(|r| &r.clk)).chain(packed.srls.iter().map(|s| &s.clk_net)).chain(io_clks) {
         if !clk_nets.contains(n) {
             clk_nets.push(n.clone());
         }
@@ -4240,6 +4307,11 @@ fn insert_clock_spine(netlist: &Design, packed: &mut Packed7) -> Result<(), Stri
         for r in &mut packed.lutrams {
             if r.clk == from {
                 r.clk = to.to_string();
+            }
+        }
+        for d in &mut packed.ioddrs {
+            if d.c_net == from {
+                d.c_net = to.to_string();
             }
         }
         let is_clk = |pin: &str| pin.starts_with("CLK") || pin.starts_with("REGCLK");
@@ -4286,7 +4358,7 @@ fn insert_clock_spine(netlist: &Design, packed: &mut Packed7) -> Result<(), Stri
         // keeps the source period, an inverter of a source-clock LUT
         // doubles nothing, and an unrecognised combination falls back to
         // the source period rather than an invented one.
-        if packed.ffs.iter().any(|f| f.q_net == clk_net) || packed.luts.iter().any(|l| l.output_net == clk_net) {
+        if packed.ffs.iter().any(|f| f.q_net == clk_net) || packed.luts.iter().any(|l| l.output_net == clk_net) || cmt_outs.contains(&clk_net) {
             let bufg_out = format!("{clk_net}_bufg");
             rewire(packed, &clk_net, &bufg_out);
             packed.bufgs.push(PackedBufg {

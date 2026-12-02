@@ -461,8 +461,10 @@ pub fn emit_fasm(routed: &Routed7, device: &dyn EmitDevice) -> Result<Bitstream7
                     slew.to_ascii_uppercase()
                 ));
                 // Output path: OLOGIC used, D1 mux, single-data-rate
-                // bypass (Vivado ground truth on the LD0 output).
-                if let Some(logic_tile) = device.ioi_tile(&iob.tile) {
+                // bypass (Vivado ground truth on the LD0 output). An ODDR on
+                // this pad's OLOGIC writes its own lines (section 11).
+                let oddr_here = placed.ioddrs.iter().any(|d| !d.is_input && d.site.strip_prefix("OLOGIC_") == iob.site.strip_prefix("IOB_"));
+                if let Some(logic_tile) = device.ioi_tile(&iob.tile).filter(|_| !oddr_here) {
                     let logic = site_rel.replace("IOB_", "OLOGIC_");
                     lines.push(format!("{logic_tile}.{logic}.OQUSED"));
                     lines.push(format!("{logic_tile}.{logic}.OMUX.D1"));
@@ -470,10 +472,31 @@ pub fn emit_fasm(routed: &Routed7, device: &dyn EmitDevice) -> Result<Bitstream7
                         "{logic_tile}.{logic}.OSERDES.DATA_RATE_TQ.BUF"
                     ));
                 }
+                // Tristate pad (G172), Vivado ground truth on the plasma's
+                // hdmi_sda IOBUF: T1 not inverted, TQ in buffer mode (above).
+                // A read pad input enables the input buffer, without IN_ONLY.
+                if let Some((t, o)) = packed.iob_tri.get(&iob.name) {
+                    if let Some(logic_tile) = device.ioi_tile(&iob.tile) {
+                        if t.is_some() {
+                            let logic = site_rel.replace("IOB_", "OLOGIC_");
+                            lines.push(format!("{logic_tile}.{logic}.ZINV_T1"));
+                        }
+                        if o.is_some() {
+                            let logic = site_rel.replace("IOB_", "ILOGIC_");
+                            lines.push(format!("{logic_tile}.{logic}.ZINV_D"));
+                        }
+                    }
+                    if o.is_some() {
+                        let prefix = ibuf_in_prefix(&p.iostandard)?;
+                        lines.push(format!("{}.{}.{}.IN", iob.tile, site_rel, prefix));
+                    }
+                }
             }
         }
-        // Vivado defaults on every IOB: no pull, no input termination.
-        lines.push(format!("{}.{}.PULLTYPE.NONE", iob.tile, site_rel));
+        // Vivado default on every IOB: no input termination; no pull unless
+        // the XDC asks for one.
+        let pull = packed.iob_pull.get(&iob.name).map(String::as_str).unwrap_or("NONE");
+        lines.push(format!("{}.{}.PULLTYPE.{pull}", iob.tile, site_rel));
         lines.push(format!("{}.{}.IN_TERM.NONE", iob.tile, site_rel));
         let _ = p;
     }
@@ -892,10 +915,17 @@ pub fn emit_fasm(routed: &Routed7, device: &dyn EmitDevice) -> Result<Bitstream7
         let Some(pddr) = packed.ioddrs.iter().find(|d| d.name == ddr.name) else {
             continue;
         };
-        let y_suffix = if ddr.site.ends_with("Y1") || ddr.site.ends_with("Y3") {
-            "Y1"
-        } else {
-            "Y0"
+        // The I/O logic's Y in its tile is its pad's: Y0 on the master IOB,
+        // Y1 on the slave (G172 plasma: ODDR on W18 = IOB_X1Y23 is
+        // OLOGIC_Y1 in Vivado's bitstream). The old last-digit rule read
+        // `Y23` as Y0.
+        let xy = ddr.site.split_once('_').map(|(_, xy)| xy).unwrap_or("");
+        let pad_rel = placed.iobs.iter().find(|i| i.site.strip_prefix("IOB_") == Some(xy)).and_then(|i| device.site_rel(&i.tile, &i.site));
+        let y_suffix = match pad_rel.as_deref() {
+            Some("IOB_Y1") => "Y1",
+            Some(_) => "Y0",
+            None if ddr.site.ends_with("Y1") || ddr.site.ends_with("Y3") => "Y1",
+            None => "Y0",
         };
         if ddr.is_input {
             let bel = format!("ILOGIC_{y_suffix}");
@@ -928,20 +958,18 @@ pub fn emit_fasm(routed: &Routed7, device: &dyn EmitDevice) -> Result<Bitstream7
                 lines.push(format!("{}.{}.IFF.ZINIT_Q2", ddr.tile, bel));
             }
         } else {
+            // X-Ray feature names; Vivado ground truth on the plasma's ODDR
+            // (OPPOSITE_EDGE, SRTYPE SYNC, INIT 0): ODDR_TDDR.IN_USE, OQUSED,
+            // DATA_RATE_OQ.DDR, DATA_RATE_TQ.BUF, SRTYPE.SYNC, ZINIT_OQ,
+            // ZINV_CLK. OPPOSITE_EDGE is the default (no bit).
             let bel = format!("OLOGIC_{y_suffix}");
-            lines.push(format!("{}.{}.ODDR.IN_USE", ddr.tile, bel));
-            lines.push(format!("{}.{}.OMUX.D1", ddr.tile, bel));
+            lines.push(format!("{}.{}.ODDR_TDDR.IN_USE", ddr.tile, bel));
             lines.push(format!("{}.{}.OQUSED", ddr.tile, bel));
-            match pddr.ddr_clk_edge {
-                DdrClkEdge::OppositeEdge => {
-                    lines.push(format!(
-                        "{}.{}.ODDR_DDR_CLK_EDGE.OPPOSITE_EDGE",
-                        ddr.tile, bel
-                    ));
-                }
-                DdrClkEdge::SameEdge | DdrClkEdge::SameEdgePipelined => {
-                    lines.push(format!("{}.{}.ODDR_DDR_CLK_EDGE.SAME_EDGE", ddr.tile, bel));
-                }
+            lines.push(format!("{}.{}.OSERDES.DATA_RATE_OQ.DDR", ddr.tile, bel));
+            lines.push(format!("{}.{}.OSERDES.DATA_RATE_TQ.BUF", ddr.tile, bel));
+            lines.push(format!("{}.{}.ZINV_CLK", ddr.tile, bel));
+            if matches!(pddr.ddr_clk_edge, DdrClkEdge::SameEdge | DdrClkEdge::SameEdgePipelined) {
+                lines.push(format!("{}.{}.ODDR.DDR_CLK_EDGE.SAME_EDGE", ddr.tile, bel));
             }
             if pddr.srtype == SrType::Sync {
                 lines.push(format!("{}.{}.OSERDES.SRTYPE.SYNC", ddr.tile, bel));
@@ -1225,7 +1253,8 @@ pub fn emit_fasm(routed: &Routed7, device: &dyn EmitDevice) -> Result<Bitstream7
     for net in &routed.nets {
         if let RouteKind::Pips(pips) = &net.kind {
             for pip in pips {
-                if !pip.is_pseudo {
+                // The OCLKM -> CLKB default connection has no bits (G172).
+                if !pip.is_pseudo && !crate::device::Device::ioi_oclkm_clkb_pip(&pip.tile, &pip.dst_wire, &pip.src_wire) {
                     lines.push(format!("{}.{}.{}", pip.tile, pip.dst_wire, pip.src_wire));
                 }
             }

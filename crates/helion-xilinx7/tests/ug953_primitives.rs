@@ -480,7 +480,7 @@ fn ug953_io_primitives_iddr_oddr_serdes_iodelay_clock_buffers() {
         "got:\n{text}"
     );
     assert!(
-        text.contains("ODDR_DDR_CLK_EDGE.SAME_EDGE"),
+        text.contains("ODDR.DDR_CLK_EDGE.SAME_EDGE") && text.contains("ODDR_TDDR.IN_USE"),
         "got:\n{text}"
     );
     parse_fasm(&text).expect("valid I/O FASM");

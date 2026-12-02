@@ -688,6 +688,18 @@ impl Device {
             && (src_wire.starts_with("DSP_BYP") || src_wire.starts_with("DSP_FAN"))
     }
 
+    /// An OLOGIC's inverted clock pin fed by its tile's `IOI_OCLKM_<n>`
+    /// (G172). The pip has no segbit and no `ppips` entry, like the DSP
+    /// inputs above: X-Ray configures only the `IOI_OCLKM_<n>` source mux.
+    /// Vivado's plasma bitstream (ODDR on W18) routes `IOI_OCLKM_1` from the
+    /// same leaf clock as `IOI_OCLK_1` and decodes with 0 unexplained bits,
+    /// so the OCLKM -> CLKB connection is the default one. Without it an
+    /// ODDR's CLKB has no path and its second-edge flop never clocks.
+    pub fn ioi_oclkm_clkb_pip(tile_type: &str, dst_wire: &str, src_wire: &str) -> bool {
+        tile_type.contains("IOI")
+            && dst_wire.strip_prefix("IOI_OLOGIC").and_then(|r| r.strip_suffix("_CLKB")).is_some_and(|n| src_wire == format!("IOI_OCLKM_{n}"))
+    }
+
     /// A block RAM tile's address cascade: an address pin taken from the
     /// tile below (`BRAM_CASCINBOT_ADDR*`) or from the tile's other half
     /// (`BRAM_CASCINTOP_ADDR*`), and the output that feeds the tile above
@@ -735,6 +747,7 @@ impl Device {
                         p.is_pseudo
                             || !td.has_frames
                             || Self::dsp_bitless_input_pip(name, d, s)
+                            || Self::ioi_oclkm_clkb_pip(name, d, s)
                             || td.segbits.contains_key(&key)
                             || (!aliases.is_empty()
                                 && aliases.iter().all(|&(bt, off)| {

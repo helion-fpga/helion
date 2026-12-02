@@ -583,7 +583,7 @@ pub fn run_with_io(
     let iob_attrs: HashMap<String, (Option<String>, Option<String>)> = design
         .cells
         .iter()
-        .filter(|c| matches!(c.kind, CellKind::IobOut))
+        .filter(|c| matches!(c.kind, CellKind::IobOut) || matches!(c.kind, CellKind::BlackBox { module } if matches!(resolve(module), "IOBUF" | "OBUFT")))
         .map(|c| (resolve(c.name).to_string(), (c.attrs.get("PORT").map(str::to_string), c.attrs.get("BIT").map(str::to_string))))
         .collect();
 
@@ -632,6 +632,13 @@ pub fn run_with_io(
             Some(pin) => {
                 iob.loc = Some(pin);
                 iob.iostandard = lookup(&key, "IOSTANDARD").unwrap_or_else(|| "LVCMOS33".into());
+                // Pull resistor: `PULLUP true` / `PULLDOWN true` / `KEEPER true`, or `PULLTYPE <kind>`.
+                let on = |p: &str| lookup(&key, p).is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "yes"));
+                let pull = lookup(&key, "PULLTYPE").map(|v| v.to_ascii_uppercase()).filter(|v| matches!(v.as_str(), "PULLUP" | "PULLDOWN" | "KEEPER"))
+                    .or_else(|| ["PULLUP", "PULLDOWN", "KEEPER"].into_iter().find(|p| on(p)).map(str::to_string));
+                if let Some(pull) = pull {
+                    packed.iob_pull.insert(iob.name.clone(), pull);
+                }
             }
             None => missing.push(key),
         }
