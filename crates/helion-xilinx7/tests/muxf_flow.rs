@@ -211,10 +211,24 @@ fn muxf_flow() {
         ("pico", "examples/zedboard_pico_soc.sv,third_party/picorv32/picorv32.v", "zedboard_pico_soc", (1398, 1368, 6, 1)),
         ("ibex", "examples/ysyx_ibex.sv,examples/ibex_obs_wrap.sv", "ibex_obs_wrap", (5443, 5190, 17, 142)),
     ];
+    let mut mmcm_effective = 0;
     for (name, paths, top, expect) in cases {
         let got = flow_one(name, paths, top);
         assert_eq!(got, *expect, "{name} FLOW table");
+        if *name == "mmcm" {
+            mmcm_effective = got.1;
+        }
     }
+    // G78 close (plan line 322): the standalone 64-bit `!=` cannot reach
+    // the plan's 13 LUTs (128 inputs need at least 22 LUT6s; see the
+    // g78_neq64_maps_to_28_luts proof), so the row closes on the
+    // effective ratio instead: mmcm effective LUTs, carry route-throughs
+    // excluded, against Vivado 37 must be at most 1.5x. On this tree it
+    // is 33, or 0.89x.
+    assert!(
+        mmcm_effective * 2 <= 37 * 3,
+        "G78: mmcm effective {mmcm_effective} LUTs vs Vivado 37 is over 1.5x"
+    );
 }
 
 /// Idempotency check: the flow already applies the pass, so a second
