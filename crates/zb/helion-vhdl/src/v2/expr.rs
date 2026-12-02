@@ -2,6 +2,7 @@
 //! (std_logic_1164 / numeric_std / std_logic_arith semantics), built-in
 //! functions, attributes, type conversions and assignment targets.
 
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use super::ast::*;
@@ -722,6 +723,20 @@ impl Elab {
             let _ = i;
             self.dag.slice(n, p * ew, ew)
         };
+        // A non-negative index of few bits (a ROM lookup): a balanced mux
+        // tree over its bits, log2 deep instead of one compare per element,
+        // with the same result (an index outside the array reads the last
+        // candidate, as the chain below does).
+        if let Val::B { ty, n: ixn } = &iv {
+            let iw = self.dag.w(*ixn);
+            let signed = matches!(ty, Ty::Int { lo, .. } if *lo < 0);
+            if !signed && (1..=12).contains(&iw) && cands[0].0 >= 0 {
+                let pos: HashMap<i64, u32> = cands.iter().copied().collect();
+                let ixn = *ixn;
+                let tree = self.rom_tree(n, ew, ixn, iw, 0, &pos, acc);
+                return Ok(Val::B { ty: a.elem.clone(), n: tree });
+            }
+        }
         for &(i, p) in cands.iter().rev().skip(1) {
             let c = self.idx_eq(&iv, i, line)?;
             let el = self.dag.slice(n, p * ew, ew);
@@ -731,6 +746,25 @@ impl Elab {
             ty: a.elem.clone(),
             n: acc,
         })
+    }
+
+    /// Element of `arr` at index value `base | ix[b-1:0]`, as a mux tree on
+    /// the index bits below `b` (`fallback` where no element is).
+    #[allow(clippy::too_many_arguments)]
+    fn rom_tree(&mut self, arr: N, ew: u32, ix: N, b: u32, base: i64, pos: &HashMap<i64, u32>, fallback: N) -> N {
+        if b == 0 {
+            return match pos.get(&base) {
+                Some(&p) => self.dag.slice(arr, p * ew, ew),
+                None => fallback,
+            };
+        }
+        let lo = self.rom_tree(arr, ew, ix, b - 1, base, pos, fallback);
+        let hi = self.rom_tree(arr, ew, ix, b - 1, base | (1 << (b - 1)), pos, fallback);
+        if lo == hi {
+            return lo;
+        }
+        let c = self.dag.slice(ix, b - 1, 1);
+        self.dag.mux(c, hi, lo)
     }
 
     /// (index value, element position) pairs reachable by a dynamic index.
