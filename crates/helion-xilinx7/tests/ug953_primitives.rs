@@ -307,8 +307,22 @@ fn ug953_io_primitives_iddr_oddr_serdes_iodelay_clock_buffers() {
     // Every input from a pin: a net nothing drives is refused (G137). Each
     // clock buffer takes its own clock-capable pin (bank 35 SRCC/MRCC P pins;
     // BUFIO and BUFR both take E2, in their own region).
-    for (p, pin) in [("u_bufg_in", "E3"), ("u_bufgce_in", "D5"), ("u_bufgctrl_in", "F4"), ("u_bufio_in", "E2"), ("pad_in", "C2"), ("iddr_d", "A8"), ("oddr_d1", "C11"), ("oddr_d2", "C10")] {
+    // Every pad is in bank 35, rows 63..82 -- one clock region. The DDR data
+    // inputs used to be `A8`/`C11`/`C10`, which are bank-16 pins on the left
+    // edge (`IOB_X0Y123..125`); one BUFIO/BUFR cannot clock I/O logic on both
+    // edges, and Vivado refuses such a design too (it never adds the extra
+    // buffer itself).
+    for (p, pin) in [("u_bufg_in", "E3"), ("u_bufgce_in", "D5"), ("u_bufgctrl_in", "F4"), ("u_bufio_in", "E2"), ("pad_in", "C2"), ("iddr_d", "E1"), ("oddr_d1", "F1"), ("oddr_d2", "G1")] {
         d.add_port(p, PortDir::In);
+        d.set_loc(p, pin).unwrap();
+    }
+    // The output side gets real pads for the same reason: I/O logic with no
+    // pad cannot exist in a real design (a BUFIO only clocks the logic of its
+    // own region, so the logic has to sit on a pad's sites). `C1` and `G2`
+    // are the free bank-35 pins either side of `C2` -- `IOB_X1Y67` and
+    // `IOB_X1Y69` -- so everything here clocks from one BUFIO region.
+    for (p, pin) in [("pad_out", "C1"), ("oddr_q", "G2")] {
+        d.add_port(p, PortDir::Out);
         d.set_loc(p, pin).unwrap();
     }
 
