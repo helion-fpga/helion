@@ -219,9 +219,15 @@ impl TGraph {
         for c in &self.cells {
             for &(i, _) in c.ins.iter().filter(|x| !x.1) {
                 // This cell's own depth when it is known, else the net's worst.
-                let rest = per_sink
-                    .get(&(i, site_of(c.loc)))
-                    .copied()
+                // `HELION_G71_PLACE_OFF` prices every sink of a net by the
+                // net's worst remaining depth instead of its own, which is
+                // the behaviour before per-sink criticality -- the escape
+                // hatch that measures this half of G71 on its own.
+                let rest = if std::env::var("HELION_G71_PLACE_OFF").is_ok() {
+                    None
+                } else {
+                    per_sink.get(&(i, site_of(c.loc))).copied()
+                }
                     .unwrap_or_else(|| {
                         let d = c.outs.iter().map(|&o| down[o as usize]).max().unwrap_or(NONE);
                         if d > NONE { wire(i, c.loc, false) + c.delay + d } else { NONE }
