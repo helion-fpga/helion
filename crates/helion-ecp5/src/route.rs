@@ -33,6 +33,13 @@
 //! is refused by name otherwise. A clock pin on a global clock takes the
 //! CIB clock mux from the same `G_HPBX` branch wire the slices use.
 //!
+//! A PLL (`EHXPLLL`) is routed the same way from where its tile names
+//! `JCLKOP_PLL`: `CLKI` walks back through the reference-clock select
+//! (`PLLCSOUT_PLLREFCS`, `REFCLK0`) to a pad with a dedicated path (its
+//! `JPADDI` wire, the muxes programmed) or to the CIB `JCLK0` the fabric
+//! reaches; `CLKFB` through its feedback mux; the outputs to the CIB `JF`
+//! wires (and, for `CLKOP` on a global clock, the DCC's `G_J?CPLL0CLKOP`).
+//!
 //! # Scale strategy
 //!
 //! The 85F has 14231 tile entries; instantiating every wire would be
@@ -1033,14 +1040,20 @@ struct HardEnd {
     /// input for an output pin) and the hard-block mux arcs between it and
     /// the pin, in signal order.
     fabric: Option<(NodeId, Vec<MuxRef>)>,
-    /// Other bels' pin wires joined to this pin by dedicated wiring only.
-    dedicated: Vec<PosWire>,
+    /// Other bels' (and pads') pin wires joined to this pin by dedicated
+    /// wiring, each with the block-local mux arcs on that path in signal
+    /// order (a PLL's reference clock select, say).
+    dedicated: Vec<(PosWire, Vec<MuxRef>)>,
 }
 
-/// A bel pin wire (`JADA0_EBR`, `JP0_MULT18`, `JA0_CIBTEST`): the pin walk
-/// stops there. Global wires (`G_HPBX0000`) are not pins.
+/// A bel pin wire `<pin>_<BEL>` (`JADA0_EBR`, `JP0_MULT18`, `JPADDIA_PIO`):
+/// the pin walk stops there. Global wires (`G_HPBX0000`), numbered wires
+/// (`JREFCLK0_2`) and the PLL reference-clock select's wires
+/// (`CLK0_PLLREFCS`, which are muxes) are not pins.
 fn is_bel_pin(wire: &str) -> bool {
-    wire.contains('_') && !wire.starts_with("G_")
+    wire.rsplit_once('_').is_some_and(|(_, bel)| bel.chars().any(|c| c.is_ascii_alphabetic()))
+        && !wire.starts_with("G_")
+        && !wire.ends_with("_PLLREFCS")
 }
 
 /// Whether `pin` is an output of a hard bel (Lattice primitive port
@@ -1051,6 +1064,7 @@ fn hard_pin_is_output(bel: &str, pin: &str) -> bool {
         "EBR" => matches!(base, "DOA" | "DOB"),
         "MULT18" | "MULT9" => matches!(base, "P" | "ROA" | "ROB" | "ROC" | "SROA" | "SROB" | "SIGNEDP"),
         "ALU54" | "ALU24" => matches!(base, "R" | "CO" | "EQZ" | "EQZM" | "EQOM" | "EQPAT" | "EQPATB" | "OVER" | "UNDER" | "OVERUNDER" | "SIGNEDR"),
+        "PLL" => matches!(base, "CLKOP" | "CLKOS" | "LOCK" | "INTLOCK" | "REFCLK" | "CLKINTFB"),
         _ => false,
     }
 }
@@ -1096,18 +1110,18 @@ impl Router<'_> {
             let key = (dr, dc, w.2.clone());
             for e in self.entries_at(tr, tc) {
                 let tt = self.tile_type_of(e);
-                if !(tt.starts_with("MIB") || tt.starts_with("PIO") || tt.contains("PIC")) {
-                    continue;
-                }
+                let block = tt.starts_with("MIB") || tt.starts_with("PIO") || tt.starts_with("PLL") || tt.contains("PIC");
                 let g = self.graph(e);
+                // A CIB_PLL tile's reference-clock select is the PLL's own mux.
+                let local = |mi: u32| block || g.muxes[mi as usize].dst.ends_with("_PLLREFCS");
                 if back {
-                    for &mi in g.mux_by_dst_ref.get(&key).into_iter().flatten() {
+                    for &mi in g.mux_by_dst_ref.get(&key).into_iter().flatten().filter(|&&mi| local(mi)) {
                         for (ii, inp) in g.muxes[mi as usize].inputs.iter().enumerate() {
                             push(tr, tc, &inp.src_ref, Some((e, mi, ii as u32)));
                         }
                     }
                 } else {
-                    for &(mi, ii) in g.src_index.get(&key).into_iter().flatten() {
+                    for &(mi, ii) in g.src_index.get(&key).into_iter().flatten().filter(|&&(mi, _)| local(mi)) {
                         push(tr, tc, &g.muxes[mi as usize].dst_ref, Some((e, mi, ii)));
                     }
                 }
@@ -1120,6 +1134,9 @@ impl Router<'_> {
     /// input pin's route ends) or a CIB mux input (where an output pin's
     /// route starts).
     fn is_fabric(&self, w: &PosWire, output: bool) -> bool {
+        if w.2.contains('_') {
+            return false;
+        }
         let key = (0, 0, w.2.clone());
         self.entries_at(w.0 as i32, w.1 as i32).into_iter().any(|e| {
             let g = self.graph(e);
@@ -1142,7 +1159,8 @@ impl Router<'_> {
         while let Some(cur) = queue.pop_front() {
             if cur != start {
                 if is_bel_pin(&cur.2) {
-                    end.dedicated.push(cur);
+                    let muxes = Self::path_muxes(&prev, &cur, &start, output);
+                    end.dedicated.push((cur, muxes));
                     continue;
                 }
                 if self.is_fabric(&cur, output) {
@@ -1165,18 +1183,7 @@ impl Router<'_> {
             return Err(format!("the Trellis database has no {} pin wire {pin_wire} at R{r}C{c}", if output { "output" } else { "input" }));
         }
         if let Some(f) = fabric {
-            let mut muxes = Vec::new();
-            let mut cur = f.clone();
-            while cur != start {
-                let (p, m) = prev[&cur].clone();
-                muxes.extend(m);
-                cur = p;
-            }
-            // Walked back from the fabric end: an input's arcs are already
-            // in signal order (fabric first), an output's are reversed.
-            if output {
-                muxes.reverse();
-            }
+            let muxes = Self::path_muxes(&prev, &f, &start, output);
             let any = self.entries_at(f.0 as i32, f.1 as i32)[0];
             let node = self
                 .resolve(any, &WireRef { dr: 0, dc: 0, wire: f.2.clone() })
@@ -1187,13 +1194,44 @@ impl Router<'_> {
         Ok(end)
     }
 
-    /// Program one hard-block mux arc found by the pin walk.
+    /// The mux arcs on the walk from `start` to `end`, in signal order: an
+    /// input pin's walk ran against the signal, so following `prev` back
+    /// from `end` already gives source first; an output's is reversed.
+    fn path_muxes(prev: &HashMap<PosWire, (PosWire, Option<MuxRef>)>, end: &PosWire, start: &PosWire, output: bool) -> Vec<MuxRef> {
+        let mut muxes = Vec::new();
+        let mut cur = end.clone();
+        while cur != *start {
+            let (p, m) = prev[&cur].clone();
+            muxes.extend(m);
+            cur = p;
+        }
+        if output {
+            muxes.reverse();
+        }
+        muxes
+    }
+
+    /// Program one block-local mux arc found by the pin walk. Its output may
+    /// be a wire no routing node owns (a PLL's `CLKFB`), so unlike
+    /// [`Self::program_mux`] it only claims the mux.
     fn mux_segment(&mut self, (e, mi, ii): MuxRef, what: &str, state: &mut RouteState) -> Result<RoutedSegment, String> {
-        let (dst, src) = {
+        let (dst, src, bits) = {
             let m = &self.graph(e).muxes[mi as usize];
-            (m.dst.clone(), m.inputs[ii as usize].src.clone())
+            let i = &m.inputs[ii as usize];
+            (m.dst.clone(), i.src.clone(), i.bits.clone())
         };
-        self.program_mux(e, &dst, &src, what, state)
+        let key_desc = self.entry_key[e as usize].clone();
+        match state.used_mux.get(&(e, dst.clone())) {
+            Some(prev) if *prev != src => {
+                return Err(format!("route: {what}: mux {dst} in tile {key_desc} already programmed to {prev}"));
+            }
+            Some(_) => {}
+            None => {
+                state.used_mux.insert((e, dst.clone()), src.clone());
+            }
+        }
+        let (tile_row, tile_col) = self.entry_pos[e as usize];
+        Ok(RoutedSegment { tile_key: key_desc, tile_row, tile_col, dst, src, bits })
     }
 }
 
@@ -1212,8 +1250,9 @@ struct NetWork<'n> {
     head: Vec<MuxRef>,
     /// Per EBR/DSP load (by description): mux arcs from its load node to the pin.
     tails: Vec<(String, Vec<MuxRef>)>,
-    /// EBR/DSP loads joined to the driver pin by dedicated wiring (no arcs).
-    dedicated: Vec<String>,
+    /// Loads joined to the driver pin by dedicated wiring, with the
+    /// block-local mux arcs on that path.
+    dedicated: Vec<(String, Vec<MuxRef>)>,
 }
 
 impl<'n> NetWork<'n> {
@@ -1663,11 +1702,19 @@ impl<'a> Router<'a> {
         let mut works: HashMap<&'a str, NetWork<'a>> = HashMap::new();
         let mut clock_ff_loads: HashMap<&'a str, Vec<(u32, u8)>> = HashMap::new();
         let mut clock_hard_loads: HashMap<&'a str, Vec<HardClockLoad>> = HashMap::new();
+        // Input pads' pad wires, which a PLL reference clock can take on a
+        // dedicated path.
+        let mut pad_drv: HashMap<&'a str, PosWire> = HashMap::new();
         // EBR/DSP pins: (net, description, pin wire, is output, fabric end).
         let mut hard: Vec<(&'a str, String, PosWire, bool, HardEnd)> = Vec::new();
 
         for cell in &model.cells {
-            let entry = find_entry(self, cell.tile_row, cell.tile_col, &cell.bel)?;
+            // A hard bel's position is where its pin wires are named, which
+            // need not host its site (a PLL's); the pin walk checks them.
+            let entry = match cell.kind {
+                CellKind::Hard(_) => 0,
+                _ => find_entry(self, cell.tile_row, cell.tile_col, &cell.bel)?,
+            };
             let tile_type = self.device.tiles()[entry as usize].tile_type.clone();
             match cell.kind {
                 CellKind::Lut => {
@@ -1832,12 +1879,18 @@ impl<'a> Router<'a> {
                                 cell.name, pin.net
                             ));
                         }
-                        let wire = format!("J{}_{bel}", pin.pin);
+                        let mut wire = format!("J{}_{bel}", pin.pin);
                         let output = hard_pin_is_output(bel, &pin.pin);
                         let desc = describe(cell, &pin.pin);
-                        let end = self
-                            .hard_end(cell.tile_row, cell.tile_col, &wire, output)
-                            .map_err(|e| format!("route: {desc}: {e}"))?;
+                        let mut end = self.hard_end(cell.tile_row, cell.tile_col, &wire, output);
+                        if end.is_err() {
+                            // Some pins have no J wire (a PLL's CLKI_PLL, CLKFB_PLL).
+                            let bare = format!("{}_{bel}", pin.pin);
+                            if let Ok(e) = self.hard_end(cell.tile_row, cell.tile_col, &bare, output) {
+                                (wire, end) = (bare, Ok(e));
+                            }
+                        }
+                        let end = end.map_err(|e| format!("route: {desc}: {e}"))?;
                         let at = (cell.tile_row, cell.tile_col, wire);
                         hard.push((pin.net.as_str(), desc, at, output, end));
                     }
@@ -1873,6 +1926,7 @@ impl<'a> Router<'a> {
                                 work.driver =
                                     Some((node, describe(cell, &pin.pin)));
                                 work.head = muxes;
+                                pad_drv.insert(pin.net.as_str(), (cell.tile_row, cell.tile_col, w));
                             }
                             _ => {
                                 return Err(format!(
@@ -1920,7 +1974,7 @@ impl<'a> Router<'a> {
         // EBR/DSP drivers first, then their loads: a load joined to its
         // driver pin by dedicated wiring needs no route; any other load
         // needs a routing node, or the pin is refused by name.
-        let mut hard_drv: HashMap<&'a str, PosWire> = HashMap::new();
+        let mut hard_drv: HashMap<&'a str, PosWire> = pad_drv;
         for (net, desc, at, _, end) in hard.iter_mut().filter(|h| h.3) {
             let work = works.entry(net).or_insert_with(|| NetWork::new(net));
             if work.driver.is_some() || work.driver_pin.is_some() {
@@ -1935,8 +1989,8 @@ impl<'a> Router<'a> {
         }
         for (net, desc, _, _, end) in hard.into_iter().filter(|h| !h.3) {
             let work = works.entry(net).or_insert_with(|| NetWork::new(net));
-            if hard_drv.get(net).is_some_and(|d| end.dedicated.contains(d)) {
-                work.dedicated.push(desc);
+            if let Some((_, muxes)) = hard_drv.get(net).and_then(|d| end.dedicated.iter().find(|(w, _)| w == d)) {
+                work.dedicated.push((desc, muxes.clone()));
             } else if let Some((node, muxes)) = end.fabric {
                 if clock_set.contains(net) {
                     clock_hard_loads.entry(net).or_default().push((node, muxes, desc));
@@ -1945,7 +1999,7 @@ impl<'a> Router<'a> {
                     work.tails.push((desc, muxes));
                 }
             } else {
-                let from: Vec<String> = end.dedicated.iter().map(|(r, c, w)| format!("{w} at R{r}C{c}")).collect();
+                let from: Vec<String> = end.dedicated.iter().map(|((r, c, w), _)| format!("{w} at R{r}C{c}")).collect();
                 return Err(format!(
                     "route: {desc}: this input is reached only by dedicated wiring (from {}), and net '{net}' is not driven by one of those pins",
                     if from.is_empty() { "nothing".to_string() } else { from.join(", ") }
@@ -2049,7 +2103,13 @@ impl<'a> Router<'a> {
                     s.segments.extend(tail);
                 }
             }
-            sinks.extend(net.dedicated.iter().map(|d| RoutedSink { load: load_name(d), segments: Vec::new() }));
+            for (d, muxes) in &net.dedicated {
+                let path: Vec<usize> = (segs.len()..segs.len() + muxes.len()).collect();
+                for &m in muxes {
+                    segs.push(self.mux_segment(m, &what, &mut state)?);
+                }
+                sinks.push(RoutedSink { load: load_name(d), segments: path });
+            }
             seg_map.insert(net.name.to_string(), (segs, sinks));
         }
         Ok((routed_clocks, seg_map, config_enums))
@@ -2313,15 +2373,25 @@ fn build_model(router: &Router, placed: &place::PlacedEcp5) -> Result<RouteModel
         };
         (&d.name, bel, &d.site, &d.pins)
     }));
+    let mut anchored: Vec<(&String, &'static str, u32, u32, &String, &Vec<(String, String)>)> = Vec::new();
     for (name, bel, site, pins) in hard {
         let col = u32::try_from(site.bel_col).map_err(|_| format!("route: {name}: bad bel column {}", site.bel_col))?;
+        anchored.push((name, bel, site.tile_row, col, &site.site, pins));
+    }
+    // A PLL's pin wires sit where its tile's hardwires name `JCLKOP_PLL`
+    // (one column in from the corner PLL tile, say).
+    for pll in &placed.plls {
+        let (r, c) = pll_anchor(router, &pll.site).map_err(|e| format!("route: PLL {}: {e}", pll.name))?;
+        anchored.push((&pll.name, "PLL", r, c, &pll.site.site, &pll.pins));
+    }
+    for (name, bel, row, col, site, pins) in anchored {
         net_names.extend(pins.iter().map(|(_, n)| n.clone()));
         cells.push(PlacedCell {
             name: name.clone(),
             kind: CellKind::Hard(bel),
-            tile_row: site.tile_row,
+            tile_row: row,
             tile_col: col,
-            bel: site.site.clone(),
+            bel: site.clone(),
             index: 0,
             pins: pins.iter().map(|(pin, net)| CellPin { pin: pin.clone(), net: net.clone() }).collect(),
         });
@@ -2500,6 +2570,27 @@ fn build_model(router: &Router, placed: &place::PlacedEcp5) -> Result<RouteModel
         nets,
         clocks,
     })
+}
+
+/// Where a PLL's pin wires are named: the position at which the PLL tile
+/// beside the site (its `PLL0_*` tile; the site may be listed by a
+/// neighbour) writes `JCLKOP_PLL` in its `.fixed_conn` lines.
+fn pll_anchor(router: &Router, site: &place::SiteAddr) -> Result<(u32, u32), String> {
+    let (r0, c0) = (site.tile_row as i32, site.tile_col as i32);
+    for (dr, dc) in [(0, 0), (-1, 0), (1, 0), (0, -1), (0, 1)] {
+        for e in router.entries_at(r0 + dr, c0 + dc) {
+            if !router.tile_type_of(e).starts_with("PLL") {
+                continue;
+            }
+            for (d, s) in &router.graph(e).fixed {
+                if let Some(w) = [d, s].into_iter().find(|w| w.wire == "JCLKOP_PLL") {
+                    let (r, c) = (r0 + dr + w.dr, c0 + dc + w.dc);
+                    return u32::try_from(r).ok().zip(u32::try_from(c).ok()).ok_or_else(|| "pin wires off the grid".to_string());
+                }
+            }
+        }
+    }
+    Err(format!("no PLL tile at or beside R{r0}C{c0} names JCLKOP_PLL"))
 }
 
 /// A package pin's pad position `(row, col)` from `iodb.json`: where the
@@ -3360,6 +3451,7 @@ mod tests {
                         name: "pll0".into(),
                         ref_net: "clk".into(),
                         out_nets: vec!["pll_clk".into()],
+                        pins: vec![],
                         site: dummy_site(),
                     }],
                     ..Default::default()

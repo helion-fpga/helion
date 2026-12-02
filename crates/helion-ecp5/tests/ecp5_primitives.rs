@@ -171,6 +171,10 @@ fn ecp5_dsp_mult18_alu54b_cascade_ebr_pdpw16kd_pll_dphase_sysconfig() {
     d.set_cell_attr("u_pll", "CLKOS_DIV", "16").unwrap();
     d.set_cell_attr("u_pll", "DPHASE_SOURCE", "ENABLED")
         .unwrap();
+    for net in ["clki", "psel0", "pstep"] {
+        d.add_cell(&format!("u_k{net}"), CellKind::Lut6 { init: 0 });
+        d.connect(net, &format!("u_k{net}"), "O");
+    }
     d.connect("clki", "u_pll", "CLKI");
     d.connect("clkop", "u_pll", "CLKOP");
     d.connect("clkos", "u_pll", "CLKOS");
@@ -210,6 +214,10 @@ fn ecp5_dsp_mult18_alu54b_cascade_ebr_pdpw16kd_pll_dphase_sysconfig() {
     let net = |n: &str| routed.nets.iter().find(|r| r.name == n).unwrap();
     let sink = |n: &str, load: &str| net(n).sinks.iter().find(|s| s.load == load).map(|s| s.segments.len());
     for (n, load) in [("a0", "u_m0.A0"), ("b0", "u_m0.B0"), ("a1", "u_m1.A0"), ("b1", "u_m1.B0")] {
+        assert!(sink(n, load).is_some_and(|k| k > 0), "{load} is not routed from {n}");
+    }
+    // The PLL's inputs are routed too (G157).
+    for (n, load) in [("clki", "u_pll.CLKI"), ("psel0", "u_pll.PHASESEL0"), ("pstep", "u_pll.PHASESTEP")] {
         assert!(sink(n, load).is_some_and(|k| k > 0), "{load} is not routed from {n}");
     }
     for (n, drv, load) in [("sroa0", "u_m0.SROA0", "u_m1.SRIA0"), ("p0", "u_m0.P0", "u_alu.MA0"), ("p1", "u_m1.P0", "u_alu.MB0")] {
