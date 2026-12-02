@@ -171,6 +171,7 @@ impl Aig {
             // saving them (an incomplete 31-arm rotate went 633 to
             // 755 LUTs without this bound). Above the bottom, binary
             // pairing resumes, and skewed arrivals keep it too.
+            let mut grouped_any = false;
             while items.len() >= 3 {
                 items.sort_by_key(|&(x, _)| std::cmp::Reverse(st.lvl[(x / 2) as usize]));
                 let k = if items.len() >= 6 { 6 } else { 3 };
@@ -195,17 +196,84 @@ impl Aig {
                         v = next;
                     }
                     items.push((v[0], false));
+                    grouped_any = true;
                 } else {
                     break;
                 }
             }
-            // Pair the two earliest arrivals until one is left.
-            while items.len() > 1 {
-                items.sort_by_key(|&(x, _)| std::cmp::Reverse(st.lvl[(x / 2) as usize]));
-                let (x, _) = items.pop().unwrap();
-                let (y, _) = items.pop().unwrap();
-                let z = st.and_lv(x, y);
-                items.push((z, false));
+            // G78, above the pair layer: when the leaf grouping ran, the
+            // remaining items are a flat reduction (grouped pair outputs
+            // plus leftover leaves), so combine them six at a time, not
+            // two. Each item is a single net, so six of them are one
+            // LUT6, and the balanced subtree top is the cut the mapper
+            // emits. Binary pairing builds a binary tree whose subtrees
+            // hold power-of-two leaf counts, so the mapper lands on
+            // four-leaf cuts and the reduction costs two extra LUTs (a
+            // 64-bit != is 28 instead of 26: 21 pair LUTs plus 7
+            // reduction, where 5 suffice). The leftover pair folds into
+            // a reduction LUT with four pair outputs instead of taking
+            // its own LUT. This is done in two phases so the depth
+            // stays 3: first group the original items (pair outputs and
+            // leftover leaves, all at LUT level at most 1) six at a
+            // time into level-2 groups, then combine those groups into
+            // the final level-3 root. Grouping a level-2 group with
+            // level-1 items in one pass would make a level-3 group and
+            // push the root to level 4, so the mapper splits it back
+            // into two-input ANDs instead. When the leaf grouping did
+            // not run, the items are not a flat reduction, so binary
+            // pairing resumes.
+            if grouped_any {
+                let mut level2: Vec<Lit> = Vec::new();
+                while !items.is_empty() {
+                    items.sort_by_key(|&(x, _)| std::cmp::Reverse(st.lvl[(x / 2) as usize]));
+                    let k = items.len().min(6);
+                    let mut v: Vec<Lit> =
+                        items.drain(items.len() - k..).map(|(x, _)| x).collect();
+                    while v.len() > 1 {
+                        let mut next = Vec::with_capacity(v.len().div_ceil(2));
+                        for c in v.chunks(2) {
+                            next.push(if c.len() == 2 {
+                                st.and_lv(c[0], c[1])
+                            } else {
+                                c[0]
+                            });
+                        }
+                        v = next;
+                    }
+                    level2.push(v[0]);
+                }
+                let mut cur = level2;
+                while cur.len() > 1 {
+                    let mut next = Vec::new();
+                    for chunk in cur.chunks(6) {
+                        let mut v: Vec<Lit> = chunk.to_vec();
+                        while v.len() > 1 {
+                            let mut nxt = Vec::with_capacity(v.len().div_ceil(2));
+                            for c in v.chunks(2) {
+                                nxt.push(if c.len() == 2 {
+                                    st.and_lv(c[0], c[1])
+                                } else {
+                                    c[0]
+                                });
+                            }
+                            v = nxt;
+                        }
+                        next.push(v[0]);
+                    }
+                    cur = next;
+                }
+                if let Some(&root) = cur.first() {
+                    items.push((root, false));
+                }
+            } else {
+                // Pair the two earliest arrivals until one is left.
+                while items.len() > 1 {
+                    items.sort_by_key(|&(x, _)| std::cmp::Reverse(st.lvl[(x / 2) as usize]));
+                    let (x, _) = items.pop().unwrap();
+                    let (y, _) = items.pop().unwrap();
+                    let z = st.and_lv(x, y);
+                    items.push((z, false));
+                }
             }
             items[0].0
         };
