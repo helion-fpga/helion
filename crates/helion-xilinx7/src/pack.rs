@@ -3887,6 +3887,8 @@ fn insert_input_buffers(netlist: &Design, packed: &mut Packed7) -> Result<(), St
             if let Some(n) = &d.q_net {
                 driven.insert(n.clone());
             }
+            // G172: route.rs routes an ODDR's D1/D2 now; a port on them needs its IBUF.
+            read.extend(d.d1_net.iter().chain(d.d2_net.iter()).cloned());
         }
     }
     for s in &packed.serdes {
