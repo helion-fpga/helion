@@ -196,3 +196,65 @@ fn helion_power_is_within_ten_percent_of_vivado() {
     assert!(compared > 0 || std::env::var("HELION_GOLDEN_ONLY").is_ok(), "no design compared");
     assert!(bad.is_empty(), "power outside 10% of Vivado:\n{}", bad.join("\n"));
 }
+
+/// Guard (G103): Helion's utilization rows count what Vivado counts on the
+/// same netlist and placement. `hx/<design>/` in the capture holds
+/// `helion_resources.tsv` (the view's rows, from the `timing_dump` example),
+/// `fixed_utilization.rpt` (Vivado's `report_utilization` of that run's
+/// export on Helion's routes) and `fixed_helion.log` (the `helion:` lines of
+/// that Vivado run). Every row must be equal once the two things the export
+/// changes are put back, both counted by physical LUT: it keeps the carry
+/// route-through LUTs the view leaves out, and it ties off constant LUTs (and
+/// so the slices holding only those). A run where Vivado did not keep
+/// Helion's placement is not the same placement and is skipped, by name.
+#[test]
+fn helion_utilization_counts_what_vivado_counts_on_the_same_netlist() {
+    let Some(refdir) = g::capture("golden_reports") else { return };
+    let Ok(dirs) = std::fs::read_dir(refdir.join("hx")) else {
+        eprintln!("golden_reports: no hx/ in the capture; nothing compared");
+        return;
+    };
+    let mut runs: Vec<std::path::PathBuf> = dirs.flatten().map(|e| e.path()).filter(|p| p.join("helion_resources.tsv").exists() && p.join("fixed_utilization.rpt").exists()).collect();
+    runs.sort();
+    let mut bad = Vec::new();
+    let mut compared = 0;
+    for run in &runs {
+        let name = run.file_name().unwrap().to_string_lossy().to_string();
+        let log = std::fs::read_to_string(run.join("fixed_helion.log")).unwrap_or_default();
+        if !(log.contains(" 0 without a LOC after link_design") && log.contains("helion: 0 cells moved by place_design")) {
+            println!("| {name} | skipped: Vivado did not keep Helion's placement ({}) |", log.lines().filter(|l| l.contains("without a LOC") || l.contains("moved")).collect::<Vec<_>>().join("; "));
+            continue;
+        }
+        compared += 1;
+        let h: std::collections::HashMap<String, f64> = std::fs::read_to_string(run.join("helion_resources.tsv"))
+            .unwrap()
+            .lines()
+            .skip(1)
+            .filter_map(|l| {
+                let f: Vec<&str> = l.split('\t').collect();
+                Some((f.first()?.to_string(), f.get(1)?.parse().ok()?))
+            })
+            .collect();
+        let v = g::table_rows(&std::fs::read_to_string(run.join("fixed_utilization.rpt")).unwrap());
+        let adj = |k: &str| *h.get(k).unwrap_or_else(|| panic!("{name}: helion_resources.tsv has no `{k}` row (rerun timing_dump)"));
+        let luts = adj("export LUTs the view leaves out") - adj("view LUTs the export ties off");
+        let slices = -adj("view slices the export ties off");
+        for row in ["Slice LUTs", "LUT as Logic", "LUT as Memory", "Slice Registers", "F7 Muxes", "F8 Muxes", "Slice", "Block RAM Tile", "DSPs", "Bonded IOB"] {
+            let (Some(&ours), Some(theirs)) = (h.get(row), v.get(row).and_then(|r| r.first()).and_then(|s| s.trim().parse::<f64>().ok())) else {
+                bad.push(format!("{name} {row}: missing (Helion {:?}, Vivado {:?})", h.get(row), v.get(row)));
+                continue;
+            };
+            let d = match row {
+                "Slice LUTs" | "LUT as Logic" => luts,
+                "Slice" => slices,
+                _ => 0.0,
+            };
+            println!("| {name} | {row} | Vivado {theirs} | Helion {ours} ({d:+} export) |");
+            if (ours + d - theirs).abs() > 1e-9 {
+                bad.push(format!("{name} {row}: Vivado {theirs}, Helion {ours} ({d:+} for the export)"));
+            }
+        }
+    }
+    assert!(compared > 0, "hx/ holds no run on Helion's placement");
+    assert!(bad.is_empty(), "utilization counts differ from Vivado's on the same netlist:\n{}", bad.join("\n"));
+}
