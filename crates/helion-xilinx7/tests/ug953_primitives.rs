@@ -412,11 +412,36 @@ fn ug953_io_primitives_iddr_oddr_serdes_iodelay_clock_buffers() {
     let backend = Xilinx7Backend::open("xc7a35t").unwrap();
     let packed = backend.pack(&d).unwrap();
     let placed = backend.place(&packed).unwrap();
-    // Verify MASTER and SLAVE ISERDESE2 share the same LIOI3 tile at Y0 and Y1.
+    // MASTER and SLAVE ISERDESE2 share one I/O tile, one site apart (G150).
     assert_eq!(placed.serdes[0].tile, placed.serdes[1].tile);
     let (_, ym) = parse_site_xy(&placed.serdes[0].site).unwrap();
     let (_, ys) = parse_site_xy(&placed.serdes[1].site).unwrap();
     assert_eq!(ys, ym + 1);
+
+    // G150: every I/O cell's tile is the tile the device says holds its site,
+    // and no name is built from a coordinate. `LIOI3_X0Y<n>` is not a tile on
+    // any of these parts -- the I/O tiles are LIOI3_SING_X0Y0,
+    // RIOI3_X43Y3, ... -- so any such name is fabricated.
+    let mut io_cells: Vec<(&str, &str)> = Vec::new();
+    for d in &placed.iodelays {
+        io_cells.push((d.site.as_str(), d.tile.as_str()));
+    }
+    for d in &placed.ioddrs {
+        io_cells.push((d.site.as_str(), d.tile.as_str()));
+    }
+    for d in &placed.serdes {
+        io_cells.push((d.site.as_str(), d.tile.as_str()));
+    }
+    assert!(!io_cells.is_empty(), "the design has I/O cells to check");
+    for (site, tile) in &io_cells {
+        // The site is in the tile we reported, per the device database.
+        let dev = backend.device();
+        let found = dev
+            .site_by_name(site)
+            .and_then(|(ti, _)| dev.tile(ti))
+            .map(|t| t.name.clone());
+        assert_eq!(found.as_deref(), Some(*tile), "{site} is not in {tile}");
+    }
 
     let routed = backend.route(&placed).unwrap();
     let bs = backend.bitstream(&routed).unwrap();
