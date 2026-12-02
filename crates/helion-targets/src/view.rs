@@ -326,6 +326,44 @@ pub fn congestion_level(grid: &BTreeMap<(u32, u32), (u32, u32)>, threshold_pct: 
     Some(best)
 }
 
+/// [`congestion_level`] on Vivado's window grid: a window of side `2^l`
+/// starts at an `x` that is a multiple of `2^l` and at a row, counted down
+/// from the top row of the grid, that is a multiple of `2^l`; a window at
+/// the die edge keeps only its tiles on the die. On Vivado's own routing of
+/// hotspot.sv this puts the windows where Vivado's routed table does
+/// (`X32..X39` for the 200-accumulator run, `X52..X55, Y2..Y5` for 280).
+pub fn congestion_level_aligned(grid: &BTreeMap<(u32, u32), (u32, u32)>, threshold_pct: f32, max_level: u8) -> Option<(u8, f32, (u32, u32, u32, u32))> {
+    let pct = |u: u64, c: u64| if c == 0 { 0.0 } else { 100.0 * u as f32 / c as f32 };
+    let hottest = grid
+        .iter()
+        .filter(|(_, v)| v.1 > 0)
+        .map(|(&(x, y), &(u, c))| (pct(u as u64, c as u64), (x, y, x, y)))
+        .max_by(|a, b| a.0.total_cmp(&b.0))?;
+    let w = grid.keys().map(|k| k.0).max()? as usize + 1;
+    let top = grid.keys().map(|k| k.1).max()? as usize;
+    let mut best = (0u8, hottest.0, hottest.1);
+    for l in 1..=max_level {
+        let n = 1usize << l;
+        if n > w || n > top + 1 {
+            break;
+        }
+        let mut sums: BTreeMap<(usize, usize), (u64, u64)> = BTreeMap::new();
+        for (&(x, y), &(u, c)) in grid {
+            let e = sums.entry((x as usize / n, (top - y as usize) / n)).or_default();
+            e.0 += u as u64;
+            e.1 += c as u64;
+        }
+        let Some((&(bx, br), &(u, c))) = sums.iter().filter(|(_, v)| v.1 > 0).max_by(|a, b| pct(a.1.0, a.1.1).total_cmp(&pct(b.1.0, b.1.1))) else { break };
+        let p = pct(u, c);
+        if p >= threshold_pct {
+            let (x0, x1) = (bx * n, (bx * n + n - 1).min(w - 1));
+            let (y1, y0) = (top - br * n, top.saturating_sub(br * n + n - 1));
+            best = (l, p, (x0 as u32, y0 as u32, x1 as u32, y1 as u32));
+        }
+    }
+    Some(best)
+}
+
 /// The window threshold, percent of capacity, at which a family's
 /// congestion level counts a window as congested, and why that value.
 ///
@@ -1319,6 +1357,41 @@ mod tests {
         assert_eq!((net("dc").drivers, net("dc").loads), (vec!["u_iob/PAD".to_string()], vec!["dc".to_string()]));
         assert_eq!((net("dc_OBUF").drivers, net("dc_OBUF").loads), (vec!["ff/Q".to_string()], vec!["u_iob/I".to_string()]));
         assert_eq!(n.ports[0].nets, vec!["dc"]);
+    }
+
+    /// Guard (G104): Vivado's window grid: aligned in x from the left and in
+    /// rows from the top, edge windows clipped to the die.
+    #[test]
+    fn aligned_windows_sit_on_vivados_grid() {
+        let mut g = BTreeMap::new();
+        for x in 0..16 {
+            for y in 0..10 {
+                g.insert((x, y), (10, 100));
+            }
+        }
+        // A hot 4x4 block at x 6..9, y 0..3: no aligned 4x4 window holds it
+        // all, so the best aligned windows are 2x2 (x 6..7 and 8..9).
+        for x in 6..10 {
+            for y in 0..4 {
+                g.insert((x, y), (95, 100));
+            }
+        }
+        let (level, pct, win) = congestion_level_aligned(&g, 85.0, 6).unwrap();
+        assert_eq!(level, 1, "{pct} {win:?}");
+        // Rows count down from the top (y 9): 2x2 windows cover y 9..8, ..,
+        // 1..0, so the block's rows 0..3 fall into aligned pairs.
+        assert!(win.0 % 2 == 0 && (9 - win.3) % 2 == 0 && win.2 == win.0 + 1, "{win:?}");
+        // Free windows see the 4x4 block whole.
+        assert_eq!(congestion_level(&g, 85.0, 6).unwrap().0, 2);
+        // An edge window keeps only its tiles on the die: 8x8 windows from
+        // the top cover y 9..2 and 1..-6, the second one clipped to y 1..0.
+        for x in 0..8 {
+            for y in 0..2 {
+                g.insert((x, y), (99, 100));
+            }
+        }
+        let (level, _, win) = congestion_level_aligned(&g, 85.0, 6).unwrap();
+        assert_eq!((level, win.1, win.3), (3, 0, 1), "{win:?}");
     }
 
     #[test]
