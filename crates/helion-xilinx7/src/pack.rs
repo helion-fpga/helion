@@ -981,8 +981,8 @@ pub fn pack(netlist: &Design) -> Result<Packed7, String> {
     prepare_prim_carries(&mut out);
     insert_clock_spine(netlist, &mut out)?;
     insert_input_buffers(netlist, &mut out)?;
-    // Last: general LUT6_2 pairing, behind HELION_PACK_LUT62=1 (off
-    // by default). It sees the final LUT list, including the
+    // Last: general LUT6_2 pairing (HELION_PACK_LUT62=0 turns it
+    // off). It sees the final LUT list, including the
     // pass-through LUTs `prepare_prim_carries` adds.
     pair_lut62(&mut out);
 
@@ -3443,14 +3443,25 @@ fn fracture_adder_luts(packed: &mut Packed7) -> Result<(), String> {
     Ok(())
 }
 
-/// G72: general LUT6_2 pairing is off by default. Enable with
-/// HELION_PACK_LUT62=1. It must stay off until place/route O5
-/// driver-net support (DeepSeek) and emit.rs/x7v O5 support (Claude)
-/// land; with it off, `pack` output is byte-identical to the base.
+/// G72: general LUT6_2 pairing is on by default; HELION_PACK_LUT62=0
+/// turns it off (then `pack` output is byte-identical to the base).
 fn lut62_enabled() -> bool {
-    std::env::var("HELION_PACK_LUT62")
-        .map(|v| v == "1")
-        .unwrap_or(false)
+    lut62_switch(std::env::var("HELION_PACK_LUT62").ok().as_deref())
+}
+
+fn lut62_switch(v: Option<&str>) -> bool {
+    v != Some("0")
+}
+
+/// (host LUT, O5 net) of every general LUT6_2 pair. Carry4 DI duals
+/// (`{name}__o5`, read inside the slice) are not in it: their O5 never
+/// leaves the LUT for a net.
+pub fn paired_o5(packed: &Packed7) -> impl Iterator<Item = (&str, &str)> {
+    packed
+        .lut62_o5
+        .iter()
+        .filter(|(h, o)| **o != format!("{h}__o5"))
+        .map(|(h, o)| (h.as_str(), o.as_str()))
 }
 
 /// Distinct live input nets of a LUT, in pin order.
@@ -3559,8 +3570,8 @@ fn lut62_try_pair(a: &PackedLut, b: &PackedLut) -> Option<(u64, [Option<String>;
     None
 }
 
-/// Pair LUTs into LUT6_2 sites behind HELION_PACK_LUT62=1 (off by
-/// default). Greedy and deterministic: O5 candidates hardest first
+/// Pair LUTs into LUT6_2 sites (on by default, HELION_PACK_LUT62=0
+/// turns it off). Greedy and deterministic: O5 candidates hardest first
 /// (most distinct inputs, then lowest index); each takes the
 /// unpaired O6 host with the fewest distinct inputs that can carry
 /// it (lowest index on ties). A LUT that feeds a carry pin never
@@ -3575,7 +3586,12 @@ fn pair_lut62(packed: &mut Packed7) {
     }
     use std::cmp::Reverse;
     use std::collections::HashMap;
-    // Nets a carry reads: LUTs driving them stay single.
+    // Nets a carry reads: LUTs driving them stay single. So do LUTs a
+    // MUXF selects from (they must sit on O6 of the mux's own slice, and
+    // their letter's xMUX carries the mux output), LUTs on a clock
+    // buffer's input or on the D of a flop that drives one (the clock
+    // period inference reads them as LUTs), and replicated hard-block
+    // drivers (placed alone next to their blocks).
     let mut carry_nets: HashSet<&str> = HashSet::new();
     for c in &packed.carries {
         for n in c.s_nets.iter().flatten().chain(c.di_nets.iter().flatten()) {
@@ -3586,11 +3602,22 @@ fn pair_lut62(packed: &mut Packed7) {
             carry_nets.insert(n.as_str());
         }
     }
+    for m in &packed.muxfs {
+        carry_nets.insert(m.i0_net.as_str());
+        carry_nets.insert(m.i1_net.as_str());
+    }
+    for b in &packed.bufgs {
+        carry_nets.insert(b.in_net.as_str());
+        if let Some(f) = packed.ffs.iter().find(|f| f.q_net == b.in_net) {
+            carry_nets.insert(f.d_net.as_str());
+        }
+    }
     let n = packed.luts.len();
     let inputs: Vec<Vec<String>> = packed.luts.iter().map(lut62_inputs).collect();
     let eligible: Vec<bool> = (0..n)
         .map(|i| {
             !packed.dual_luts.contains(&packed.luts[i].name)
+                && !packed.lone_cells.contains(&packed.luts[i].name)
                 && !carry_nets.contains(packed.luts[i].output_net.as_str())
         })
         .collect();
@@ -4782,8 +4809,8 @@ mod tests {
     }
 
     /// G72: two LUTs that fit one LUT6_2 site pair into one physical
-    /// LUT with HELION_PACK_LUT62=1, and stay two LUTs with the
-    /// switch off (the default). The O6 LUT is the 6-input parity of
+    /// LUT by default, and stay two LUTs with HELION_PACK_LUT62=0.
+    /// The O6 LUT is the 6-input parity of
     /// a..f; the O5 LUT is the 5-input parity of a..e, which is exactly
     /// the O6 function with the sixth input (f, on I5) low, so the
     /// pair is physically realizable in one shared 64-bit INIT.
@@ -4818,15 +4845,14 @@ mod tests {
             d.connect("ob", "u_b", "O");
             d
         };
-        // Switch off (default): two LUTs, byte-identical to the base.
-        unsafe { std::env::remove_var("HELION_PACK_LUT62") };
+        // HELION_PACK_LUT62=0 is the only value that turns pairing off.
+        // (The switch is read through `lut62_switch` so no test writes
+        // the process environment, which other tests read in parallel.)
+        assert!(!lut62_switch(Some("0")));
+        assert!(lut62_switch(None) && lut62_switch(Some("1")));
+        // On by default: one physical LUT.
         let packed = pack(&design()).unwrap();
-        assert_eq!(packed.luts.len(), 2, "switch off must not pair");
-        // Switch on: one physical LUT.
-        unsafe { std::env::set_var("HELION_PACK_LUT62", "1") };
-        let packed = pack(&design()).unwrap();
-        unsafe { std::env::remove_var("HELION_PACK_LUT62") };
-        assert_eq!(packed.luts.len(), 1, "switch on must pair into one LUT6_2");
+        assert_eq!(packed.luts.len(), 1, "pairing must put both into one LUT6_2");
         let lut = &packed.luts[0];
         assert_eq!(lut.name, "u_a");
         assert!(packed.dual_luts.contains("u_a"));
@@ -4883,9 +4909,7 @@ mod tests {
         d.connect("a", "u_b", "I0");
         d.connect("b", "u_b", "I1");
         d.connect("ob", "u_b", "O");
-        unsafe { std::env::set_var("HELION_PACK_LUT62", "1") };
         let packed = pack(&d).unwrap();
-        unsafe { std::env::remove_var("HELION_PACK_LUT62") };
         assert_eq!(packed.luts.len(), 1, "small subset pair must pack");
         let lut = &packed.luts[0];
         assert!(packed.dual_luts.contains("u_a"));
@@ -4936,9 +4960,7 @@ mod tests {
         d.connect("b", "u_b", "I1");
         d.connect("c", "u_b", "I2");
         d.connect("ob", "u_b", "O");
-        unsafe { std::env::set_var("HELION_PACK_LUT62", "1") };
         let packed = pack(&d).unwrap();
-        unsafe { std::env::remove_var("HELION_PACK_LUT62") };
         assert_eq!(packed.luts.len(), 2, "unpairable pair must stay two LUTs");
         assert!(packed.dual_luts.is_empty());
         assert!(packed.lut62_o5.is_empty());

@@ -433,6 +433,9 @@ pub enum FfDSource {
     LutO6,
     /// The same-letter carry sum bit of the same slice (`xFFMUX.XOR`).
     CarryXor,
+    /// The O5 output of the same-letter LUT6_2 of the same slice
+    /// (`xFFMUX.O5`, site-internal; G72).
+    LutO5,
     /// Anything else: routed through the fabric into the letter's bypass
     /// pin (`AX`..`DX`, `xFFMUX.xX`).
     Bypass,
@@ -463,9 +466,44 @@ pub fn ff_d_source(ff: &PlacedFf, placed: &Placed7) -> FfDSource {
                     return FfDSource::LutO6;
                 }
             }
+            if placed.packed.lut62_o5.get(&lut.name) == Some(&pff.d_net) {
+                return FfDSource::LutO5;
+            }
         }
     }
     FfDSource::Bypass
+}
+
+/// Slice outputs `AMUX`..`DMUX` taken by a carry sum or tap, a MUXF7/F8
+/// output or an SRL's MC31, as (site, letter) -> cell. A LUT6_2 whose O5
+/// leaves the slice needs its own letter's xMUX (G72): the placer keeps
+/// paired LUTs off these letters and the router refuses a clash. A carry
+/// letter counts whenever it has a sum or tap (the conservative side).
+pub fn xmux_users(placed: &Placed7) -> HashMap<(String, char), String> {
+    let mut m = HashMap::new();
+    let packed = &placed.packed;
+    for pc in &placed.carries {
+        let Some(c) = packed.carries.iter().find(|c| c.name == pc.name) else { continue };
+        for (j, l) in BEL_LETTERS.iter().enumerate() {
+            if c.o_nets[j].is_some() || c.co_nets[j].is_some() || (j == 3 && c.co_net.is_some()) {
+                m.insert((pc.site.clone(), *l), pc.name.clone());
+            }
+        }
+    }
+    for mx in &placed.muxfs {
+        let l = match mx.bel.as_str() {
+            "F7BMUX" => 'C',
+            "F8MUX" => 'B',
+            _ => 'A',
+        };
+        m.insert((mx.site.clone(), l), mx.name.clone());
+    }
+    for ps in &placed.srls {
+        if packed.srls.iter().any(|s| s.name == ps.name && s.q31_net.is_some()) {
+            m.insert((ps.site.clone(), 'D'), ps.name.clone());
+        }
+    }
+    m
 }
 
 /// Order packed carries into chains by CO-to-CI net linkage (ZB-08).
@@ -952,11 +990,14 @@ pub fn place_with_pools(
     // the SR mode (FFSYNC is slice-wide), so an FF only joins a slice whose
     // FFs have the same set. LUT-only slices have none yet.
     let mut site_ctrl: HashMap<String, CtrlSet> = HashMap::new();
+    // `taken(site, letter)`: that letter's xMUX is in use and the cell
+    // being placed needs it (a LUT6_2 whose O5 leaves the slice).
     let alloc = |used: &mut HashSet<String>,
                      site_bels: &mut HashMap<String, HashSet<char>>,
                      site_tile: &mut HashMap<String, String>,
                      site_ctrl: &mut HashMap<String, CtrlSet>,
                      ctrl: Option<&CtrlSet>,
+                     taken: &dyn Fn(&str, char) -> bool,
                      device: &dyn DeviceQuery|
      -> Result<(String, String, char), String> {
         let mut sites: Vec<&String> = site_bels.keys().collect();
@@ -972,7 +1013,7 @@ pub fn place_with_pools(
             }
             let bels = &site_bels[*site];
             if bels.len() < 4 {
-                if let Some(letter) = BEL_LETTERS.iter().find(|c| !bels.contains(c)) {
+                if let Some(letter) = BEL_LETTERS.iter().find(|c| !bels.contains(c) && !taken(site, **c)) {
                     let tile = site_tile.get(*site).cloned().unwrap_or_default();
                     if let Some(c) = ctrl {
                         site_ctrl.insert((*site).clone(), c.clone());
@@ -1000,7 +1041,7 @@ pub fn place_with_pools(
             }
             let bels = &site_bels[*site];
             if bels.len() < 4 {
-                if let Some(letter) = BEL_LETTERS.iter().find(|c| !bels.contains(c)) {
+                if let Some(letter) = BEL_LETTERS.iter().find(|c| !bels.contains(c) && !taken(site, **c)) {
                     let tile = site_tile.get(*site).cloned().unwrap_or_default();
                     if let Some(c) = ctrl {
                         site_ctrl.insert((*site).clone(), c.clone());
@@ -1088,6 +1129,20 @@ pub fn place_with_pools(
         &mut out.muxfs,
     )?;
 
+    // G72: xMUX outputs already taken, and the host LUT of each O5 net a
+    // flop may pull into its letter (`xFFMUX.O5`) when no flop takes the
+    // host's O6.
+    let xmux_busy = xmux_users(&out);
+    let o6_d: HashSet<&str> = packed.ffs.iter().map(|f| f.d_net.as_str()).collect();
+    let o5_host: HashMap<&str, usize> = crate::pack::paired_o5(packed)
+        .filter_map(|(h, o5)| {
+            let i = packed.luts.iter().position(|l| l.name == h)?;
+            (!o6_d.contains(packed.luts[i].output_net.as_str())).then_some((o5, i))
+        })
+        .collect();
+    let paired: HashSet<&str> = crate::pack::paired_o5(packed).map(|(h, _)| h).collect();
+    let no_xmux = |_: &str, _: char| false;
+    let xmux_taken = |site: &str, l: char| xmux_busy.contains_key(&(site.to_string(), l));
     for (fi, ff) in packed.ffs.iter().enumerate() {
         let _ = fi;
         // Carry-driven FF: same slice and letter as its carry bit, so the
@@ -1124,13 +1179,21 @@ pub fn place_with_pools(
             });
             continue;
         }
-        // Find driving LUT, if any, and not yet placed.
-        let lut_idx = lut_by_output.get(ff.d_net.as_str()).copied().filter(|i| !lut_placed.contains(i));
+        // Find driving LUT (O6, or a host's O5), if any, and not yet placed.
+        let lut_idx = lut_by_output
+            .get(ff.d_net.as_str())
+            .or_else(|| o5_host.get(ff.d_net.as_str()))
+            .copied()
+            .filter(|i| !lut_placed.contains(i));
+        let taken: &dyn Fn(&str, char) -> bool = match lut_idx {
+            Some(li) if paired.contains(packed.luts[li].name.as_str()) => &xmux_taken,
+            _ => &no_xmux,
+        };
         let (tile, site, letter) = if packed.lone_cells.contains(&ff.name) {
             let pref = crate::xdevice::rep_group(&ff.name).and_then(|g| group_centre.get(&g).copied());
             lone(pref, &mut used_sites, &mut site_bels, &mut site_tile)?
         } else {
-            alloc(&mut used_sites, &mut site_bels, &mut site_tile, &mut site_ctrl, Some(&ctrl), device)?
+            alloc(&mut used_sites, &mut site_bels, &mut site_tile, &mut site_ctrl, Some(&ctrl), taken, device)?
         };
         site_bels.get_mut(&site).unwrap().insert(letter);
         if let Some(li) = lut_idx {
@@ -1176,11 +1239,12 @@ pub fn place_with_pools(
             });
             continue;
         }
+        let taken: &dyn Fn(&str, char) -> bool = if paired.contains(lut.name.as_str()) { &xmux_taken } else { &no_xmux };
         let (tile, site, letter) = if packed.lone_cells.contains(&lut.name) {
             let pref = crate::xdevice::rep_group(&lut.name).and_then(|g| group_centre.get(&g).copied());
             lone(pref, &mut used_sites, &mut site_bels, &mut site_tile)?
         } else {
-            alloc(&mut used_sites, &mut site_bels, &mut site_tile, &mut site_ctrl, None, device)?
+            alloc(&mut used_sites, &mut site_bels, &mut site_tile, &mut site_ctrl, None, taken, device)?
         };
         site_bels.get_mut(&site).unwrap().insert(letter);
         out.luts.push(PlacedLut {
@@ -2298,6 +2362,94 @@ mod tests {
         assert_eq!(placed.ffs[0].bel, "AFF");
         assert!(placed.iobs.iter().any(|i| i.site == "IOB_X0Y0"));
         assert!(placed.iobs.iter().any(|i| i.site == "IOB_X0Y1"));
+    }
+
+    fn lut(name: &str, input: &str, out: &str) -> PackedLut {
+        PackedLut { name: name.into(), init: 2, input_nets: [Some(input.into()), None, None, None, None, None], output_net: out.into() }
+    }
+
+    /// G72: a LUT6_2 whose O5 leaves its slice needs its own letter's
+    /// xMUX. An SRL whose Q31 leaves on DMUX sits on A of the one SLICEM;
+    /// two plain LUTs fill B and C, and the next LUT lands on D -- unless
+    /// it is a paired host, which the placer then puts in another slice.
+    #[test]
+    fn paired_lut_keeps_off_an_xmux_another_cell_drives() {
+        struct SrlDevice;
+        impl DeviceQuery for SrlDevice {
+            fn iob_site_for_pin(&self, pin: &str) -> Option<(String, String)> {
+                FakeDevice.iob_site_for_pin(pin)
+            }
+            fn bufg_site(&self) -> Option<(String, String)> {
+                FakeDevice.bufg_site()
+            }
+            fn ramb_site(&self) -> Option<(String, String)> {
+                FakeDevice.ramb_site()
+            }
+            fn dsp_site(&self) -> Option<(String, String)> {
+                FakeDevice.dsp_site()
+            }
+            fn tile_xy(&self, tile: &str) -> Option<(i32, i32)> {
+                FakeDevice.tile_xy(tile)
+            }
+            fn slice_near(&self, x: i32, y: i32, used: &HashSet<String>) -> Option<(String, String)> {
+                FakeDevice.slice_near(x, y, used)
+            }
+            fn slice_above(&self, site: &str, used: &HashSet<String>) -> Option<(String, String)> {
+                FakeDevice.slice_above(site, used)
+            }
+            fn anchor_slice(&self, site: &str, used: &HashSet<String>) -> Option<(String, String)> {
+                FakeDevice.anchor_slice(site, used)
+            }
+            fn all_slices(&self) -> Vec<(String, String, i32, i32)> {
+                vec![("CLBLM_L_X2Y0".into(), "SLICE_X2Y0".into(), 2, 0)]
+            }
+            fn slicem_sites(&self) -> HashSet<String> {
+                ["SLICE_X2Y0".to_string()].into()
+            }
+        }
+        let mut packed = Packed7 {
+            luts: vec![lut("p1", "x", "n1"), lut("p2", "x", "n2"), lut("h", "x", "nh")],
+            srls: vec![crate::pack::PackedSrl {
+                name: "s0".into(), kind: SrlKind::Srlc32e, init: 0, clk_net: "clk".into(), ce_net: Some("ce".into()),
+                d_net: "sd".into(), addr_nets: Default::default(), q_net: "sq".into(), q31_net: Some("sq31".into()), is_clk_inverted: false,
+            }],
+            ..Default::default()
+        };
+        let at = |p: &Placed7, n: &str| p.luts.iter().find(|l| l.name == n).map(|l| (l.site.clone(), l.bel.clone())).unwrap();
+        // Unpaired, `h` is just the next LUT: D of the SRL slice.
+        let placed = place(&packed, &SrlDevice).unwrap();
+        assert_eq!(xmux_users(&placed).get(&("SLICE_X2Y0".to_string(), 'D')).map(String::as_str), Some("s0"));
+        assert_eq!(at(&placed, "h"), ("SLICE_X2Y0".into(), "D6LUT".into()));
+        // Paired, its O5 would need DMUX, which the SRL's Q31 has.
+        packed.dual_luts.insert("h".into());
+        packed.lut62_o5.insert("h".into(), "nh5".into());
+        let placed = place(&packed, &SrlDevice).unwrap();
+        assert_eq!(at(&placed, "p2"), ("SLICE_X2Y0".into(), "C6LUT".into()));
+        assert_ne!(at(&placed, "h").0, "SLICE_X2Y0");
+    }
+
+    /// G72: a flop on a host's O5 net (and no flop on its O6) takes the
+    /// host into its own letter and reads O5 inside the slice; with a flop
+    /// on O6 as well, that flop keeps the host and the O5 flop goes
+    /// through the fabric.
+    #[test]
+    fn flop_on_an_o5_net_takes_its_host_letter() {
+        let ff = |name: &str, d: &str| PackedFf {
+            name: name.into(), d_net: d.into(), q_net: format!("{name}_q"), clk_net: "clk".into(),
+            ce_net: None, sr_net: None, init: false, srval: false, sr_async: false,
+        };
+        let mut packed = Packed7 { luts: vec![lut("h", "x", "nh")], ffs: vec![ff("f5", "nh5")], ..Default::default() };
+        packed.dual_luts.insert("h".into());
+        packed.lut62_o5.insert("h".into(), "nh5".into());
+        let placed = place(&packed, &FakeDevice).unwrap();
+        let (l, f) = (&placed.luts[0], &placed.ffs[0]);
+        assert_eq!((&l.site, &l.bel[..1]), (&f.site, &f.bel[..1]));
+        assert_eq!(ff_d_source(f, &placed), FfDSource::LutO5);
+
+        packed.ffs.push(ff("f6", "nh"));
+        let placed = place(&packed, &FakeDevice).unwrap();
+        let src = |n: &str| ff_d_source(placed.ffs.iter().find(|f| f.name == n).unwrap(), &placed);
+        assert_eq!((src("f6"), src("f5")), (FfDSource::LutO6, FfDSource::Bypass));
     }
 
     #[test]
