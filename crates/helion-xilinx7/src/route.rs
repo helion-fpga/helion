@@ -554,6 +554,13 @@ pub fn route(placed: &Placed7, device: &dyn RouteQuery) -> Result<Routed7, Strin
     for ddr in &packed.ioddrs {
         let site = ioddr_site.get(ddr.name.as_str()).copied().unwrap_or("");
         add_ep(ddr.c_net.clone(), site.to_string(), "CLK", false);
+        // G150: an ODDR drives its Q into the pad's OBUF, so Q is a driver.
+        // Without it the net from Q to the IOB has no driver at all.
+        if let Some(n) = &ddr.q_net {
+            if !ddr.is_input {
+                add_ep(n.clone(), site.to_string(), "OQ", true);
+            }
+        }
     }
     for ser in &packed.serdes {
         let site = serdes_site.get(ser.name.as_str()).copied().unwrap_or("");
@@ -1441,10 +1448,16 @@ fn route_net(
                 // No graph router (unit-test fakes): the fixed spine recipe.
                 None => return Ok(RouteKind::ClockSpine),
                 Some(None) => {
-                    // The device graph has no clock path to this pin (an
-                    // incomplete database for the part): fixed recipe.
-                    eprintln!("route: clock `{net}` has no graph path to {}.{}; using the fixed spine recipe", load.site, load.pin);
-                    return Ok(RouteKind::ClockSpine);
+                    // G150: name the buffer and both sides of the split. A
+                    // BUFIO/BUFR clocks only the I/O logic of its own clock
+                    // region, so one buffer feeding loads in two regions is a
+                    // design request the hardware cannot meet. Vivado refuses
+                    // it the same way and never adds the second buffer on the
+                    // user's behalf; neither do we.
+                    return Err(format!(
+                        "route: `{}` (at {}) cannot clock {}.{}: the buffer only reaches I/O logic in its own clock region, and this load is in another. Split the clock across one BUFIO/BUFR per region -- Helion will not add the extra buffer to your netlist. (Before this was an error the clock was silently left open.)",
+                        net, driver.site, load.site, load.pin
+                    ));
                 }
                 Some(Some((pips, arr))) => {
                     for (p, (sa, da)) in pips.iter().zip(&arr) {
@@ -1958,6 +1971,109 @@ mod tests {
         }
         let err = route(&placed_two_site(), &NoRoute).unwrap_err();
         assert!(err.contains("n1"), "got: {err}");
+    }
+
+    /// G151: a clock the device graph cannot reach a pin for is an error.
+    ///
+    /// The clock path used to fall back to `RouteKind::ClockSpine` when
+    /// `route_fast` answered "asked, and there is no path" -- printing a
+    /// warning and carrying on. The result was a design that reported itself
+    /// routed while nothing connected its clock to the load: the load is
+    /// clocked by nothing, and on the board the design is simply dead. An
+    /// incomplete or unreachable clock path has to stop the build.
+    ///
+    /// A device with *no* graph router at all (`route_fast` returns `None`)
+    /// is a different case: the unit-test fakes have none, and the fixed
+    /// spine recipe is the only answer they can give, so that stays.
+    /// G150: one BUFIO/BUFR feeding I/O logic in another clock region is a
+    /// design error, not something to paper over.
+    ///
+    /// A BUFIO clocks only the I/O logic of its own region. Vivado refuses
+    /// such a design and does not add a second buffer for the user; Helion
+    /// must refuse too, naming the buffer, so the fix is visible in the
+    /// netlist rather than hidden in placement.
+    #[test]
+    fn a_buffer_that_cannot_reach_its_load_is_refused() {
+        struct SplitRegion;
+        impl RouteQuery for SplitRegion {
+            fn pips_from(&self, _: &str, _: &str) -> Vec<(String, String, bool)> { vec![] }
+            fn node_wires(&self, _: &str, _: &str) -> Vec<(String, String)> { vec![] }
+            fn site_pin_wire(&self, s: &str, _: &str) -> Option<(String, String)> {
+                Some(("CLB_X0".into(), s.to_string()))
+            }
+            fn wire_for_site_pin(&self, s: &str, _: &str) -> Vec<(String, String)> {
+                vec![("CLB_X1".into(), s.to_string())]
+            }
+            fn is_clock_net(&self, _: &str) -> bool { true }
+            fn route_fast(
+                &self,
+                _src: (&str, &str),
+                _tree: &[(String, String, u32)],
+                _sinks: &[(String, String)],
+                _opts: RouteOpts,
+                _net: &str,
+                _claimed: &HashMap<(String, String), String>,
+            ) -> Option<Option<(Vec<RoutedPip>, Vec<(u32, u32)>)>> {
+                // Asked, and the load is out of this buffer's region.
+                Some(None)
+            }
+            fn bufg_tieoff_pips(&self, _: &str) -> Result<BufgTieoff, String> {
+                Ok(BufgTieoff::default())
+            }
+            fn bufg_spine(&self, _: &str) -> Result<BufgSpine, String> {
+                Ok(BufgSpine::default())
+            }
+        }
+        let err = route(&placed_two_site(), &SplitRegion).unwrap_err();
+        // The message says which side clocks, that the load is in another
+        // region, and that no buffer is added on the user's behalf.
+        assert!(err.contains("clock"), "the error names the clock: {err}");
+        assert!(err.contains("region"), "the error explains the region rule: {err}");
+        assert!(
+            err.contains("will not add"),
+            "the error says no buffer is inserted: {err}"
+        );
+    }
+
+    #[test]
+    fn a_clock_with_no_graph_path_is_refused() {
+        // The graph has a source wire for the driver, but no route to the
+        // load: exactly the case that used to go silent.
+        struct NoClockPath;
+        impl RouteQuery for NoClockPath {
+            fn pips_from(&self, _: &str, _: &str) -> Vec<(String, String, bool)> { vec![] }
+            fn node_wires(&self, _: &str, _: &str) -> Vec<(String, String)> { vec![] }
+            fn site_pin_wire(&self, s: &str, _: &str) -> Option<(String, String)> {
+                Some(("CLB_X0".into(), s.to_string()))
+            }
+            fn wire_for_site_pin(&self, s: &str, _: &str) -> Vec<(String, String)> {
+                vec![("CLB_X1".into(), s.to_string())]
+            }
+            fn is_clock_net(&self, _: &str) -> bool { true }
+            fn route_fast(
+                &self,
+                _src: (&str, &str),
+                _tree: &[(String, String, u32)],
+                _sinks: &[(String, String)],
+                _opts: RouteOpts,
+                _net: &str,
+                _claimed: &HashMap<(String, String), String>,
+            ) -> Option<Option<(Vec<RoutedPip>, Vec<(u32, u32)>)>> {
+                // Asked, and there is no path.
+                Some(None)
+            }
+            fn bufg_tieoff_pips(&self, _: &str) -> Result<BufgTieoff, String> {
+                Ok(BufgTieoff::default())
+            }
+            fn bufg_spine(&self, _: &str) -> Result<BufgSpine, String> {
+                Ok(BufgSpine::default())
+            }
+        }
+        let err = route(&placed_two_site(), &NoClockPath).unwrap_err();
+        // It names the net and the load, so the failure is actionable.
+        assert!(err.contains("n1"), "the error names the net: {err}");
+        assert!(err.contains("IOB_X1.O"), "the error names the load: {err}");
+        assert!(err.contains("cannot clock"), "the error names the failure: {err}");
     }
 
     #[test]

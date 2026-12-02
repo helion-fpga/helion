@@ -21,6 +21,16 @@ pub(crate) fn parse_slice_xy(site: &str) -> Option<(i32, i32)> {
     Some((xs.parse().ok()?, ys.parse().ok()?))
 }
 
+/// The `(x, y)` of any site whose name ends in `X<x>Y<y>`, whatever the
+/// prefix: `ILOGIC_X1Y68`, `IOB_X1Y68`, `IDELAY_X1Y68`. [`parse_slice_xy`]
+/// deliberately accepts `SLICE_X` only, because the slice grid must not take
+/// an I/O site; I/O placement needs the general form.
+pub(crate) fn parse_site_xy_generic(site: &str) -> Option<(i32, i32)> {
+    let (_, rest) = site.rsplit_once("_X")?;
+    let (xs, ys) = rest.split_once('Y')?;
+    Some((xs.parse().ok()?, ys.parse().ok()?))
+}
+
 /// The group id of a replicated hard-block driver copy, from its `_rep{g}`
 /// suffix written by `pack::replicate_hard_block_drivers`. `None` for any
 /// other cell. Used to place a copy near the RAMs/DSPs its group feeds (G60).
@@ -1080,6 +1090,13 @@ impl<'a> DeviceQuery for XDevice<'a> {
         self.device
             .package_pin(pin)
             .map(|p| (p.tile.clone(), p.site.clone()))
+    }
+    /// G150: the I/O logic that serves a pad. The site keeps the pad's X and
+    /// Y and changes prefix; the tile is whatever the device puts it in.
+    fn io_logic_site(&self, iob_site: &str, prefix: &str) -> Option<(String, String)> {
+        let (x, y) = parse_site_xy_generic(iob_site)?;
+        self.site_tile(&format!("{prefix}_X{x}Y{y}"))
+            .map(|(tile, site)| (tile, site))
     }
 
     fn bufg_site(&self) -> Option<(String, String)> {
