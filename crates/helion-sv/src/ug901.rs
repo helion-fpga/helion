@@ -1555,19 +1555,36 @@ enum WholeMulForm<'a> {
         /// cascaded-DSP step too, so the form must lower to LUTs.
         ops_plain: bool,
     },
+    /// A data mux over a whole-RHS multiply form: `sel ? <form> : 0`
+    /// (`taken` true) or `sel ? 0 : <form>` (`taken` false). The DSP
+    /// emitter cannot wire the mux (it would drop the select), so this
+    /// form is always inexact for DSP purposes and lowers to LUTs: the
+    /// form to a temp bus, then a per-bit AND with the select (which
+    /// is `sel ? bit : 0`, or `!sel ? bit : 0` when `taken` is false).
+    /// The gate (`is_mac_rhs`) refuses Mux roots, so a wide form never
+    /// reaches a DSP that would drop the select; the LUT emitter is
+    /// exact for it. Without this arm the matcher returns None, the
+    /// module caps on the mux-wrapped MAC itself, and the cap path
+    /// drops the assignment instead of lowering it (G128 residual).
+    Mux {
+        sel: &'a RExpr<'a>,
+        taken: bool,
+        inner: Box<WholeMulForm<'a>>,
+    },
 }
 
 impl<'a> WholeMulForm<'a> {
     /// True when any product in the form belongs on a DSP.
     fn uses_dsp(&self) -> bool {
-        match *self {
-            WholeMulForm::Bare { wa, wb, .. } => mul_uses_dsp(wa, wb),
+        match self {
+            WholeMulForm::Bare { wa, wb, .. } => mul_uses_dsp(*wa, *wb),
             WholeMulForm::Mac { wa, wb, .. } | WholeMulForm::Sub { wa, wb, .. } => {
-                mul_uses_dsp(wa, wb)
+                mul_uses_dsp(*wa, *wb)
             }
             WholeMulForm::SumProd {
                 wa0, wb0, wa1, wb1, ..
-            } => mul_uses_dsp(wa0, wb0) || mul_uses_dsp(wa1, wb1),
+            } => mul_uses_dsp(*wa0, *wb0) || mul_uses_dsp(*wa1, *wb1),
+            WholeMulForm::Mux { inner, .. } => inner.uses_dsp(),
         }
     }
 
@@ -1588,6 +1605,10 @@ impl<'a> WholeMulForm<'a> {
             } => !*ops_plain || !*c_plain,
             WholeMulForm::Sub { .. } => true,
             WholeMulForm::SumProd { ops_plain, .. } => !*ops_plain,
+            // The DSP emitter cannot wire the mux at all (it would drop
+            // the select), so a mux-wrapped form is always inexact for
+            // DSP purposes and lowers to LUTs, whatever the inner form.
+            WholeMulForm::Mux { .. } => true,
         }
     }
 }
@@ -1739,6 +1760,60 @@ fn match_whole_mul_form<'a>(
             }
             Some(WholeMulForm::Sub { a, b, wa, wb, c, wc })
         }
+        // G128 residual: a data mux over a whole-RHS multiply form,
+        // `sel ? <form> : 0` (or the swapped `sel ? 0 : <form>`). One
+        // arm must be Const 0 and the other a whole-mul form; the
+        // select must be a 1-bit signal the emitter can wire by name.
+        // Without this arm the module caps on the mux-wrapped MAC
+        // itself and the cap path drops the assignment instead of
+        // lowering it.
+        RExpr::Mux(sel, taken, untaken) => {
+            let is_zero = |e: &RExpr<'_>| {
+                matches!(e, RExpr::Const { val, .. } if *val == 0)
+            };
+            let (form_e, taken) = if is_zero(untaken) {
+                (taken, true)
+            } else if is_zero(taken) {
+                (untaken, false)
+            } else {
+                return None;
+            };
+            let sel_net = mux_sel_net(sel, wmap);
+            if sel_net.is_none() {
+                return None;
+            }
+            let inner = match_whole_mul_form(form_e, rtl, wmap, out_w);
+            let inner = inner?;
+            Some(WholeMulForm::Mux {
+                sel,
+                taken,
+                inner: Box::new(inner),
+            })
+        }
+        _ => None,
+    }
+}
+
+/// The net name for a 1-bit mux select the emitter can wire by name:
+/// a 1-bit signal, or one bit of a wider signal. Anything else (a
+/// computed select, a wide signal used as a boolean) is not a Mux form.
+fn mux_sel_net(e: &RExpr<'_>, wmap: &HashMap<&str, usize>) -> Option<String> {
+    match e {
+        RExpr::Ident(s) => {
+            if wmap.get(s).copied().unwrap_or(0) == 1 {
+                Some(s.to_string())
+            } else {
+                None
+            }
+        }
+        RExpr::Bit(s, i) => {
+            let w = wmap.get(s).copied().unwrap_or(0);
+            if *i < w {
+                Some(bit_name(s, w, *i))
+            } else {
+                None
+            }
+        }
         _ => None,
     }
 }
@@ -1827,6 +1902,51 @@ fn emit_whole_mul_form(
                 clk_opt,
             )
         }
+        // G128 residual: a data mux over a whole-RHS multiply form. The
+        // inner form goes to a temp bus (combinational, never
+        // registered: the register, if any, is on the mux output below),
+        // then each bit is ANDed with the select (`sel ? bit : 0`, or
+        // `!sel ? bit : 0` when the form is the untaken arm). A clocked
+        // (NBA) mux registers the mux output once, like the DSP PREG.
+        WholeMulForm::Mux { sel, taken, inner } => {
+            let Some(sel_net) = mux_sel_net(sel, wmap) else {
+                return false;
+            };
+            let tmp = format!("u_mux_{lhs}");
+            if !emit_whole_mul_form(d, rtl, inner, wmap, &tmp, out_w, None, tag) {
+                return false;
+            }
+            // `sel ? bit : 0` is a 2-input AND; `sel ? 0 : bit` is
+            // `!sel & bit` (init 0x4444...).
+            let init: u64 = if *taken {
+                0x8888_8888_8888_8888
+            } else {
+                0x4444_4444_4444_4444
+            };
+            for k in 0..out_w {
+                let tnet = bit_name(&tmp, out_w, k);
+                let cell = format!("u_mux_{lhs}_{k}");
+                d.add_cell(&cell, CellKind::Lut6 { init });
+                let _ = d.dont_touch(&cell);
+                d.connect(&sel_net, &cell, "I0");
+                d.connect(&tnet, &cell, "I1");
+                match clk_opt {
+                    None => {
+                        d.connect(&bit_name(lhs, out_w, k), &cell, "O");
+                    }
+                    Some(clk) => {
+                        let mnet = format!("u_muxm_{lhs}_{k}");
+                        d.connect(&mnet, &cell, "O");
+                        let ff = format!("u_mux_ff_{lhs}_{k}");
+                        d.add_cell(&ff, CellKind::Hff);
+                        d.connect(clk, &ff, "CLK");
+                        d.connect(&mnet, &ff, "D");
+                        d.connect(&bit_name(lhs, out_w, k), &ff, "Q");
+                    }
+                }
+            }
+            true
+        }
     }
 }
 
@@ -1862,7 +1982,8 @@ pub(crate) fn whole_mul_form_eligible(
     ) {
         return false;
     }
-    match_whole_mul_form(rhs, rtl, wmap, out_w).is_some()
+    let m = match_whole_mul_form(rhs, rtl, wmap, out_w);
+    m.is_some()
 }
 
 /// Try to lower one NBA/assign RHS as a small whole-RHS multiply form in
