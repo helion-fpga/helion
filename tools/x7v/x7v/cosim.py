@@ -43,6 +43,22 @@ def parse_xdc(path: str) -> tuple[dict[str, str], set[str]]:
     return pins, clocks
 
 
+def parse_pulls(path: str) -> dict[str, str]:
+    """{port_bit: "H" | "L"}: ports the XDC gives a pull-up or pull-down."""
+    pulls: dict[str, str] = {}
+    for raw in open(path).read().splitlines():
+        line = raw.split("#", 1)[0]
+        up = re.search(r"\bPULLUP\s+(true|1|yes)\b|\bPULLTYPE\s+PULLUP\b", line, re.I)
+        down = re.search(r"\bPULLDOWN\s+(true|1|yes)\b|\bPULLTYPE\s+PULLDOWN\b", line, re.I)
+        if not (up or down):
+            continue
+        for m in re.finditer(r"get_ports\s+(\{([^}]*)\}|\"([^\"]*)\"|([^\s\]]+))", line):
+            body = m.group(2) if m.group(2) is not None else (m.group(3) if m.group(3) is not None else m.group(4))
+            for n in body.split():
+                pulls[_norm(n)] = "H" if up else "L"
+    return pulls
+
+
 def _norm(port: str) -> str:
     return port.strip().strip('"')
 
@@ -165,7 +181,7 @@ def _vhdl_sig(p: Port) -> str:
 
 
 def vhdl_tb(top: str, ports: list[Port], clock: str | None, in_bits: list[str], out_bits: list[str],
-            stim: str, trace: str) -> str:
+            stim: str, trace: str, pulls: dict[str, str] | None = None) -> str:
     sigs = "\n".join(f"  signal {p.name} : {_vhdl_sig(p)}{' := ' + repr('0') if p.direction == 'in' and p.width is None else ''};" for p in ports)
     sigs = sigs.replace("'0'", "'0'")
     pmap = ", ".join(f"{p.name} => {p.name}" for p in ports)
@@ -179,6 +195,8 @@ def vhdl_tb(top: str, ports: list[Port], clock: str | None, in_bits: list[str], 
         outs.append(f"      write(o, to_ch({nm}));")
     clk_low = f"      {clock} <= '0';" if clock else ""
     clk_high = f"      {clock} <= '1';" if clock else ""
+    # The board's pull resistors: a weak driver on the pad, as the XDC sets.
+    weak = "\n".join(f"  {b.replace('[', '(').replace(']', ')')} <= '{v}';" for b, v in sorted((pulls or {}).items()) if b in out_bits)
     return f"""library ieee;
 use ieee.std_logic_1164.all;
 use std.textio.all;
@@ -200,6 +218,7 @@ architecture sim of tb is
   end function;
 begin
   dut: entity work.{top} port map ({pmap});
+{weak}
   process
     file fi : text open read_mode is "{stim}";
     file fo : text open write_mode is "{trace}";
@@ -287,7 +306,7 @@ endmodule
 
 
 def rtl_verilog_tb(top: str, ports: list["Port"], clock: str | None, in_bits: list[str], out_bits: list[str],
-                   n_cycles: int, stim: str, trace: str) -> str:
+                   n_cycles: int, stim: str, trace: str, pulls: dict[str, str] | None = None) -> str:
     decl, conn, drive, sample = [], [], [], []
     for p in ports:
         w = "" if p.width is None else f"[{p.hi}:{p.lo}] "
@@ -296,6 +315,9 @@ def rtl_verilog_tb(top: str, ports: list["Port"], clock: str | None, in_bits: li
         else:
             decl.append(f"wire {w}{p.name};")
         conn.append(f".{p.name}({p.name})")
+    for b, v in sorted((pulls or {}).items()):
+        if b in out_bits:
+            decl.append(f"{'pullup' if v == 'H' else 'pulldown'} ({b});")
     n = max(1, len(in_bits))
     # A pin of an instance (the PS7 stub's "ps7.FCLKCLK[0]") is reached through the top.
     ref = lambda b: f"dut.{b}" if "." in b else b
@@ -415,7 +437,9 @@ def run(workdir: str, rtl_files: list[str], top: str, xdc: str, netlist_v: str,
     if clock is None and ps:
         clock = f"{ps.inst}.FCLKCLK[0]"
     in_bits = [b for p in ports if p.direction == "in" for b in p.bits() if b != clock]
-    out_bits = [b for p in ports if p.direction == "out" for b in p.bits()]
+    # An inout port is compared as an output (its z when released reads the pull).
+    out_bits = [b for p in ports if p.direction in ("out", "inout") for b in p.bits()]
+    pulls = parse_pulls(xdc)
     if ps:
         pin_of = {**pin_of, **ps.pin_of}
         in_bits += [b for b in ps.out_bits if b != clock]
@@ -451,10 +475,10 @@ def run(workdir: str, rtl_files: list[str], top: str, xdc: str, netlist_v: str,
     net_trace = os.path.join(workdir, "net.trace")
     if is_verilog(rtl_files):
         open(os.path.join(workdir, "tb_rtl.v"), "w").write(
-            rtl_verilog_tb(top, ports, clock, in_bits, out_bits, cycles, stim, rtl_trace))
+            rtl_verilog_tb(top, ports, clock, in_bits, out_bits, cycles, stim, rtl_trace, pulls))
     else:
         open(os.path.join(workdir, "tb.vhd"), "w").write(
-            vhdl_tb(top, ports, clock, in_bits, out_bits, stim, rtl_trace))
+            vhdl_tb(top, ports, clock, in_bits, out_bits, stim, rtl_trace, pulls))
     open(os.path.join(workdir, "tb.v"), "w").write(
         verilog_tb(pin_of, ports_in, ports_out, pin_of.get(clock) if clock else None,
                    in_bits, out_bits, cycles, stim, net_trace))
@@ -489,6 +513,18 @@ def run(workdir: str, rtl_files: list[str], top: str, xdc: str, netlist_v: str,
             res.log = "\n".join(logs)
             raise RuntimeError(f"RTL iverilog failed:\n{res.log[-3000:]}")
     else:
+        if any(re.search(r"\blibrary\s+unisim\b", open(f).read(), re.I) for f in rtl_files):
+            # UNISIM primitives (PLLE2_BASE, ODDR, BUFG): x7v's shims, on the
+            # netlist side's clock model (mmcm.VHDL_PRIMS).
+            from . import mmcm
+            prims = os.path.join(workdir, "x7v_unisim.vhd")
+            open(prims, "w").write(mmcm.VHDL_PRIMS)
+            r = subprocess.run(["nvc", "--std=2008", "--work", f"unisim:{workdir}/unisim", "-a", prims],
+                               capture_output=True, text=True, cwd=workdir)
+            logs.append(r.stdout + r.stderr)
+            if r.returncode != 0:
+                res.log = "\n".join(logs)
+                raise RuntimeError(f"nvc (unisim shims) failed:\n{res.log[-3000:]}")
         r = subprocess.run(["nvc", "--std=2008", "-L", workdir, "--work", f"work:{workdir}/work", "-a", *rtl_files,
                             os.path.join(workdir, "tb.vhd"), "-e", "tb", "-r"],
                            capture_output=True, text=True, cwd=workdir)

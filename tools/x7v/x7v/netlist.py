@@ -583,17 +583,25 @@ def model_iob(x: Extractor, s: Site, nl: Netlist):
     is_out = any(".DRIVE." in f for f in F) and not any(f.endswith(".IN_ONLY") for f in F)
     pull = "UP" if "PULLTYPE.PULLUP" in F else "DOWN" if "PULLTYPE.PULLDOWN" in F else "KEEPER" if "PULLTYPE.KEEPER" in F else "NONE"
     nl.lines.append(f"// {s.name} ({s.stype}) pad {pin} in={is_in} out={is_out} pull={pull}")
-    if is_in:
+    # A released pad (T = 1) reads its pull resistor: the open-drain I2C
+    # line idles high on PULLUP (G172). Nothing outside drives the pad.
+    released = {"UP": "1'b1", "DOWN": "1'b0"}.get(pull, "1'bz")
+    pad = None
+    if is_out:
+        o = x.inp(s, "O", "output data")
+        t = x.inp(s, "T", "output tristate", matters=False)
+        pad = f"(({t}) === 1'b0 ? ({o}) : {released})"
+        nl.ports_out[pin] = pad
+        if t != "1'b0" and not t.startswith("s_"):
+            x.warnings.append(f"{s.name} ({pin}): output tristate resolves to {t}")
+    if is_in and pad is not None:
+        # Bidirectional: the input reads the pad this IOB drives (or its pull).
+        nl.lines.append(f"wire {n('I')} = {pad};")
+    elif is_in:
         nl.ports_in[pin] = n("PAD")
         nl.lines.append(f"wire {n('I')} = {n('PAD')};")
     else:
         nl.lines.append(f"wire {n('I')} = 1'bx;")
-    if is_out:
-        o = x.inp(s, "O", "output data")
-        t = x.inp(s, "T", "output tristate", matters=False)
-        nl.ports_out[pin] = f"(({t}) === 1'b0 ? ({o}) : 1'bz)"
-        if t != "1'b0" and not t.startswith("s_"):
-            x.warnings.append(f"{s.name} ({pin}): output tristate resolves to {t}")
     if not is_in and not is_out and F:
         x.warnings.append(f"{s.name} ({pin}): configured but neither input nor output: {sorted(F)}")
 
@@ -611,10 +619,35 @@ def model_ilogic(x: Extractor, s: Site, nl: Netlist):
 def model_ologic(x: Extractor, s: Site, nl: Netlist):
     F = s.features
     n = lambda pin: sig(s.name, pin)
-    bad = [f for f in F if f.startswith(("OSERDES.IN_USE", "ODDR", "OSERDES.DATA_RATE_OQ", "TDDR"))]
+    # An output ODDR (G172 plasma, Vivado's feature set: ODDR_TDDR.IN_USE,
+    # DATA_RATE_OQ.DDR, ZINV_CLK, ZINIT_OQ, SRTYPE, SAME_EDGE when set), as
+    # unisim's ODDR: Q takes D1 on the rising clock edge and D2 on the
+    # falling one (SAME_EDGE: D2 is sampled on the rising edge too). The
+    # OCE and SR pins are not modelled: tied (unrouted) is required.
+    oddr = "ODDR_TDDR.IN_USE" in F and "OSERDES.DATA_RATE_OQ.DDR" in F
+    bad = [f for f in F if f.startswith(("OSERDES.IN_USE", "ODDR", "OSERDES.DATA_RATE_OQ", "TDDR"))
+           and not (oddr and f in ("ODDR_TDDR.IN_USE", "OSERDES.DATA_RATE_OQ.DDR", "ODDR.DDR_CLK_EDGE.SAME_EDGE"))]
     if bad:
         x.errors.append(f"{s.name}: ODDR/OSERDES not modelled: {sorted(bad)}")
-    if "OMUX.D1" in F or "OQUSED" in F:
+    if oddr:
+        for p in ("OCE", "SR"):
+            if x.pin_driver(s, p)[0] == "site":
+                x.errors.append(f"{s.name}: ODDR {p} driven by logic is not modelled")
+        clk = x.inp(s, "CLK", "ODDR clock")
+        clk = clk if "ZINV_CLK" in F else f"(~{clk})"
+        d1, d2 = x.inp(s, "D1", "ODDR D1"), x.inp(s, "D2", "ODDR D2")
+        init = 0 if "ZINIT_OQ" in F else 1
+        q = n("OQ")
+        nl.lines.append(f"reg {q} = 1'b{init};")
+        if "ODDR.DDR_CLK_EDGE.SAME_EDGE" in F:
+            nl.lines.append(f"reg {n('D2R')} = 1'b{init};")
+            nl.lines.append(f"always @(posedge {clk}) begin {q} <= {d1}; {n('D2R')} <= {d2}; end")
+            nl.lines.append(f"always @(negedge {clk}) {q} <= {n('D2R')};")
+        else:
+            nl.lines.append(f"always @(posedge {clk}) {q} <= {d1};")
+            nl.lines.append(f"always @(negedge {clk}) {q} <= {d2};")
+        nl.regs.append((q, f"{s.name}.ODDR"))
+    elif "OMUX.D1" in F or "OQUSED" in F:
         d1 = x.inp(s, "D1", "output data")
         inv = "~" if "IS_D1_INVERTED" in F else ""
         nl.lines.append(f"wire {n('OQ')} = {inv}{d1};")
