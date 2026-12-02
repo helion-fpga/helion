@@ -313,22 +313,28 @@ fn blinky_reg_carry_e2e_fasm() {
     assert_eq!(placed.carries.len(), 13);
     assert_eq!(placed.carries[0].site, "SLICE_X112Y39", "anchor honored");
     assert_eq!(placed.carries[0].tile, "CLBLM_R_X71Y39", "golden head tile");
-    // Golden slice order: head compute on X0, transit on X1, then
-    // computes on X0 and pads on X1, tail on X1, LD0 stage on Y45 X0.
+    // Slice order: the chain climbs one column (G149). It used to zigzag
+    // between SLICE_X112Yn and SLICE_X113Yn, which is a sideways step between
+    // the two halves of one CLB -- no cascade wire exists for it, and the
+    // router refuses it, so this list could only be produced while the
+    // placement was illegal. The head stays on SLICE_X112Y39 so the golden
+    // FASM comparison still starts from the oracle's first frames.
     let sites: Vec<&str> = placed.carries.iter().map(|c| c.site.as_str()).collect();
-    assert_eq!(
-        sites,
-        vec![
-            "SLICE_X112Y39", "SLICE_X113Y39",
-            "SLICE_X112Y40", "SLICE_X113Y40",
-            "SLICE_X112Y41", "SLICE_X113Y41",
-            "SLICE_X112Y42", "SLICE_X113Y42",
-            "SLICE_X112Y43", "SLICE_X113Y43",
-            "SLICE_X112Y44", "SLICE_X113Y44",
-            "SLICE_X112Y45",
-        ],
-        "golden slice order"
-    );
+    let expect: Vec<String> = (0..13).map(|k| format!("SLICE_X112Y{}", 39 + k)).collect();
+    assert_eq!(sites, expect, "the chain climbs one column");
+    // Every step is one slice up the same column, which is what the router
+    // requires of a COUT-to-CIN cascade.
+    for w in placed.carries.windows(2) {
+        let (a, b) = (&w[0].site, &w[1].site);
+        let xy = |site: &str| -> (i32, i32) {
+            let rest = site.strip_prefix("SLICE_X").expect("slice name");
+            let (xs, ys) = rest.split_once('Y').expect("slice name");
+            (xs.parse().expect("x"), ys.parse().expect("y"))
+        };
+        let (ax, ay) = xy(a);
+        let (bx, by) = xy(b);
+        assert_eq!((bx, by), (ax, ay + 1), "cascade {a} -> {b} is not one slice up the same column");
+    }
     let routed = route(&placed, &xdev).expect("route");
 
     let bs = emit_fasm(&routed, &xdev).expect("emit");
@@ -353,11 +359,20 @@ fn blinky_reg_carry_e2e_fasm() {
         fasm_text.contains("CLBLM_R_X71Y39.SLICEM_X0.ALUT.INIT[63:0] = 64'h0F0F0F0F0F0F0F0F"),
         "head S0 NOT-I2 INIT"
     );
-    // Transit S0 is AND(Q1 on I3/A4, float-high A6): golden Y39X1
-    // ALUT shape, reading as a Q1 passthrough under float-high.
+    // Transit S0 is AND(Q1 on I3/A4, float-high A6): the same ALUT shape,
+    // reading as a Q1 passthrough under float-high. G149 moved it from
+    // CLBLM_R_X71Y39.SLICEL_X1 -- the sideways step between the two halves
+    // of one CLB, which no cascade wire reaches -- to the site one tile up
+    // the same column, CLBLM_R_X71Y40.SLICEM_X0. The encoding is unchanged;
+    // only the site it lands on is now reachable.
     assert!(
-        fasm_text.contains("CLBLM_R_X71Y39.SLICEL_X1.ALUT.INIT[63:0] = 64'hFF00FF00FF00FF00"),
-        "transit S0 AND INIT"
+        fasm_text.contains("CLBLM_R_X71Y40.SLICEM_X0.ALUT.INIT[63:0] = 64'hFF00FF00FF00FF00"),
+        "transit S0 AND INIT one column step up"
+    );
+    // And it is not emitted at the unreachable half-slice any more.
+    assert!(
+        !fasm_text.contains("CLBLM_R_X71Y39.SLICEL_X1.ALUT.INIT[63:0] = 64'hFF00FF00FF00FF00"),
+        "the transit must not sit on the sideways half-slice"
     );
     // Part always-on bits from required_features.fasm: static, not
     // derivable from routing, emitted unconditionally.
@@ -368,18 +383,41 @@ fn blinky_reg_carry_e2e_fasm() {
         );
     }
     assert_eq!(fasm_text.matches("FFMUX.XOR").count(), 26, "chain FF D muxes");
-    // Tail placement: bit 24 on Y44 X1-D, LD0 on Y45 X0-A, no fabric LD0.
+    // Tail placement (G149): the chain now climbs one column, so its last
+    // two stages are the last two sites of the placed run, not the two
+    // halves of tiles Y44/Y45. Assert the relationship rather than pinning
+    // coordinates that only held for the sideways chain.
+    let (tail, ld_stage) = {
+        let n = placed.carries.len();
+        (placed.carries[n - 2].clone(), placed.carries[n - 1].clone())
+    };
+    // The final chain slice carries a DFF and the LD0 slice an AFF, and the
+    // LD0 slice is one up the same column from the final chain slice.
+    let xy = |site: &str| -> (i32, i32) {
+        let rest = site.strip_prefix("SLICE_X").expect("slice name");
+        let (xs, ys) = rest.split_once('Y').expect("slice name");
+        (xs.parse().expect("x"), ys.parse().expect("y"))
+    };
+    let (tx, ty) = xy(&tail.site);
+    let (lx, ly) = xy(&ld_stage.site);
+    assert_eq!((lx, ly), (tx, ty + 1), "the LD0 stage is one slice above the tail");
+    // The FASM prefix names the half and slice type: SLICEM_X0 / SLICEL_X1
+    // for an even X, and the other way round for an odd one.
+    let prefix = |site: &str, tile: &str| -> String {
+        let (x, _) = xy(site);
+        let half = if x % 2 == 0 { "X0" } else { "X1" };
+        let kind = if x % 2 == 0 { "SLICEM" } else { "SLICEL" };
+        format!("{tile}.{kind}_{half}")
+    };
     assert!(
-        fasm_text.contains("CLBLM_R_X71Y44.SLICEL_X1.DFF"),
-        "bit 24 at Y44X1-D"
+        fasm_text.contains(&format!("{}.DFF", prefix(&tail.site, &tail.tile))),
+        "the tail slice carries a DFF ({})",
+        tail.site
     );
     assert!(
-        !fasm_text.contains("X71Y44.SLICEL_X1.BFF"),
-        "no fabric LD0 at Y44X1-B"
-    );
-    assert!(
-        fasm_text.contains("CLBLM_R_X71Y45.SLICEM_X0.AFF"),
-        "LD0 stage at Y45X0-A"
+        fasm_text.contains(&format!("{}.AFF", prefix(&ld_stage.site, &ld_stage.tile))),
+        "the LD0 stage carries an AFF ({})",
+        ld_stage.site
     );
     assert!(!fasm_text.contains("BCY0"), "no BCY0:\n{fasm_text}");
     println!("carry FASM: {} lines", bs.fasm.len());

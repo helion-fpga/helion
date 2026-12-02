@@ -1155,13 +1155,23 @@ impl<'a> DeviceQuery for XDevice<'a> {
     }
 
     fn slice_above(&self, site: &str, used: &HashSet<String>) -> Option<(String, String)> {
-        // The cascade neighbor is the next slice up the column: X1 of the
-        // same tile after X0, else X0 of the tile one name-Y higher:
-        // X113Y39 is followed by X112Y40. Proven by the blinky golden
-        // chain (X71Y39 to Y45, alternating with transparent X1 pads).
+        // The cascade neighbor is the next slice up the same column (G149):
+        // SLICE_X112Y39 is followed by SLICE_X112Y40, never by SLICE_X113Y39.
+        //
+        // The two slices of a CLB are side by side at the same Y, not
+        // stacked: tile CLBLM_R_X71Y39 holds SLICE_X112Y39 (SLICEM) *and*
+        // SLICE_X113Y39 (SLICEL), and tile CLBLM_R_X71Y40 the same pair at
+        // Y40. So stepping from an even X to X+1 at the same Y is a sideways
+        // move between the two halves of one tile, and no COUT-to-CIN
+        // cascade wire exists for it -- `route` refuses it as a column
+        // adjacency violation, which is exactly what happened when a chain
+        // anchored on an even X.
+        //
+        // Y always increases by one and X never changes. Y+1 is the next
+        // slice up: SLICE_X112Y40's tile is at grid (176, 114) against
+        // SLICE_X112Y39's (176, 115), i.e. one tile up the column.
         let (x, y) = parse_slice_xy(site)?;
-        let (tx, ty) = if x % 2 == 0 { (x + 1, y) } else { (x - 1, y + 1) };
-        let want = format!("SLICE_X{tx}Y{ty}");
+        let want = format!("SLICE_X{}Y{}", x, y + 1);
         if used.contains(&want) {
             return None;
         }

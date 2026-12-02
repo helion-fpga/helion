@@ -1566,6 +1566,23 @@ fn place_io_primitives(
     let mut group_bank: HashMap<String, String> = HashMap::new();
     let mut next_io_y = 0i32;
 
+    // G150: the I/O tile that actually holds `site`.
+    //
+    // Building the I/O tile name from a coordinate is wrong: the I/O columns
+    // are not a per-part regular grid, and which of `LIOI3`, `LIOI3_SING`,
+    // `LIOI3_TBYTESRC`, `RIOI3` ... a site sits on varies along an edge and
+    // between parts. On xc7z020 the code was producing `LIOI3_X0Y<n>`, which
+    // is not a tile there at all; on xc7a50t a plain `LIOI3_X0Y125` does
+    // exist, so a name check is not enough -- only the device knows. The site
+    // is the truth; ask the device for its tile, and fail loudly if it has
+    // none.
+    let io_site_tile = |site: &str, what: &str| -> Result<String, String> {
+        match device.site_tile(site) {
+            Some((tile, _)) => Ok(tile),
+            None => Err(format!("place: no tile holds {what} site {site} on this part")),
+        }
+    };
+
     let resolve_io_coord = |loc: Option<&str>,
                             bank_hint: Option<&str>,
                             pad_net: Option<&str>,
@@ -1613,12 +1630,17 @@ fn place_io_primitives(
         } else {
             group_bank.insert(d.iodelay_group.clone(), bank.clone());
         }
-        let tile = format!("LIOI3_X0Y{}", (y / 2) * 2);
+        // xc7z020 has no ODELAY_* site (G150): ODELAYE2 sits on the same
+        // physical primitive as IDELAYE2, which X-Ray names IDELAY_X*x*Y*y.
         let site = match d.kind {
             IodelayKind::IdelayE2 => format!("IDELAY_X{x}Y{y}"),
-            IodelayKind::OdelayE2 => format!("ODELAY_X{x}Y{y}"),
+            IodelayKind::OdelayE2 => format!("IDELAY_X{x}Y{y}"),
             IodelayKind::IdelayCtrl => unreachable!(),
         };
+        // G150: the I/O tile is whatever holds this site, never a name built
+        // from the coordinate (`LIOI3_X0Y<n>`, which is not a tile on
+        // xc7z020).
+        let tile = io_site_tile(&site, "IODELAY")?;
         used_sites.insert(site.clone());
         out.iodelays.push(PlacedIodelay {
             name: d.name.clone(),
@@ -1650,8 +1672,12 @@ fn place_io_primitives(
                 ));
             }
         }
-        let tile = format!("HCLK_IOI3_X43Y{}", 26 + (ci as i32) * 52);
         let site = format!("IDELAYCTRL_X0Y{ci}");
+        // G150: the IDELAYCTRL tile is the one the device puts the site on,
+        // not `HCLK_IOI3_X43Y26 + ci*52` -- the fabric column 43 does not
+        // exist in the I/O clock tile names (it is HCLK_IOI3_X1Y26 here) and
+        // the stride between control sites is not 52 rows.
+        let tile = io_site_tile(&site, "IDELAYCTRL")?;
         used_sites.insert(site.clone());
         out.iodelays.push(PlacedIodelay {
             name: d.name.clone(),
@@ -1680,8 +1706,8 @@ fn place_io_primitives(
         while used_sites.contains(&format!("{prefix}_X{x}Y{y}")) {
             y += 1;
         }
-        let tile = format!("LIOI3_X0Y{}", (y / 2) * 2);
         let site = format!("{prefix}_X{x}Y{y}");
+        let tile = io_site_tile(&site, "IDDR/ODDR")?;
         used_sites.insert(site.clone());
         out.ioddrs.push(PlacedIoddr {
             name: ddr.name.clone(),
@@ -1716,14 +1742,19 @@ fn place_io_primitives(
             s.serial_net.as_deref(),
             &mut next_io_y,
         )?;
-        // Master occupies even Y in IOI3 tile (`Y0` of the pair).
-        y = (y / 2) * 2;
+        // A MASTER and its SLAVE must share one I/O tile (G150). The tiles
+        // pair Y as (odd, even): RIOI3_X43Y3 holds ILOGIC_X1Y3 and
+        // ILOGIC_X1Y4, RIOI3_X43Y5 holds X1Y5 and X1Y6. So the master takes
+        // the *odd* Y of a pair and the slave the even one; forcing the
+        // master to an even Y put it on the second site of a tile, and its
+        // slave then landed in the next tile two rows away.
+        y = (y / 2) * 2 + 1;
         let prefix = if s.is_input { "ILOGIC" } else { "OLOGIC" };
         while used_sites.contains(&format!("{prefix}_X{x}Y{y}")) {
             y += 2;
         }
-        let tile = format!("LIOI3_X0Y{y}");
         let site = format!("{prefix}_X{x}Y{y}");
+        let tile = io_site_tile(&site, "ISERDESE2/OSERDESE2")?;
         used_sites.insert(site.clone());
         master_coords.insert(i, (bank.clone(), x, y));
         placed_serdes.insert(
@@ -1775,9 +1806,9 @@ fn place_io_primitives(
             )?;
             (b, x, (y / 2) * 2 + 1)
         };
-        let tile = format!("LIOI3_X0Y{}", (y_slave / 2) * 2);
         let prefix = if s.is_input { "ILOGIC" } else { "OLOGIC" };
         let site = format!("{prefix}_X{x}Y{y_slave}");
+        let tile = io_site_tile(&site, "ISERDESE2/OSERDESE2 slave")?;
         used_sites.insert(site.clone());
         placed_serdes.insert(
             i,
@@ -2216,8 +2247,10 @@ mod tests {
         // Same parity rule as the real device: X1 of the same tile after
         // X0, else X0 of the tile one row higher. Tile name follows site.
         fn slice_above(&self, site: &str, used: &HashSet<String>) -> Option<(String, String)> {
+            // G149: same column, one site up. The two halves of a CLB share a
+            // Y and are not cascade neighbours.
             let (x, y) = crate::xdevice::parse_slice_xy(site)?;
-            let (tx, ty) = if x % 2 == 0 { (x + 1, y) } else { (x - 1, y + 1) };
+            let (tx, ty) = (x, y + 1);
             if !(0..100).contains(&ty) {
                 return None;
             }
@@ -2394,7 +2427,9 @@ mod tests {
         ];
         let placed = place(&p, &FakeDevice).unwrap();
         let sites: Vec<&str> = placed.carries.iter().map(|c| c.site.as_str()).collect();
-        assert_eq!(sites, vec!["SLICE_X0Y0", "SLICE_X1Y0", "SLICE_X0Y1"]);
+        // G149: one column, climbing. It used to alternate X0/X1 within the
+        // CLB, which the router refuses.
+        assert_eq!(sites, vec!["SLICE_X0Y0", "SLICE_X0Y1", "SLICE_X0Y2"]);
         let names: Vec<&str> = placed.carries.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, vec!["u_c0", "u_c1", "u_c2"]);
     }
@@ -2446,19 +2481,21 @@ mod tests {
         // Bit j takes BEL letter j in the group slice.
         assert_eq!((ff("u_ff0").site.as_str(), ff("u_ff0").bel.as_str()), ("SLICE_X0Y0", "AFF"));
         assert_eq!((ff("u_ff3").site.as_str(), ff("u_ff3").bel.as_str()), ("SLICE_X0Y0", "DFF"));
-        assert_eq!((ff("u_ff4").site.as_str(), ff("u_ff4").bel.as_str()), ("SLICE_X1Y0", "AFF"));
-        assert_eq!((ff("u_ff5").site.as_str(), ff("u_ff5").bel.as_str()), ("SLICE_X1Y0", "BFF"));
+        // G149: bit 4 is the first bit of the second carry group, which is
+        // one slice up the same column (X0Y1), not the other half of the CLB.
+        assert_eq!((ff("u_ff4").site.as_str(), ff("u_ff4").bel.as_str()), ("SLICE_X0Y1", "AFF"));
+        assert_eq!((ff("u_ff5").site.as_str(), ff("u_ff5").bel.as_str()), ("SLICE_X0Y1", "BFF"));
         assert_eq!((lut("u_s0").site.as_str(), lut("u_s0").bel.as_str()), ("SLICE_X0Y0", "A6LUT"));
         assert_eq!((lut("u_s2").site.as_str(), lut("u_s2").bel.as_str()), ("SLICE_X0Y0", "C6LUT"));
-        assert_eq!((lut("u_s4").site.as_str(), lut("u_s4").bel.as_str()), ("SLICE_X1Y0", "A6LUT"));
+        assert_eq!((lut("u_s4").site.as_str(), lut("u_s4").bel.as_str()), ("SLICE_X0Y1", "A6LUT"));
         // Carry-bit FFs stay co-placed in carry slices; the generic
         // LUT+FF pair opens a fresh slice instead of a carry gap.
         for f in &placed.ffs {
             if f.name == "u_ff" {
                 assert_ne!(f.site, "SLICE_X0Y0");
-                assert_ne!(f.site, "SLICE_X1Y0");
+                assert_ne!(f.site, "SLICE_X0Y1");
             } else if f.name.starts_with("u_ff") {
-                assert!(f.site == "SLICE_X0Y0" || f.site == "SLICE_X1Y0", "{}", f.site);
+                assert!(f.site == "SLICE_X0Y0" || f.site == "SLICE_X0Y1", "{}", f.site);
             }
         }
         // The generic LUT+FF pair above already proves foreign logic
@@ -2479,7 +2516,8 @@ mod tests {
         ];
         let placed = place(&p, &FakeDevice).unwrap();
         let sites: Vec<&str> = placed.carries.iter().map(|c| c.site.as_str()).collect();
-        assert_eq!(sites, vec!["SLICE_X0Y5", "SLICE_X1Y5"]);
+        // G149: one column up from the anchor.
+        assert_eq!(sites, vec!["SLICE_X0Y5", "SLICE_X0Y6"]);
     }
 
     /// A garbage anchor fails loudly, never silently near.
@@ -2531,22 +2569,23 @@ mod tests {
         let xdev = XDevice::new(&device, maps);
         let used = HashSet::new();
 
-        // Start from an X0 in the middle of the die and walk 8 links up.
-        let mut site = "SLICE_X71Y44".to_string();
+        // Start low enough in the column that 8 links still fit (G149: the
+        // walk now climbs a single column, so it needs 8 free rows above).
+        let mut site = "SLICE_X71Y20".to_string();
         let mut seen: Vec<String> = vec![site.clone()];
         for step in 0..8 {
             let (tile, next) = xdev
                 .slice_above(&site, &used)
                 .unwrap_or_else(|| panic!("no neighbour above {site} at step {step}"));
             assert!(!seen.contains(&next), "column walk revisited {next}");
-            // The rule is X0 -> X1 within a tile, then X1 -> X0 of the tile
-            // above, so X alternates within the CLB column and Y only moves
-            // on the X1 -> X0 step. Asserting "same X" would be wrong: the
-            // two halves of a CLB have different X names.
+            // The rule is one slice up the same column: same X, Y + 1 (G149).
+            // The two halves of a CLB share a Y -- tile CLBLM_R_X71Y39 holds
+            // both SLICE_X112Y39 and SLICE_X113Y39 -- so stepping between them
+            // is a sideways move with no COUT-to-CIN wire, and the router
+            // refuses it. This test used to assert exactly that alternation.
             let (sx, sy) = crate::place::parse_site_xy(&site).unwrap();
             let (nx, ny) = crate::place::parse_site_xy(&next).unwrap();
-            let (want_x, want_y) = if sx % 2 == 0 { (sx + 1, sy) } else { (sx - 1, sy + 1) };
-            assert_eq!((nx, ny), (want_x, want_y), "wrong neighbour: {site} -> {next}");
+            assert_eq!((nx, ny), (sx, sy + 1), "wrong neighbour: {site} -> {next}");
             // Never a step down, and never more than one row: the chain only
             // ever climbs.
             assert!(ny >= sy, "cascade went down: {site} -> {next}");
@@ -2568,16 +2607,22 @@ mod tests {
     fn fake_slice_above_follows_column_rule() {
         let dev = FakeDevice;
         let used = HashSet::new();
+        // G149: one slice up the same column, for an even X and an odd one.
         assert_eq!(
             dev.slice_above("SLICE_X0Y0", &used),
-            Some(("CLB_X1Y0".into(), "SLICE_X1Y0".into()))
+            Some(("CLB_X0Y1".into(), "SLICE_X0Y1".into()))
         );
         assert_eq!(
             dev.slice_above("SLICE_X1Y0", &used),
-            Some(("CLB_X0Y1".into(), "SLICE_X0Y1".into()))
+            Some(("CLB_X1Y1".into(), "SLICE_X1Y1".into()))
+        );
+        // The other half of the same tile is not a cascade neighbour.
+        assert_ne!(
+            dev.slice_above("SLICE_X0Y0", &used),
+            Some(("CLB_X0Y0".into(), "SLICE_X1Y0".into()))
         );
         let mut taken = HashSet::new();
-        taken.insert("SLICE_X1Y0".into());
+        taken.insert("SLICE_X0Y1".into());
         assert_eq!(dev.slice_above("SLICE_X0Y0", &taken), None);
     }
 }
