@@ -50,7 +50,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// DSP48E1 sites on the part: 220 on the xc7z020 (ZedBoard). Products past
 /// it, after the instantiated DSP48E1 cells, stay in the fabric.
-// shortcut: one part's count, first come first served in build order (upstream first, then node order); set it per part when another one builds.
+// shortcut: one part's count; set it per part when another one builds.
+// Which products take the sites is the rank in `infer` (upstream first,
+// then widest first), never node order, so it does not depend on the
+// source order of the products.
 pub static DSP_SITES: AtomicUsize = AtomicUsize::new(220);
 
 /// A register's next value as `rst ? 0 : en ? core : hold`.
@@ -388,15 +391,11 @@ fn takes_dsp(flat: &Flat, n: N) -> bool {
     !a.cheap(flat) && !b.cheap(flat) && ((a.e <= 25 && b.e <= 18) || (b.e <= 25 && a.e <= 18))
 }
 
-/// `muls` with each after every other one its operands read, through logic
-/// and registers: a slice once built narrows what its readers see to
-/// `sext(P)`, so a product is judged only after those it reads, whatever
-/// the source order. Node order breaks ties, and picks among a cycle's
-/// products once only cycles are left.
-fn upstream_first(flat: &Flat, muls: &[N]) -> Vec<N> {
+/// For each product, the other products its operands read, through logic
+/// and registers.
+fn product_ups(flat: &Flat, muls: &[N]) -> Vec<HashSet<N>> {
     let set: HashSet<N> = muls.iter().copied().collect();
-    let ups: Vec<HashSet<N>> = muls
-        .iter()
+    muls.iter()
         .map(|&m| {
             let (mut ups, mut seen, mut stack) = (HashSet::new(), HashSet::new(), flat.dag.kids(m));
             while let Some(n) = stack.pop() {
@@ -422,44 +421,194 @@ fn upstream_first(flat: &Flat, muls: &[N]) -> Vec<N> {
             ups.remove(&m);
             ups
         })
-        .collect();
-    let (mut left, mut out): (Vec<usize>, Vec<N>) = ((0..muls.len()).collect(), Vec::new());
-    let mut done: HashSet<N> = HashSet::new();
-    while !left.is_empty() {
-        // Nothing ready means a cycle of products: take one whose unbuilt
-        // inputs all sit on a cycle with it, so nothing outside feeds it.
-        let feeds = |u: N, k: usize| {
-            let (mut st, mut seen) = (vec![u], HashSet::new());
-            while let Some(v) = st.pop() {
-                if v == muls[k] {
-                    return true;
-                }
-                if seen.insert(v) {
-                    st.extend(ups[muls.iter().position(|&x| x == v).unwrap()].iter().filter(|w| !done.contains(*w)));
-                }
-            }
-            false
-        };
-        let i = left
-            .iter()
-            .position(|&k| ups[k].is_subset(&done))
-            .or_else(|| left.iter().position(|&k| ups[k].iter().all(|&u| done.contains(&u) || feeds(u, k))))
-            .unwrap_or(0);
-        let k = left.remove(i);
-        done.insert(muls[k]);
-        out.push(muls[k]);
+        .collect()
+}
+
+/// A hash of a node's structure that never depends on node order: the op
+/// and width of every node in its cone, constant bits, slice offsets, and
+/// signal names for reads. Hash-consing merges structurally identical
+/// nodes, so two distinct products hash differently; the hash only breaks
+/// rank ties, and a tie would need two distinct structures to share 64
+/// bits. The walk is iterative: operand cones can be long chains.
+fn struct_hash(flat: &Flat, n: N) -> u64 {
+    const FNV_OFF: u64 = 0xcbf29ce484222325;
+    const FNV_PRIME: u64 = 0x100000001b3;
+    fn mix(mut h: u64, v: u64) -> u64 {
+        h ^= v;
+        h.wrapping_mul(FNV_PRIME)
     }
-    out
+    let mut memo: HashMap<N, u64> = HashMap::new();
+    let mut stack: Vec<(N, bool)> = vec![(n, false)];
+    while let Some((m, expanded)) = stack.pop() {
+        if expanded {
+            let op = flat.dag.op(m);
+            // One number per variant, in `Op` declaration order.
+            let disc: u64 = match op {
+                Op::Const(_) => 0,
+                Op::Read(_) => 1,
+                Op::Hold(_) => 2,
+                Op::VHold(_) => 3,
+                Op::Slice(..) => 4,
+                Op::Concat(_) => 5,
+                Op::Not(_) => 6,
+                Op::And(..) => 7,
+                Op::Or(..) => 8,
+                Op::Xor(..) => 9,
+                Op::Add(..) => 10,
+                Op::Sub(..) => 11,
+                Op::Mul(..) => 12,
+                Op::Udiv(..) => 13,
+                Op::Urem(..) => 14,
+                Op::Eq(..) => 15,
+                Op::Ult(..) => 16,
+                Op::Mux(..) => 17,
+                Op::Shl(..) => 18,
+                Op::Lshr(..) => 19,
+                Op::RedAnd(_) => 20,
+                Op::RedOr(_) => 21,
+                Op::RedXor(_) => 22,
+            };
+            let mut h = mix(FNV_OFF, disc);
+            h = mix(h, flat.dag.w(m) as u64);
+            match op {
+                Op::Const(bits) => {
+                    h = mix(h, bits.len() as u64);
+                    for &b in bits {
+                        h = mix(h, b as u64);
+                    }
+                }
+                Op::Read(s) | Op::Hold(s) | Op::VHold(s) => {
+                    for &b in flat.sigs[*s as usize].name.as_bytes() {
+                        h = mix(h, b as u64);
+                    }
+                }
+                Op::Slice(_, lo) => h = mix(h, *lo as u64),
+                _ => {}
+            }
+            for k in flat.dag.kids(m) {
+                h = mix(h, memo[&k]);
+            }
+            memo.insert(m, h);
+            continue;
+        }
+        if memo.contains_key(&m) {
+            continue;
+        }
+        stack.push((m, true));
+        for k in flat.dag.kids(m) {
+            if !memo.contains_key(&k) {
+                stack.push((k, false));
+            }
+        }
+    }
+    memo[&n]
+}
+
+/// Priority of a product when several could take the next DSP site (or
+/// break a cycle): the fabric a DSP saves, most first. A LUT multiplier
+/// costs roughly the product of its operand widths (16x16 is 482 LUTs,
+/// 8x8 115, 3x8 34), so the widest product wins the site; ties break on
+/// the sum of the widths, the result width, then a structural hash of
+/// the product, so the order never depends on discovery order.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct RankKey(u64, u32, u32, u64);
+
+fn rank_key(flat: &Flat, m: N) -> RankKey {
+    let Op::Mul(x, y) = *flat.dag.op(m) else {
+        return RankKey(0, 0, 0, 0);
+    };
+    let (a, b) = (operand(flat, x), operand(flat, y));
+    RankKey(
+        a.e as u64 * b.e as u64,
+        a.e + b.e,
+        flat.dag.w(m),
+        struct_hash(flat, m),
+    )
+}
+
+/// A product still to be judged, with the other products its operands
+/// read and its rank. The list order is discovery order and must never
+/// decide anything: every pick below is by rank, fit, or the feeds
+/// condition.
+struct Pending {
+    node: N,
+    ups: HashSet<N>,
+    rank: RankKey,
+}
+
+/// The next product to judge: a ready one first (its upstream products
+/// are built, so the narrowing they bring is already in the DAG), by
+/// rank; otherwise a member of a cycle, preferring one that fits a slice
+/// under the current narrowing, then by rank. A slice once built narrows
+/// what its readers see to `sext(P)`, so a product is judged only after
+/// those it reads, whatever the source order.
+fn pick_next(flat: &Flat, pending: &[Pending], done: &HashSet<N>) -> usize {
+    // A cycle member whose unbuilt inputs all sit on a cycle with it, so
+    // nothing outside the cycle feeds it.
+    let feeds = |u: N, k: usize| {
+        let (mut st, mut seen) = (vec![u], HashSet::new());
+        while let Some(v) = st.pop() {
+            if v == pending[k].node {
+                return true;
+            }
+            if seen.insert(v)
+                && let Some(p) = pending.iter().find(|p| p.node == v)
+            {
+                st.extend(p.ups.iter().filter(|w| !done.contains(*w)));
+            }
+        }
+        false
+    };
+    let ready: Vec<usize> = pending
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.ups.is_subset(done))
+        .map(|(i, _)| i)
+        .collect();
+    if !ready.is_empty() {
+        return *ready.iter().max_by_key(|&&i| pending[i].rank).unwrap();
+    }
+    let cyc: Vec<usize> = pending
+        .iter()
+        .enumerate()
+        .filter(|(k, p)| p.ups.iter().all(|&u| done.contains(&u) || feeds(u, *k)))
+        .map(|(i, _)| i)
+        .collect();
+    let pool: Vec<usize> = if cyc.is_empty() {
+        (0..pending.len()).collect()
+    } else {
+        cyc
+    };
+    *pool
+        .iter()
+        .max_by_key(|&&i| (takes_dsp(flat, pending[i].node), pending[i].rank))
+        .unwrap()
 }
 
 /// Infer DSP48E1 cells for every product that fits (see the module docs).
 pub fn infer(flat: &mut Flat) {
     let (mut refs, mut reads) = refs(flat);
-    let mut muls: Vec<N> = (0..flat.dag.nodes.len() as N).filter(|&n| matches!(flat.dag.op(n), Op::Mul(..)) && refs[n as usize] > 0).collect();
+    let muls: Vec<N> = (0..flat.dag.nodes.len() as N)
+        .filter(|&n| matches!(flat.dag.op(n), Op::Mul(..)) && refs[n as usize] > 0)
+        .collect();
     if muls.is_empty() {
         return;
     }
-    muls = upstream_first(flat, &muls);
+    let ups = product_ups(flat, &muls);
+    let mut pending: Vec<Pending> = muls
+        .into_iter()
+        .zip(ups)
+        .map(|(node, ups)| Pending {
+            rank: rank_key(flat, node),
+            node,
+            ups,
+        })
+        .collect();
+    let mut done: HashSet<N> = HashSet::new();
+    // Partial products of a split one: combinational, as the sum reads
+    // them. They are judged after every whole product, as before, so a
+    // split never takes a site ahead of a product still to be judged.
+    let mut parts_pending: Vec<Pending> = Vec::new();
     // Registers that could be the slice's P or M register, by the node
     // their core reads (`p <= x` or `p <= p + x`).
     let mut cands: Vec<SliceReg> = Vec::new();
@@ -506,9 +655,15 @@ pub fn infer(flat: &mut Flat) {
     let mut room = DSP_SITES.load(Ordering::Relaxed).saturating_sub(flat.hard.iter().filter(|h| h.module == "DSP48E1").count());
     // Partial products of a split one: combinational, as the sum reads them.
     let mut parts: HashSet<N> = HashSet::new();
-    let mut next = 0;
-    while let Some(&m) = muls.get(next) {
-        next += 1;
+    while !pending.is_empty() || !parts_pending.is_empty() {
+        let (from_parts, at) = if pending.is_empty() {
+            (true, pick_next(flat, &parts_pending, &done))
+        } else {
+            (false, pick_next(flat, &pending, &done))
+        };
+        let p = if from_parts { parts_pending.remove(at) } else { pending.remove(at) };
+        done.insert(p.node);
+        let m = p.node;
         let Op::Mul(x, y) = *flat.dag.op(m) else { continue };
         let w = flat.dag.w(m);
         let (mut a, mut b) = (operand(flat, x), operand(flat, y));
@@ -521,7 +676,13 @@ pub fn infer(flat: &mut Flat) {
         if a.e > 25 || b.e > 18 {
             let pp = split(&mut flat.dag, m, &a, &b);
             parts.extend(pp.iter().copied());
-            muls.extend(pp);
+            for &q in &pp {
+                parts_pending.push(Pending {
+                    node: q,
+                    ups: p.ups.iter().copied().chain([m]).collect(),
+                    rank: rank_key(flat, q),
+                });
+            }
             continue;
         }
         let part = parts.contains(&m);

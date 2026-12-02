@@ -200,17 +200,15 @@ pub fn emit_fasm(routed: &Routed7, device: &dyn EmitDevice) -> Result<Bitstream7
         let site_rel = device
             .site_rel(&muxf.tile, &muxf.site)
             .ok_or_else(|| format!("emit: no rel site for {} {}", muxf.tile, muxf.site))?;
-        match muxf.kind {
-            MuxfKind::Muxf7 => {
-                lines.push(format!("{}.{}.{}.IN_USE", muxf.tile, site_rel, muxf.bel));
-                let out_mux = if muxf.bel == "F7BMUX" { "CMUX" } else { "AMUX" };
-                lines.push(format!("{}.{}.{}.F7", muxf.tile, site_rel, out_mux));
-            }
-            MuxfKind::Muxf8 => {
-                lines.push(format!("{}.{}.F8MUX.IN_USE", muxf.tile, site_rel));
-                lines.push(format!("{}.{}.BMUX.F8", muxf.tile, site_rel));
-            }
-        }
+        // A MUXF has no configuration bit of its own (X-Ray has no F7AMUX /
+        // F8MUX feature); the slice output mux that takes it out does:
+        // F7AMUX on AMUX, F7BMUX on CMUX, F8MUX on BMUX.
+        let out = match muxf.kind {
+            MuxfKind::Muxf7 if muxf.bel == "F7BMUX" => "COUTMUX.F7",
+            MuxfKind::Muxf7 => "AOUTMUX.F7",
+            MuxfKind::Muxf8 => "BOUTMUX.F8",
+        };
+        lines.push(format!("{}.{}.{}", muxf.tile, site_rel, out));
     }
 
     // FFs: ZINI + D-mux select + control signals (CE, SR).
