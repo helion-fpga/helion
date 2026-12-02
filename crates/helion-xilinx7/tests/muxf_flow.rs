@@ -196,26 +196,27 @@ fn muxf_flow() {
     // edge_cnt 38/22/1/0 to 22/6/1/0 (Vivado 5 LUTs). The 16 per-bit
     // clear muxes are gone and the count CE shares out_v's clear|rise
     // LUT again; see g128-causes.md for the guard history.
-    // G72 (Dec 2, 2026): LUT6_2 pairing is on by default, so every count
+    // G72 (Dec 2, 2026): LUT6_2 pairing is on by default (two LUTs with
+    // at most 5 distinct inputs between them, A6 high), so every count
     // is of physical LUT sites: rot_mm 199 to 197, edge_cnt 22 to 20,
-    // mmcm 149 to 148, hamming 84 to 62, iir 176 to 172, dsp_wide_regs
-    // 1130 to 1129, popcount 63 to 51, serv 98 to 97, dsp_comb 83 to 82,
-    // mask_gen 128 to 106, pico 1398 to 1313, ibex 5443 to 5136; depth
+    // mmcm 149 to 145, hamming 84 to 62, iir 176 to 139, dsp_wide_regs
+    // 1130 to 1129, popcount 63 to 50, serv 98 to 65, dsp_comb 83 to 82,
+    // mask_gen 128 to 108, pico 1398 to 1286, ibex 5443 to 4984; depth
     // and MUXF unchanged. With HELION_PACK_LUT62=0 the old table holds.
     let cases: &[(&str, &str, &str, (usize, usize, usize, usize))] = &[
         ("rot_mm", "ip/h_rot_mm/h_rot_mm.v", "h_rot_mm", (197, 197, 3, 0)),
         ("carry", "tools/x7v/tests/micro_vhdl/carry_add_sub_cmp.vhd", "top", (42, 42, 1, 0)),
         ("edge_cnt", "ip/h_edge_cnt/h_edge_cnt.v", "h_edge_cnt", (20, 4, 1, 0)),
-        ("mmcm", "examples/zedboard_mmcm.sv", "zedboard_mmcm", (148, 32, 3, 0)),
+        ("mmcm", "examples/zedboard_mmcm.sv", "zedboard_mmcm", (145, 29, 3, 0)),
         ("hamming", "ip/h_hamming/h_hamming.v", "h_hamming", (62, 62, 8, 0)),
-        ("iir", "ip/h_iir_biquad/h_iir_biquad.v", "h_iir_biquad", (172, 172, 1, 0)),
+        ("iir", "ip/h_iir_biquad/h_iir_biquad.v", "h_iir_biquad", (139, 139, 1, 0)),
         ("dsp_wide_regs", "tools/svcheck/tests_hard/dsp_wide_regs.sv", "dsp_wide_regs", (1129, 1129, 1, 0)),
-        ("popcount", "ip/h_popcount/h_popcount.v", "h_popcount", (51, 51, 8, 0)),
-        ("serv", "examples/serv/serv_aligner.v", "serv_aligner", (97, 66, 1, 0)),
+        ("popcount", "ip/h_popcount/h_popcount.v", "h_popcount", (50, 50, 8, 0)),
+        ("serv", "examples/serv/serv_aligner.v", "serv_aligner", (65, 34, 1, 0)),
         ("dsp_comb", "tools/svcheck/tests_hard/dsp_comb.sv", "dsp_comb", (82, 70, 2, 0)),
-        ("mask_gen", "ip/h_mask_gen/h_mask_gen.v", "h_mask_gen", (106, 106, 4, 4)),
-        ("pico", "examples/zedboard_pico_soc.sv,third_party/picorv32/picorv32.v", "zedboard_pico_soc", (1313, 1283, 6, 1)),
-        ("ibex", "examples/ysyx_ibex.sv,examples/ibex_obs_wrap.sv", "ibex_obs_wrap", (5136, 4883, 17, 142)),
+        ("mask_gen", "ip/h_mask_gen/h_mask_gen.v", "h_mask_gen", (108, 108, 4, 4)),
+        ("pico", "examples/zedboard_pico_soc.sv,third_party/picorv32/picorv32.v", "zedboard_pico_soc", (1286, 1256, 6, 1)),
+        ("ibex", "examples/ysyx_ibex.sv,examples/ibex_obs_wrap.sv", "ibex_obs_wrap", (4984, 4731, 17, 142)),
     ];
     for (name, paths, top, expect) in cases {
         let got = flow_one(name, paths, top);

@@ -3492,89 +3492,45 @@ fn lut62_table5(lut: &PackedLut, vars: &[String]) -> u32 {
     tt
 }
 
-/// Truth table of `lut` over 5 `vars` plus the I5 net `p`, indexed by
-/// {p, vars[4]..vars[0]}. Unconnected pins read 0, as in
-/// `lut62_table5`.
-fn lut62_table6(lut: &PackedLut, vars: &[String], p: &str) -> u64 {
-    let mut tt = 0u64;
-    for a in 0..64u64 {
-        let mut addr = 0u64;
-        for (i, n) in lut.input_nets.iter().enumerate() {
-            if let Some(n) = n {
-                if n == p {
-                    addr |= ((a >> 5) & 1) << i;
-                } else if let Some(k) = vars.iter().position(|v| v == n) {
-                    addr |= ((a >> k) & 1) << i;
-                }
-            }
-        }
-        tt |= ((lut.init >> addr) & 1) << a;
-    }
-    tt
-}
-
 /// If LUT `a` can carry LUT `b` on its O5 output in one LUT6_2,
 /// return the merged (init, input_nets). The physical rule, verified
 /// against the LUT6_2 primitive (one shared 64-bit INIT, O5 is
-/// INIT[31:0] over I0..I4, O6 is INIT[63:0] over I0..I5): b's inputs
-/// are a subset of a's (at most 5), and O6 with I5 low must equal O5.
-/// With at most 5 distinct inputs I5 stays unconnected (reads 1) and
-/// any subset pair works; with 6, the I5 input must be one whose low
-/// half equals b's table. This is stricter than the Nov 28 cone-dump
-/// rule (union of inputs at most 6, min at most 5), which ignores the
-/// shared-INIT constraint, so its 221 Pico / 713 Ibex bounds are
-/// optimistic upper bounds, not achievable counts.
+/// INIT[31:0] over I0..I4, O6 is INIT[63:0] over I0..I5): the two
+/// LUTs have at most 5 distinct inputs between them and I5 stays
+/// unconnected (reads 1), so O6 is INIT[63:32] and O5 INIT[31:0] over
+/// the same pins, as Vivado combines LUTs.
 fn lut62_try_pair(a: &PackedLut, b: &PackedLut) -> Option<(u64, [Option<String>; 6])> {
     let a_ins = lut62_inputs(a);
     let b_ins = lut62_inputs(b);
-    if b_ins.len() > 5 || !b_ins.iter().all(|n| a_ins.contains(n)) {
+    // Six distinct inputs would put a signal on A6 next to a used O5. The
+    // shared INIT allows it, but Vivado refuses that site ("A6 cannot be
+    // used because of B5LUT usage", Vivado 12-2285 on the OLED demo):
+    // dual-output LUTs keep A6 high, so the pair shares five pins.
+    // B's inputs first on I0..I4, then a's remaining inputs; I5
+    // unconnected.
+    let mut order = b_ins;
+    for n in &a_ins {
+        if !order.contains(n) {
+            order.push(n.clone());
+        }
+    }
+    if order.len() > 5 {
         return None;
     }
-    if a_ins.len() <= 5 {
-        // B's inputs first on I0..I4, then a's remaining inputs; I5
-        // unconnected.
-        let mut order = b_ins;
-        for n in &a_ins {
-            if !order.contains(n) {
-                order.push(n.clone());
-            }
-        }
-        let a32 = lut62_table5(a, &order);
-        let b32 = lut62_table5(b, &order);
-        let mut ins: [Option<String>; 6] = Default::default();
-        for (k, n) in order.iter().enumerate() {
-            ins[k] = Some(n.clone());
-        }
-        return Some((((a32 as u64) << 32) | b32 as u64, ins));
+    let a32 = lut62_table5(a, &order);
+    let b32 = lut62_table5(b, &order);
+    let mut ins: [Option<String>; 6] = Default::default();
+    for (k, n) in order.iter().enumerate() {
+        ins[k] = Some(n.clone());
     }
-    // Six distinct inputs: try each a-only input on I5. The low half
-    // of a's table over that pin order must equal b's table.
-    for p in a_ins.iter().filter(|n| !b_ins.contains(n)) {
-        let mut order = b_ins.clone();
-        for n in &a_ins {
-            if n != p && !order.contains(n) {
-                order.push(n.clone());
-            }
-        }
-        debug_assert_eq!(order.len(), 5);
-        let a64 = lut62_table6(a, &order, p);
-        if (a64 as u32) == lut62_table5(b, &order) {
-            let mut ins: [Option<String>; 6] = Default::default();
-            for (k, n) in order.iter().enumerate() {
-                ins[k] = Some(n.clone());
-            }
-            ins[5] = Some(p.clone());
-            return Some((a64, ins));
-        }
-    }
-    None
+    Some((((a32 as u64) << 32) | b32 as u64, ins))
 }
 
 /// Pair LUTs into LUT6_2 sites (on by default, HELION_PACK_LUT62=0
 /// turns it off). Greedy and deterministic: O5 candidates hardest first
 /// (most distinct inputs, then lowest index); each takes the
-/// unpaired O6 host with the fewest distinct inputs that can carry
-/// it (lowest index on ties). A LUT that feeds a carry pin never
+/// unpaired O6 host sharing an input with it that leaves the fewest
+/// distinct inputs between the two (lowest index on ties). A LUT that feeds a carry pin never
 /// pairs, so a carry's S LUT stays co-locatable with its carry
 /// (OLED S3 lesson); a pair that drives each other is refused (an O5
 /// output feeding back into the same slice is not routable). The
@@ -3642,16 +3598,16 @@ fn pair_lut62(packed: &mut Packed7) {
         }
         let b_out = packed.luts[bi].output_net.clone();
         let b_ins = inputs[bi].clone();
-        // Host candidates: unpaired eligible LUTs containing every b
-        // input. Seed with the shortest posting list; a constant LUT
-        // (no inputs) fits any host.
-        let seeds: Vec<usize> = match b_ins
-            .iter()
-            .filter_map(|net| by_net.get(net.as_str()))
-            .min_by_key(|v| v.len())
-        {
-            Some(v) => v.clone(),
-            None => (0..n).collect(),
+        // Host candidates: unpaired eligible LUTs sharing an input with b,
+        // at most 5 distinct inputs between the two; a constant LUT (no
+        // inputs) fits any host.
+        let seeds: Vec<usize> = if b_ins.is_empty() {
+            (0..n).collect()
+        } else {
+            let mut v: Vec<usize> = b_ins.iter().filter_map(|net| by_net.get(net.as_str())).flatten().copied().collect();
+            v.sort_unstable();
+            v.dedup();
+            v
         };
         let mut best_key: Option<(usize, usize)> = None;
         let mut best_merged: Option<(u64, [Option<String>; 6])> = None;
@@ -3660,7 +3616,8 @@ fn pair_lut62(packed: &mut Packed7) {
             if ai == bi || paired[ai] || !eligible[ai] {
                 continue;
             }
-            if !b_ins.iter().all(|net| inputs[ai].contains(net)) {
+            let union = inputs[ai].len() + b_ins.iter().filter(|net| !inputs[ai].contains(net)).count();
+            if union > 5 {
                 continue;
             }
             if packed.luts[ai]
@@ -3681,7 +3638,8 @@ fn pair_lut62(packed: &mut Packed7) {
                 continue;
             }
             if let Some(merged) = lut62_try_pair(&packed.luts[ai], &packed.luts[bi]) {
-                let key = (inputs[ai].len(), ai);
+                // The host sharing the most inputs (fewest distinct).
+                let key = (union, ai);
                 if best_key.is_none_or(|bk| key < bk) {
                     best_key = Some(key);
                     best_merged = Some(merged);
@@ -3690,8 +3648,14 @@ fn pair_lut62(packed: &mut Packed7) {
             }
         }
         if let Some((init, ins)) = best_merged {
-            let ai = best_ai;
+            // The wider function keeps O6, the faster output.
+            let (ai, bi, (init, ins)) = if inputs[bi].len() > inputs[best_ai].len() {
+                (bi, best_ai, lut62_try_pair(&packed.luts[bi], &packed.luts[best_ai]).expect("pairing is symmetric"))
+            } else {
+                (best_ai, bi, (init, ins))
+            };
             let a_name = packed.luts[ai].name.clone();
+            let b_out = packed.luts[bi].output_net.clone();
             packed.luts[ai].init = init;
             packed.luts[ai].input_nets = ins;
             packed.dual_luts.insert(a_name.clone());
@@ -4809,11 +4773,10 @@ mod tests {
     }
 
     /// G72: two LUTs that fit one LUT6_2 site pair into one physical
-    /// LUT by default, and stay two LUTs with HELION_PACK_LUT62=0.
-    /// The O6 LUT is the 6-input parity of
-    /// a..f; the O5 LUT is the 5-input parity of a..e, which is exactly
-    /// the O6 function with the sixth input (f, on I5) low, so the
-    /// pair is physically realizable in one shared 64-bit INIT.
+    /// LUT by default, and stay two LUTs with HELION_PACK_LUT62=0. The O6
+    /// LUT is the 5-input parity of a..e, the O5 LUT the 4-input parity
+    /// of a..d. A 6-input host is refused even when its I5-low half equals
+    /// the O5 LUT: Vivado keeps A6 high on a LUT whose O5 is used.
     #[test]
     fn pack_lut62_pairs_two_luts_sharing_inputs() {
         fn tt6(f: impl Fn([bool; 6]) -> bool) -> u64 {
@@ -4826,20 +4789,20 @@ mod tests {
             }
             t
         }
-        let parity6 = tt6(|b| b.iter().fold(false, |x, y| x ^ y));
-        let parity5 = tt6(|b| b[..5].iter().fold(false, |x, y| x ^ y));
-        let design = || {
+        let parity = |n: usize| tt6(move |b| b[..n].iter().fold(false, |x, y| x ^ y));
+        let design = |na: usize| {
             let mut d = Design::new("lut62_pair");
-            for n in ["a", "b", "c", "d", "e", "f"] {
+            let names = ["a", "b", "c", "d", "e", "f"];
+            for n in names {
                 d.add_port(n, PortDir::In);
             }
-            d.add_cell("u_a", CellKind::Lut6 { init: parity6 });
-            for (i, n) in ["a", "b", "c", "d", "e", "f"].iter().enumerate() {
+            d.add_cell("u_a", CellKind::Lut6 { init: parity(na) });
+            for (i, n) in names[..na].iter().enumerate() {
                 d.connect(n, "u_a", &format!("I{i}"));
             }
             d.connect("oa", "u_a", "O");
-            d.add_cell("u_b", CellKind::Lut6 { init: parity5 });
-            for (i, n) in ["a", "b", "c", "d", "e"].iter().enumerate() {
+            d.add_cell("u_b", CellKind::Lut6 { init: parity(na - 1) });
+            for (i, n) in names[..na - 1].iter().enumerate() {
                 d.connect(n, "u_b", &format!("I{i}"));
             }
             d.connect("ob", "u_b", "O");
@@ -4851,35 +4814,26 @@ mod tests {
         assert!(!lut62_switch(Some("0")));
         assert!(lut62_switch(None) && lut62_switch(Some("1")));
         // On by default: one physical LUT.
-        let packed = pack(&design()).unwrap();
+        let packed = pack(&design(5)).unwrap();
         assert_eq!(packed.luts.len(), 1, "pairing must put both into one LUT6_2");
         let lut = &packed.luts[0];
         assert_eq!(lut.name, "u_a");
         assert!(packed.dual_luts.contains("u_a"));
-        assert_eq!(
-            packed.lut62_o5.get("u_a").map(String::as_str),
-            Some("ob"),
-            "O5 net is the absorbed LUT's output net"
-        );
-        // Pin order is unchanged (a..e on I0..I4, f on I5), so the
-        // merged INIT is exactly the parity6 table.
-        let want_ins: [Option<String>; 6] =
-            ["a", "b", "c", "d", "e", "f"].map(|s| Some(s.to_string()));
+        assert_eq!(packed.lut62_o5.get("u_a").map(String::as_str), Some("ob"), "O5 net is the absorbed LUT's output net");
+        // O5's inputs first (a..d on I0..I3), then e; I5 unconnected.
+        let want_ins: [Option<String>; 6] = ["a", "b", "c", "d", "e", ""].map(|s| (!s.is_empty()).then(|| s.to_string()));
         assert_eq!(lut.input_nets, want_ins);
-        assert_eq!(lut.init, parity6);
-        // Both outputs evaluate correctly: O6 reads the full 64-bit
-        // table, O5 the low 32 bits.
-        for a in 0..64u64 {
-            let bits = [0, 1, 2, 3, 4, 5].map(|i| (a >> i) & 1 == 1);
-            let o6 = (lut.init >> a) & 1 == 1;
-            assert_eq!(o6, bits.iter().fold(false, |x, y| x ^ y), "O6 addr {a}");
-            let o5 = (lut.init >> (a & 31)) & 1 == 1;
-            assert_eq!(
-                o5,
-                bits[..5].iter().fold(false, |x, y| x ^ y),
-                "O5 addr {a}"
-            );
+        // Both outputs evaluate correctly with A6 high: O6 reads
+        // INIT[63:32], O5 INIT[31:0].
+        for a in 0..32u64 {
+            let bits = [0, 1, 2, 3, 4].map(|i| (a >> i) & 1 == 1);
+            assert_eq!((lut.init >> (32 + a)) & 1 == 1, bits.iter().fold(false, |x, y| x ^ y), "O6 addr {a}");
+            assert_eq!((lut.init >> a) & 1 == 1, bits[..4].iter().fold(false, |x, y| x ^ y), "O5 addr {a}");
         }
+        // A 6-input host stays single.
+        let packed = pack(&design(6)).unwrap();
+        assert_eq!(packed.luts.len(), 2, "a 6-input LUT must not host an O5");
+        assert!(packed.lut62_o5.is_empty());
     }
 
     /// G72: the at-most-5-inputs path needs no shared-INIT check:
@@ -4930,10 +4884,42 @@ mod tests {
         }
     }
 
-    /// G72: the shared-INIT constraint is real. A 6-input parity
-    /// LUT cannot carry a 3-input AND LUT on O5: no sixth input p
-    /// makes the parity with p low equal the AND, so the pair must
-    /// stay two LUTs even with the switch on.
+    /// G72: the two LUTs need not nest: a ^ b ^ c and c & d share c and
+    /// have four inputs between them, so they pair (as Vivado combines
+    /// them); each output reads its own function over the shared pins.
+    #[test]
+    fn pack_lut62_pairs_luts_whose_inputs_overlap() {
+        let mut d = Design::new("lut62_overlap");
+        for n in ["a", "b", "c", "d"] {
+            d.add_port(n, PortDir::In);
+        }
+        let tt = |f: &dyn Fn(u64) -> bool| (0..64u64).filter(|&x| f(x)).fold(0u64, |t, x| t | 1 << x);
+        d.add_cell("u_a", CellKind::Lut6 { init: tt(&|x| (x ^ x >> 1 ^ x >> 2) & 1 == 1) });
+        for (i, n) in ["a", "b", "c"].iter().enumerate() {
+            d.connect(n, "u_a", &format!("I{i}"));
+        }
+        d.connect("oa", "u_a", "O");
+        d.add_cell("u_b", CellKind::Lut6 { init: tt(&|x| x & 3 == 3) });
+        d.connect("c", "u_b", "I0");
+        d.connect("d", "u_b", "I1");
+        d.connect("ob", "u_b", "O");
+        let packed = pack(&d).unwrap();
+        assert_eq!(packed.luts.len(), 1, "{:?}", packed.luts);
+        let l = &packed.luts[0];
+        let (host, o5) = packed.lut62_o5.iter().next().unwrap();
+        assert_eq!(host, &l.name);
+        assert!(l.input_nets[5].is_none(), "A6 stays unconnected");
+        for x in 0..32u64 {
+            let v = |n: &str| l.input_nets.iter().position(|p| p.as_deref() == Some(n)).map(|k| (x >> k) & 1 == 1).unwrap();
+            let (fa, fb) = (v("a") ^ v("b") ^ v("c"), v("c") && v("d"));
+            let (want6, want5) = if o5 == "ob" { (fa, fb) } else { (fb, fa) };
+            assert_eq!(((l.init >> (32 + x)) & 1 == 1, (l.init >> x) & 1 == 1), (want6, want5), "addr {x}");
+        }
+    }
+
+    /// G72: a 6-input parity LUT cannot carry a 3-input AND LUT on O5
+    /// (no LUT with six inputs hosts one, and here no input on I5 would
+    /// make the shared INIT work either): two LUTs.
     #[test]
     fn pack_lut62_refuses_pair_when_o5_differs_from_o6_with_i5_low() {
         fn tt6(f: impl Fn([bool; 6]) -> bool) -> u64 {
