@@ -710,6 +710,27 @@ pub struct Packed7 {
 /// silently dropping them.
 pub fn pack(netlist: &Design) -> Result<Packed7, String> {
     let pins = netlist.pin_index();
+    // G152: output nets of constant LUTs (init all 0 or all 1, no live
+    // inputs). The v2 front end materializes a constant tie as such a LUT
+    // with a generated net name (`n225`), so a cascade input fed by one
+    // is not recognizable as a constant by name alone; pack_dsp must
+    // drop it as a cascade all the same, or route tries to drive the
+    // dedicated cascade pin from fabric.
+    let const_nets: HashSet<String> = netlist
+        .cells
+        .iter()
+        .filter_map(|cell| {
+            let CellKind::Lut6 { init } = &cell.kind else { return None };
+            if cell.muxf_kind().is_some() || (*init != 0 && *init != u64::MAX) {
+                return None;
+            }
+            let name = resolve(cell.name);
+            if (0..6).any(|i| pins.net_on(name, &format!("I{i}")).is_some()) {
+                return None;
+            }
+            pins.net_on(name, "O").map(|s| resolve(s).to_string())
+        })
+        .collect();
     let mut out = Packed7::default();
     // Reset nets that already have their active-low inverter.
     let mut arst_inverters: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -928,6 +949,7 @@ pub fn pack(netlist: &Design) -> Result<Packed7, String> {
                     Some((opmode, alumode)),
                     &pins,
                     &cell.attrs,
+                    &const_nets,
                 )?);
             }
             CellKind::Carry4 => {
@@ -939,7 +961,7 @@ pub fn pack(netlist: &Design) -> Result<Packed7, String> {
             }
             CellKind::BlackBox { module } => {
                 let m = resolve(*module);
-                pack_blackbox_primitive(cell_name, m, netlist, &pins, &cell.attrs, &mut out)?;
+                pack_blackbox_primitive(cell_name, m, netlist, &pins, &cell.attrs, &const_nets, &mut out)?;
             }
             other => {
                 return Err(format!(
@@ -973,6 +995,7 @@ fn pack_blackbox_primitive(
     netlist: &Design,
     pins: &PinIndex,
     attrs: &Attrs,
+    const_nets: &HashSet<String>,
     out: &mut Packed7,
 ) -> Result<(), String> {
     let up = module.to_ascii_uppercase();
@@ -994,7 +1017,7 @@ fn pack_blackbox_primitive(
                 .push(pack_bram(cell_name, BramKind::Ramb36e1, None, pins, attrs)?);
         }
         "DSP48E1" => {
-            out.dsps.push(pack_dsp(cell_name, None, pins, attrs)?);
+            out.dsps.push(pack_dsp(cell_name, None, pins, attrs, const_nets)?);
         }
         "CARRY4" => {
             out.carries.push(pack_carry4(cell_name, pins, attrs)?);
@@ -2156,6 +2179,7 @@ fn pack_dsp(
     modes_override: Option<(u8, u8)>,
     pins: &PinIndex,
     attrs: &Attrs,
+    const_nets: &HashSet<String>,
 ) -> Result<PackedDsp, String> {
     let (def_opmode, def_alumode) = modes_override.unwrap_or((0b0000101, 0b0000));
     let opmode = attrs
@@ -2334,10 +2358,16 @@ fn pack_dsp(
     }
 
     // A cascade input tied to a constant is no cascade: leave it unconnected.
+    // The constant may arrive as a literal (`const0`) or as a constant LUT
+    // with a generated net name (G152: the v2 zero tie is `n225_lut` driving
+    // `n225`); either way it is not a cascade.
     let casc = |pin: &str| {
         pins.net_on(cell_name, pin)
             .map(|s| resolve(s).to_string())
-            .filter(|n| !matches!(n.as_str(), "0" | "1" | "gnd" | "GND" | "vcc" | "VCC" | "$false" | "$true" | "const0" | "const1"))
+            .filter(|n| {
+                !matches!(n.as_str(), "0" | "1" | "gnd" | "GND" | "vcc" | "VCC" | "$false" | "$true" | "const0" | "const1")
+                    && !const_nets.contains(n)
+            })
     };
     Ok(PackedDsp {
         name: cell_name.to_string(),
@@ -4416,6 +4446,53 @@ mod tests {
         assert_eq!(packed.brams.len(), 1);
         assert_eq!(packed.brams[0].cascade_in_a, None, "cascade_in_a: {:?}", packed.brams[0].cascade_in_a);
         assert_eq!(packed.brams[0].cascade_in_b, None, "cascade_in_b: {:?}", packed.brams[0].cascade_in_b);
+    }
+
+    /// G152: a DSP48E1 whose CARRYCASCIN is tied to a constant LUT with a
+    /// generated net name has no cascade input. Before the fix, pack stored
+    /// the tie as a real cascade net and route tried to drive the dedicated
+    /// cascade pin from fabric (`net n225 drives CARRYCASCIN of DSP48_X0Y0
+    /// but is driven by SLICE_X98Y42.C` on Ibex; n224 on ibex_soc).
+    #[test]
+    fn pack_dsp_with_const_lut_carrycascin_has_no_cascade_in() {
+        let mut d = Design::new("dsp_casc_tie");
+        d.add_cell("n225_lut", CellKind::Lut6 { init: 0 });
+        d.connect("n225", "n225_lut", "O");
+        d.add_cell("u_dsp", CellKind::BlackBox { module: intern("DSP48E1") });
+        d.connect("n225", "u_dsp", "CARRYCASCIN");
+        let packed = pack(&d).unwrap();
+        assert_eq!(packed.dsps.len(), 1);
+        assert_eq!(packed.dsps[0].carrycascin_net, None, "carrycascin_net: {:?}", packed.dsps[0].carrycascin_net);
+    }
+
+    /// G152 negative control: a CARRYCASCIN driven by a real net stays a
+    /// cascade input.
+    #[test]
+    fn pack_dsp_with_fabric_carrycascin_keeps_cascade_in() {
+        let mut d = Design::new("dsp_casc_fabric");
+        d.add_port("casc_in", PortDir::In);
+        d.add_cell("u_dsp", CellKind::BlackBox { module: intern("DSP48E1") });
+        d.connect("casc_in", "u_dsp", "CARRYCASCIN");
+        let packed = pack(&d).unwrap();
+        assert_eq!(packed.dsps.len(), 1);
+        assert_eq!(packed.dsps[0].carrycascin_net.as_deref(), Some("casc_in"));
+    }
+
+    /// G152 chain control: a CARRYCASCIN driven by another DSP's
+    /// CARRYCASCOUT stays a cascade input.
+    #[test]
+    fn pack_dsp_with_dsp_driven_carrycascin_keeps_cascade_in() {
+        let mut d = Design::new("dsp_casc_chain");
+        d.add_cell("u_dsp0", CellKind::BlackBox { module: intern("DSP48E1") });
+        d.add_cell("u_dsp1", CellKind::BlackBox { module: intern("DSP48E1") });
+        d.connect("casc", "u_dsp0", "CARRYCASCOUT");
+        d.connect("casc", "u_dsp1", "CARRYCASCIN");
+        let packed = pack(&d).unwrap();
+        assert_eq!(packed.dsps.len(), 2);
+        let dsp0 = packed.dsps.iter().find(|x| x.name == "u_dsp0").unwrap();
+        let dsp1 = packed.dsps.iter().find(|x| x.name == "u_dsp1").unwrap();
+        assert_eq!(dsp0.carrycascout_net.as_deref(), Some("casc"));
+        assert_eq!(dsp1.carrycascin_net.as_deref(), Some("casc"));
     }
 
     #[test]
