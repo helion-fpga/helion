@@ -45,14 +45,18 @@
 //!
 //! Clock nets listed in [`place::PlacedEcp5::clocks`] ride the global network:
 //! the DCC input mux (`G_TDCC{i}CLKI` in `TMID_0`) selects the placer-given
-//! dedicated source wire (a clock-pad wire like `G_JTRQPCLKCIB1` or a PLL
-//! output like `G_JULCPLL0CLKOP`); the DCC output (`G_VPFN{ii}00`) feeds the
-//! per-quadrant DCS muxes (`G_DCS{q}CLK{j}`) and quadrant PCLK spines
-//! (`G_{Q}PCLK{p}`); each clocked slice takes `CLK{0,1} <- G_HPBX{pp}00`
-//! then `MUXCLK{slice} <- CLK{0,1}` plus the `CLKMUX` config enum. This
-//! mirrors nextpnr-ecp5's single-clock reference output exactly (DCC0,
-//! PCLK0, `G_HPBX0000`). v1 supports DCC 0..5 (the `TMID_0` inputs); ECLK
-//! edge clocks are not routed (fail loud).
+//! dedicated source wire (a clock pad's `G_JPCLKT{b}{n}` or a PLL output
+//! like `G_JULCPLL0CLKOP`); the DCC output (`G_VPFS{ii}00`) feeds each
+//! quadrant's PCLK mux (`G_{Q}PCLK{p}`). The quadrant PCLK runs along the
+//! quadrant's spine row as `G_HPRX{pp}00`; the spine tile of each tap
+//! column (`globals.json` `spines`) buffers it onto the vertical
+//! `G_VPTX{pp}00`; in each row the tap's `TAP_DRIVE` tile drives the left
+//! or right branch (`L_HPBX`/`R_HPBX`), which is `G_HPBX{pp}00` in every
+//! tile of the tap's column range (`taps`). Each clocked slice then takes
+//! `CLK{0,1} <- G_HPBX{pp}00` and `MUXCLK{slice} <- CLK{0,1}` plus the
+//! `CLKMUX` config enum. Spine and tap muxes are programmed only where a
+//! load needs them. v1 supports DCC 0..5 (the `TMID_0` inputs); ECLK edge
+//! clocks are not routed (fail loud).
 //!
 //! # Carry chains
 //!
@@ -303,9 +307,10 @@ pub struct RoutedClock {
     pub pclk: u8,
     /// DCC input mux programming (`G_TDCC{dcc}CLKI <- source_wire`).
     pub dcc_input: RoutedSegment,
-    /// Spine programming: per quadrant, the DCS mux
-    /// (`G_DCS{q}CLK{j} <- G_VPFN{ii}00`) and the PCLK mux
-    /// (`G_{Q}PCLK{p} <- G_VPFS{ii}00`).
+    /// Spine programming: per quadrant, the PCLK mux
+    /// (`G_{Q}PCLK{p} <- G_VPFS{ii}00`); per spine a load needs, its buffer
+    /// (`G_VPTX{pp}00 <- G_HPRX{pp}00`); per row and tap side a load needs,
+    /// the tap driver (`{L,R}_HPBX{pp}00 <- G_VPTX{pp}00`).
     pub spine: Vec<RoutedSegment>,
     /// Per clocked slice: `CLK{0,1} <- G_HPBX{pp}00` and
     /// `MUXCLK{slice} <- CLK{0,1}`; per EBR/DSP clock pin, its CIB clock
@@ -1506,6 +1511,51 @@ impl Router<'_> {
         found.ok_or_else(|| "route: no TMID_0 tile in device".to_string())
     }
 
+    /// The spine and tap muxes that bring PCLK `pp` of the quadrant to the
+    /// `G_HPBX{pp}00` branch of the tile at `(row, col)`, as
+    /// `(tile entry, dst, src)`, from `globals.json`: the tap whose left or
+    /// right column range holds `col`, and that tap's spine in the quadrant.
+    fn clock_branch(&self, row: u32, col: u32, pp: u8) -> Result<Vec<(u32, String, String)>, String> {
+        let g = self.device.globals();
+        let quad = g
+            .quadrants
+            .iter()
+            .find(|(_, q)| (q.x0..=q.x1).contains(&col) && (q.y0..=q.y1).contains(&row))
+            .map(|(n, _)| n.as_str())
+            .ok_or_else(|| format!("route: tile R{row}C{col} is in no clock quadrant"))?;
+        let (tap, side) = g
+            .taps
+            .iter()
+            .find_map(|(n, t)| {
+                if (t.lx0..=t.lx1).contains(&col) {
+                    Some((n.as_str(), 'L'))
+                } else if (t.rx0..=t.rx1).contains(&col) {
+                    Some((n.as_str(), 'R'))
+                } else {
+                    None
+                }
+            })
+            .ok_or_else(|| format!("route: column {col} is in no clock tap range"))?;
+        let tap_col: u32 = tap[1..].parse().map_err(|_| format!("route: bad tap name {tap}"))?;
+        let spine = g
+            .spines
+            .get(&format!("{quad}{}", &tap[1..]))
+            .ok_or_else(|| format!("route: no {quad} spine for tap {tap}"))?;
+        let find = |r: u32, c: u32, prefix: &str| {
+            self.pos_index
+                .get(&(r, c))
+                .into_iter()
+                .flatten()
+                .copied()
+                .find(|&e| self.device.tiles()[e as usize].tile_type.starts_with(prefix))
+                .ok_or_else(|| format!("route: no {prefix} tile at R{r}C{c}"))
+        };
+        Ok(vec![
+            (find(spine.y, spine.x, "EBR_SPINE")?, format!("G_VPTX{pp:02}00"), format!("G_HPRX{pp:02}00")),
+            (find(row, tap_col, "TAP_DRIVE")?, format!("{side}_HPBX{pp:02}00"), format!("G_VPTX{pp:02}00")),
+        ])
+    }
+
     /// The single tile entry of a CMUX type (one per quadrant).
     fn cmux_entry(&self, tile_type: &str) -> Result<u32, String> {
         let tiles = self.device.tiles();
@@ -1568,6 +1618,23 @@ impl Router<'_> {
             let entry = self.cmux_entry(tt)?;
             let pclk_dst = format!("{pclk_base}{ordinal}");
             spine.push(self.program_mux(entry, &pclk_dst, &vpfs, &what, state)?);
+        }
+
+        // 2b. Branches: a quadrant's PCLK reaches a tile's G_HPBX{pp}00
+        // through its spine buffer (G_VPTX <- G_HPRX, in the EBR_SPINE tile
+        // of the tap column's quadrant) and the tap's row driver
+        // ({L,R}_HPBX <- G_VPTX, in the TAP_DRIVE tile of the load's row).
+        let mut at: Vec<u32> = ff_loads.iter().map(|&(e, _)| e).chain(hard_loads.iter().map(|(n, _, _)| self.nodes[*n as usize].0)).collect();
+        at.sort();
+        at.dedup();
+        let mut done: HashSet<(u32, String)> = HashSet::new();
+        for e in at {
+            let (row, col) = self.entry_pos[e as usize];
+            for (entry, dst, src) in self.clock_branch(row, col, ordinal)? {
+                if done.insert((entry, dst.clone())) {
+                    spine.push(self.program_mux(entry, &dst, &src, &what, state)?);
+                }
+            }
         }
 
         // 3. Slices: CLK{0,1} <- G_HPBX{pp}00, MUXCLK{slice} <- CLK{0,1}.
@@ -2987,14 +3054,19 @@ mod tests {
         assert_eq!(c.dcc_input.dst, "G_TDCC0CLKI");
         assert_eq!(c.dcc_input.src, "G_JPCLKT01");
         assert!(c.dcc_input.tile_key.ends_with(":TMID_0"));
-        // Four quadrant PCLK spines, all from DCC0's output wire.
-        assert_eq!(c.spine.len(), 4);
-        let mut quadrants: Vec<&str> = c.spine.iter().map(|s| s.dst.as_str()).collect();
+        // Four quadrant PCLKs, all from DCC0's output wire, then the one
+        // flop's spine buffer and its row's tap driver (G153).
+        assert_eq!(c.spine.len(), 6);
+        let mut quadrants: Vec<&str> = c.spine[..4].iter().map(|s| s.dst.as_str()).collect();
         quadrants.sort();
         assert_eq!(quadrants, vec!["G_LLPCLK0", "G_LRPCLK0", "G_ULPCLK0", "G_URPCLK0"]);
-        for s in &c.spine {
+        for s in &c.spine[..4] {
             assert_eq!(s.src, "G_VPFS0000");
         }
+        let (spine, tap) = (&c.spine[4], &c.spine[5]);
+        assert!(spine.tile_key.contains(":EBR_SPINE_") && spine.dst == "G_VPTX0000" && spine.src == "G_HPRX0000", "{spine:?}");
+        assert!(tap.tile_key.contains(":TAP_DRIVE") && tap.tile_row == pr && tap.src == "G_VPTX0000", "{tap:?}");
+        assert!(tap.dst == "L_HPBX0000" || tap.dst == "R_HPBX0000");
         // Slice takes the global spine through CLK0.
         assert!(c.slices.iter().any(|s| s.dst == "CLK0" && s.src == "G_HPBX0000"));
         assert!(c.slices.iter().any(|s| s.dst == "MUXCLK0" && s.src == "CLK0"));

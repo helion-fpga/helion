@@ -5,196 +5,18 @@
 //! arcs and the Trellis database's hardwires (`.fixed_conn`, a mux's `-`
 //! default input) must reach the pin of the cell that drives that net.
 //!
-//! prjtrellis (`ecpunpack`) is not on this Mac, so the walk reads the
-//! textcfg that `ecppack` packs, with the vendored database the Trellis
-//! tools use. It shares no code with the router: wire prefixes, hardwires
-//! and arcs are parsed here from the text.
+//! The walk is `tests/walk`: it reads the textcfg `ecppack` packs, with
+//! the vendored database the Trellis tools use, and shares no code with
+//! the router.
+
+mod walk;
 
 use std::collections::{HashMap, HashSet};
 
 use helion_backend::Backend;
-use helion_ecp5::{Device, Ecp5Backend};
+use helion_ecp5::Ecp5Backend;
 use helion_ir::{CellKind, Design, PortDir};
-
-/// A wire at a grid position: `(row, col, name without its prefix)`.
-type W = (u32, u32, String);
-
-/// Resolve a Trellis wire name written in tile `(r, c)`: `E1_JF0` is
-/// `JF0` one column east, `N1W1_X` one row north and one column west.
-fn wire_at(r: u32, c: u32, name: &str) -> Option<W> {
-    let (mut dr, mut dc, mut rest) = (0i32, 0i32, name);
-    for (neg, pos, row) in [('N', 'S', true), ('W', 'E', false)] {
-        let Some(d) = rest.chars().next().filter(|&d| d == neg || d == pos) else { continue };
-        let digits: String = rest[1..].chars().take_while(char::is_ascii_digit).collect();
-        if digits.is_empty() {
-            continue;
-        }
-        let v: i32 = digits.parse().unwrap();
-        let v = if d == neg { -v } else { v };
-        if row { dr = v } else { dc = v }
-        rest = &rest[1 + digits.len()..];
-    }
-    let wire = match rest.strip_prefix('_') {
-        Some(w) if (dr, dc) != (0, 0) => w,
-        _ => {
-            (dr, dc) = (0, 0);
-            name
-        }
-    };
-    let (ar, ac) = (r as i32 + dr, c as i32 + dc);
-    (ar >= 0 && ac >= 0).then(|| (ar as u32, ac as u32, wire.to_string()))
-}
-
-/// A wire name as an offset from the tile that writes it.
-type Rel = (i32, i32, String);
-
-fn rel(name: &str) -> Rel {
-    let (r, c, w) = wire_at(1000, 1000, name).unwrap();
-    (r as i32 - 1000, c as i32 - 1000, w)
-}
-
-/// What drives a wire inside one tile type, keyed by the driven wire.
-#[derive(Default)]
-struct TypeHard {
-    /// `.fixed_conn` sink -> its sources.
-    fixed: HashMap<Rel, Vec<Rel>>,
-    /// Mux output -> its `-` default input (`None`: the mux has none).
-    mux_default: HashMap<Rel, Option<Rel>>,
-}
-
-/// The Trellis hardwires and mux defaults of every tile type, looked up by
-/// position.
-struct Db {
-    dev: &'static Device,
-    types: HashMap<String, TypeHard>,
-    /// Every offset a driven wire is written with.
-    offsets: HashSet<(i32, i32)>,
-}
-
-impl Db {
-    fn new() -> Self {
-        let dev = Device::global().unwrap();
-        let (mut types, mut offsets) = (HashMap::new(), HashSet::new());
-        for &tt in helion_ecp5::tiledata::TILE_TYPES {
-            let Some(text) = helion_ecp5::tiledata::bits_db(tt) else { continue };
-            let mut h = TypeHard::default();
-            let mut cur: Option<Rel> = None;
-            for line in text.lines().map(str::trim) {
-                match line.split_whitespace().collect::<Vec<_>>().as_slice() {
-                    [".fixed_conn", sink, src] => {
-                        let k = rel(sink);
-                        offsets.insert((k.0, k.1));
-                        h.fixed.entry(k).or_default().push(rel(src));
-                        cur = None;
-                    }
-                    [".mux", dst] => {
-                        let k = rel(dst);
-                        offsets.insert((k.0, k.1));
-                        h.mux_default.insert(k.clone(), None);
-                        cur = Some(k);
-                    }
-                    [src, "-"] if cur.is_some() => {
-                        h.mux_default.insert(cur.clone().unwrap(), Some(rel(src)));
-                    }
-                    [first, ..] if first.starts_with('.') => cur = None,
-                    _ => {}
-                }
-            }
-            types.insert(tt.to_string(), h);
-        }
-        Db { dev, types, offsets }
-    }
-
-    /// What drives `w` when no arc does: its hardwired sources, or a mux's
-    /// default input. `Err` for a mux output with no arc and no default
-    /// (a floating wire).
-    fn hard_sources(&self, w: &W) -> Result<Vec<W>, ()> {
-        let mut out = Vec::new();
-        let at = |r: i32, c: i32, x: &Rel| -> Option<W> { (r + x.0 >= 0 && c + x.1 >= 0).then(|| ((r + x.0) as u32, (c + x.1) as u32, x.2.clone())) };
-        for &(dr, dc) in &self.offsets {
-            let (r, c) = (w.0 as i32 - dr, w.1 as i32 - dc);
-            if r < 0 || c < 0 {
-                continue;
-            }
-            let key = (dr, dc, w.2.clone());
-            for &i in self.dev.tiles_at(r as u32, c as u32) {
-                let h = &self.types[&self.dev.tiles()[i].tile_type];
-                out.extend(h.fixed.get(&key).into_iter().flatten().filter_map(|x| at(r, c, x)));
-                match h.mux_default.get(&key) {
-                    Some(Some(d)) => out.extend(at(r, c, d)),
-                    Some(None) => return Err(()),
-                    None => {}
-                }
-            }
-        }
-        Ok(out)
-    }
-
-    /// Every source wire `w` is connected back to in the bitstream: follow
-    /// the textcfg arc into a wire, else its hardwires. A floating mux
-    /// output is a source of its own.
-    fn sources(&self, arcs: &HashMap<W, W>, w: &W) -> HashSet<W> {
-        let (mut out, mut seen, mut stack) = (HashSet::new(), HashSet::new(), vec![w.clone()]);
-        while let Some(w) = stack.pop() {
-            if !seen.insert(w.clone()) {
-                continue;
-            }
-            if let Some(src) = arcs.get(&w) {
-                stack.push(src.clone());
-                continue;
-            }
-            match self.hard_sources(&w) {
-                Ok(v) if !v.is_empty() => stack.extend(v),
-                _ => {
-                    out.insert(w);
-                }
-            }
-        }
-        out
-    }
-}
-
-/// The textcfg's arcs, sink wire -> source wire. A wire with two different
-/// driving arcs would be a short: refused.
-fn arcs_of(cfg: &str) -> HashMap<W, W> {
-    let mut arcs = HashMap::new();
-    let mut at = (0, 0);
-    for line in cfg.lines() {
-        if let Some(key) = line.strip_prefix(".tile ") {
-            let name = key.split(':').next().unwrap();
-            let rc = &name[name.rfind('R').unwrap() + 1..];
-            let (r, c) = rc.split_once('C').unwrap();
-            at = (r.parse().unwrap(), c.parse().unwrap());
-        } else if let Some(a) = line.strip_prefix("arc: ") {
-            let (sink, src) = a.split_once(' ').unwrap();
-            let (s, d) = (wire_at(at.0, at.1, sink).unwrap(), wire_at(at.0, at.1, src).unwrap());
-            if let Some(prev) = arcs.insert(s.clone(), d.clone()) {
-                assert_eq!(prev, d, "two arcs drive {s:?}");
-            }
-        }
-    }
-    arcs
-}
-
-fn lut(d: &mut Design, name: &str, ins: &[&str], init: u64, out: &str) {
-    d.add_cell(name, CellKind::Lut6 { init });
-    for (i, n) in ins.iter().enumerate() {
-        d.connect(n, name, &format!("I{i}"));
-    }
-    d.connect(out, name, "O");
-}
-
-fn pad(d: &mut Design, port: &str, loc: &str, dir: PortDir) {
-    let (kind, pin, net) = match dir {
-        PortDir::In => (CellKind::IobIn, "O", format!("{port}_i")),
-        _ => (CellKind::IobOut, "I", format!("{port}_o")),
-    };
-    d.add_port(port, dir);
-    d.add_cell(&format!("{port}_b"), kind);
-    d.connect(&net, &format!("{port}_b"), pin);
-    d.connect(port, &format!("{port}_b"), "PAD");
-    d.set_port_attr(port, "LOC", loc).unwrap();
-}
+use walk::*;
 
 /// A 9-bit-wide DP16KD port A (address, data, clock, enables, reset; the
 /// enables tied with `vcc`/`gnd`) feeding a MULT18X18D's A operand, its B
@@ -294,7 +116,7 @@ fn ebr_and_dsp_pins_route_to_their_drivers_in_the_bitstream() {
     assert!(loads.len() >= 43 + 18 + 6, "plus the LUT inputs the product and RAM outputs drive: {}", loads.len());
 
     let db = Db::new();
-    let arcs = arcs_of(&cfg);
+    let arcs = db.arcs_of(&cfg);
     let check = |arcs: &HashMap<W, W>| -> Vec<String> {
         let mut bad = Vec::new();
         for (what, net, w) in &loads {
@@ -336,9 +158,8 @@ fn ebr_and_dsp_pins_route_to_their_drivers_in_the_bitstream() {
 
 /// An EBR clock on the global clock its flops use takes the same branch
 /// wire: the CIB clock mux beside the RAM selects `G_HPBX0000`, like the
-/// slices' `CLK0`, and the RAM's clock pin is a load of the clock net.
-/// This checks the router's record: the textcfg writer emits no global
-/// clock arcs yet, for slices or RAMs alike (a separate gap).
+/// slices' `CLK0`, the RAM's clock pin is a load of the clock net, and in
+/// the bitstream it walks back to the clock pad (G153).
 #[test]
 fn an_ebr_on_the_global_clock_takes_the_clock_branch() {
     let mut d = Design::new("ebr_clk");
@@ -368,6 +189,11 @@ fn an_ebr_on_the_global_clock_takes_the_clock_branch() {
     assert!(net.sinks.iter().any(|s| s.load == "u_ram.CLKA"), "{:?}", net.sinks);
     let rq = routed.nets.iter().find(|n| n.name == "rq0").unwrap();
     assert_eq!(rq.driver.as_deref(), Some("u_ram.DOA0"));
+    let db = Db::new();
+    let arcs = db.arcs_of(&b.bitstream(&routed).unwrap().textcfg);
+    let ram = &placed.ebrs[0].site;
+    let clka = (ram.tile_row, ram.bel_col as u32, "JCLKA_EBR".to_string());
+    assert_eq!(db.sources(&arcs, &clka), [(0, 63, "JPADDIA_PIO".to_string())].into(), "the RAM clock reaches the A10 pad");
 }
 
 /// A pin the build cannot connect is refused by its name, never dropped:
