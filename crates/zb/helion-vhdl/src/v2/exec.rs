@@ -17,6 +17,23 @@ use super::expr::*;
 
 const MAX_LOOP: usize = 1 << 16;
 
+/// `Some(true)` for a literal or `(others => ..)` aggregate that is all 'Z',
+/// `Some(false)` for a literal mixing 'Z' with other values, `None` for
+/// anything without a 'Z'.
+fn all_z(e: &Expr) -> Option<bool> {
+    let s = match e {
+        Expr::Char(c) => c.to_string(),
+        Expr::Str(s) | Expr::BitStr(s) => s.clone(),
+        Expr::Agg(a) if a.len() == 1 && matches!(a[0].choices.as_slice(), [Choice::Others]) => return all_z(&a[0].val),
+        _ => return None,
+    };
+    let nz = s.chars().filter(|c| c.eq_ignore_ascii_case(&'z')).count();
+    match nz {
+        0 => None,
+        n => Some(n == s.chars().count()),
+    }
+}
+
 fn name_key(n: &Name) -> String {
     match n {
         Name::Id(s, _) => s.clone(),
@@ -663,6 +680,11 @@ impl Elab {
                 (LBase::Var(_), true) => return err(line, "`<=` assigns a variable (use `:=`)"),
                 _ => {}
             }
+            if let LBase::Net(pad) = lv.base {
+                if let Some(&(drv, oe)) = self.inout.get(&pad) {
+                    return self.inout_asg(&lv, drv, oe, &rhs[0].val, line);
+                }
+            }
             let v = self.eval(&rhs[0].val, Some(&lv.ty), line)?;
             let v = self.convert(v, &lv.ty, line)?;
             let n = bits_n(&v, line)?;
@@ -698,6 +720,33 @@ impl Elab {
             }
         }
         self.exec_if(&arms, els.as_deref(), line)
+    }
+
+    /// An assignment to a top-level inout port (G172): all 'Z' releases
+    /// the pad (enable 0), anything else drives it (enable 1). The port is
+    /// assigned whole, so one enable covers every bit, as an IOBUF per bit
+    /// with a shared T would.
+    fn inout_asg(&mut self, lv: &LVal, drv: u32, oe: u32, rhs: &Expr, line: Line) -> R<()> {
+        let w = lv.ty.width()?;
+        let name = self.nets[match lv.base { LBase::Net(n) => n as usize, _ => unreachable!() }].name.clone();
+        if !matches!(lv.off, Off::Static(0)) || w != self.nets[drv as usize].w {
+            return err(line, format!("partial assignment to inout port `{name}` is not supported: assign the whole port"));
+        }
+        let z = all_z(rhs);
+        let data = match z {
+            Some(true) => self.dag.konst(vec![false; w as usize]),
+            Some(false) => return err(line, format!("inout port `{name}`: a value mixing 'Z' with driven bits is not supported")),
+            None => {
+                let v = self.eval(rhs, Some(&lv.ty), line)?;
+                let v = self.convert(v, &lv.ty, line)?;
+                bits_n(&v, line)?
+            }
+        };
+        let en = self.dag.bit(z.is_none());
+        let dl = LVal { base: LBase::Net(drv), off: Off::Static(0), ty: lv.ty.clone() };
+        self.write_lval(&dl, data, line)?;
+        let ol = LVal { base: LBase::Net(oe), off: Off::Static(0), ty: Ty::Logic };
+        self.write_lval(&ol, en, line)
     }
 
     fn pend_base(&mut self, net: u32, line: Line) -> R<N> {

@@ -53,6 +53,8 @@ pub struct Node {
 pub struct Dag {
     pub nodes: Vec<Node>,
     memo: HashMap<(Op, u32), N>,
+    /// Differences built on a carry chain: result -> (minuend, subtrahend).
+    diffs: HashMap<N, (N, N)>,
 }
 
 pub fn to_u128(bits: &[bool]) -> Option<u128> {
@@ -378,6 +380,20 @@ impl Dag {
         {
             return b;
         }
+        if carry_arith() {
+            // ((p + q) + r) + l is three carry chains deep; (p + q) + (r + l)
+            // is two, for the same (wrapping) sum.
+            let is_sum = |d: &Self, n: N| matches!(d.op(n), Op::Add(..)) || d.diffs.contains_key(&n);
+            for (s, l) in [(a, b), (b, a)] {
+                if let Op::Add(x, r) = *self.op(s) {
+                    if !is_sum(self, l) && is_sum(self, x) != is_sum(self, r) {
+                        let (deep, leaf) = if is_sum(self, x) { (x, r) } else { (r, x) };
+                        let t = self.add(leaf, l);
+                        return self.add(deep, t);
+                    }
+                }
+            }
+        }
         let (a, b) = if a <= b { (a, b) } else { (b, a) };
         if w > PREFIX_MIN_W && !carry_arith() {
             return self.prefix_add(a, b, false).0;
@@ -456,10 +472,23 @@ impl Dag {
             return self.zero(w);
         }
         if w > PREFIX_MIN_W {
+            if carry_arith() {
+                // (x - r) - b = x - (r + b) when x is itself a sum or a
+                // difference: two carry chains deep instead of three.
+                let is_sum = |d: &Self, n: N| matches!(d.op(n), Op::Add(..)) || d.diffs.contains_key(&n);
+                if let Some(&(x, r)) = self.diffs.get(&a) {
+                    if is_sum(self, x) && !is_sum(self, r) && !is_sum(self, b) {
+                        let t = self.add(r, b);
+                        return self.sub(x, t);
+                    }
+                }
+            }
             // a - b = a + ~b + 1
             let nb = self.not(b);
             if carry_arith() {
-                return self.carry_add_plus_one(a, nb).0;
+                let d = self.carry_add_plus_one(a, nb).0;
+                self.diffs.insert(d, (a, b));
+                return d;
             }
             return self.prefix_add(a, nb, true).0;
         }

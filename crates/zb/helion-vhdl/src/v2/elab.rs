@@ -417,6 +417,45 @@ pub struct Elab {
     pub ret_vtys: Vec<Option<Ty>>,
     /// (VHDL name, SV name) for top-level names that are SV keywords.
     pub renames: Vec<(String, String)>,
+    /// Top-level inout ports (G172), by pad net: the nets that collect the
+    /// driven data and the output enable. Reads of the port see the pad
+    /// net, which nothing drives; assignments land on the two others, and
+    /// emit turns them into `assign pad = oe ? data : 'z`.
+    pub inout: HashMap<u32, (u32, u32)>,
+    /// Device primitives instantiated in the VHDL, passed to SV as instances.
+    pub prims: Vec<PrimInst>,
+}
+
+/// A device primitive instance (ODDR, PLLE2_BASE, ...): emitted as an SV
+/// instance the v2 front end lowers. Each output drives a net nothing else
+/// drives, which emit never folds away.
+#[derive(Clone, Debug)]
+pub struct PrimInst {
+    pub label: String,
+    pub module: String,
+    /// (generic, SV literal).
+    pub generics: Vec<(String, String)>,
+    /// (port, net).
+    pub ins: Vec<(String, u32)>,
+    pub outs: Vec<(String, u32)>,
+}
+
+/// Output ports of the device primitives the VHDL front end passes through
+/// (UG953); every other port is an input. `None`: not passed through.
+fn prim_outputs(module: &str) -> Option<&'static [&'static str]> {
+    const PLL: &[&str] = &["CLKFBOUT", "CLKOUT0", "CLKOUT1", "CLKOUT2", "CLKOUT3", "CLKOUT4", "CLKOUT5", "LOCKED", "DO", "DRDY"];
+    const MMCM: &[&str] = &[
+        "CLKFBOUT", "CLKFBOUTB", "CLKOUT0", "CLKOUT0B", "CLKOUT1", "CLKOUT1B", "CLKOUT2", "CLKOUT2B", "CLKOUT3", "CLKOUT3B",
+        "CLKOUT4", "CLKOUT5", "CLKOUT6", "LOCKED", "DO", "DRDY", "PSDONE", "CLKINSTOPPED", "CLKFBSTOPPED",
+    ];
+    Some(match module {
+        "ODDR" => &["Q"],
+        "IDDR" => &["Q1", "Q2"],
+        "BUFG" | "BUFGCE" => &["O"],
+        "PLLE2_BASE" | "PLLE2_ADV" => PLL,
+        "MMCME2_BASE" | "MMCME2_ADV" => MMCM,
+        _ => return None,
+    })
 }
 
 pub fn err<X>(line: Line, msg: impl AsRef<str>) -> R<X> {
@@ -443,6 +482,8 @@ impl Elab {
             ret_tys: Vec::new(),
             ret_vtys: Vec::new(),
             renames: Vec::new(),
+            inout: HashMap::new(),
+            prims: Vec::new(),
         };
         e.std_env();
         e
@@ -1381,14 +1422,6 @@ impl Elab {
             }
             let w = t.width().map_err(|e| format!("line {}: {e}", p.line))?;
             for (n, orig) in &p.names {
-                if p.mode == Mode::InOut {
-                    return err(
-                        p.line,
-                        format!(
-                            "inout port `{orig}`: bidirectional (tri-state) ports are not supported yet"
-                        ),
-                    );
-                }
                 let init = match (&p.default, p.mode) {
                     (Some(d), Mode::Out | Mode::Buffer) => {
                         let v = self.eval_static(d, Some(&t), p.line)?;
@@ -1405,6 +1438,11 @@ impl Elab {
                     _ => t.default_bits()?,
                 };
                 let net = self.new_net(orig.clone(), w, init);
+                if p.mode == Mode::InOut {
+                    let d = self.new_net(format!("{orig}__drv"), w, vec![false; w as usize]);
+                    let oe = self.new_net(format!("{orig}__oe"), 1, vec![false]);
+                    self.inout.insert(net, (d, oe));
+                }
                 let range = match &t {
                     Ty::Arr(a) if a.elem.is_bit() => a.idx.map(|r| (r.left, r.right)),
                     Ty::Logic | Ty::Bit | Ty::Bool => None,
@@ -1612,6 +1650,10 @@ impl Elab {
             }
         };
         let Some((ent, _)) = self.entities.get(&ename).cloned() else {
+            let up = ename.to_ascii_uppercase();
+            if let Some(outs) = prim_outputs(&up) {
+                return self.prim_inst(label, &up, outs, gmap, pmap, line);
+            }
             if is_vendor_primitive(&ename) {
                 return err(
                     line,
@@ -1738,6 +1780,8 @@ impl Elab {
         enum Act {
             In(Option<Name>, Val),
             Out(Option<Name>, super::expr::LVal),
+            /// The pad net of a top-level inout port, passed down whole.
+            InOut(u32),
             Open,
         }
         let mut acts: HashMap<String, Vec<Act>> = HashMap::new();
@@ -1769,11 +1813,34 @@ impl Elab {
                             }
                             v.push(Act::Out(sub.clone(), lv));
                         }
+                        Mode::InOut => {
+                            // shortcut: an inout formal binds only to a whole top-level inout
+                            // port (or a parent's inout formal); internal tri-state buses need
+                            // resolution, which the flat netlist has no way to express.
+                            let lv = self.lval(e, line)?;
+                            let pad = match (&lv.base, &lv.off, sub) {
+                                (super::expr::LBase::Net(n), super::expr::Off::Static(0), None)
+                                    if self.inout.contains_key(n)
+                                        && lv.ty.width()? == self.nets[*n as usize].w =>
+                                {
+                                    *n
+                                }
+                                _ => {
+                                    return err(
+                                        line,
+                                        format!(
+                                            "inout port `{orig}` of `{label}` must connect to a whole top-level inout port"
+                                        ),
+                                    );
+                                }
+                            };
+                            v.push(Act::InOut(pad));
+                        }
                         _ => {
                             return err(
                                 line,
                                 format!(
-                                    "port `{orig}` of `{label}`: inout/linkage ports are not supported yet"
+                                    "port `{orig}` of `{label}`: linkage ports are not supported"
                                 ),
                             );
                         }
@@ -1839,6 +1906,18 @@ impl Elab {
                         );
                     }
                     let w = t.width().map_err(|e| format!("line {}: {e}", p.line))?;
+                    if p.mode == Mode::InOut {
+                        // The formal is the top-level pad itself (see Act::InOut).
+                        let Some(Act::InOut(pad)) = list.first() else {
+                            return err(line, format!("inout port `{orig}` of `{label}` is not connected"));
+                        };
+                        if self.nets[*pad as usize].w != w {
+                            return err(line, format!("port `{orig}` of `{label}`: width {w} connected to a {}-bit port", self.nets[*pad as usize].w));
+                        }
+                        let sref = SigRef { net: *pad, off: 0, ty: t.clone() };
+                        self.declare(n, Sym::Sig(sref));
+                        continue;
+                    }
                     let init = t.default_bits()?;
                     let net = self.new_net(format!("{child_prefix}{n}"), w, init);
                     let sref = SigRef {
@@ -1989,6 +2068,68 @@ pub fn decode_int(bits: &[bool], signed: bool) -> i64 {
         v -= 1i128 << bits.len();
     }
     v as i64
+}
+
+/// A generic's value as an SV literal.
+fn sv_generic(e: &Expr, line: Line) -> R<String> {
+    Ok(match e {
+        Expr::Str(s) => format!("\"{s}\""),
+        Expr::Int(i) => i.to_string(),
+        Expr::Real(r) => format!("{r:?}"),
+        Expr::Char(c @ ('0' | '1')) => format!("1'b{c}"),
+        Expr::BitStr(b) if b.chars().all(|c| c == '0' || c == '1') => format!("{}'b{b}", b.len()),
+        Expr::Name(n) if matches!(&**n, Name::Id(x, _) if x == "true" || x == "false") => {
+            let Name::Id(x, _) = &**n else { unreachable!() };
+            format!("\"{}\"", x.to_ascii_uppercase())
+        }
+        Expr::Un(UnOp::Neg, x) => format!("-{}", sv_generic(x, line)?),
+        _ => return err(line, "primitive generic: only literal values are supported"),
+    })
+}
+
+impl Elab {
+    fn prim_inst(&mut self, label: &str, module: &str, outs: &[&str], gmap: &[Assoc], pmap: &[Assoc], line: Line) -> R<()> {
+        let mut p = PrimInst { label: format!("{}{label}", self.prefix).replace('.', "_"), module: module.to_string(), generics: Vec::new(), ins: Vec::new(), outs: Vec::new() };
+        for a in gmap {
+            let Some(Name::Id(g, _)) = &a.formal else {
+                return err(line, format!("instance `{label}` of `{module}`: generics must be associated by name"));
+            };
+            p.generics.push((g.to_ascii_uppercase(), sv_generic(&a.actual, line)?));
+        }
+        for a in pmap {
+            let Some(Name::Id(f, _)) = &a.formal else {
+                return err(line, format!("instance `{label}` of `{module}`: ports must be associated by name"));
+            };
+            let port = f.to_ascii_uppercase();
+            if matches!(a.actual, Expr::Open) {
+                continue;
+            }
+            let name = format!("{}{label}.{f}", self.prefix);
+            if outs.contains(&port.as_str()) {
+                let lv = self.lval(&a.actual, line)?;
+                let (super::expr::LBase::Net(pnet), super::expr::Off::Static(poff)) = (&lv.base, &lv.off) else {
+                    return err(line, format!("output `{f}` of `{label}` must connect to a statically named signal"));
+                };
+                let w = lv.ty.width()?;
+                let net = self.new_net(name, w, vec![false; w as usize]);
+                let rd = self.dag.read(net, w);
+                self.add_driver(*pnet, *poff, w, DrvSrc::Comb(rd), line);
+                p.outs.push((port, net));
+            } else {
+                let want = matches!(a.actual, Expr::Char(_)).then_some(Ty::Logic);
+                let v = self.eval_static(&a.actual, want.as_ref(), line).map_err(|e| format!("{e} (port `{f}` of `{label}`)"))?;
+                let Val::B { n, .. } = v else {
+                    return err(line, format!("input `{f}` of `{label}` is not a bit value"));
+                };
+                let w = self.dag.w(n);
+                let net = self.new_net(name, w, vec![false; w as usize]);
+                self.add_driver(net, 0, w, DrvSrc::Comb(n), line);
+                p.ins.push((port, net));
+            }
+        }
+        self.prims.push(p);
+        Ok(())
+    }
 }
 
 fn is_vendor_primitive(n: &str) -> bool {

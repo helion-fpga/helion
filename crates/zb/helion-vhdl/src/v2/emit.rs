@@ -328,7 +328,7 @@ impl Elab {
             }
         }
         for p in &self.top_ports {
-            if p.dir == Mode::In && !self.nets[p.net as usize].drivers.is_empty() {
+            if matches!(p.dir, Mode::In | Mode::InOut) && !self.nets[p.net as usize].drivers.is_empty() {
                 return err(
                     self.nets[p.net as usize].drivers[0].line,
                     format!("input port `{}` is assigned", p.name),
@@ -341,7 +341,8 @@ impl Elab {
     fn is_top_input(&self, net: u32) -> bool {
         self.top_ports
             .iter()
-            .any(|p| p.net == net && p.dir == Mode::In)
+            .any(|p| p.net == net && matches!(p.dir, Mode::In | Mode::InOut))
+            || self.prims.iter().any(|p| p.outs.iter().any(|o| o.1 == net))
     }
 
     /// Replace reads of pure alias / constant nets by their source.
@@ -460,6 +461,19 @@ impl Elab {
             .filter(|p| p.dir != Mode::In)
             .map(|p| p.net)
             .collect();
+        // Device primitives are kept: their inputs are roots.
+        for p in &self.prims {
+            net_stack.extend(p.ins.iter().map(|i| i.1));
+        }
+        // An inout pad is read, never driven: its roots are the driven data
+        // and the enable, when the design drives it at all.
+        for p in &self.top_ports {
+            if let Some(&(d, oe)) = self.inout.get(&p.net) {
+                if !self.nets[oe as usize].drivers.is_empty() {
+                    net_stack.extend([d, oe]);
+                }
+            }
+        }
         let mut node_stack: Vec<N> = Vec::new();
         loop {
             if let Some(n) = node_stack.pop() {
@@ -524,7 +538,11 @@ impl Elab {
                 None => String::new(),
                 Some((l, r)) => format!("[{l}:{r}] "),
             };
-            let dir = if p.dir == Mode::In { "input" } else { "output" };
+            let dir = match p.dir {
+                Mode::In => "input",
+                Mode::InOut => "inout",
+                _ => "output",
+            };
             header.push(format!("{dir} wire {decl}{}", port_sv(&p.name)));
             let canonical = match p.range {
                 None => w == 1,
@@ -611,7 +629,7 @@ impl Elab {
             .unwrap();
         }
         for (pname, net, dir) in &port_alias {
-            if *dir == Mode::In {
+            if matches!(dir, Mode::In | Mode::InOut) {
                 writeln!(v, "  assign {} = {pname};", net_name[net]).unwrap();
             }
         }
@@ -790,9 +808,24 @@ impl Elab {
             writeln!(v, "  assign {} = {rhs};", net_name[&ni]).unwrap();
         }
         for (pname, net, dir) in &port_alias {
-            if *dir != Mode::In {
+            if !matches!(dir, Mode::In | Mode::InOut) {
                 writeln!(v, "  assign {pname} = {};", net_name[net]).unwrap();
             }
+        }
+        for p in &self.prims {
+            let g: Vec<String> = p.generics.iter().map(|(k, v)| format!(".{k}({v})")).collect();
+            let c: Vec<String> = p.ins.iter().chain(&p.outs).filter(|x| net_name.contains_key(&x.1)).map(|(k, n)| format!(".{k}({})", net_name[n])).collect();
+            let params = if g.is_empty() { String::new() } else { format!(" #({})", g.join(", ")) };
+            writeln!(v, "  {}{params} {} ({});", p.module, sv_safe(&p.label), c.join(", ")).unwrap();
+        }
+        // Inout pads: helion_sv turns this ternary into one IOBUF per bit.
+        for p in &self.top_ports {
+            let Some(&(d, oe)) = self.inout.get(&p.net) else { continue };
+            if !net_name.contains_key(&oe) {
+                continue; // never driven: the IOBUF stays tristated
+            }
+            let w = self.nets[p.net as usize].w;
+            writeln!(v, "  assign {} = {} ? {} : {{{w}{{1'bz}}}};", port_sv(&p.name), net_name[&oe], net_name[&d]).unwrap();
         }
 
         // Registers.

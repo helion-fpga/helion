@@ -1013,6 +1013,10 @@ pub fn prim_ports(module: &str) -> Option<&'static [(&'static str, bool, u32)]> 
         "MMCME2_ADV" => MMCM_ADV,
         "MMCME2_BASE" => MMCM_BASE,
         "PLLE2_ADV" => PLL_ADV,
+        "PLLE2_BASE" => &[
+            ("CLKFBIN", true, 1), ("CLKIN1", true, 1), ("PWRDWN", true, 1), ("RST", true, 1), ("CLKFBOUT", false, 1), ("CLKOUT0", false, 1),
+            ("CLKOUT1", false, 1), ("CLKOUT2", false, 1), ("CLKOUT3", false, 1), ("CLKOUT4", false, 1), ("CLKOUT5", false, 1), ("LOCKED", false, 1),
+        ],
         "BUFG" => &[("I", true, 1), ("O", false, 1)],
         "BUFGCE" => &[("I", true, 1), ("CE", true, 1), ("O", false, 1)],
         "IDDR" => &[("C", true, 1), ("CE", true, 1), ("D", true, 1), ("R", true, 1), ("S", true, 1), ("Q1", false, 1), ("Q2", false, 1)],
