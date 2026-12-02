@@ -6,7 +6,7 @@
 
 use crate::pack::{
     BramKind, ClockBufKind, DdrClkEdge, IobDir, IodelayKind, MuxfKind,
-    SrlKind, SrType,
+    SrType,
 };
 use crate::place::Placed7;
 use crate::route::{RouteKind, Routed7};
@@ -146,51 +146,7 @@ pub fn emit_fasm(routed: &Routed7, device: &dyn EmitDevice) -> Result<Bitstream7
     }
 
     // 2. SRL16E / SRLC32E in SLICEM sites.
-    for srl in &placed.srls {
-        let site_rel = device
-            .site_rel(&srl.tile, &srl.site)
-            .unwrap_or_else(|| "SLICEM_X0".to_string());
-        let bel = lut_bel(&srl.bel)?;
-        // Expand 16-bit SRL16E INIT (duplicated into upper/lower 32 bits for O6) or 32-bit SRLC32E INIT.
-        let init64 = match srl.kind {
-            SrlKind::Srl16e => {
-                let mut v = 0u64;
-                for i in 0..16 {
-                    if ((srl.init >> i) & 1) != 0 {
-                        // A0..A3 map to LUT inputs A2..A5 (with A1=1 for O6).
-                        v |= 0b11u64 << (i * 2);
-                    }
-                }
-                v | (v << 32)
-            }
-            SrlKind::Srlc32e => {
-                let mut v = 0u64;
-                for i in 0..32 {
-                    if ((srl.init >> i) & 1) != 0 {
-                        v |= 0b11u64 << (i * 2);
-                    }
-                }
-                v
-            }
-        };
-        lines.push(format!(
-            "{}.{}.{}.INIT[63:0] = 64'h{:016X}",
-            srl.tile, site_rel, bel, init64
-        ));
-        lines.push(format!("{}.{}.{}.SRL", srl.tile, site_rel, bel));
-        lines.push(format!("{}.{}.WA7USED", srl.tile, site_rel));
-        if srl.kind == SrlKind::Srlc32e {
-            lines.push(format!("{}.{}.{}.SMALL", srl.tile, site_rel, bel));
-        }
-        if srl.is_clk_inverted {
-            lines.push(format!("{}.{}.CLKINV", srl.tile, site_rel));
-        }
-        if let Some(psrl) = packed.srls.iter().find(|p| p.name == srl.name) {
-            if psrl.ce_net.is_some() {
-                lines.push(format!("{}.{}.WEMUX.CE", srl.tile, site_rel));
-            }
-        }
-    }
+    lines.extend(crate::srl::fasm(placed, device)?);
 
     // 2b. LUT RAM.
     lines.extend(crate::lutram::fasm(placed, device)?);

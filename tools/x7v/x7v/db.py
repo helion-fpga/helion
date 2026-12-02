@@ -142,6 +142,13 @@ class Db:
             for k, bits in list(out.items()):
                 if k.endswith((".AREG_0", ".BREG_0")):
                     out[k[:-1] + "1"] = tuple(SegBit(b.minor, b.bit, b.minor == 27) for b in bits)
+        if tile_type in ("CLBLM_L", "CLBLM_R"):
+            # X-Ray's DOUTMUX.MC31 also holds 30_10 (A5FFMUX.IN_B). Vivado
+            # 2017.3 writes MC31 on DMUX as the other bits alone (the SRL
+            # probe of tests/srl_gen.py: s32_q31's Q31 leaves on DMUX).
+            k = f"{tile_type}.SLICEM_X0.DOUTMUX.MC31"
+            if k in out:
+                out[k] = tuple(b for b in out[k] if (b.minor, b.bit, b.value) != (30, 10, True))
         return out
 
     @lru_cache(maxsize=None)

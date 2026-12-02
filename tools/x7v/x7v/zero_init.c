@@ -1,7 +1,6 @@
 /* Power-up zero for x7v's Icarus RTL run (G80): an FPGA starts every flop
  * and RAM word at INIT, which is 0 unless the code gives a value. Icarus
- * starts them at X. At start of simulation (before any initial block or
- * process runs) put 0 into every
+ * starts them at X. At the end of time 0's active events put 0 into every
  * register and memory word that is still all X. */
 #include <vpi_user.h>
 
@@ -49,7 +48,15 @@ static PLI_INT32 start(p_cb_data cb) {
 
 static void reg(void) {
     s_cb_data cb = {0};
-    cb.reason = cbStartOfSimulation;
+    /* At the end of time 0's active events, not cbStartOfSimulation: a
+     * value put before the network has settled never reaches the
+     * continuous assigns that read the reg (Icarus 12: srl_fixed's
+     * `assign q12 = a[11]` stayed X while `a` shifted, so most of its
+     * outputs were never compared). Initial blocks have run by then, so
+     * what they assign is no longer all X and stands. */
+    static s_vpi_time t0 = {vpiSimTime, 0, 0, 0};
+    cb.time = &t0;
+    cb.reason = cbReadWriteSynch;
     cb.cb_rtn = start;
     vpi_register_cb(&cb);
 }
