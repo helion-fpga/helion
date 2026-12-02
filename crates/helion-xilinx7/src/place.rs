@@ -1841,42 +1841,11 @@ fn place_srls(
     site_tile: &mut HashMap<String, String>,
     out_srls: &mut Vec<PlacedSrl>,
 ) -> Result<(), String> {
-    if packed.srls.is_empty() {
-        return Ok(());
-    }
-    // Order SRLs descending (D, C, B, A) when cascaded via Q31 -> D inside a SLICEM.
-    let srl_letters = ['D', 'C', 'B', 'A'];
-    let mut current_slicem: Option<(String, String, usize)> = None;
-
-    for srl in &packed.srls {
-        let (tile, site, letter_idx) = match &mut current_slicem {
-            Some((t, s, idx)) if *idx < 4 => {
-                let cur = *idx;
-                *idx += 1;
-                (t.clone(), s.clone(), cur)
-            }
-            _ => {
-                let (t, s) = device
-                    .slicem_near(anchor.0, anchor.1, used_sites)
-                    .ok_or_else(|| format!("place: no free SLICEM site for SRL {}", srl.name))?;
-                used_sites.insert(s.clone());
-                site_tile.insert(s.clone(), t.clone());
-                site_bels.entry(s.clone()).or_default();
-                current_slicem = Some((t.clone(), s.clone(), 1));
-                (t, s, 0)
-            }
-        };
-        let letter = srl_letters[letter_idx];
-        site_bels.entry(site.clone()).or_default().insert(letter);
-        out_srls.push(PlacedSrl {
-            name: srl.name.clone(),
-            kind: srl.kind,
-            init: srl.init,
-            tile,
-            site,
-            bel: format!("{letter}6LUT"),
-            is_clk_inverted: srl.is_clk_inverted,
-        });
+    // Legal slices (one control set, cascades on adjacent LUTs): `srl::place`.
+    for p in crate::srl::place(packed, device, anchor, used_sites)? {
+        site_tile.insert(p.site.clone(), p.tile.clone());
+        site_bels.entry(p.site.clone()).or_default().insert(p.bel.chars().next().unwrap_or('D'));
+        out_srls.push(p);
     }
     Ok(())
 }
