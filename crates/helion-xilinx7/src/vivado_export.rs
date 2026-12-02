@@ -54,21 +54,24 @@ pub struct VivadoFiles {
 /// ties its loads itself.
 pub fn fixed_routes(f: &VivadoFiles, routed: &crate::route::Routed7) -> (String, usize) {
     let mut s = String::from("# Helion's routes for FIXED_ROUTE: {net {{tile src_wire dst_wire} ...}}. Generated; do not edit.\nset helion_routes {\n");
-    let mut unnamed = 0;
+    let mut unnamed = Vec::new();
     for rn in &routed.nets {
         let crate::route::RouteKind::Pips(pips) = &rn.kind else { continue };
         if f.tied.contains(&rn.net) {
             continue;
         }
         let Some(name) = f.net_names.get(&rn.net) else {
-            unnamed += 1;
+            unnamed.push(rn.net.as_str());
             continue;
         };
         let pl: Vec<String> = pips.iter().map(|p| format!("{{{} {} {}}}", p.tile, p.src_wire, p.dst_wire)).collect();
         let _ = writeln!(s, "  {{{name} {{{}}}}}", pl.join(" "));
     }
     s.push_str("}\n");
-    (s, unnamed)
+    if !unnamed.is_empty() {
+        let _ = writeln!(s, "# {} routed nets not in the export, first ones: {}", unnamed.len(), unnamed[..unnamed.len().min(20)].join(" "));
+    }
+    (s, unnamed.len())
 }
 
 /// Route strings from pips (`helion_route_string`), checked against
@@ -519,7 +522,19 @@ pub fn export(
 
     // Block RAM, DSP and clock managers: parameters from the packed cell,
     // pins from the source netlist.
-    let cell_pins = ir_cell_pins(design);
+    let mut cell_pins = ir_cell_pins(design);
+    // Placement copies a driver for each group of block RAMs/DSPs and rewires
+    // the packed pins to the copy (`replicate_hard_block_drivers`), and pack
+    // moves clock pins onto buffered nets: the packed pin wins (bram_fill:
+    // 960 routed nets the export never named while it read the source pins).
+    for (name, pins) in packed.brams.iter().map(|b| (&b.name, &b.pins)).chain(packed.dsps.iter().map(|d| (&d.name, &d.pins))) {
+        let now: HashMap<&str, &str> = pins.iter().map(|(p, n, _)| (p.as_str(), n.as_str())).collect();
+        for (p, n) in cell_pins.get_mut(name).into_iter().flatten() {
+            if let Some(m) = now.get(p.as_str()) {
+                *n = m.to_string();
+            }
+        }
+    }
     for b in &packed.brams {
         let pb = placed.brams.iter().find(|x| x.name == b.name);
         let (prim, w) = if b.kind == BramKind::Ramb36e1 { ("RAMB36E1", 36) } else { ("RAMB18E1", 18) };
@@ -1005,9 +1020,16 @@ mod tests {
         };
         packed.iobs = vec![iob("ib_a", IobDir::In, "a"), iob("ob_y", IobDir::Out, "q"), iob("ibuf_clk", IobDir::In, "clk_ibuf")];
         // A block RAM whose source pins name bus bits without brackets.
-        packed.brams.push(crate::pack::PackedBram { name: "ram".into(), read_width_a: 18, ..Default::default() });
+        // Placement rewired ADDRARDADDR12 to a copy of its driver.
+        packed.brams.push(crate::pack::PackedBram {
+            name: "ram".into(),
+            read_width_a: 18,
+            pins: vec![("ADDRARDADDR12".into(), "q_rep0".into(), false)],
+            ..Default::default()
+        });
         d.add_cell("ram", helion_ir::CellKind::Bram18e1 { read_width_a: 18, read_width_b: 18, write_width_a: 18, write_width_b: 18 });
         d.connect("q", "ram", "ADDRARDADDR13");
+        d.connect("q", "ram", "ADDRARDADDR12");
         d.connect("rd0", "ram", "DOADO0");
         d.connect("clk_bufg", "ram", "CLKARDCLK");
         packed.bufgs.push(crate::pack::PackedBufg { name: "bufg_clk".into(), in_net: "clk_ibuf".into(), out_net: "clk_bufg".into(), ..Default::default() });
@@ -1026,7 +1048,7 @@ mod tests {
         assert!(v.contains(".DI({1'b0, 1'b0, 1'b0, s0_lut__o5})"), "{v}");
         assert!(v.contains("FDCE #(.INIT(1'b0), .IS_C_INVERTED(1'b1)) q_reg (.C(clk_bufg), .CE(1'b1), .CLR(a_1)"), "{v}");
         assert!(v.contains("IBUF ib_a (.I(a), .O(a_1))") && v.contains("OBUF ob_y (.I(q), .O(y))"), "{v}");
-        assert!(v.contains(".ADDRARDADDR({q, 1'b0, 1'b0, 1'b0, 1'b0, 1'b0, 1'b0, 1'b0, 1'b0, 1'b0, 1'b0, 1'b0, 1'b0, 1'b0})"), "{v}");
+        assert!(v.contains(".ADDRARDADDR({q, q_rep0, 1'b0, 1'b0, 1'b0, 1'b0, 1'b0, 1'b0, 1'b0, 1'b0, 1'b0, 1'b0, 1'b0, 1'b0})"), "{v}");
         assert!(v.contains(".DOADO({ram__nc_DOADO15,") && v.contains("ram__nc_DOADO1, rd0})") && v.contains(".CLKARDCLK(clk_bufg)"), "{v}");
         let x = &f.xdc;
         for want in [
@@ -1067,5 +1089,6 @@ mod tests {
         assert!(!text.contains("clk_bufg"), "clock spines stay with Vivado's router");
         assert!(v.contains("assign const0 = 1'b0;") && !text.contains("const0"), "a tied net is Vivado's to drive: {text}");
         assert_eq!(unnamed, 1, "a routed net the export never named is counted");
+        assert!(text.contains("# 1 routed nets not in the export, first ones: not_exported"), "{text}");
     }
 }
