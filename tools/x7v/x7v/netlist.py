@@ -722,7 +722,7 @@ def to_verilog(nl: Netlist, module: str = "extracted") -> str:
     for p in sorted(nl.ports_out):
         out.append(f"assign {p} = {nl.ports_out[p]};")
     out.append("endmodule")
-    if any(l.startswith("x7v_ramb18 ") for l in nl.lines):
+    if any(l.startswith(("x7v_ramb18 ", "x7v_ramb36 ", "x7v_fifo ")) for l in nl.lines):
         out.append(_BRAM_VERILOG)
     if any(l.startswith("x7v_dsp48e1 ") for l in nl.lines):
         out.append(_DSP_VERILOG)
