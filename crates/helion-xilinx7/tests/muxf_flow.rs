@@ -203,13 +203,14 @@ fn muxf_flow() {
         ("mmcm", "examples/zedboard_mmcm.sv", "zedboard_mmcm", (149, 33, 3, 0)),
         ("hamming", "ip/h_hamming/h_hamming.v", "h_hamming", (84, 84, 8, 0)),
         ("iir", "ip/h_iir_biquad/h_iir_biquad.v", "h_iir_biquad", (176, 176, 1, 0)),
-        ("dsp_wide_regs", "tools/svcheck/tests_hard/dsp_wide_regs.sv", "dsp_wide_regs", (1130, 1130, 1, 0)),
+        // G168: a shared constant S LUT is cloned per carry pin (one letter each), +61 here.
+        ("dsp_wide_regs", "tools/svcheck/tests_hard/dsp_wide_regs.sv", "dsp_wide_regs", (1191, 1191, 1, 0)),
         ("popcount", "ip/h_popcount/h_popcount.v", "h_popcount", (63, 63, 8, 0)),
         ("serv", "examples/serv/serv_aligner.v", "serv_aligner", (98, 67, 1, 0)),
         ("dsp_comb", "tools/svcheck/tests_hard/dsp_comb.sv", "dsp_comb", (83, 71, 2, 0)),
         ("mask_gen", "ip/h_mask_gen/h_mask_gen.v", "h_mask_gen", (128, 128, 4, 4)),
         ("pico", "examples/zedboard_pico_soc.sv,third_party/picorv32/picorv32.v", "zedboard_pico_soc", (1398, 1368, 6, 1)),
-        ("ibex", "examples/ysyx_ibex.sv,examples/ibex_obs_wrap.sv", "ibex_obs_wrap", (5443, 5190, 17, 142)),
+        ("ibex", "examples/ysyx_ibex.sv,examples/ibex_obs_wrap.sv", "ibex_obs_wrap", (5444, 5191, 17, 142)), // +1 S clone (G168)
     ];
     for (name, paths, top, expect) in cases {
         let got = flow_one(name, paths, top);

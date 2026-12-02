@@ -24,8 +24,3 @@ module muxf7_probe (
     (* DONT_TOUCH = "yes" *) MUXF7 u_m3 (.O(m3), .I0(a3), .I1(b3), .S(r[3]));
     always_ff @(posedge clk) led <= {4'b0, m3, m2, m1, m0};
 endmodule
-
-// Behavioural MUXF7 for the RTL side of the co-simulation (UG953: O = S ? I1 : I0).
-module MUXF7 (output logic O, input logic I0, input logic I1, input logic S);
-    assign O = S ? I1 : I0;
-endmodule
