@@ -22,9 +22,9 @@ side by side (tools/svcheck/tests_hard/lutram_prims.sv, Xilinx's unisim
 models as the RTL) and PicoRV32's register file (12 RAM32M); see the
 README.
 
-Reported as errors rather than guessed: SRL mode, `SMALL` or `WA7USED` /
-`WA8USED` / `WEMUX.CE` in a slice with no RAM LUT, and an undriven write
-address, enable, data or clock.
+Reported as errors rather than guessed: `WA7USED` / `WA8USED` in a slice
+with no RAM LUT, `SMALL` / `WEMUX.CE` in one with no RAM or SRL LUT (SRL
+mode is `srl.py`'s), and an undriven write address, enable, data or clock.
 """
 from __future__ import annotations
 
@@ -78,20 +78,24 @@ def model(x, s, nl, ram: list[str], init_of) -> None:
 
 
 def check_features(F: set) -> list[str]:
-    """Slice features that need a RAM LUT but the slice has none, or SRL mode."""
-    bad = [f for f in F if f.endswith(".SRL") and f[1:5] == "LUT."]
+    """Slice features that need a RAM (or, for SMALL and WEMUX.CE, SRL) LUT but the slice has none."""
+    bad = []
     if not any(f.endswith("LUT.RAM") for f in F):
-        bad += [f for f in F if f.endswith("LUT.SMALL") or f in ("WA7USED", "WA8USED", "WEMUX.CE")]
+        bad += [f for f in F if f in ("WA7USED", "WA8USED")]
+        if not any(f.endswith("LUT.SRL") for f in F):
+            bad += [f for f in F if f.endswith("LUT.SMALL") or f == "WEMUX.CE"]
+        else:
+            bad += [f for f in F if f.endswith("LUT.SMALL") and f"{f[0]}LUT.SRL" not in F]
     return sorted(bad)
 
 
 def ecc_exclude(db, tiles) -> dict[int, dict[int, int]]:
-    """{frame: {word: mask}} of the INIT bits of every LUT in RAM mode, which
-    Vivado leaves out of the frame ECC (the contents change as it runs)."""
+    """{frame: {word: mask}} of the INIT bits of every LUT in RAM or SRL mode,
+    which Vivado leaves out of the frame ECC (the contents change as it runs)."""
     import re
     out: dict[int, dict[int, int]] = {}
     for t, td in tiles.items():
-        rams = {(m[1], m[2]) for f in td.features for m in [re.match(r"^(SLICEM_X\d)\.([A-D])LUT\.RAM$", f)] if m}
+        rams = {(m[1], m[2]) for f in td.features for m in [re.match(r"^(SLICEM_X\d)\.([A-D])LUT\.(?:RAM|SRL)$", f)] if m}
         if not rams:
             continue
         bits = db.tilegrid[t]["bits"]["CLB_IO_CLK"]

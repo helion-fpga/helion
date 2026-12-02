@@ -315,10 +315,6 @@ pub const CARRY_CYINIT_PS: [u32; 8] = [491, 613, 600, 657, 536, 494, 592, 580];
 /// F7 and F8 multiplexers, data input -> O (X-Ray `slicem.sdf`, slow max).
 pub const MUXF7_PS: u32 = 193;
 pub const MUXF8_PS: u32 = 104;
-/// SRL: clock -> O6 and clock -> MC31, and data-in setup (X-Ray SDF).
-pub const SRL_CKO_PS: u32 = 1472;
-pub const SRL_CK_MC31_PS: u32 = 1114;
-pub const SRL_SETUP_PS: u32 = 461;
 /// Route delay assumed for a fabric load the router left no delay for.
 pub const UNKNOWN_ROUTE_PS: u32 = 1200;
 /// Clock uncertainty (35 ps on every path of a 25 ns-or-faster clock). The
@@ -765,6 +761,7 @@ pub fn clock_domains(packed: &crate::pack::Packed7) -> Result<Vec<&str>, String>
         .iter()
         .map(|f| f.clk_net.as_str())
         .chain(packed.lutrams.iter().map(|r| r.clk.as_str()))
+        .chain(packed.srls.iter().map(|r| r.clk_net.as_str()))
         .chain(packed.brams.iter().flat_map(|b| [b.clka_net.as_deref(), b.clkb_net.as_deref()]).flatten())
         .chain(packed.dsps.iter().filter_map(|x| x.clk_net.as_deref()))
         .collect();
@@ -823,6 +820,15 @@ fn check_no_crossings(packed: &crate::pack::Packed7, is_async: &dyn Fn(&str, &st
         if !ins.is_empty() {
             ends.push((format!("LUT RAM {}", r.name), r.clk.as_str(), ins, false));
         }
+    }
+    // Shift-register LUTs the same way: Q and Q31 launched by the SRL's clock,
+    // D and CE written on it.
+    for r in &packed.srls {
+        for q in std::iter::once(&r.q_net).chain(r.q31_net.iter()) {
+            ff_by_q.insert(q.as_str(), r.clk_net.as_str());
+        }
+        let ins: Vec<&str> = std::iter::once(r.d_net.as_str()).chain(r.ce_net.as_deref()).collect();
+        ends.push((format!("SRL {}", r.name), r.clk_net.as_str(), ins, false));
     }
     // Clocks that launch into each net (memoized walk).
     let mut memo: HashMap<&str, Vec<&str>> = HashMap::new();
@@ -1089,20 +1095,21 @@ fn analyze_domain(routed: &Routed7, domain: &str, period_ps: u32) -> Result<Anal
             dsp_in.push((net, pp.site.as_str(), pin.to_string(), ps, "PS7"));
         }
     }
-    // Shift-register LUTs: Q and Q31 launch from the clock; D is a setup
-    // endpoint on the SRL's own LUT letter pin (AI..DI).
+    // Shift-register LUTs: Q31 launches from the clock (Q, from the clock or
+    // the address pins, is a read arc in `lr`); D and CE are setup ends.
     for r in &packed.srls {
         let Some(pr) = placed.srls.iter().find(|p| p.name == r.name) else { continue };
-        dsp_out.insert(r.q_net.as_str(), (format!("{} (SRL Q, clock {}, {})", r.name, r.clk_net, pr.site), SRL_CKO_PS));
         if let Some(q31) = &r.q31_net {
-            dsp_out.insert(q31.as_str(), (format!("{} (SRL Q31, clock {}, {})", r.name, r.clk_net, pr.site), SRL_CK_MC31_PS));
-        }
-        if r.clk_net == domain {
-            let letter = pr.bel.chars().next().unwrap_or('D');
-            dsp_in.push((r.d_net.as_str(), pr.site.as_str(), format!("{letter}I"), SRL_SETUP_PS, "SRL"));
+            dsp_out.insert(q31.as_str(), (format!("{} (SRL Q31, clock {}, {})", r.name, r.clk_net, pr.site), crate::srl::CK_MC31_PS));
         }
     }
-    let lr = crate::lutram::read_arcs(placed);
+    for (net, site, pin, setup, clk) in crate::srl::write_ends(placed) {
+        if clk == domain {
+            dsp_in.push((net, site, pin.to_string(), setup, "SRL"));
+        }
+    }
+    let mut lr = crate::lutram::read_arcs(placed);
+    lr.extend(crate::srl::read_arcs(placed));
     let mut arcs: Vec<(Vec<&str>, DspArc)> = packed
         .dsps
         .iter()
