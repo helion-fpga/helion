@@ -3453,6 +3453,18 @@ fn lut62_switch(v: Option<&str>) -> bool {
     v != Some("0")
 }
 
+/// The pins each output of a paired LUT6_2 reads (A6 high, so O6 is
+/// INIT[63:32] and O5 INIT[31:0] over I0..I4): (O6 pins, O5 pins). A
+/// pair shares its pins, but an output does not depend on the other
+/// LUT's: timing that treats it as one would see paths, and loops,
+/// that the logic does not have.
+pub fn lut62_pins(l: &PackedLut) -> ([bool; 6], [bool; 6]) {
+    let dep = |t: u32, k: usize| (0..32u32).any(|a| (t >> a) & 1 != (t >> (a ^ (1 << k))) & 1);
+    let (hi, lo) = ((l.init >> 32) as u32, l.init as u32);
+    let on = |t: u32| std::array::from_fn(|k| k < 5 && l.input_nets[k].is_some() && dep(t, k));
+    (on(hi), on(lo))
+}
+
 /// (host LUT, O5 net) of every general LUT6_2 pair. Carry4 DI duals
 /// (`{name}__o5`, read inside the slice) are not in it: their O5 never
 /// leaves the LUT for a net.
