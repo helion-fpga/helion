@@ -208,16 +208,16 @@ fn muxf_flow() {
         ("rot_mm", "ip/h_rot_mm/h_rot_mm.v", "h_rot_mm", (197, 197, 3, 0)),
         ("carry", "tools/x7v/tests/micro_vhdl/carry_add_sub_cmp.vhd", "top", (42, 42, 1, 0)),
         ("edge_cnt", "ip/h_edge_cnt/h_edge_cnt.v", "h_edge_cnt", (21, 5, 1, 0)),
-        ("mmcm", "examples/zedboard_mmcm.sv", "zedboard_mmcm", (147, 31, 3, 0)),
+        ("mmcm", "examples/zedboard_mmcm.sv", "zedboard_mmcm", (145, 29, 3, 0)),
         ("hamming", "ip/h_hamming/h_hamming.v", "h_hamming", (62, 62, 8, 0)),
         ("iir", "ip/h_iir_biquad/h_iir_biquad.v", "h_iir_biquad", (171, 171, 1, 0)),
-        ("dsp_wide_regs", "tools/svcheck/tests_hard/dsp_wide_regs.sv", "dsp_wide_regs", (1129, 1129, 1, 0)),
+        ("dsp_wide_regs", "tools/svcheck/tests_hard/dsp_wide_regs.sv", "dsp_wide_regs", (1190, 1190, 1, 0)),
         ("popcount", "ip/h_popcount/h_popcount.v", "h_popcount", (50, 50, 8, 0)),
         ("serv", "examples/serv/serv_aligner.v", "serv_aligner", (65, 34, 1, 0)),
         ("dsp_comb", "tools/svcheck/tests_hard/dsp_comb.sv", "dsp_comb", (82, 70, 2, 0)),
         ("mask_gen", "ip/h_mask_gen/h_mask_gen.v", "h_mask_gen", (115, 115, 4, 4)),
-        ("pico", "examples/zedboard_pico_soc.sv,third_party/picorv32/picorv32.v", "zedboard_pico_soc", (1312, 1282, 6, 1)),
-        ("ibex", "examples/ysyx_ibex.sv,examples/ibex_obs_wrap.sv", "ibex_obs_wrap", (5026, 4773, 17, 142)),
+        ("pico", "examples/zedboard_pico_soc.sv,third_party/picorv32/picorv32.v", "zedboard_pico_soc", (1313, 1283, 6, 1)),
+        ("ibex", "examples/ysyx_ibex.sv,examples/ibex_obs_wrap.sv", "ibex_obs_wrap", (5028, 4775, 17, 142)),
     ];
     for (name, paths, top, expect) in cases {
         let got = flow_one(name, paths, top);

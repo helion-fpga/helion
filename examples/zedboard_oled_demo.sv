@@ -1,6 +1,6 @@
 // ZedBoard OLED animation demo for the Helion 7-series backend.
 // Top: zedboard_oled_demo. Pins: examples/zedboard_oled_demo.xdc.
-//
+//hhh
 // Same SSD1306 power-up, init list and 500 kHz SPI as zedboard_oled.sv, but
 // it never stops sending: the display RAM is rewritten forever, about 120
 // frames per second, and every frame is drawn by the fabric on the fly.
@@ -62,7 +62,7 @@ module zedboard_oled_demo (
     // so the scroll position wraps with a plain 9-bit counter).
     localparam logic [4:0] MSG [0:31] = '{
         5'd6, 5'd5, 5'd8, 5'd7, 5'd11, 5'd10, 5'd0, 5'd11, 5'd10, 5'd0, 5'd16, 5'd15, 5'd10, 5'd12, 5'd0, 5'd1,
-        5'd0, 5'd3, 5'd14, 5'd7, 5'd8, 5'd13, 5'd0, 5'd11, 5'd10, 5'd0, 5'd2, 5'd0, 5'd9, 5'd2, 5'd4, 5'd0
+        5'd0, 5'd3, 5'd14, 5'd7, 5'd8, 5'd13, 5'd0, 5'd11, 5'd10, 5'd0, 5'd2, 5'd0, 5'd9, 5'd2, 5'd4, 5'd1
     };
     // 8x8 ball, one byte per column, bit 0 = top row.
     localparam logic [7:0] BALL [0:7] = '{
