@@ -134,6 +134,7 @@ pub fn emit_fasm(routed: &Routed7, device: &dyn EmitDevice) -> Result<Bitstream7
     lines.extend(device.required_features());
 
     // LUTs: INIT vector per occupied ALUT..DLUT.
+    let o5_of: std::collections::HashMap<&str, &str> = crate::pack::paired_o5(packed).collect();
     for lut in &placed.luts {
         let site_rel = device
             .site_rel(&lut.tile, &lut.site)
@@ -143,6 +144,15 @@ pub fn emit_fasm(routed: &Routed7, device: &dyn EmitDevice) -> Result<Bitstream7
             "{}.{}.{}.INIT[63:0] = 64'h{:016X}",
             lut.tile, site_rel, bel, lut.init
         ));
+        // G72: a LUT6_2's O5 net with a load outside the slice leaves on
+        // the letter's xMUX (the router put its driver there). An unused
+        // A6 needs no bit: its IMUX reads VCC by default, as in Vivado's
+        // own LUT6_2 builds.
+        if let Some(&o5) = o5_of.get(lut.name.as_str()) {
+            if routed.nets.iter().any(|n| n.net == o5 && !matches!(n.kind, crate::route::RouteKind::SiteInternal)) {
+                lines.push(format!("{}.{}.{}OUTMUX.O5", lut.tile, site_rel, &bel[..1]));
+            }
+        }
     }
 
     // 2. SRL16E / SRLC32E in SLICEM sites.
@@ -197,6 +207,7 @@ pub fn emit_fasm(routed: &Routed7, device: &dyn EmitDevice) -> Result<Bitstream7
         let mux_src = match crate::place::ff_d_source(ff, placed) {
             crate::place::FfDSource::LutO6 => "O6".to_string(),
             crate::place::FfDSource::CarryXor => "XOR".to_string(),
+            crate::place::FfDSource::LutO5 => "O5".to_string(),
             crate::place::FfDSource::Bypass => format!("{letter}X"),
         };
         let pff = packed.ffs.iter().find(|p| p.name == ff.name);
@@ -1444,6 +1455,27 @@ mod tests {
         assert!(text.contains("RIOB33_X0Y0.IOB_Y1.LVCMOS33_LVTTL.DRIVE.I12_I16"), "got:\n{text}");
         assert!(text.contains("RIOB33_X0Y0.IOB_Y1.PULLTYPE.NONE"), "got:\n{text}");
         assert!(text.contains("RIOB33_X0Y0.IOB_Y1.IN_TERM.NONE"), "got:\n{text}");
+    }
+
+    /// G72: a LUT6_2 host whose O5 net reaches a flop on its own letter
+    /// programs `AFFMUX.O5` and no output mux; once the O5 net also has a
+    /// load outside the slice (a routed net), `AOUTMUX.O5` takes it out.
+    /// The INIT is the packed 64-bit table either way.
+    #[test]
+    fn emit_lut62_o5_flop_mux_and_output_mux() {
+        let mut r = routed_blinky();
+        r.placed.packed.dual_luts.insert("u_inv".into());
+        r.placed.packed.lut62_o5.insert("u_inv".into(), "o5".into());
+        r.placed.packed.ffs[0].d_net = "o5".into();
+        r.nets.push(RoutedNet7 { net: "o5".into(), kind: RouteKind::SiteInternal });
+        let text = emit_fasm(&r, &FakeEmit).unwrap().fasm.join("\n");
+        assert!(text.contains("CLBLL_L_X0Y0.SLICEL_X0.AFFMUX.O5"), "got:\n{text}");
+        assert!(!text.contains("AOUTMUX"), "an O5 read only inside the slice needs no output mux:\n{text}");
+        assert!(text.contains("CLBLL_L_X0Y0.SLICEL_X0.ALUT.INIT[63:0] = 64'h5555555555555555"), "got:\n{text}");
+        r.nets.last_mut().unwrap().kind = RouteKind::Pips(Vec::new());
+        let text = emit_fasm(&r, &FakeEmit).unwrap().fasm.join("\n");
+        assert!(text.contains("CLBLL_L_X0Y0.SLICEL_X0.AOUTMUX.O5"), "got:\n{text}");
+        assert!(text.contains("CLBLL_L_X0Y0.SLICEL_X0.AFFMUX.O5"), "got:\n{text}");
     }
 
     #[test]

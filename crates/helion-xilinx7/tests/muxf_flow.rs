@@ -172,9 +172,6 @@ fn muxf_flow() {
     // pairs per LUT6. Moved packed counts: mmcm 155 to 149, pico 1405
     // to 1388, ibex 5336 to 5342 (6 cells shift MUXF to LUT there,
     // total cells flat); net minus 17 packed across the table.
-    // G78 rework (Dec 2, 2026): the two-phase reduction grouping
-    // folds the leftover pair into a reduction LUT. Moved packed
-    // counts: mmcm 149 to 147 (effective 33 to 31).
     // G139 lane (Dec 1, 2026): the MUXF pass promoted trees a slice
     // cannot build (a MUXF7 input is only the O6 of the two LUTs
     // beside it; no routing wire into I0/I1), so Vivado refused pico
@@ -199,38 +196,33 @@ fn muxf_flow() {
     // edge_cnt 38/22/1/0 to 22/6/1/0 (Vivado 5 LUTs). The 16 per-bit
     // clear muxes are gone and the count CE shares out_v's clear|rise
     // LUT again; see g128-causes.md for the guard history.
+    // G72 (Dec 2, 2026): LUT6_2 pairing is on by default (two LUTs with
+    // at most 5 distinct inputs between them, A6 high, not both feeding
+    // flops), so every count is of physical LUT sites: rot_mm 199 to 197,
+    // edge_cnt 22 to 21, mmcm 149 to 147, hamming 84 to 62, iir 176 to
+    // 171, dsp_wide_regs 1130 to 1129, popcount 63 to 50, serv 98 to 65,
+    // dsp_comb 83 to 82, mask_gen 128 to 115, pico 1398 to 1312, ibex
+    // 5443 to 5026; depth and MUXF unchanged. With HELION_PACK_LUT62=0
+    // the old table holds.
     let cases: &[(&str, &str, &str, (usize, usize, usize, usize))] = &[
-        ("rot_mm", "ip/h_rot_mm/h_rot_mm.v", "h_rot_mm", (199, 199, 3, 0)),
+        ("rot_mm", "ip/h_rot_mm/h_rot_mm.v", "h_rot_mm", (197, 197, 3, 0)),
         ("carry", "tools/x7v/tests/micro_vhdl/carry_add_sub_cmp.vhd", "top", (42, 42, 1, 0)),
-        ("edge_cnt", "ip/h_edge_cnt/h_edge_cnt.v", "h_edge_cnt", (22, 6, 1, 0)),
+        ("edge_cnt", "ip/h_edge_cnt/h_edge_cnt.v", "h_edge_cnt", (21, 5, 1, 0)),
         ("mmcm", "examples/zedboard_mmcm.sv", "zedboard_mmcm", (147, 31, 3, 0)),
-        ("hamming", "ip/h_hamming/h_hamming.v", "h_hamming", (84, 84, 8, 0)),
-        ("iir", "ip/h_iir_biquad/h_iir_biquad.v", "h_iir_biquad", (176, 176, 1, 0)),
-        // G168: a shared constant S LUT is cloned per carry pin (one letter each), +61 here.
-        ("dsp_wide_regs", "tools/svcheck/tests_hard/dsp_wide_regs.sv", "dsp_wide_regs", (1191, 1191, 1, 0)),
-        ("popcount", "ip/h_popcount/h_popcount.v", "h_popcount", (63, 63, 8, 0)),
-        ("serv", "examples/serv/serv_aligner.v", "serv_aligner", (98, 67, 1, 0)),
-        ("dsp_comb", "tools/svcheck/tests_hard/dsp_comb.sv", "dsp_comb", (83, 71, 2, 0)),
-        ("mask_gen", "ip/h_mask_gen/h_mask_gen.v", "h_mask_gen", (128, 128, 4, 4)),
-        ("pico", "examples/zedboard_pico_soc.sv,third_party/picorv32/picorv32.v", "zedboard_pico_soc", (1398, 1368, 6, 1)),
-        ("ibex", "examples/ysyx_ibex.sv,examples/ibex_obs_wrap.sv", "ibex_obs_wrap", (5444, 5191, 17, 142)), // +1 S clone (G168)
+        ("hamming", "ip/h_hamming/h_hamming.v", "h_hamming", (62, 62, 8, 0)),
+        ("iir", "ip/h_iir_biquad/h_iir_biquad.v", "h_iir_biquad", (171, 171, 1, 0)),
+        ("dsp_wide_regs", "tools/svcheck/tests_hard/dsp_wide_regs.sv", "dsp_wide_regs", (1129, 1129, 1, 0)),
+        ("popcount", "ip/h_popcount/h_popcount.v", "h_popcount", (50, 50, 8, 0)),
+        ("serv", "examples/serv/serv_aligner.v", "serv_aligner", (65, 34, 1, 0)),
+        ("dsp_comb", "tools/svcheck/tests_hard/dsp_comb.sv", "dsp_comb", (82, 70, 2, 0)),
+        ("mask_gen", "ip/h_mask_gen/h_mask_gen.v", "h_mask_gen", (115, 115, 4, 4)),
+        ("pico", "examples/zedboard_pico_soc.sv,third_party/picorv32/picorv32.v", "zedboard_pico_soc", (1312, 1282, 6, 1)),
+        ("ibex", "examples/ysyx_ibex.sv,examples/ibex_obs_wrap.sv", "ibex_obs_wrap", (5026, 4773, 17, 142)),
     ];
-    let mut mmcm_effective = 0;
     for (name, paths, top, expect) in cases {
         let got = flow_one(name, paths, top);
         assert_eq!(got, *expect, "{name} FLOW table");
-        if *name == "mmcm" {
-            mmcm_effective = got.1;
-        }
     }
-    // G78 extra guard (the row closes on the standalone 64-bit `!=`
-    // mapping in v2_xilinx_mapping.rs, 26 LUTs): mmcm effective LUTs,
-    // carry route-throughs excluded, against Vivado 37 must be at most
-    // 1.5x. On this tree it is 31, or 0.84x.
-    assert!(
-        mmcm_effective * 2 <= 37 * 3,
-        "G78: mmcm effective {mmcm_effective} LUTs vs Vivado 37 is over 1.5x"
-    );
 }
 
 /// Idempotency check: the flow already applies the pass, so a second

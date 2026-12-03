@@ -452,7 +452,7 @@ pub fn route(placed: &Placed7, device: &dyn RouteQuery) -> Result<Routed7, Strin
         // D: the same-letter LUT O6 or carry sum stays inside the slice;
         // anything else arrives through the letter's bypass pin.
         let d_pin = match placed_ff.get(ff.name.as_str()).map(|p| crate::place::ff_d_source(p, placed)) {
-            Some(crate::place::FfDSource::LutO6) | Some(crate::place::FfDSource::CarryXor) => format!("{bel_letter}FF_D"),
+            Some(crate::place::FfDSource::LutO6 | crate::place::FfDSource::CarryXor | crate::place::FfDSource::LutO5) => format!("{bel_letter}FF_D"),
             _ => format!("{bel_letter}X"),
         };
         add_ep(ff.d_net.clone(), site.to_string(), &d_pin, false);
@@ -771,6 +771,19 @@ pub fn route(placed: &Placed7, device: &dyn RouteQuery) -> Result<Routed7, Strin
         }
     }
 
+    // G72: a LUT6_2's O5 net leaves the slice on its letter's xMUX. That
+    // output is the carry's, the wide mux's or the SRL's when one of those
+    // uses it; the placer keeps paired LUTs off such letters, so a clash
+    // here is a placer bug, refused by name rather than shorted.
+    let xmux_busy = crate::place::xmux_users(placed);
+    for (host, o5) in crate::pack::paired_o5(packed) {
+        let site = lut_site.get(host).copied().ok_or_else(|| format!("route: LUT6_2 {host} is not placed"))?;
+        let letter = lut_bel.get(host).and_then(|b| b.chars().next()).unwrap_or('A');
+        if let Some(other) = xmux_busy.get(&(site.to_string(), letter)) {
+            return Err(format!("route: LUT6_2 {host} needs {site}.{letter}MUX for its O5 net `{o5}`, but {other} drives that output"));
+        }
+        add_ep(o5.to_string(), site.to_string(), &format!("{letter}MUX"), true);
+    }
     for eps in net_eps.values_mut() {
         let mut seen: HashSet<(String, String, bool)> = HashSet::new();
         eps.retain(|e| seen.insert((e.site.clone(), e.pin.clone(), e.is_driver)));
@@ -1901,6 +1914,7 @@ mod tests {
                 ("SLICE_X0", "A") => Some(("INT_X0".into(), "B".into())),
                 ("SLICE_X1", "A") => Some(("INT_X1".into(), "C".into())),
                 ("SLICE_X0", "AQ") => Some(("INT_X0".into(), "A".into())),
+                ("SLICE_X0", "AMUX") => Some(("INT_X0".into(), "A".into())),
                 _ => None,
             }
         }
@@ -2459,6 +2473,51 @@ mod tests {
             RouteKind::ClockSpine => "spine".into(),
             RouteKind::Pips(p) => format!("pips{}", p.len()),
         }
+    }
+
+    /// G72: a LUT6_2's O5 net leaves the slice on its letter's xMUX (AMUX
+    /// sits on INT_X0 A here, one pip before the O6 pin's B, so the route
+    /// is one pip longer than an O6 route); a flop on the same letter reads
+    /// O5 inside the slice; and an xMUX a carry sum already drives is
+    /// refused, naming both cells.
+    #[test]
+    fn lut62_o5_leaves_on_xmux_feeds_its_flop_inside_and_refuses_a_taken_xmux() {
+        let mut placed = placed_two_site();
+        placed.packed.luts[0].output_net = "n0".into();
+        placed.packed.dual_luts.insert("u_inv".into());
+        placed.packed.lut62_o5.insert("u_inv".into(), "n1".into());
+        let routed = route(&placed, &FakeRouter).unwrap();
+        assert_eq!(kind_of(&routed, "n1"), "pips3", "O5 must leave on AMUX, not the O6 pin");
+
+        // The pad reads O6; a flop on AFF reads O5 inside the slice.
+        let mut inside = placed.clone();
+        inside.packed.iobs[0].net = "n0".into();
+        inside.packed.ffs.push(PackedFf {
+            name: "u_ff5".into(), d_net: "n1".into(), q_net: "q5".into(),
+            clk_net: "clk_bufg".into(), ce_net: None, sr_net: None, init: false, srval: false, sr_async: false,
+        });
+        inside.ffs.push(PlacedFf { name: "u_ff5".into(), tile: "CLB_X0".into(), site: "SLICE_X0".into(), bel: "AFF".into() });
+        inside.packed.iobs.push(PackedIob {
+            name: "ibuf_clk".into(), port: "clk".into(), dir: IobDir::In,
+            net: "clk_bufg".into(), loc: None, iostandard: "LVCMOS33".into(), drive: None, slew: None,
+        });
+        inside.iobs.push(PlacedIob { name: "ibuf_clk".into(), port: "clk".into(), dir: IobDir::In, tile: "IOB_T".into(), site: "IOB_CLK".into() });
+        assert_eq!(crate::place::ff_d_source(&inside.ffs[0], &inside), crate::place::FfDSource::LutO5);
+        let routed = route(&inside, &FakeRouter).unwrap();
+        assert_eq!(kind_of(&routed, "n1"), "internal");
+        assert_eq!(kind_of(&routed, "n0"), "pips2");
+
+        // A carry sum on AMUX of the same slice: refused by name.
+        let mut clash = placed.clone();
+        clash.packed.carries.push(PackedCarry {
+            name: "u_c".into(), cyinit: Some(false),
+            o_nets: [Some("cs".into()), None, None, None],
+            ..Default::default()
+        });
+        clash.packed.adder_carries.insert("u_c".into());
+        clash.carries.push(PlacedCarry { name: "u_c".into(), tile: "CLB_X0".into(), site: "SLICE_X0".into() });
+        let err = route(&clash, &FakeRouter).unwrap_err();
+        assert!(err.contains("u_inv") && err.contains("u_c") && err.contains("SLICE_X0.AMUX"), "{err}");
     }
 
     #[test]

@@ -714,6 +714,13 @@ pub fn analyze_clocks_async(
     period_of: &dyn Fn(&str) -> Option<u32>,
     is_async: &dyn Fn(&str, &str) -> bool,
 ) -> Result<Analysis, String> {
+    let split;
+    let routed = if crate::pack::paired_o5(&routed.placed.packed).next().is_some() {
+        split = with_o5_luts(routed);
+        &split
+    } else {
+        routed
+    };
     let domains = clock_domains(&routed.placed.packed)?;
     // A crossing is timed (G127) when both clocks come from the design's own
     // clock generator: their periods, dividers and phases are then the
@@ -750,6 +757,34 @@ pub fn analyze_clocks_async(
     w.endpoint_slacks = endpoint_slacks;
     w.hold = hold;
     Ok(w)
+}
+
+/// G72: each LUT6_2's O5 output as a LUT of its own, `{host}/O5`, on the
+/// host's site and BEL (INIT[31:0]), so every pass finds the O5 net's
+/// driver; `arrival` charges it the O5 arcs. Each half keeps only the
+/// pins it depends on (`pack::lut62_pins`).
+fn with_o5_luts(routed: &Routed7) -> Routed7 {
+    let mut r = routed.clone();
+    let p = &mut r.placed;
+    let add: Vec<_> = crate::pack::paired_o5(&p.packed)
+        .filter_map(|(h, o5)| {
+            let i = p.packed.luts.iter().position(|l| l.name == h)?;
+            let pl = p.luts.iter().find(|l| l.name == h)?;
+            let l = &p.packed.luts[i];
+            // Each output reads only the pins its half depends on.
+            let (o6_pins, o5_pins) = crate::pack::lut62_pins(l);
+            let keep = |on: [bool; 6]| std::array::from_fn(|k| l.input_nets[k].clone().filter(|_| on[k]));
+            let (name, init) = (format!("{h}/O5"), l.init & 0xFFFF_FFFF);
+            let packed = crate::pack::PackedLut { name: name.clone(), init, input_nets: keep(o5_pins), output_net: o5.to_string() };
+            Some((i, keep(o6_pins), packed, crate::place::PlacedLut { name, init, ..pl.clone() }))
+        })
+        .collect();
+    for (i, o6_ins, a, b) in add {
+        p.packed.luts[i].input_nets = o6_ins;
+        p.packed.luts.push(a);
+        p.luts.push(b);
+    }
+    r
 }
 
 /// Clock nets that end timing paths, each analysed as a domain: those of
@@ -1210,7 +1245,7 @@ fn hold_of<'a>(
     let mut hold_ends: Vec<(&str, &str, String, bool, u32, String)> = Vec::new(); // (net, site, pin, internal, hold, endpoint)
     for pff in &placed.ffs {
         let Some(ff) = packed.ffs.iter().find(|f| f.name == pff.name && f.clk_net == domain) else { continue };
-        let internal_d = matches!(crate::place::ff_d_source(pff, placed), crate::place::FfDSource::LutO6 | crate::place::FfDSource::CarryXor);
+        let internal_d = matches!(crate::place::ff_d_source(pff, placed), crate::place::FfDSource::LutO6 | crate::place::FfDSource::CarryXor | crate::place::FfDSource::LutO5);
         let letter = pff.bel.chars().next().unwrap_or('A');
         let d_pin = if internal_d { format!("{letter}FF_D") } else { format!("{letter}X") };
         // G90: hold depends on the BEL -- a 5FF position holds at 343 ps, the
@@ -1341,9 +1376,11 @@ fn arrival<'a>(
                 continue; // launched by a pad or constant: unconstrained
             }
             let w = route(inn, site, &format!("{letter}{}", k + 1), false);
-            // The arc is slow when this input leaves its driver's slice on AMUX..DMUX.
-            let xmux = matches!(carry_by_net.get(inn.as_str()), Some((_, Some(_)))) || dsp_comb.get(inn.as_str()).is_some_and(|d| d.kind.starts_with("MUXF"));
-            let t = a + w + if xmux { LUT_XMUX_PS } else { LUT_PS };
+            // The arc is slow when this input leaves its driver's slice on
+            // AMUX..DMUX (a LUT6_2's O5 does too); an O5 has its own arcs.
+            let xmux = matches!(carry_by_net.get(inn.as_str()), Some((_, Some(_)))) || dsp_comb.get(inn.as_str()).is_some_and(|d| d.kind.starts_with("MUXF")) || lut_by_out.get(inn.as_str()).is_some_and(|d| d.name.ends_with("/O5"));
+            let arc = if l.name.ends_with("/O5") { LUT_O5_PS[k.min(4)] } else { LUT_PS };
+            let t = a + w + if xmux { LUT_XMUX_PS } else { arc };
             if t > best.0 || best.1.is_empty() {
                 best = (t, p);
                 wire = w;
@@ -1444,7 +1481,7 @@ fn endpoints_of<'a>(
     let mut jobs: Vec<(&str, &str, String, bool, u32, String)> = Vec::new();
     for pff in &placed.ffs {
         let Some(ff) = packed.ffs.iter().find(|f| f.name == pff.name && f.clk_net == domain) else { continue };
-        let internal_d = matches!(crate::place::ff_d_source(pff, placed), crate::place::FfDSource::LutO6 | crate::place::FfDSource::CarryXor);
+        let internal_d = matches!(crate::place::ff_d_source(pff, placed), crate::place::FfDSource::LutO6 | crate::place::FfDSource::CarryXor | crate::place::FfDSource::LutO5);
         let letter = pff.bel.chars().next().unwrap_or('A');
         let d_pin = if internal_d { format!("{letter}FF_D") } else { format!("{letter}X") };
         jobs.push((ff.d_net.as_str(), pff.site.as_str(), d_pin.clone(), internal_d, ff_setup_ps(&pff.bel), format!("{} {d_pin}", ff.name)));
@@ -1993,6 +2030,37 @@ mod tests {
     /// switching (299 ps beside 124 ps on the same LUT4); the last arrival
     /// still pays `LUT_PS`. Guards the G124/G7 fix that replaced one LUT delay
     /// for every input.
+    /// G72: a LUT6_2's two outputs are timed apart. The pair shares pins p
+    /// (O5 reads it) and x (O6 reads it), and x is made from O5 by another
+    /// LUT, so one cell reading both pins would be a loop the logic does not
+    /// have. O5 is charged its own arc, and the LUT reading O5 the xMUX arc.
+    #[test]
+    fn lut62_outputs_are_timed_on_their_own_pins() {
+        let ff = |name: &str, d: &str, q: &str| crate::pack::PackedFf {
+            name: name.into(), d_net: d.into(), q_net: q.into(), clk_net: "clk".into(),
+            ce_net: None, sr_net: None, init: false, srval: false, sr_async: false,
+        };
+        let pff = |name: &str, bel: &str| crate::place::PlacedFf { name: name.into(), tile: "CLBLL_L_X0Y0".into(), site: "SLICE_X0Y0".into(), bel: bel.into() };
+        let plut = |name: &str, x: i32| crate::place::PlacedLut { name: name.into(), init: 0, tile: format!("CLBLL_L_X{x}Y0"), site: format!("SLICE_X{x}Y0"), bel: "A6LUT".into() };
+        let mut r = Routed7::default();
+        let p = &mut r.placed;
+        p.packed.ffs = vec![ff("s", "qt", "p"), ff("t", "y", "qt")];
+        p.ffs = vec![pff("s", "BFF"), pff("t", "CFF")];
+        p.packed.luts = vec![
+            // O6 (INIT[63:32]) = I1 = x, O5 (INIT[31:0]) = I0 = p.
+            crate::pack::PackedLut { name: "h".into(), init: 0xCCCC_CCCC_AAAA_AAAA, input_nets: [Some("p".into()), Some("x".into()), None, None, None, None], output_net: "y".into() },
+            crate::pack::PackedLut { name: "m".into(), init: 2, input_nets: [Some("o5".into()), None, None, None, None, None], output_net: "x".into() },
+        ];
+        p.luts = vec![plut("h", 0), plut("m", 2)];
+        p.packed.dual_luts.insert("h".into());
+        p.packed.lut62_o5.insert("h".into(), "o5".into());
+        let a = analyze_clocks(&r, &|_| Some(10_000)).expect("no loop through a LUT6_2");
+        let step = |what: &str| a.worst_path.iter().position(|s| s.what.starts_with(what)).unwrap_or_else(|| panic!("{what} not in {:?}", a.worst_path));
+        let (o5, m) = (step("h/O5 (LUT"), step("m (LUT"));
+        let arc = |i: usize| a.worst_path[i].arrival_ps - a.worst_path[i - 1].arrival_ps - a.worst_path[i].wire_ps;
+        assert_eq!((arc(o5), arc(m)), (LUT_O5_PS[0], LUT_XMUX_PS), "{:?}", a.worst_path);
+    }
+
     #[test]
     fn a_lut_charges_the_second_input() {
         let ff = |name: &str, d: &str, q: &str| crate::pack::PackedFf {
