@@ -1,152 +1,65 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <title>Helion documentation</title>
-  <meta name="description" content="Index of the Helion documentation: getting started, the user guide, the Tcl reference, architecture, benchmarks, roadmap and contributing.">
-  <meta name="theme-color" content="#fbfaf8" media="(prefers-color-scheme: light)">
-  <meta name="theme-color" content="#0f1013" media="(prefers-color-scheme: dark)">
-  <link rel="canonical" href="https://helion-fpga.github.io/helion/wiki.html">
-  <link rel="icon" href="favicon.svg" type="image/svg+xml">
-  <link rel="icon" href="favicon.png" type="image/png" sizes="32x32">
-  <link rel="apple-touch-icon" href="brand/apple-touch-icon.png">
-  <meta property="og:type" content="website">
-  <meta property="og:site_name" content="Helion">
-  <meta property="og:title" content="Helion documentation">
-  <meta property="og:description" content="Index of the Helion documentation: getting started, the user guide, the Tcl reference, architecture, benchmarks, roadmap and contributing.">
-  <meta property="og:image" content="https://helion-fpga.github.io/helion/brand/og.png">
-  <meta name="twitter:card" content="summary_large_image">
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="style.css?v=5">
-  <script>try{var t=localStorage.getItem("helion-theme");if(t==="light"||t==="dark")document.documentElement.setAttribute("data-theme",t)}catch(e){}</script>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Documentation · Helion</title>
+<meta name="description" content="Index of Helion's documentation: install, user guide, Tcl reference, architecture, benchmarks, roadmap and contributing.">
+<meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#0f1012" media="(prefers-color-scheme: dark)">
+<link rel="canonical" href="https://helion-fpga.github.io/helion/wiki.html">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="icon" href="favicon.png" type="image/png" sizes="32x32">
+<link rel="apple-touch-icon" href="brand/apple-touch-icon.png">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Helion">
+<meta property="og:title" content="Documentation · Helion">
+<meta property="og:description" content="Index of Helion's documentation: install, user guide, Tcl reference, architecture, benchmarks, roadmap and contributing.">
+<meta property="og:image" content="https://helion-fpga.github.io/helion/brand/og.png">
+<link rel="stylesheet" href="style.css?v=8">
+<script>try{var t=localStorage.getItem("helion-theme");if(t==="light"||t==="dark")document.documentElement.setAttribute("data-theme",t)}catch(e){}</script>
 </head>
 <body>
-  <a class="skip" href="#main">Skip to content</a>
-  <header class="site-header">
-    <div class="wrap header-inner">
-      <a class="brand" href="index.html"><img src="brand/mark-48.png" alt="" width="30" height="30"><span>Helion</span></a>
-      <nav class="site-nav" id="site-nav" aria-label="Main">
-        <a href="start.html">Get started</a>
-        <a href="use.html">User guide</a>
-        <a href="architecture.html">Architecture</a>
-        <a href="benchmarks.html">Benchmarks</a>
-        <a href="roadmap.html">Roadmap</a>
-        <a href="wiki.html">Docs</a>
-        <a href="get-involved.html">Community</a>
-      </nav>
-      <div class="header-actions">
-        <button type="button" class="icon-btn theme-toggle" aria-label="Switch theme"><svg class="sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg><svg class="moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg></button>
-        <a class="icon-btn" href="https://github.com/helion-fpga/helion" aria-label="Helion on GitHub"><svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg><span class="gh-label">GitHub</span></a>
-        <button type="button" class="icon-btn nav-toggle" aria-controls="site-nav" aria-expanded="false" aria-label="Open menu"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
-      </div>
+<a class="skip" href="#main">Skip to content</a>
+<header class="site-header">
+  <div class="bar">
+    <a class="brand" href="index.html"><img src="brand/mark-48.png" alt="" width="22" height="22">Helion</a>
+    <nav class="site-nav" aria-label="Main"><a href="wiki.html">Docs</a><a href="start.html">Install</a><a href="use.html">Guide</a><a href="architecture.html">Architecture</a><a href="benchmarks.html">Benchmarks</a><a href="roadmap.html">Roadmap</a></nav>
+    <div class="bar-right">
+      <a class="ver" href="https://github.com/helion-fpga/helion/releases/tag/v4.5.0" title="Latest release">v4.5.0</a>
+      <a class="gh" href="https://github.com/helion-fpga/helion">GitHub</a>
+      <button type="button" class="icon-btn theme-toggle" aria-label="Switch theme"><svg class="sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg><svg class="moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg></button>
+      <button type="button" class="icon-btn nav-toggle" aria-expanded="false" aria-label="Open menu"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
     </div>
-  </header>
+  </div>
+</header>
+<div class="docs"><nav class="side" aria-label="Documentation"><h4>Get started</h4><a href="index.html">Overview</a><a href="start.html">Install</a><a href="use.html">User guide</a><h4>Reference</h4><a href="architecture.html">Architecture</a><a href="benchmarks.html">Benchmarks</a><a href="https://github.com/helion-fpga/helion/blob/master/docs/tcl-subset.md">Tcl reference</a><a href="https://github.com/helion-fpga/helion/blob/master/CHANGELOG.md">Changelog</a><h4>Project</h4><a href="roadmap.html">Roadmap</a><a href="contribute.html">Contributing</a><a href="get-involved.html">Community</a><a href="legal.html">License</a><a href="wiki.html">All documentation</a><div class="toc"><a href="#using">Using Helion</a><a href="#internals">How it works</a><a href="#project">Project</a><a href="#help">Getting help</a></div></nav><main id="main" class="content">
+<h1>Documentation</h1>
+<p>Everything about using and developing Helion.</p>
 
-  <main id="main">
-    <div class="wrap page-head">
-      <h1>Documentation</h1>
-      <p class="lede">Everything about using and developing Helion, in one place.</p>
-    </div>
-    <div class="wrap doc">
-      <nav class="doc-nav" aria-label="On this page">
-        <p>On this page</p>
-        <ul>
-          <li><a href="#what">What Helion is</a></li>
-          <li><a href="#use">Using Helion</a></li>
-          <li><a href="#dev">Developing Helion</a></li>
-          <li><a href="#repo">In the repository</a></li>
-          <li><a href="#help">Getting help</a></li>
-        </ul>
-      </nav>
-      <article class="prose">
-        <h2 id="what">What Helion is</h2>
-        <p>Helion is an open-source FPGA toolchain: synthesis, packing, placement, PathFinder routing, static timing, DRC, bitstreams, simulation and hardware debug. It targets Xilinx 7-series (its bitstreams run on a ZedBoard), Xilinx UltraScale+ (experimental), Lattice iCE40 and ECP5 through backends built on open bitstream documentation, and HL10, a simulated test fabric used to develop the tools. The desktop IDE is <code>helion-ide</code> and the command-line tool is <code>helion</code>. It is not a wrapper around a vendor tool.</p>
+<h2 id="using">Using Helion</h2>
+<div class="table"><table><thead><tr><th>Page</th><th>Covers</th></tr></thead><tbody><tr><td><a href="start.html">Install</a></td><td>Release builds, platform notes, the X-Ray database, building from source, a first ZedBoard build</td></tr><tr><td><a href="use.html">User guide</a></td><td>The IDE, support by target, projects and runs, simulation, hardware, windowless modes, the CLI</td></tr><tr><td><a href="https://github.com/helion-fpga/helion/blob/master/docs/tcl-subset.md">Tcl reference</a></td><td>The Tcl language subset and the commands the console and batch modes accept</td></tr><tr><td><a href="https://github.com/helion-fpga/helion/blob/master/docs/xilinx-db.md">X-Ray database</a></td><td>Where Helion looks for the 7-series database and the files each part needs</td></tr></tbody></table></div>
 
-        <h2 id="use">Using Helion</h2>
-        <div class="grid two">
-          <a class="card" href="start.html"><h3>Get started</h3><p>Download a release or build from source; check the gold.</p></a>
-          <a class="card" href="use.html"><h3>User guide</h3><p>The IDE view by view, projects and runs, simulation, hardware, the CLI.</p></a>
-          <a class="card" href="https://github.com/helion-fpga/helion/blob/master/docs/tcl-subset.md"><h3>Tcl reference</h3><p>The Tcl language and commands the console and batch modes support.</p></a>
-          <a class="card" href="benchmarks.html"><h3>Benchmarks</h3><p>Measured results against Yosys and nextpnr, with caveats.</p></a>
-        </div>
+<h2 id="internals">How it works</h2>
+<div class="table"><table><thead><tr><th>Page</th><th>Covers</th></tr></thead><tbody><tr><td><a href="architecture.html">Architecture</a></td><td>Pipeline, crates, the 7-series and UltraScale+ backends, verification tools, HL10, constraints</td></tr><tr><td><a href="benchmarks.html">Benchmarks</a></td><td>Helion against Vivado on the ZedBoard, with method and caveats</td></tr><tr><td><a href="https://github.com/helion-fpga/helion/blob/master/docs/zedboard-handoff/LEVEL2.md">ZedBoard Level 2</a></td><td>The standard for filling the ZedBoard, rung by rung, and its proofs</td></tr><tr><td><a href="https://github.com/helion-fpga/helion/blob/master/docs/zedboard-handoff/GAPS.md">Gap list</a></td><td>Every known gap, with its evidence and status</td></tr></tbody></table></div>
 
-        <h2 id="dev">Developing Helion</h2>
-        <div class="grid two">
-          <a class="card" href="architecture.html"><h3>Architecture</h3><p>The pipeline, the crate map, HL10 parts, constraints and bitstreams.</p></a>
-          <a class="card" href="contribute.html"><h3>Contribute code</h3><p>Build, test, and the rules every pull request follows.</p></a>
-          <a class="card" href="roadmap.html"><h3>Roadmap</h3><p>What 4.5 delivers and what comes next.</p></a>
-          <a class="card" href="legal.html"><h3>License and legal</h3><p>AGPL-3.0-or-later, the trademark policy and the legal fence.</p></a>
-        </div>
+<h2 id="project">Project</h2>
+<div class="table"><table><thead><tr><th>Page</th><th>Covers</th></tr></thead><tbody><tr><td><a href="roadmap.html">Roadmap</a></td><td>Releases and what comes next</td></tr><tr><td><a href="contribute.html">Contributing</a></td><td>Building, the checks CI runs, the code map, the rules for a pull request</td></tr><tr><td><a href="get-involved.html">Community</a></td><td>Where to ask, what needs help, how the project is run</td></tr><tr><td><a href="legal.html">License</a></td><td>AGPL-3.0-or-later, the trademark policy, what data Helion may use</td></tr><tr><td><a href="https://github.com/helion-fpga/helion/blob/master/CHANGELOG.md">Changelog</a></td><td>Every release in detail</td></tr></tbody></table></div>
 
-        <h2 id="repo">In the repository</h2>
-        <ul>
-          <li><a href="https://github.com/helion-fpga/helion/blob/master/README.md">README</a> and <a href="https://github.com/helion-fpga/helion/blob/master/CHANGELOG.md">CHANGELOG</a></li>
-          <li><a href="https://github.com/helion-fpga/helion/blob/master/CONTRIBUTING.md">CONTRIBUTING</a>, <a href="https://github.com/helion-fpga/helion/blob/master/GOVERNANCE.md">GOVERNANCE</a>, <a href="https://github.com/helion-fpga/helion/blob/master/SECURITY.md">SECURITY</a>, <a href="https://github.com/helion-fpga/helion/blob/master/SUPPORT.md">SUPPORT</a></li>
-          <li><a href="https://github.com/helion-fpga/helion/blob/master/crates/helion-rune/SWEEP.md">IDE port status</a> (<code>crates/helion-rune/SWEEP.md</code>)</li>
-          <li><a href="https://github.com/helion-fpga/helion/blob/master/docs/benchmarks/benchmark-report-2026-10-10.md">Full benchmark report</a></li>
-          <li><a href="https://github.com/helion-fpga/helion/tree/master/notes">Engineering notes</a>: work logs and design proposals, kept for history (not user documentation)</li>
-        </ul>
-
-        <h2 id="help">Getting help</h2>
-        <p>Questions go to <a href="https://github.com/helion-fpga/helion/discussions">Discussions</a>, bugs to <a href="https://github.com/helion-fpga/helion/issues/new/choose">Issues</a>, and security reports through a <a href="https://github.com/helion-fpga/helion/blob/master/SECURITY.md">private advisory</a>. Include the output of <code>helion-ide --doctor</code>.</p>
-
-      </article>
-    </div>
-  </main>
-
-  <footer class="site-footer">
-    <div class="wrap">
-      <div class="footer-grid">
-        <div class="footer-brand">
-          <a class="brand" href="index.html"><img src="brand/mark-48.png" alt="" width="30" height="30"><span>Helion</span></a>
-          <p>An open-source FPGA toolchain, written in Rust.</p>
-        </div>
-        <div>
-          <h4>Product</h4>
-          <ul>
-            <li><a href="https://github.com/helion-fpga/helion/releases/latest">Download</a></li>
-            <li><a href="start.html">Get started</a></li>
-            <li><a href="use.html">User guide</a></li>
-            <li><a href="https://github.com/helion-fpga/helion/blob/master/CHANGELOG.md">Changelog</a></li>
-          </ul>
-        </div>
-        <div>
-          <h4>Docs</h4>
-          <ul>
-            <li><a href="architecture.html">Architecture</a></li>
-            <li><a href="https://github.com/helion-fpga/helion/blob/master/docs/tcl-subset.md">Tcl reference</a></li>
-            <li><a href="benchmarks.html">Benchmarks</a></li>
-            <li><a href="roadmap.html">Roadmap</a></li>
-          </ul>
-        </div>
-        <div>
-          <h4>Community</h4>
-          <ul>
-            <li><a href="get-involved.html">Get involved</a></li>
-            <li><a href="contribute.html">Contribute code</a></li>
-            <li><a href="https://github.com/helion-fpga/helion/discussions">Discussions</a></li>
-            <li><a href="https://github.com/helion-fpga/helion/blob/master/CODE_OF_CONDUCT.md">Code of conduct</a></li>
-          </ul>
-        </div>
-        <div>
-          <h4>Project</h4>
-          <ul>
-            <li><a href="legal.html">License and legal</a></li>
-            <li><a href="https://github.com/helion-fpga/helion/blob/master/SECURITY.md">Security</a></li>
-            <li><a href="https://github.com/helion-fpga/helion/blob/master/GOVERNANCE.md">Governance</a></li>
-            <li><a href="https://github.com/helion-fpga/helion">GitHub</a></li>
-          </ul>
-        </div>
-      </div>
-      <div class="footer-legal">
-        <span>Helion is licensed under <a href="https://github.com/helion-fpga/helion/blob/master/LICENSE">AGPL-3.0-or-later</a>.</span>
-        <span>"Helion" and the Helion logo are trademarks of Saksham Srivastava. <a href="https://github.com/helion-fpga/helion/blob/master/TRADEMARKS.md">Trademark policy</a></span>
-      </div>
-    </div>
-  </footer>
-  <script src="site.js?v=5"></script>
+<h2 id="help">Getting help</h2>
+<p>Questions go to <a href="https://github.com/helion-fpga/helion/discussions">Discussions</a>, bugs to <a href="https://github.com/helion-fpga/helion/issues">Issues</a>, and security reports through a <a href="https://github.com/helion-fpga/helion/security/advisories/new">private advisory</a>. Include the output of <code>helion-ide --doctor</code> and, for a build problem, the design and constraints that reproduce it.</p>
+</main></div>
+<footer class="site-footer">
+  <div class="foot">
+    <span>Helion &middot; <a href="https://github.com/helion-fpga/helion/blob/master/LICENSE">AGPL-3.0-or-later</a></span>
+    <a href="https://github.com/helion-fpga/helion">Source</a>
+    <a href="https://github.com/helion-fpga/helion/releases">Releases</a>
+    <a href="https://github.com/helion-fpga/helion/blob/master/CHANGELOG.md">Changelog</a>
+    <a href="https://github.com/helion-fpga/helion/issues">Issues</a>
+    <a href="https://github.com/helion-fpga/helion/blob/master/SECURITY.md">Security</a>
+    <span class="right">&ldquo;Helion&rdquo; is a trademark of Saksham Srivastava. <a href="legal.html#trademarks">Policy</a></span>
+  </div>
+</footer>
+<script src="site.js?v=7"></script>
 </body>
 </html>

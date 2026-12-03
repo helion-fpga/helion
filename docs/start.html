@@ -1,193 +1,113 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <title>Get started with Helion</title>
-  <meta name="description" content="Install Helion from a release or build it from source with Rust 1.99.1, then check the gold: helion-ide --headless examples/counter.sv prints WNS_PS=9640.">
-  <meta name="theme-color" content="#fbfaf8" media="(prefers-color-scheme: light)">
-  <meta name="theme-color" content="#0f1013" media="(prefers-color-scheme: dark)">
-  <link rel="canonical" href="https://helion-fpga.github.io/helion/start.html">
-  <link rel="icon" href="favicon.svg" type="image/svg+xml">
-  <link rel="icon" href="favicon.png" type="image/png" sizes="32x32">
-  <link rel="apple-touch-icon" href="brand/apple-touch-icon.png">
-  <meta property="og:type" content="website">
-  <meta property="og:site_name" content="Helion">
-  <meta property="og:title" content="Get started with Helion">
-  <meta property="og:description" content="Install Helion from a release or build it from source with Rust 1.99.1, then check the gold: helion-ide --headless examples/counter.sv prints WNS_PS=9640.">
-  <meta property="og:image" content="https://helion-fpga.github.io/helion/brand/og.png">
-  <meta name="twitter:card" content="summary_large_image">
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="style.css?v=5">
-  <script>try{var t=localStorage.getItem("helion-theme");if(t==="light"||t==="dark")document.documentElement.setAttribute("data-theme",t)}catch(e){}</script>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Install · Helion</title>
+<meta name="description" content="Install Helion on macOS, Linux or Windows, add the Project X-Ray database and openFPGALoader, and build a first ZedBoard design.">
+<meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#0f1012" media="(prefers-color-scheme: dark)">
+<link rel="canonical" href="https://helion-fpga.github.io/helion/start.html">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="icon" href="favicon.png" type="image/png" sizes="32x32">
+<link rel="apple-touch-icon" href="brand/apple-touch-icon.png">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Helion">
+<meta property="og:title" content="Install · Helion">
+<meta property="og:description" content="Install Helion on macOS, Linux or Windows, add the Project X-Ray database and openFPGALoader, and build a first ZedBoard design.">
+<meta property="og:image" content="https://helion-fpga.github.io/helion/brand/og.png">
+<link rel="stylesheet" href="style.css?v=8">
+<script>try{var t=localStorage.getItem("helion-theme");if(t==="light"||t==="dark")document.documentElement.setAttribute("data-theme",t)}catch(e){}</script>
 </head>
 <body>
-  <a class="skip" href="#main">Skip to content</a>
-  <header class="site-header">
-    <div class="wrap header-inner">
-      <a class="brand" href="index.html"><img src="brand/mark-48.png" alt="" width="30" height="30"><span>Helion</span></a>
-      <nav class="site-nav" id="site-nav" aria-label="Main">
-        <a href="start.html">Get started</a>
-        <a href="use.html">User guide</a>
-        <a href="architecture.html">Architecture</a>
-        <a href="benchmarks.html">Benchmarks</a>
-        <a href="roadmap.html">Roadmap</a>
-        <a href="wiki.html">Docs</a>
-        <a href="get-involved.html">Community</a>
-      </nav>
-      <div class="header-actions">
-        <button type="button" class="icon-btn theme-toggle" aria-label="Switch theme"><svg class="sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg><svg class="moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg></button>
-        <a class="icon-btn" href="https://github.com/helion-fpga/helion" aria-label="Helion on GitHub"><svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg><span class="gh-label">GitHub</span></a>
-        <button type="button" class="icon-btn nav-toggle" aria-controls="site-nav" aria-expanded="false" aria-label="Open menu"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
-      </div>
+<a class="skip" href="#main">Skip to content</a>
+<header class="site-header">
+  <div class="bar">
+    <a class="brand" href="index.html"><img src="brand/mark-48.png" alt="" width="22" height="22">Helion</a>
+    <nav class="site-nav" aria-label="Main"><a href="wiki.html">Docs</a><a href="start.html">Install</a><a href="use.html">Guide</a><a href="architecture.html">Architecture</a><a href="benchmarks.html">Benchmarks</a><a href="roadmap.html">Roadmap</a></nav>
+    <div class="bar-right">
+      <a class="ver" href="https://github.com/helion-fpga/helion/releases/tag/v4.5.0" title="Latest release">v4.5.0</a>
+      <a class="gh" href="https://github.com/helion-fpga/helion">GitHub</a>
+      <button type="button" class="icon-btn theme-toggle" aria-label="Switch theme"><svg class="sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg><svg class="moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg></button>
+      <button type="button" class="icon-btn nav-toggle" aria-expanded="false" aria-label="Open menu"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
     </div>
-  </header>
+  </div>
+</header>
+<div class="docs"><nav class="side" aria-label="Documentation"><h4>Get started</h4><a href="index.html">Overview</a><a href="start.html">Install</a><div class="toc"><a href="#releases">Release builds</a><a href="#macos">macOS</a><a href="#linux">Linux</a><a href="#windows">Windows</a><a href="#xray">7-series device database</a><a href="#source">Build from source</a><a href="#check">Check the install</a><a href="#first">First ZedBoard build</a></div><a href="use.html">User guide</a><h4>Reference</h4><a href="architecture.html">Architecture</a><a href="benchmarks.html">Benchmarks</a><a href="https://github.com/helion-fpga/helion/blob/master/docs/tcl-subset.md">Tcl reference</a><a href="https://github.com/helion-fpga/helion/blob/master/CHANGELOG.md">Changelog</a><h4>Project</h4><a href="roadmap.html">Roadmap</a><a href="contribute.html">Contributing</a><a href="get-involved.html">Community</a><a href="legal.html">License</a><a href="wiki.html">All documentation</a></nav><main id="main" class="content">
+<h1>Install</h1>
+<p>Prebuilt binaries for macOS (Apple Silicon), Linux (x86_64) and Windows (x86_64), or a source build with Cargo. Xilinx 7-series targets also need the Project X-Ray database and openFPGALoader.</p>
 
-  <main id="main">
-    <div class="wrap page-head">
-      <h1>Get started</h1>
-      <p class="lede">Install a release or build from source, then check your install against the gold numbers. Helion runs on macOS (Apple Silicon) and Linux (x86_64).</p>
-    </div>
-    <div class="wrap doc">
-      <nav class="doc-nav" aria-label="On this page">
-        <p>On this page</p>
-        <ul>
-          <li><a href="#download">Download a release</a></li>
-          <li><a href="#requirements">Requirements for building</a></li>
-          <li><a href="#build">Build from source</a></li>
-          <li><a href="#first-run">First run</a></li>
-          <li><a href="#macos-app">The macOS app</a></li>
-          <li><a href="#device-data">Where device data comes from</a></li>
-          <li><a href="#next">Next steps</a></li>
-        </ul>
-      </nav>
-      <article class="prose">
-        <h2 id="download">Download a release</h2>
-        <p>Every tagged release on <a href="https://github.com/helion-fpga/helion/releases/latest">GitHub Releases</a> publishes the same set of files. The latest is 4.5, whose Xilinx 7-series bitstreams run on a ZedBoard; it adds a Windows zip.</p>
-        <div class="table-wrap"><table>
-          <thead><tr><th>File</th><th>Contents</th></tr></thead>
-          <tbody>
-            <tr><td><code>Helion-X.Y.Z-macos-arm64.zip</code></td><td><code>Helion.app</code> for Apple Silicon (ad-hoc signed, not notarized)</td></tr>
-            <tr><td><code>helion-X.Y.Z-aarch64-apple-darwin.tar.gz</code></td><td><code>helion</code>, <code>helion-ide</code>, <code>helion-prog</code>, device data (HAD), examples</td></tr>
-            <tr><td><code>helion-X.Y.Z-x86_64-unknown-linux-gnu.tar.gz</code></td><td>The same for Linux x86_64</td></tr>
-            <tr><td><code>SHA256SUMS.txt</code></td><td>Checksums for every file</td></tr>
-          </tbody>
-        </table></div>
-        <p>On macOS, clear the quarantine flag once after moving the app to Applications:</p>
-        <pre><code>xattr -cr /Applications/Helion.app</code></pre>
-        <p>On Linux, the IDE needs <code>libxkbcommon0</code>, <code>libwayland-client0</code> and <code>libusb-1.0-0</code>, which desktop distributions already ship.</p>
+<h2 id="releases">Release builds</h2>
+<p>Each tagged release on <a href="https://github.com/helion-fpga/helion/releases">GitHub Releases</a> has these files. The current release is <a href="https://github.com/helion-fpga/helion/releases/tag/v4.5.0">4.5.0</a>.</p>
+<div class="table"><table><thead><tr><th>File</th><th>Contents</th></tr></thead><tbody><tr><td><code>Helion-X.Y.Z-macos-arm64.zip</code></td><td><code>Helion.app</code> for Apple Silicon; ad-hoc signed, not notarized</td></tr><tr><td><code>helion-X.Y.Z-aarch64-apple-darwin.tar.gz</code></td><td><code>helion</code>, <code>helion-ide</code>, <code>helion-prog</code>, device data, examples</td></tr><tr><td><code>helion-X.Y.Z-x86_64-unknown-linux-gnu.tar.gz</code></td><td>The same for Linux x86_64</td></tr><tr><td><code>helion-X.Y.Z-x86_64-pc-windows-msvc.zip</code></td><td>The same for Windows x86_64; not code-signed</td></tr><tr><td><code>SHA256SUMS.txt</code></td><td>SHA-256 of every file</td></tr></tbody></table></div>
 
-        <h2 id="requirements">Requirements for building</h2>
-        <ul>
-          <li><a href="https://rustup.rs">rustup</a> and Git. The repository pins Rust <strong>1.99.1</strong> in <code>rust-toolchain.toml</code>; rustup installs it on the first build. Older compilers cannot build the workspace.</li>
-          <li>Nothing else from outside the clone: the Rune UI framework is vendored in <code>third_party/rune</code> (MIT) and <code>Cargo.lock</code> pins every crates.io dependency.</li>
-          <li>Linux: the system libraries the IDE and the native JTAG driver link against.</li>
-          <li>macOS: Xcode Command Line Tools, to assemble <code>Helion.app</code>.</li>
-        </ul>
-        <pre><code>sudo apt-get install pkg-config libxkbcommon-dev libwayland-dev libusb-1.0-0-dev   <span class="c"># Debian/Ubuntu</span>
-sudo dnf install pkgconf libxkbcommon-devel wayland-devel libusb1-devel            <span class="c"># Fedora</span></code></pre>
+<h2 id="macos">macOS</h2>
+<p>Move <code>Helion.app</code> to Applications and clear the quarantine flag once. Install openFPGALoader to program boards.</p>
+<pre><span class="p">$ </span>xattr -cr /Applications/Helion.app
+<span class="p">$ </span>brew install openfpgaloader</pre>
+<p>The app bundles the CLI as <code>Contents/MacOS/helion-cli</code> (so it does not collide with <code>Helion</code> on a case-insensitive disk), the IDE binary as <code>helion-ide</code> for the windowless modes, the HL10 device data and the examples.</p>
 
-        <h2 id="build">Build from source</h2>
-        <pre><code>git clone https://github.com/helion-fpga/helion.git
-cd helion
-cargo build --release --locked -p helion-cli -p helion-rune
-./target/release/helion --version        <span class="c"># CLI</span>
-./target/release/helion-ide --help       <span class="c"># IDE, and its windowless modes</span></code></pre>
-        <p>The first build compiles the whole workspace and takes a while. Later builds are incremental.</p>
+<h2 id="linux">Linux</h2>
+<p>The IDE needs <code>libxkbcommon0</code>, <code>libwayland-client0</code> and <code>libusb-1.0-0</code>, which desktop distributions already ship. Install openFPGALoader from your distribution or from source.</p>
 
-        <h2 id="first-run">First run</h2>
-        <p>Check the install against the gold numbers. Both must match exactly:</p>
-        <pre><code>helion-ide --headless examples/counter.sv
-<span class="c"># WNS_PS=9640</span>
-helion run examples/counter.sv --cycles 16
-<span class="c"># LED[16]=0000000111111110</span>
-helion-ide --doctor        <span class="c"># target triple, bundled device data, self-check</span></code></pre>
-        <p>Then open the IDE. With no arguments it shows the Start page with recent projects and the bundled examples; with a path it opens that project or source.</p>
-        <pre><code>helion-ide
-helion-ide examples/counter.prj</code></pre>
-        <p>From a checkout without installing, prefix the commands with <code>cargo run --release -p helion-cli --</code> or <code>cargo run --release -p helion-rune --bin helion-ide --</code>.</p>
+<h2 id="windows">Windows</h2>
+<p>Unzip anywhere and run <code>helion-ide.exe</code>. The executables are not code-signed, so SmartScreen warns on first launch. 7-series boards program through <code>openFPGALoader.exe</code> on <code>PATH</code> (or <code>HELION_OPENFPGALOADER</code>), with the board&rsquo;s USB-JTAG interface bound to WinUSB using Zadig. <code>helion-prog.exe</code> loads HL10 <code>.hbits</code> only. <code>README-WINDOWS.txt</code> in the zip has the details.</p>
+<p class="note">The Windows build is tested by CI. It has not yet been used to program a board.</p>
 
-        <h2 id="macos-app">The macOS app</h2>
-        <pre><code>./scripts/build-macos-app.sh
-open dist/Helion.app</code></pre>
-        <div class="table-wrap"><table>
-          <thead><tr><th>Path in Helion.app</th><th>What</th></tr></thead>
-          <tbody>
-            <tr><td><code>Contents/MacOS/Helion</code></td><td>The IDE (<code>helion-ide</code>), launched by Finder</td></tr>
-            <tr><td><code>Contents/MacOS/helion-ide</code></td><td>The same binary under its usual name, for the windowless modes</td></tr>
-            <tr><td><code>Contents/MacOS/helion-cli</code></td><td>The CLI (named so it does not collide with <code>Helion</code> on case-insensitive disks)</td></tr>
-            <tr><td><code>Contents/Resources/devices/helion</code></td><td>Device data (HAD)</td></tr>
-            <tr><td><code>Contents/Resources/examples</code></td><td>Bundled example designs and projects</td></tr>
-          </tbody>
-        </table></div>
-        <p>The build script ad-hoc signs the bundle and stamps the version from <code>Cargo.toml</code>.</p>
+<h2 id="xray">7-series device database</h2>
+<p>Helion does not ship the Project X-Ray database. Until it is installed, the part picker hides the 7-series parts and says why. To install it:</p>
+<ul>
+  <li>IDE: <strong>Create Project</strong>, then on the part page <strong>Download database</strong>.</li>
+  <li>Terminal: <code>helion-ide --fetch-xray-db</code>.</li>
+</ul>
+<p>Either way Helion fetches one pinned commit of <code>openXC7/prjxray-db</code> (CC0-1.0, about 44&nbsp;MB, 575&nbsp;MB unpacked for artix7, spartan7 and zynq7), checks every file against digests built into Helion, and installs it into <code>$HELION_XILINX_DB</code>, or <code>~/.cache/helion/prjxray-db</code> by default. A family directory you placed there yourself is never replaced. <a href="https://github.com/helion-fpga/helion/blob/master/docs/xilinx-db.md">docs/xilinx-db.md</a> lists the files each part needs.</p>
 
-        <h2 id="device-data">Where device data comes from</h2>
-        <p>The HL10 part database (HAD) is looked up in this order: the <code>HELION_HAD</code> environment variable, next to the executable, <code>Helion.app/Contents/Resources</code>, the working directory, then the source tree the binary was built from. The iCE40 and ECP5 databases are built into their backends. The Xilinx 7-series backend reads the Project X-Ray database from <code>$HELION_XILINX_DB</code>; the part appears in the New Project picker only when that database is present.</p>
+<h2 id="source">Build from source</h2>
+<p>Requirements: <a href="https://rustup.rs">rustup</a> and Git. <code>rust-toolchain.toml</code> pins Rust 1.99.1 and rustup installs it on the first build. The Rune UI framework is vendored in <code>third_party/rune</code> and <code>Cargo.lock</code> pins every crates.io dependency, so nothing else is fetched from outside the clone.</p>
+<pre><span class="c"># Linux system libraries for the IDE and the USB JTAG driver</span>
+<span class="p">$ </span>sudo apt-get install pkg-config libxkbcommon-dev libwayland-dev libusb-1.0-0-dev   <span class="c"># Debian, Ubuntu</span>
+<span class="p">$ </span>sudo dnf install pkgconf libxkbcommon-devel wayland-devel libusb1-devel             <span class="c"># Fedora</span>
 
-        <h2 id="next">Next steps</h2>
-        <ul>
-          <li><a href="use.html">User guide</a>: the IDE view by view, the CLI, the Tcl console, hardware.</li>
-          <li><a href="architecture.html">Architecture</a>: how the flow is built and what each crate does.</li>
-          <li><a href="contribute.html">Contribute</a>: run the tests and land a change.</li>
-        </ul>
+<span class="p">$ </span>git clone https://github.com/helion-fpga/helion.git
+<span class="p">$ </span>cd helion
+<span class="p">$ </span>cargo build --release --locked -p helion-cli -p helion-rune
+<span class="p">$ </span>./target/release/helion --version
+<span class="p">$ </span>./target/release/helion-ide --help</pre>
+<p>On macOS, <code>./scripts/build-macos-app.sh</code> assembles and ad-hoc signs <code>dist/Helion.app</code> (needs the Xcode Command Line Tools).</p>
 
-      </article>
-    </div>
-  </main>
+<h2 id="check">Check the install</h2>
+<pre><span class="p">$ </span>helion-ide --doctor                        <span class="c"># target triple, device data, self-check</span>
+<span class="p">$ </span>helion-ide --headless examples/counter.sv
+<span class="c">WNS_PS=9640</span>
+<span class="p">$ </span>helion run examples/counter.sv --cycles 16
+<span class="c">LED[16]=0000000111111110</span></pre>
+<p>Both numbers must match exactly. They are the project&rsquo;s gold values (HL10T-C32-1, empty constraints), checked in CI on every push.</p>
 
-  <footer class="site-footer">
-    <div class="wrap">
-      <div class="footer-grid">
-        <div class="footer-brand">
-          <a class="brand" href="index.html"><img src="brand/mark-48.png" alt="" width="30" height="30"><span>Helion</span></a>
-          <p>An open-source FPGA toolchain, written in Rust.</p>
-        </div>
-        <div>
-          <h4>Product</h4>
-          <ul>
-            <li><a href="https://github.com/helion-fpga/helion/releases/latest">Download</a></li>
-            <li><a href="start.html">Get started</a></li>
-            <li><a href="use.html">User guide</a></li>
-            <li><a href="https://github.com/helion-fpga/helion/blob/master/CHANGELOG.md">Changelog</a></li>
-          </ul>
-        </div>
-        <div>
-          <h4>Docs</h4>
-          <ul>
-            <li><a href="architecture.html">Architecture</a></li>
-            <li><a href="https://github.com/helion-fpga/helion/blob/master/docs/tcl-subset.md">Tcl reference</a></li>
-            <li><a href="benchmarks.html">Benchmarks</a></li>
-            <li><a href="roadmap.html">Roadmap</a></li>
-          </ul>
-        </div>
-        <div>
-          <h4>Community</h4>
-          <ul>
-            <li><a href="get-involved.html">Get involved</a></li>
-            <li><a href="contribute.html">Contribute code</a></li>
-            <li><a href="https://github.com/helion-fpga/helion/discussions">Discussions</a></li>
-            <li><a href="https://github.com/helion-fpga/helion/blob/master/CODE_OF_CONDUCT.md">Code of conduct</a></li>
-          </ul>
-        </div>
-        <div>
-          <h4>Project</h4>
-          <ul>
-            <li><a href="legal.html">License and legal</a></li>
-            <li><a href="https://github.com/helion-fpga/helion/blob/master/SECURITY.md">Security</a></li>
-            <li><a href="https://github.com/helion-fpga/helion/blob/master/GOVERNANCE.md">Governance</a></li>
-            <li><a href="https://github.com/helion-fpga/helion">GitHub</a></li>
-          </ul>
-        </div>
-      </div>
-      <div class="footer-legal">
-        <span>Helion is licensed under <a href="https://github.com/helion-fpga/helion/blob/master/LICENSE">AGPL-3.0-or-later</a>.</span>
-        <span>"Helion" and the Helion logo are trademarks of Saksham Srivastava. <a href="https://github.com/helion-fpga/helion/blob/master/TRADEMARKS.md">Trademark policy</a></span>
-      </div>
-    </div>
-  </footer>
-  <script src="site.js?v=5"></script>
+<h2 id="first">First ZedBoard build</h2>
+<h3>In the IDE</h3>
+<ol>
+  <li>Open the <code>zedboard_oled_demo</code> example from the Start page (<code>examples/zedboard_oled_demo.prj</code> in a checkout).</li>
+  <li>Run implementation. The Summary, Device, Schematic and Timing views fill from the run.</li>
+  <li>Connect the board&rsquo;s USB-JTAG port and use <strong>Program Device</strong>. The OLED shows text and a moving ball.</li>
+</ol>
+<h3>From a terminal</h3>
+<p>In a source checkout, <code>zedbit</code> runs the same flow as the IDE and writes the bitstream; <code>helion hw program</code> loads it through openFPGALoader with a SHUTDOWN preamble, so a reload starts from a clean state.</p>
+<pre><span class="p">$ </span>cargo run --release -p helion-xilinx7 --example zedbit -- \
+    examples/zedboard_oled.sv examples/zedboard_oled.xdc oled.bit
+<span class="p">$ </span>helion hw program --cable auto --part xc7z020clg484-1 --bitstream oled.bit</pre>
+<p><code>helion-ide --headless examples/zedboard_oled_demo.prj</code> runs the same flow without a window and prints the utilization and timing reports, for CI.</p>
+</main></div>
+<footer class="site-footer">
+  <div class="foot">
+    <span>Helion &middot; <a href="https://github.com/helion-fpga/helion/blob/master/LICENSE">AGPL-3.0-or-later</a></span>
+    <a href="https://github.com/helion-fpga/helion">Source</a>
+    <a href="https://github.com/helion-fpga/helion/releases">Releases</a>
+    <a href="https://github.com/helion-fpga/helion/blob/master/CHANGELOG.md">Changelog</a>
+    <a href="https://github.com/helion-fpga/helion/issues">Issues</a>
+    <a href="https://github.com/helion-fpga/helion/blob/master/SECURITY.md">Security</a>
+    <span class="right">&ldquo;Helion&rdquo; is a trademark of Saksham Srivastava. <a href="legal.html#trademarks">Policy</a></span>
+  </div>
+</footer>
+<script src="site.js?v=7"></script>
 </body>
 </html>

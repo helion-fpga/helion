@@ -1,172 +1,76 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <title>Helion benchmarks</title>
-  <meta name="description" content="Helion against Yosys and nextpnr on ten real designs with identical RTL: LUTs, WNS and wall time, with the caveats next to the numbers.">
-  <meta name="theme-color" content="#fbfaf8" media="(prefers-color-scheme: light)">
-  <meta name="theme-color" content="#0f1013" media="(prefers-color-scheme: dark)">
-  <link rel="canonical" href="https://helion-fpga.github.io/helion/benchmarks.html">
-  <link rel="icon" href="favicon.svg" type="image/svg+xml">
-  <link rel="icon" href="favicon.png" type="image/png" sizes="32x32">
-  <link rel="apple-touch-icon" href="brand/apple-touch-icon.png">
-  <meta property="og:type" content="website">
-  <meta property="og:site_name" content="Helion">
-  <meta property="og:title" content="Helion benchmarks">
-  <meta property="og:description" content="Helion against Yosys and nextpnr on ten real designs with identical RTL: LUTs, WNS and wall time, with the caveats next to the numbers.">
-  <meta property="og:image" content="https://helion-fpga.github.io/helion/brand/og.png">
-  <meta name="twitter:card" content="summary_large_image">
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="style.css?v=5">
-  <script>try{var t=localStorage.getItem("helion-theme");if(t==="light"||t==="dark")document.documentElement.setAttribute("data-theme",t)}catch(e){}</script>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Benchmarks · Helion</title>
+<meta name="description" content="Helion against Vivado on the ZedBoard's xc7z020: LUTs, flops, Fmax and runtime on the same RTL, with the method and caveats.">
+<meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#0f1012" media="(prefers-color-scheme: dark)">
+<link rel="canonical" href="https://helion-fpga.github.io/helion/benchmarks.html">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="icon" href="favicon.png" type="image/png" sizes="32x32">
+<link rel="apple-touch-icon" href="brand/apple-touch-icon.png">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Helion">
+<meta property="og:title" content="Benchmarks · Helion">
+<meta property="og:description" content="Helion against Vivado on the ZedBoard's xc7z020: LUTs, flops, Fmax and runtime on the same RTL, with the method and caveats.">
+<meta property="og:image" content="https://helion-fpga.github.io/helion/brand/og.png">
+<link rel="stylesheet" href="style.css?v=8">
+<script>try{var t=localStorage.getItem("helion-theme");if(t==="light"||t==="dark")document.documentElement.setAttribute("data-theme",t)}catch(e){}</script>
 </head>
 <body>
-  <a class="skip" href="#main">Skip to content</a>
-  <header class="site-header">
-    <div class="wrap header-inner">
-      <a class="brand" href="index.html"><img src="brand/mark-48.png" alt="" width="30" height="30"><span>Helion</span></a>
-      <nav class="site-nav" id="site-nav" aria-label="Main">
-        <a href="start.html">Get started</a>
-        <a href="use.html">User guide</a>
-        <a href="architecture.html">Architecture</a>
-        <a href="benchmarks.html">Benchmarks</a>
-        <a href="roadmap.html">Roadmap</a>
-        <a href="wiki.html">Docs</a>
-        <a href="get-involved.html">Community</a>
-      </nav>
-      <div class="header-actions">
-        <button type="button" class="icon-btn theme-toggle" aria-label="Switch theme"><svg class="sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg><svg class="moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg></button>
-        <a class="icon-btn" href="https://github.com/helion-fpga/helion" aria-label="Helion on GitHub"><svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg><span class="gh-label">GitHub</span></a>
-        <button type="button" class="icon-btn nav-toggle" aria-controls="site-nav" aria-expanded="false" aria-label="Open menu"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
-      </div>
+<a class="skip" href="#main">Skip to content</a>
+<header class="site-header">
+  <div class="bar">
+    <a class="brand" href="index.html"><img src="brand/mark-48.png" alt="" width="22" height="22">Helion</a>
+    <nav class="site-nav" aria-label="Main"><a href="wiki.html">Docs</a><a href="start.html">Install</a><a href="use.html">Guide</a><a href="architecture.html">Architecture</a><a href="benchmarks.html">Benchmarks</a><a href="roadmap.html">Roadmap</a></nav>
+    <div class="bar-right">
+      <a class="ver" href="https://github.com/helion-fpga/helion/releases/tag/v4.5.0" title="Latest release">v4.5.0</a>
+      <a class="gh" href="https://github.com/helion-fpga/helion">GitHub</a>
+      <button type="button" class="icon-btn theme-toggle" aria-label="Switch theme"><svg class="sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg><svg class="moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg></button>
+      <button type="button" class="icon-btn nav-toggle" aria-expanded="false" aria-label="Open menu"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
     </div>
-  </header>
+  </div>
+</header>
+<div class="docs"><nav class="side" aria-label="Documentation"><h4>Get started</h4><a href="index.html">Overview</a><a href="start.html">Install</a><a href="use.html">User guide</a><h4>Reference</h4><a href="architecture.html">Architecture</a><a href="benchmarks.html">Benchmarks</a><div class="toc"><a href="#zedboard">ZedBoard against Vivado</a><a href="#method">Method</a><a href="#reading">Reading the numbers</a><a href="#history">Earlier results</a></div><a href="https://github.com/helion-fpga/helion/blob/master/docs/tcl-subset.md">Tcl reference</a><a href="https://github.com/helion-fpga/helion/blob/master/CHANGELOG.md">Changelog</a><h4>Project</h4><a href="roadmap.html">Roadmap</a><a href="contribute.html">Contributing</a><a href="get-involved.html">Community</a><a href="legal.html">License</a><a href="wiki.html">All documentation</a></nav><main id="main" class="content">
+<h1>Benchmarks</h1>
+<p>Helion and Vivado on the same RTL and the same part, <code>xc7z020clg484-1</code>. Every number below was measured; how, and what it does not show, follows the table.</p>
 
-  <main id="main">
-    <div class="wrap page-head">
-      <h1>Benchmarks</h1>
-      <p class="lede">Measured, reproducible, and printed with their caveats. These results predate 4.0; a refreshed run is planned.</p>
-    </div>
-    <div class="wrap doc">
-      <nav class="doc-nav" aria-label="On this page">
-        <p>On this page</p>
-        <ul>
-          <li><a href="#synthesis">Synthesis vs Yosys (v3.0.0)</a></li>
-          <li><a href="#results">Full flow (v2.0.5)</a></li>
-          <li><a href="#caveats">How to read these numbers</a></li>
-          <li><a href="#campaigns">Measured improvements</a></li>
-        </ul>
-      </nav>
-      <article class="prose">
-        <h2 id="synthesis">Synthesis against Yosys 0.33 (v3.0.0)</h2>
-        <p>Helion v3.0.0 vs Yosys 0.33, synthesis only, generic 6-LUT mapping, measured 2026-10-14 with GNU time (3 runs, median). Same RTL, same target, same stage. Every number below is measured, and the caveats are printed next to the numbers.</p>
-        <div class="table-wrap"><table>
-          <thead><tr><th>Design</th><th class="num">Helion time</th><th class="num">Yosys time</th><th class="num">Speedup</th><th class="num">Helion mem</th><th class="num">Yosys mem</th><th class="num">Helion LUTs</th><th class="num">Yosys LUTs</th></tr></thead>
-          <tbody>
-            <tr><td>PicoRV32</td><td class="num">1.02 s</td><td class="num">9.12 s</td><td class="num"><strong>8.9x</strong></td><td class="num">31 MB</td><td class="num">63 MB</td><td class="num">1,697</td><td class="num">1,932</td></tr>
-            <tr><td>SERV</td><td class="num">0.06 s</td><td class="num">2.73 s</td><td class="num"><strong>45x</strong></td><td class="num">16 MB</td><td class="num">37 MB</td><td class="num">323</td><td class="num">217</td></tr>
-            <tr><td>Ibex</td><td class="num">0.01 s</td><td class="num">0.60 s</td><td class="num"><strong>60x</strong></td><td class="num">7 MB</td><td class="num">37 MB</td><td class="num">1,112</td><td class="num">1,110</td></tr>
-          </tbody>
-        </table></div>
-        <p>Method: <code>/usr/bin/time -v</code>, 3 runs each, median. Helion: <code>helion synth &lt;design&gt;.v</code> (commit 072b2ce). Yosys: <code>yosys -p "read_verilog &lt;d&gt;.v; synth -top &lt;top&gt;; abc -lut 6; stat"</code>. Full report: <a href="https://github.com/helion-fpga/helion/blob/master/docs/benchmarks/benchmark-report-2026-10-14.md">benchmark-report-2026-10-14.md</a>.</p>
-        <p><strong>Honesty check:</strong> on SERV, Yosys produces 33% fewer LUTs than Helion; that QoR gap is the next optimization target. On PicoRV32 Helion uses 12% fewer LUTs. Speed and memory wins are consistent; area is mixed.</p>
-        <p><img src="screenshots/benchmark-v3.png" alt="Helion v3.0.0 vs Yosys 0.33: synthesis time, peak memory, and LUT counts across PicoRV32, SERV, and Ibex" style="max-width:100%;height:auto;border-radius:8px"></p>
+<h2 id="zedboard">ZedBoard against Vivado</h2>
+<div class="table"><table><thead><tr><th>Design</th><th class="n">LUT<br>Helion / Vivado</th><th class="n">FF<br>Helion / Vivado</th><th class="n">Fmax, MHz<br>Helion / Vivado</th><th class="n">Wall, s<br>Helion / Vivado</th></tr></thead><tbody><tr><td>PicoRV32 SoC</td><td class="n">1,313 / 877</td><td class="n">495 / 488</td><td class="n">101 / 128.8</td><td class="n">28 / 211</td></tr><tr><td>Block RAM fill (240 RAMB18)</td><td class="n">905 / 1,367</td><td class="n">864 / 999</td><td class="n">122 / 126.5</td><td class="n">180 / 459</td></tr><tr><td>Ibex RV32</td><td class="n">5,980 / 3,532</td><td class="n">2,246 / 2,162</td><td class="n">27.0 / 38.9</td><td class="n">172 / 450</td></tr><tr><td>DSP fill (192 DSP48E1)</td><td class="n">4,479 / 3,273</td><td class="n">8,097 / 8,097</td><td class="n">115.4 / 150.1</td><td class="n">602 / 285</td></tr><tr><td>MMCM, three clock domains</td><td class="n">155 / 37</td><td class="n">260 / 231</td><td class="n">212 / 272</td><td class="n">11 / &mdash;</td></tr></tbody></table></div>
+<p class="small muted">Vivado 2017.3, synthesis through bitstream with default settings, run 2026-11-17. Helion: PicoRV32 and the block RAM fill were built with 4.5 on 2026-12-03; the other rows are the committed <code>tools/qor</code> baseline of 2026-11-25, which predates LUT6_2 pairing (pairing cuts Ibex by about 8% in the changelog&rsquo;s measurement).</p>
 
-        <h2 id="results">Full flow against Yosys and nextpnr (v2.0.5)</h2>
-        <p>Ten real designs with identical RTL: Helion 2.0.5 against Yosys 0.69 with nextpnr-ecp5, measured on 2026-10-10 on Linux x86_64. Helion targeted its HL10T die (8,192 LUT6); the baseline targeted a Lattice LFE5U-25F (24k LUT4) at 100 MHz. Every number below is measured; the caveats follow the table.</p>
-        <div class="table-wrap"><table>
-          <thead><tr><th>Design</th><th class="num">Helion LUT6</th><th class="num">Helion WNS (ps)</th><th class="num">Helion wall</th><th class="num">Baseline LUT4</th><th class="num">Baseline wall</th><th>Result</th></tr></thead>
-          <tbody>
-            <tr><td>PicoRV32</td><td class="num">2,477</td><td class="num">8,700</td><td class="num">3.5 s</td><td class="num">830</td><td class="num">10.4 s</td><td>Both complete</td></tr>
-            <tr><td>AES-128</td><td class="num">6,534</td><td class="num">8,700</td><td class="num">1.9 s</td><td class="num">11,584</td><td class="num">~332 s</td><td>Both complete</td></tr>
-            <tr><td>SHA-256</td><td class="num">1,865</td><td class="num">8,220</td><td class="num">0.9 s</td><td class="num">2,753</td><td class="num">~146 s</td><td>Both complete</td></tr>
-            <tr><td>UART</td><td class="num">379</td><td class="num">9,600</td><td class="num">0.3 s</td><td class="num">133</td><td class="num">5.8 s</td><td>Both complete</td></tr>
-            <tr><td>SPI master</td><td class="num">62</td><td class="num">9,580</td><td class="num">0.03 s</td><td class="num">13</td><td class="num">3.6 s</td><td>Both complete</td></tr>
-            <tr><td>I2C master</td><td class="num">822</td><td class="num">9,580</td><td class="num">0.9 s</td><td class="num">183</td><td class="num">5.0 s</td><td>Both complete</td></tr>
-            <tr><td>SERV</td><td class="num">395</td><td class="num">7,620</td><td class="num">0.7 s</td><td class="num">133</td><td class="num">1.9 s</td><td>Both complete</td></tr>
-            <tr><td>MIPS single-cycle</td><td class="num">397</td><td class="num">9,600</td><td class="num">0.09 s</td><td colspan="2">Yosys rejected an inferred latch in the RTL</td><td>Helion only</td></tr>
-            <tr><td>CORDIC</td><td class="num">385</td><td class="num">9,600</td><td class="num">0.08 s</td><td colspan="2">Yosys could not elaborate a variable-bound loop</td><td>Helion only</td></tr>
-            <tr><td>Ibex RV32</td><td colspan="3">About 11.6k LUTFF needed; HL10T has 8,192</td><td colspan="2">Yosys 0.69 could not parse the assignment patterns</td><td>Over capacity</td></tr>
-          </tbody>
-        </table></div>
-        <p>Full report with stage breakdowns, method and reproduction steps: <a href="https://github.com/helion-fpga/helion/blob/master/docs/benchmarks/benchmark-report-2026-10-10.md">benchmark-report-2026-10-10.md</a>. In the 2.0.5 flow the over-capacity Ibex run was clipped to the die rather than refused; the full Ibex core now targets the larger <code>HL10S-C64-1</code>.</p>
+<h2 id="method">Method</h2>
+<ul>
+  <li><strong>Designs</strong> are the <code>examples/zedboard_*</code> sources and Ibex as used by <code>tools/qor</code>, with the same XDC on both sides.</li>
+  <li><strong>LUT</strong> counts are after packing and include LUTs used as RAM. <strong>FF</strong> is flops after packing.</li>
+  <li><strong>Fmax</strong> is <code>1000 / (period &minus; WNS)</code> on the same clock in each tool. Helion&rsquo;s figure comes from Helion&rsquo;s own timing model.</li>
+  <li><strong>Wall</strong> is end-to-end time. Helion ran on an Apple M1 Pro (8 cores); Vivado ran on a 4-core cluster node. The machines differ, so treat runtime as indicative.</li>
+  <li>To reproduce: <code>HELION_XILINX_DB=&hellip; python3 tools/qor/run.py --set full</code>. Vivado&rsquo;s numbers and their sources are in <code>tools/qor/vivado.json</code>.</li>
+</ul>
 
-        <h2 id="caveats">How to read these numbers</h2>
-        <ul>
-          <li><strong>Different fabrics.</strong> Helion's LUT6 die and a Lattice LUT4 part are not silicon-to-silicon comparable; absolute LUT counts and MHz should not be compared head to head.</li>
-          <li><strong>Runtime.</strong> Helion ran 3 to 100 times faster in wall-clock time on identical RTL (AES-128: 1.9 s against about 5.5 minutes). Helion's flow is a straight pipeline; Yosys spends its time in ABC and nextpnr in annealing placement.</li>
-          <li><strong>Area.</strong> Yosys with ABC still produced 2 to 5 times fewer LUTs. Part of that is LUT4 against LUT6 accounting; most of it is ABC's logic optimization. Closing that gap is ongoing work.</li>
-          <li><strong>Timing.</strong> Every completed Helion run met the 10 ns target, but Helion's delay model is simpler and more optimistic than nextpnr's. Calibrating it is on the roadmap.</li>
-          <li><strong>Frontend coverage.</strong> Helion's SystemVerilog frontend parsed all ten designs, including three the baseline could not.</li>
-        </ul>
+<h2 id="reading">Reading the numbers</h2>
+<ul>
+  <li><strong>Area.</strong> Helion uses about 1.5&ndash;1.7&times; Vivado&rsquo;s LUTs on the processors and over 4&times; on the small MMCM design; on the block RAM fill it uses fewer. Closing this gap is the main QoR work item.</li>
+  <li><strong>Timing.</strong> Helion&rsquo;s 7-series delay model is not yet correlated against Vivado&rsquo;s, so its Fmax column is an estimate. Ibex is where this matters most: the board runs the Ibex SoC at 38.89&nbsp;MHz while Helion&rsquo;s model reports less.</li>
+  <li><strong>Runtime.</strong> Helion is faster on most designs; routing dominates its time and the 192-DSP design is the exception.</li>
+</ul>
 
-        <h2 id="campaigns">Measured improvements</h2>
-        <div class="table-wrap"><table>
-          <thead><tr><th>Campaign</th><th>Result</th></tr></thead>
-          <tbody>
-            <tr><td>Performance (2.1)</td><td>Synthesis frontend allocations 12.7M to 409k (down 97%); frontend wall time down 69%</td></tr>
-            <tr><td>Area (2.1)</td><td>uart 420 to 244 LUTs (down 42%); PicoRV32 down 19% from AIG rewriting and a further 10% from cross-cone sharing, each step proven equivalent</td></tr>
-            <tr><td>Gold</td><td><span class="gold">WNS_PS=9640</span> on <code>examples/counter.sv</code> unchanged throughout</td></tr>
-          </tbody>
-        </table></div>
-
-      </article>
-    </div>
-  </main>
-
-  <footer class="site-footer">
-    <div class="wrap">
-      <div class="footer-grid">
-        <div class="footer-brand">
-          <a class="brand" href="index.html"><img src="brand/mark-48.png" alt="" width="30" height="30"><span>Helion</span></a>
-          <p>An open-source FPGA toolchain, written in Rust.</p>
-        </div>
-        <div>
-          <h4>Product</h4>
-          <ul>
-            <li><a href="https://github.com/helion-fpga/helion/releases/latest">Download</a></li>
-            <li><a href="start.html">Get started</a></li>
-            <li><a href="use.html">User guide</a></li>
-            <li><a href="https://github.com/helion-fpga/helion/blob/master/CHANGELOG.md">Changelog</a></li>
-          </ul>
-        </div>
-        <div>
-          <h4>Docs</h4>
-          <ul>
-            <li><a href="architecture.html">Architecture</a></li>
-            <li><a href="https://github.com/helion-fpga/helion/blob/master/docs/tcl-subset.md">Tcl reference</a></li>
-            <li><a href="benchmarks.html">Benchmarks</a></li>
-            <li><a href="roadmap.html">Roadmap</a></li>
-          </ul>
-        </div>
-        <div>
-          <h4>Community</h4>
-          <ul>
-            <li><a href="get-involved.html">Get involved</a></li>
-            <li><a href="contribute.html">Contribute code</a></li>
-            <li><a href="https://github.com/helion-fpga/helion/discussions">Discussions</a></li>
-            <li><a href="https://github.com/helion-fpga/helion/blob/master/CODE_OF_CONDUCT.md">Code of conduct</a></li>
-          </ul>
-        </div>
-        <div>
-          <h4>Project</h4>
-          <ul>
-            <li><a href="legal.html">License and legal</a></li>
-            <li><a href="https://github.com/helion-fpga/helion/blob/master/SECURITY.md">Security</a></li>
-            <li><a href="https://github.com/helion-fpga/helion/blob/master/GOVERNANCE.md">Governance</a></li>
-            <li><a href="https://github.com/helion-fpga/helion">GitHub</a></li>
-          </ul>
-        </div>
-      </div>
-      <div class="footer-legal">
-        <span>Helion is licensed under <a href="https://github.com/helion-fpga/helion/blob/master/LICENSE">AGPL-3.0-or-later</a>.</span>
-        <span>"Helion" and the Helion logo are trademarks of Saksham Srivastava. <a href="https://github.com/helion-fpga/helion/blob/master/TRADEMARKS.md">Trademark policy</a></span>
-      </div>
-    </div>
-  </footer>
-  <script src="site.js?v=5"></script>
+<h2 id="history">Earlier results</h2>
+<p>Before the 7-series backend existed, Helion was benchmarked on its HL10 test fabric against Yosys and nextpnr-ecp5. Those runs compare different fabrics (LUT6 against LUT4) and are kept for history: <a href="https://github.com/helion-fpga/helion/blob/master/docs/benchmarks/benchmark-report-2026-10-10.md">full flow, v2.0.5</a> and <a href="https://github.com/helion-fpga/helion/blob/master/docs/benchmarks/benchmark-report-2026-10-14.md">synthesis, v3.0.0</a>.</p>
+</main></div>
+<footer class="site-footer">
+  <div class="foot">
+    <span>Helion &middot; <a href="https://github.com/helion-fpga/helion/blob/master/LICENSE">AGPL-3.0-or-later</a></span>
+    <a href="https://github.com/helion-fpga/helion">Source</a>
+    <a href="https://github.com/helion-fpga/helion/releases">Releases</a>
+    <a href="https://github.com/helion-fpga/helion/blob/master/CHANGELOG.md">Changelog</a>
+    <a href="https://github.com/helion-fpga/helion/issues">Issues</a>
+    <a href="https://github.com/helion-fpga/helion/blob/master/SECURITY.md">Security</a>
+    <span class="right">&ldquo;Helion&rdquo; is a trademark of Saksham Srivastava. <a href="legal.html#trademarks">Policy</a></span>
+  </div>
+</footer>
+<script src="site.js?v=7"></script>
 </body>
 </html>
