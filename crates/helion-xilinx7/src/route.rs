@@ -1485,17 +1485,24 @@ fn route_net(
             match device.route_fast((&src_tile, &src_wire), &tree, &sinks, opts, net, claimed) {
                 // No graph router (unit-test fakes): the fixed spine recipe.
                 None => return Ok(RouteKind::ClockSpine),
+                // G151: the graph was asked and has no path, so the load would
+                // be clocked by nothing; the spine recipe is no substitute.
                 Some(None) => {
-                    // G150: name the buffer and both sides of the split. A
-                    // BUFIO/BUFR clocks only the I/O logic of its own clock
-                    // region, so one buffer feeding loads in two regions is a
-                    // design request the hardware cannot meet. Vivado refuses
-                    // it the same way and never adds the second buffer on the
-                    // user's behalf; neither do we.
-                    return Err(format!(
-                        "route: `{}` (at {}) cannot clock {}.{}: the buffer only reaches I/O logic in its own clock region, and this load is in another. Split the clock across one BUFIO/BUFR per region -- Helion will not add the extra buffer to your netlist. (Before this was an error the clock was silently left open.)",
-                        net, driver.site, load.site, load.pin
-                    ));
+                    // G150: a BUFIO/BUFR clocks only the I/O logic of its own
+                    // clock region. Vivado refuses a buffer feeding another
+                    // region and never adds the second buffer; neither do we.
+                    let regional = driver.site.starts_with("BUFIO") || driver.site.starts_with("BUFR");
+                    return Err(if regional {
+                        format!(
+                            "route: `{}` (at {}) cannot clock {}.{}: the buffer only reaches I/O logic in its own clock region, and this load is in another. Split the clock across one BUFIO/BUFR per region -- Helion will not add the extra buffer to your netlist.",
+                            net, driver.site, load.site, load.pin
+                        )
+                    } else {
+                        format!(
+                            "route: clock `{}` (at {}) cannot clock {}.{}: the device graph has no path to it, so the load would be clocked by nothing (an unreachable load or a gap in the device database)",
+                            net, driver.site, load.site, load.pin
+                        )
+                    });
                 }
                 Some(Some((pips, arr))) => {
                     for (p, (sa, da)) in pips.iter().zip(&arr) {
@@ -2063,7 +2070,9 @@ mod tests {
                 Ok(BufgSpine::default())
             }
         }
-        let err = route(&placed_two_site(), &SplitRegion).unwrap_err();
+        let mut placed = placed_two_site();
+        placed.luts[0].site = "BUFIO_X0Y1".into();
+        let err = route(&placed, &SplitRegion).unwrap_err();
         // The message says which side clocks, that the load is in another
         // region, and that no buffer is added on the user's behalf.
         assert!(err.contains("clock"), "the error names the clock: {err}");
@@ -2112,7 +2121,9 @@ mod tests {
         // It names the net and the load, so the failure is actionable.
         assert!(err.contains("n1"), "the error names the net: {err}");
         assert!(err.contains("IOB_X1.O"), "the error names the load: {err}");
-        assert!(err.contains("cannot clock"), "the error names the failure: {err}");
+        assert!(err.contains("no path"), "the error names the failure: {err}");
+        // Not a regional buffer, so not blamed on a region split (G151).
+        assert!(!err.contains("region"), "a non-BUFIO driver is not told about regions: {err}");
     }
 
     #[test]
