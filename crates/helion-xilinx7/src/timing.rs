@@ -1008,46 +1008,13 @@ fn analyze_domain(routed: &Routed7, domain: &str, period_ps: u32) -> Result<Anal
             }
         }
     }
-    let mut routed = routed.clone();
-    // Which input of a LUT a route feeds is not in the load-delay table: it
-    // is keyed by the site's header pin, so one entry stands for every pin of
-    // that LUT and the placer decides which input is the last arrival. An
-    // entry whose load is no longer in the LUT's column, or is east of every
-    // driver of its net (where a route is never measured), is dropped, and
-    // its connection is unmeasured rather than priced at a cell that is not
-    // there.
-    let stale: Vec<(String, String, String)> = {
-        let is_lut_pin = |p: &str| matches!(p.as_bytes().first(), Some(b'A' | b'B' | b'C' | b'D'));
-        let mut span: HashMap<&str, (i32, i32)> = HashMap::new();
-        for (net, _, _) in routed.load_delays.keys() {
-            let Some(x) = drv_site.get(net.as_str()).and_then(|d| crate::place::parse_site_xy(d)).map(|p| p.0) else { continue };
-            let w = span.entry(net.as_str()).or_insert((x, x));
-            *w = (w.0.min(x), w.1.max(x));
-        }
-        let mut out = Vec::new();
-        for (net, site, pin) in routed.load_delays.keys() {
-            if !is_lut_pin(pin) {
-                continue;
-            }
-            let Some(lut) = lut_by_out.get(net.as_str()) else { continue };
-            let Some(here) = site_of.get(lut.name.as_str()) else { continue };
-            let (Some(es), Some(dh)) = (crate::place::parse_site_xy(site), crate::place::parse_site_xy(here)) else { continue };
-            let (left, _) = span.get(net.as_str()).copied().unwrap_or((dh.0, dh.0));
-            // Entries are per segment of a column (every site of one segment
-            // shares one header pin), so an entry from another segment, or
-            // from another column, is stale.
-            let moved = es.0 != dh.0 || es.1 != dh.1;
-            let west = left > dh.0;
-            if moved || west {
-                out.push((net.clone(), site.clone(), pin.clone()));
-            }
-        }
-        out
-    };
-    for (net, site, pin) in &stale {
-        routed.load_delays.remove(&(net.clone(), site.clone(), pin.clone()));
-    }
-    let routed = &routed;
+    // G166: every load-delay entry is the router's measurement for this
+    // placement, keyed by the exact load pin, so all of them are used. A
+    // filter here used to drop any LUT-driven load outside the driver's own
+    // slice (it compared the load site with the *driver* LUT's site, and
+    // took flop bypass pins AX..DX for LUT pins), which priced most fabric
+    // connections at UNKNOWN_ROUTE_PS: the Ibex SoC's worst path was a chain
+    // of 1.200 ns hops and its slack fell 8.7 ns with no change in routing.
     let route = |net: &str, site: &str, pin: &str, internal: bool| -> u32 {
         // F7/F8 inputs come from the slice's own LUTs.
         if internal || pin.starts_with("F7F8_") {
@@ -1994,9 +1961,9 @@ mod tests {
         //
         // OPEN (see `arcs_follow_the_measured_model` in the branch notes): the
         // sum is hand-computable and used to be pinned exactly. A connection
-        // now also pays `net_extra_ps` of slice distance, and the two
-        // flop-input entries (n1/AX, n2/BX) are dropped by the stale-entry
-        // flush, so the flop inputs fall to `UNKNOWN_ROUTE_PS`. The measured
+        // now also pays `net_extra_ps` of slice distance, and (G166) the
+        // flop inputs (n1/AX, n2/BX) take their routed arcs, which a filter
+        // used to drop and price at `UNKNOWN_ROUTE_PS`. The measured
         // total is 12 ps above the constant sum (FF_CKQ_PS + SITE_INTERNAL_PS
         // + CARRY_S_PS[0][0] + 500 + net_extra_ps(2) + LUT_XMUX_PS + 500
         // + net_extra_ps(4) = 2868 ps at the last measurement); that 12 ps is
@@ -2004,9 +1971,12 @@ mod tests {
         // guarantees; the exact total stays open until the residue is found.
         // worst_path is [launch, LUT, flop input]: indices 2 - 1 and 3 - 2.
         let (to_lut, lut_wire, to_ff) = (a.worst_path[2].arrival_ps - a.worst_path[1].arrival_ps, a.worst_path[2].wire_ps, a.worst_path[3].arrival_ps - a.worst_path[2].arrival_ps);
-        // The LUT input's arc is the routed one, the flop input is unmeasured.
+        // The LUT input's arc is the routed one, and so is the flop input's
+        // (G166): 500 ps routed plus two slices of distance, never the
+        // unknown-route price.
         assert_eq!(to_lut - lut_wire, LUT_XMUX_PS, "{:?}", a.worst_path);
-        assert_eq!(to_ff, UNKNOWN_ROUTE_PS, "{:?}", a.worst_path);
+        assert_eq!(to_ff, 500 + net_extra_ps(2), "{:?}", a.worst_path);
+        assert_ne!(to_ff, UNKNOWN_ROUTE_PS, "{:?}", a.worst_path);
         assert_eq!(a.endpoints, 2, "{:?}", a.worst_path);
         // The carry step is S->CO0 on carry bit 0 (column 4), not S->O0:
         // this path leaves the chain on its carry output, so it pays
