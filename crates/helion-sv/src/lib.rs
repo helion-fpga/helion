@@ -25388,7 +25388,9 @@ where
 fn rewrite_hier_in_mods<'a>(mods: &mut HashMap<String, Rtl<'a>>) {
     // Rewritten trees are arena-allocated; one bounded arena per call.
     let arena: &'a Bump = Box::leak(Box::new(Bump::new()));
-    let modules: Vec<String> = mods.keys().cloned().collect();
+    // Name order, not hash order (G174): the rewrite runs per module.
+    let mut modules: Vec<String> = mods.keys().cloned().collect();
+    modules.sort();
     let mut pending: Vec<(
         String,
         Vec<(&'a str, Option<usize>, RExpr<'a>)>,

@@ -370,7 +370,11 @@ impl Elab {
                 }
             }
         }
-        let keys: Vec<u32> = rep.keys().copied().collect();
+        // Net order, not hash order (G174): `konst` and `subst` below create
+        // DAG nodes, a ROM is named by its node (`hv_m{n}`), and the names
+        // order the netlist, so hash order changed the bitstream between runs.
+        let mut keys: Vec<u32> = rep.keys().copied().collect();
+        keys.sort_unstable();
         for k in &keys {
             if rep[k] == u32::MAX {
                 let init = self.nets[*k as usize].init.clone();
