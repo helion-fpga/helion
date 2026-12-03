@@ -204,6 +204,9 @@ fn muxf_flow() {
     // dsp_comb 83 to 82, mask_gen 128 to 115, pico 1398 to 1312, ibex
     // 5443 to 5026; depth and MUXF unchanged. With HELION_PACK_LUT62=0
     // the old table holds.
+    // Merge of fm/mnist-gaps (Dec 2, 2026): equivalent registers are one
+    // flop (55d8b25b), so ibex packs 5028 to 5012, effective 4775 to 4759;
+    // no other row moved.
     let cases: &[(&str, &str, &str, (usize, usize, usize, usize))] = &[
         ("rot_mm", "ip/h_rot_mm/h_rot_mm.v", "h_rot_mm", (197, 197, 3, 0)),
         ("carry", "tools/x7v/tests/micro_vhdl/carry_add_sub_cmp.vhd", "top", (42, 42, 1, 0)),
@@ -217,7 +220,7 @@ fn muxf_flow() {
         ("dsp_comb", "tools/svcheck/tests_hard/dsp_comb.sv", "dsp_comb", (82, 70, 2, 0)),
         ("mask_gen", "ip/h_mask_gen/h_mask_gen.v", "h_mask_gen", (115, 115, 4, 4)),
         ("pico", "examples/zedboard_pico_soc.sv,third_party/picorv32/picorv32.v", "zedboard_pico_soc", (1313, 1283, 6, 1)),
-        ("ibex", "examples/ysyx_ibex.sv,examples/ibex_obs_wrap.sv", "ibex_obs_wrap", (5028, 4775, 17, 142)),
+        ("ibex", "examples/ysyx_ibex.sv,examples/ibex_obs_wrap.sv", "ibex_obs_wrap", (5012, 4759, 17, 142)),
     ];
     for (name, paths, top, expect) in cases {
         let got = flow_one(name, paths, top);

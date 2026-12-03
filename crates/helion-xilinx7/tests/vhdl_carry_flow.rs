@@ -49,7 +49,9 @@ fn carry_add_sub_cmp_uses_carry4() {
     assert_eq!(luts, 42, "carry_add_sub_cmp packed LUTs (was 158 before the flag fix)");
     assert_eq!(carry, 9, "carry_add_sub_cmp Carry4 (was 0 before the flag fix)");
     assert_eq!(depth, 1, "carry_add_sub_cmp LUT depth (was 3 before the flag fix)");
-    assert_eq!(ffs, 65, "carry_add_sub_cmp flops");
+    // 61, not 65: a(3:0) and b(3:0) both load sw(3:0), and equivalent
+    // registers are one flop (55d8b25b).
+    assert_eq!(ffs, 61, "carry_add_sub_cmp flops");
 }
 
 #[test]
@@ -60,7 +62,7 @@ fn vhdl_add_only_uses_carry4() {
     assert_eq!(luts, 24, "VHDL 16-bit add packed LUTs (was 83 before the flag fix)");
     assert_eq!(carry, 4, "VHDL 16-bit add Carry4 (was 0 before the flag fix)");
     assert_eq!(depth, 1, "VHDL 16-bit add LUT depth (was 3 before the flag fix)");
-    assert_eq!(ffs, 48, "VHDL 16-bit add flops");
+    assert_eq!(ffs, 44, "VHDL 16-bit add flops (a(3:0) and b(3:0) are one set of flops)");
 }
 
 #[test]
@@ -71,7 +73,7 @@ fn vhdl_sub_only_uses_carry4() {
     assert_eq!(luts, 25, "VHDL 16-bit sub packed LUTs (was 82 before the flag fix)");
     assert_eq!(carry, 5, "VHDL 16-bit sub Carry4 (was 0 before the flag fix)");
     assert_eq!(depth, 1, "VHDL 16-bit sub LUT depth (was 3 before the flag fix)");
-    assert_eq!(ffs, 48, "VHDL 16-bit sub flops");
+    assert_eq!(ffs, 44, "VHDL 16-bit sub flops (a(3:0) and b(3:0) are one set of flops)");
 }
 
 // Sim-gaps lane (Nov 29, 2026): the carry sim control, sim-checked.
