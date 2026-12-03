@@ -9,13 +9,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 [Unreleased]: https://github.com/helion-fpga/helion/compare/v4.5.0...HEAD
 
-## [4.5.0] — 2026-11-25
+## [4.5.0] — 2026-12-02
 
 Helion 4.5 takes the Xilinx 7-series backend from bit-exact files to designs
 running on a real board. On a ZedBoard (Zynq-7020), Helion-only bitstreams run
 an Ibex RISC-V SoC at 38.89 MHz, 240 block RAMs and 192 DSP slices at 100 MHz,
-an MMCM design with three clock domains, the OLED display, and the ARM (PS7)
-reading and writing fabric registers over AXI. The IDE now builds, shows and
+an MMCM design with three clock domains, the OLED display, HDMI video (colour
+bars, and an animated plasma from a VHDL design built unchanged), and the ARM
+(PS7) reading and writing fabric registers over AXI. The IDE now builds, shows and
 programs ZedBoard designs. Every ZedBoard bitstream is decoded and
 co-simulated against its RTL by an independent checker (`tools/x7v`). A new
 SystemVerilog front end (v2) is the default in the CLI and IDE. An
@@ -44,11 +45,31 @@ x86_64 zip. The empty-XDC `examples/counter.sv` gold is unchanged:
   The RAM and DSP fill builds that ran on the board predate later placer and
   router changes. Those later builds pass `x7v` but have not been back on the
   board.
-- **More board designs, partly checked.** VGA 640x480, Pmod loopback, HDMI
-  out (ADV7511) and audio out (ADAU1761) build with timing met and run their
-  logic on the board. The VGA picture, the HDMI picture and the audio tone
-  were not observed. `docs/zedboard/rung5-av.md` and
-  `docs/zedboard/rung5-summary.json` give the details.
+- **More board designs.** VGA 640x480, Pmod loopback, HDMI out (ADV7511) and
+  audio out (ADAU1761) build with timing met, and each co-simulates against
+  its RTL with 0 mismatches in `x7v`. The HDMI picture is seen on a monitor:
+  `examples/zedboard_hdmi.sv`'s colour bars, and an animated plasma from a
+  third-party VHDL design (`i2c_sender.vhd`, `zedboard_hdmi.vhd`) that Vivado
+  builds, built unchanged. The VGA picture and the audio tone were not
+  observed. `docs/zedboard/rung5-av.md` and `docs/zedboard/rung5-summary.json`
+  give the details.
+- **Tri-state pins.** `inout` ports in SystemVerilog and VHDL become IOBUFs
+  in the 7-series flow (pack, place, route, bitstream), with XDC `PULLUP`,
+  `PULLDOWN` and `KEEPER`, so I2C and other open-drain buses build as
+  written. The pad features match Vivado's. VHDL designs can instantiate
+  `ODDR`, `IDDR`, `BUFG`, `PLLE2_*` and `MMCME2_*`, and a PLL output that
+  clocks logic gets a BUFG.
+- **LUT6_2 pairing.** Two LUTs that share their inputs go into one LUT6 (O5
+  and O6), as Vivado packs them: PicoRV32 1,398 to 1,313 LUTs, Ibex 5,444 to
+  5,028. Every board design, Ibex and the plasma co-simulate with 0
+  mismatches with pairing on.
+- **Shift registers.** `SRL16E`/`SRLC32E` in pack, place, route, timing and
+  bitstream, and in `x7v`.
+- **Block RAM modes.** Inferred block RAM gains parity bits, the output
+  register (`DO_REG`), `RSTRAM` and 72-bit simple dual port; `x7v` models
+  ECC, cascade, 72-bit SDP and synchronous FIFOs against Xilinx's models.
+- **VHDL** constant arrays as memories or ROM mux trees, `std.textio`, error
+  messages that name their own file, and equivalent-register merging.
 - **Digilent Arty S7-25** (`xc7s25csga324-1`) as a board (`--board arty-s7-25`),
   with part tests against prjxray-db and x7v coverage.
 - **Zynq PS7 as a hard block** in pack, place, route and timing, with FCLK
@@ -179,6 +200,17 @@ x86_64 zip. The empty-XDC `examples/counter.sv` gold is unchanged:
 
 ### Fixed
 
+- Every wide multiplexer Helion built selected the wrong input: MUXF7 and
+  MUXF8 inputs sat on the opposite LUT letters, and the select pin was never
+  routed. Settled against silicon with Vivado-built probes
+  (`tools/x7v/tests/muxf_probe.py`); this scrambled the HDMI chip's I2C
+  setup.
+- A constant LUT shared by two carry S pins left one slice letter
+  unprogrammed, so the carry chain read 0 there on silicon.
+- DSP pins tied to a constant LUT were routed as fabric nets (Ibex's
+  multiplier did not route, then did not encode).
+- A ROM built in LUT RAM got a clock with no period and failed timing.
+- `x7v` left top-level outputs with an initializer out of its co-simulation.
 - Reloading the ZedBoard over JTAG left the previous design's flop values in
   the fabric, so switching designs could start from garbage (the OLED
   blanked until a power cycle). Program Device now sends the bitstream with
@@ -189,6 +221,8 @@ x86_64 zip. The empty-XDC `examples/counter.sv` gold is unchanged:
   row clock buffer enable that broke block RAM on the board; CARRY4 sum and
   carry-out bits not reaching fabric; DSP non-A inputs not routing.
 - Generate-for loops with a negative step.
+- The IDE's synthesized schematic left the second output of a paired LUT
+  (LUT6_2 O5) undriven; the bitstream was right (G175).
 - Eight tests that failed on master at 4.0.
 
 ### Known limitations
@@ -204,10 +238,22 @@ x86_64 zip. The empty-XDC `examples/counter.sv` gold is unchanged:
 - A variable with an initializer and no other driver reads 0 in hardware
   instead of its initial value; the v2 front end only warns (G84, deferred
   to after 4.5).
+- Helion's timing model now reports the Ibex SoC 7.0 ns short of 38.89 MHz
+  (the board ran it in November); the flash gate refuses it unless
+  `--ignore-timing`. The worst path is priced with default wire delays, a
+  known timing-model gap (G166, G100).
+- The MNIST ROM-MAC guard misses 100 MHz (G99), and builds of that design
+  are not yet repeatable (G174).
+- Tri-state: one enable per inout bus; partial or internal tri-state is
+  refused with an error.
 - Only the ZedBoard has run a Helion bitstream. The Arty A7-35T, Basys 3
   and Nexys A7-100T are verified up to the openFPGALoader command Helion
   runs, not on hardware; iCE40 and ECP5 bitstreams are not tested on boards.
 - Programming over the native FTDI engine is not verified on a board.
+- Four UltraScale+ tests still assert older behaviour (DSP48E2 lines
+  refused, an enable flop without CE) and fail (G176). Nine more need the
+  prjuray database at `~/workspace/prjuray-db-ref/zynqusp` and fail without
+  it instead of skipping (G177).
 
 [4.5.0]: https://github.com/helion-fpga/helion/compare/v4.0.0...v4.5.0
 
