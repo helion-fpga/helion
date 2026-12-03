@@ -74,30 +74,56 @@ fn run(sources: &[(String, String)], top: Option<&str>, defines: &[(String, Stri
     let fix = |e: String| pre::decode_lines(&e, &files);
     let src = parse::parse(&text).map_err(fix)?;
     let dirs: Vec<std::path::PathBuf> = sources.iter().filter_map(|(n, _)| std::path::Path::new(n).parent().map(|p| p.to_path_buf())).collect();
-    let mut no_bram = std::collections::HashSet::new();
-    let mut flops = Vec::new();
-    let (mut flat, mut warnings) = loop {
-        let mut e = elab::Elab::new(src.clone()).map_err(fix)?;
-        e.mem.on = hard();
-        e.mem.no_bram = no_bram.clone();
-        e.src_dirs = dirs.clone();
-        match e.elaborate(top) {
-            // A memory that cannot be block RAM: again, with it in flops.
-            Err(m) if m.starts_with(mem::RETRY) => {
-                let (name, why) = m[mem::RETRY.len()..].split_once('\u{1}').unwrap_or((&m, ""));
-                if !why.starts_with('\u{2}') {
-                    flops.push(format!("memory '{name}' is built from flops, not block RAM or LUT RAM: {why}"));
+    // G144: the RTL schematic must show one RTL_ADD per source `+`, but
+    // `Dag::add` lowers every add wider than 4 bits to prefix gates when
+    // the carry flag is off, before `rtl_design` ever sees it (OLED: 1
+    // RTL_ADD instead of 21; `r + 8'd3` becomes gates while `r + 4'd1`
+    // stays an adder). The lowered netlist keeps the caller's flag: only
+    // the schematic is drawn from a second elaboration with the flag on.
+    // The second Flat is read by `rtl_design` alone and discarded.
+    let carry = dag::carry_arith();
+    let elaborate = |carry: bool,
+                     mut no_bram: std::collections::HashSet<String>,
+                     flops: &mut Vec<String>|
+     -> Result<(lower::Flat, Vec<String>, std::collections::HashSet<String>), String> {
+        dag::set_carry_arith(carry);
+        let (flat, warnings) = loop {
+            let mut e = elab::Elab::new(src.clone()).map_err(&fix)?;
+            e.mem.on = hard();
+            e.mem.no_bram = no_bram.clone();
+            e.src_dirs = dirs.clone();
+            match e.elaborate(top) {
+                // A memory that cannot be block RAM: again, with it in flops.
+                Err(m) if m.starts_with(mem::RETRY) => {
+                    let (name, why) = m[mem::RETRY.len()..].split_once('\u{1}').unwrap_or((&m, ""));
+                    if !why.starts_with('\u{2}') {
+                        flops.push(format!("memory '{name}' is built from flops, not block RAM or LUT RAM: {why}"));
+                    }
+                    no_bram.insert(name.to_string());
                 }
-                no_bram.insert(name.to_string());
+                r => break r.map_err(&fix)?,
             }
-            r => break r.map_err(fix)?,
-        }
+        };
+        Ok((flat, warnings, no_bram))
     };
+    let mut flops = Vec::new();
+    let (mut flat, mut warnings, no_bram) =
+        elaborate(carry, std::collections::HashSet::new(), &mut flops)?;
     warnings.extend(flops);
     if hard() {
         dsp::infer(&mut flat);
     }
-    let rtl = rtl::rtl_design(&flat);
+    let rtl = if carry {
+        rtl::rtl_design(&flat)
+    } else {
+        let mut flops_rtl = Vec::new();
+        let (mut flat_rtl, _, _) = elaborate(true, no_bram, &mut flops_rtl)?;
+        dag::set_carry_arith(carry);
+        if hard() {
+            dsp::infer(&mut flat_rtl);
+        }
+        rtl::rtl_design(&flat_rtl)
+    };
     let (mut design, mut st, undriven) = lower::lower(&flat)?;
     if hard() && srl::on() {
         srl::infer(&mut design, &mut st);

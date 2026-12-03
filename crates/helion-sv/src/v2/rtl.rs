@@ -591,5 +591,39 @@ mod tests {
         assert_eq!(y.attrs.get("RANGE.D"), Some("D 3 0 13 10"), "net bits as the source numbers them");
         assert!(y.attrs.get("RANGE.Q").is_none(), "Q is all of y");
     }
+
+    fn rtl_adds(d: &helion_ir::Design) -> usize {
+        d.cells
+            .iter()
+            .filter(|c| matches!(&c.kind, helion_ir::CellKind::BlackBox { module } if helion_ir::resolve(*module) == "RTL_ADD"))
+            .count()
+    }
+
+    /// G144: a wide add with a constant operand stays one RTL_ADD on the
+    /// schematic. Before the fix, with the carry flag off (the IDE path),
+    /// `Dag::add` lowered every add wider than 4 bits to prefix gates
+    /// before `rtl_design` saw it, so `r + 8'd3` drew gates and no adder.
+    #[test]
+    fn wide_constant_add_stays_an_adder_on_the_rtl_schematic() {
+        super::super::dag::set_carry_arith(false);
+        let src = "module t(input logic clk, input logic [7:0] r, output logic [7:0] q); always_ff @(posedge clk) q <= r + 8'd3; endmodule";
+        let s = crate::synth_sv_v2(src, "t.sv", Some("t")).expect("synth");
+        assert_eq!(rtl_adds(&s.rtl), 1, "r + 8'd3 is one RTL_ADD");
+    }
+
+    /// G144: the OLED schematic shows one RTL_ADD per source `+` (21),
+    /// even on the carry-off path. Before the fix it showed 1.
+    #[test]
+    fn oled_schematic_has_one_adder_per_source_add() {
+        super::super::dag::set_carry_arith(false);
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let paths = [
+            root.join("examples/zedboard_oled_demo.sv"),
+            root.join("examples/zedboard_oled.sv"),
+        ];
+        let refs: Vec<&std::path::Path> = paths.iter().map(|p| p.as_path()).collect();
+        let s = crate::synth_sv_v2_files(&refs, Some("zedboard_oled_demo")).expect("oled synth");
+        assert_eq!(rtl_adds(&s.rtl), 21, "one RTL_ADD per source + on OLED");
+    }
 }
 

@@ -17722,8 +17722,158 @@ fn mac_shape_exact(rhs: &RExpr<'_>) -> bool {
 /// also gets `sim_mul` (`preg` for a clocked `lhs <= ...`, `comb` for an
 /// `assign`) so helion-sim models it as `P = A*B + C` on the bus bits;
 /// any other shape stays an opaque, unsimulated DSP.
-fn emit_mac27(d: &mut Design, cell: String, rhs: &RExpr<'_>, lhs: &str, registered: bool) {
+/// Materialize one side of a multiply-operand add: a plain signal (or a
+/// low-anchored range) by name, or a constant into a temp const bus (one
+/// Lut6 per bit, named as the bus's bits). Returns the bus name and
+/// width, or None when the side is not materializable.
+fn mac_add_side_bus(
+    d: &mut Design,
+    rtl: &Rtl,
+    e: &RExpr<'_>,
+    cell: &str,
+    n: &mut usize,
+) -> Option<(String, usize)> {
+    match e {
+        RExpr::Ident(s) => Some((s.to_string(), sig_width(rtl, s).max(1))),
+        RExpr::Range(s, lo, hi) if *lo == 0 => Some((s.to_string(), hi - lo + 1)),
+        RExpr::Const { val, width, .. } => {
+            let w = (*width).max(1);
+            let temp = format!("{cell}_c{n}");
+            *n += 1;
+            for k in 0..w {
+                let bit_on = ((*val >> k) & 1) != 0;
+                let ccell = format!("u_{temp}_c{k}");
+                d.add_cell(
+                    &ccell,
+                    CellKind::Lut6 {
+                        init: if bit_on { u64::MAX } else { 0 },
+                    },
+                );
+                d.connect(&bit_name(&temp, w, k), &ccell, "O");
+            }
+            Some((temp, w))
+        }
+        _ => None,
+    }
+}
+
+/// Materialize a multiply operand that is an add of two flat operands
+/// (`bus + const`, `bus + bus`) into a temp bus, so the DSP emitter can
+/// wire it (G128, hswish `x * (x + THREE)`). Returns the temp bus name,
+/// or None when the add cannot be materialized. The width is checked
+/// before anything is emitted, so a failure leaves no orphan cells.
+fn materialize_mac_add_operand(
+    d: &mut Design,
+    rtl: &Rtl,
+    e: &RExpr<'_>,
+    cell: &str,
+    n: &mut usize,
+) -> Option<String> {
+    let RExpr::Add(x, y) = e else {
+        return None;
+    };
+    let (xn, xw) = match x {
+        RExpr::Ident(s) => (s.to_string(), sig_width(rtl, s).max(1)),
+        RExpr::Range(s, lo, hi) if *lo == 0 => (s.to_string(), hi - lo + 1),
+        RExpr::Const { width, .. } => (String::new(), (*width).max(1)),
+        _ => return None,
+    };
+    let (yn, yw) = match y {
+        RExpr::Ident(s) => (s.to_string(), sig_width(rtl, s).max(1)),
+        RExpr::Range(s, lo, hi) if *lo == 0 => (s.to_string(), hi - lo + 1),
+        RExpr::Const { width, .. } => (String::new(), (*width).max(1)),
+        _ => return None,
+    };
+    let w = xw.max(yw).max(1);
+    if w > RIPPLE_ADD_MAX {
+        return None;
+    }
+    let xn = if xn.is_empty() {
+        mac_add_side_bus(d, rtl, x, cell, n)?.0
+    } else {
+        xn
+    };
+    let yn = if yn.is_empty() {
+        mac_add_side_bus(d, rtl, y, cell, n)?.0
+    } else {
+        yn
+    };
+    let temp = format!("{cell}_add{n}");
+    *n += 1;
+    if !emit_carry4_add_buses(d, &temp, w, &xn, xw, &yn, yw) {
+        return None;
+    }
+    Some(temp)
+}
+
+/// Rewrite a whole-RHS multiply form so every multiply operand that is
+/// an add of two flat operands becomes a temp bus (materialized above).
+/// Other nodes pass through. Returns None when an add operand could not
+/// be materialized; the caller then refuses the DSP and falls through to
+/// the generic lowering instead of emitting a wrong DSP.
+fn rewrite_mac_add_operands<'a>(
+    d: &mut Design,
+    rtl: &Rtl,
+    e: &RExpr<'a>,
+    cell: &str,
+    n: &mut usize,
+    arena: &'a Bump,
+) -> Option<RExpr<'a>> {
+    match e {
+        RExpr::Mul(a, b) => {
+            let ra = match **a {
+                RExpr::Add(..) => {
+                    let temp = materialize_mac_add_operand(d, rtl, a, cell, n)?;
+                    RExpr::Ident(arena.alloc_str(&temp))
+                }
+                _ => (**a).clone(),
+            };
+            let rb = match **b {
+                RExpr::Add(..) => {
+                    let temp = materialize_mac_add_operand(d, rtl, b, cell, n)?;
+                    RExpr::Ident(arena.alloc_str(&temp))
+                }
+                _ => (**b).clone(),
+            };
+            Some(RExpr::Mul(arena.alloc(ra), arena.alloc(rb)))
+        }
+        RExpr::Add(a, b) => {
+            let ra = rewrite_mac_add_operands(d, rtl, a, cell, n, arena)?;
+            let rb = rewrite_mac_add_operands(d, rtl, b, cell, n, arena)?;
+            Some(RExpr::Add(arena.alloc(ra), arena.alloc(rb)))
+        }
+        RExpr::Mux(c, t, f) => {
+            let rc = rewrite_mac_add_operands(d, rtl, c, cell, n, arena)?;
+            let rt = rewrite_mac_add_operands(d, rtl, t, cell, n, arena)?;
+            let rf = rewrite_mac_add_operands(d, rtl, f, cell, n, arena)?;
+            Some(RExpr::Mux(
+                arena.alloc(rc),
+                arena.alloc(rt),
+                arena.alloc(rf),
+            ))
+        }
+        _ => Some(e.clone()),
+    }
+}
+
+fn emit_mac27(
+    d: &mut Design,
+    cell: String,
+    rhs: &RExpr<'_>,
+    lhs: &str,
+    registered: bool,
+    rtl: &Rtl,
+) -> bool {
     // Use Dsp48e1 with OPMODE=0b0000101 (P = A*B + C), ALUMODE=0b0000 (add).
+    // A multiply operand that is an add is materialized into a temp bus
+    // first; if that fails, refuse the DSP rather than emit one that
+    // drops the add (G128).
+    let arena = Bump::new();
+    let mut n = 0usize;
+    let Some(rhs) = rewrite_mac_add_operands(d, rtl, rhs, &cell, &mut n, &arena) else {
+        return false;
+    };
+    let rhs = &rhs;
     d.add_cell(
         &cell,
         CellKind::Dsp48e1 {
@@ -17745,6 +17895,7 @@ fn emit_mac27(d: &mut Design, cell: String, rhs: &RExpr<'_>, lhs: &str, register
     if mac_shape_exact(rhs) {
         let _ = d.set_cell_attr(&cell, "sim_mul", if registered { "preg" } else { "comb" });
     }
+    true
 }
 fn extract_arith_operand_nets(
     d: &mut Design,
@@ -17868,22 +18019,112 @@ fn try_emit_arith_tree_assign(
     }
 }
 
-fn is_mac_rhs(e: &RExpr<'_>) -> bool {
-    // Transient rewrite; the arena dies with this call.
-    let arena = Bump::new();
-    let e = normalize_mul_operands(e, &arena);
-    match &e {
-        RExpr::Mul(_, _) => true,
-        // `a*b`, `a*b+c`, `c+a*b`, or enable/clear mux wrapping a MAC.
-        RExpr::Add(l, r) => {
-            matches!(*l, RExpr::Mul(_, _))
-                || matches!(*r, RExpr::Mul(_, _))
-                || expr_contains_mul(l)
-                || expr_contains_mul(r)
-        }
-        RExpr::Mux(_, t, f) => expr_contains_mul(t) || expr_contains_mul(f),
-        _ => expr_contains_mul(&e),
+/// True only when `emit_mac27` can wire the whole right-hand side into
+/// one DSP48E1: a bare product, or a product plus one addend, over
+/// operands the emitter wires exactly, possibly wrapped in register
+/// control muxes (clear / enable) around that core. Checked on the raw
+/// form, not on the range-stripped normalization: `normalize_mul_operands`
+/// strips `a[15:0]` to `a`, and the emitter then connects the whole
+/// signal to the A/B pin instead of the slice. The old gate accepted
+/// anything containing a multiply, and `emit_mac27` silently dropped
+/// whatever it could not wire: a Sub root (`a*b - c`, G128) wires P = A*B
+/// with ALUMODE add and no C, a data mux (`sel ? a*b + c : 0`) wires the
+/// DSP straight to the output and drops the select, a non-signal addend
+/// (`a*b + (c - d)`, `a*b + 5`) is dropped by `accum_c`, and a range
+/// operand (`a[15:0] * b[15:0]`) connects the whole signal instead of
+/// the slice. Those forms must not reach the DSP emitter; the ones the
+/// whole-mul matcher understands lower to LUTs in the DSP pass instead,
+/// and the rest fall through to the generic lowering below.
+///
+/// A mux level is register control, and may be peeled, only when it is a
+/// reset (a constant 0 in the taken arm) or a hold (an arm that is just
+/// the output signal, or one of its bits). A data mux, such as a 0 in
+/// the untaken arm, is never peeled: the select is part of the value,
+/// and dropping it is a miscompile. The clear/enable MAC
+/// (`clear ? 0 : (en ? c + a*b : c)`) peels to its exact core through
+/// one reset and one hold level, which is the pinned mapping; the data
+/// mux above does not peel at all.
+fn is_mac_rhs(rhs: &RExpr<'_>, lhs: &str, rtl: &Rtl) -> bool {
+    fn sig_w(rtl: &Rtl, s: &str) -> usize {
+        sig_width(rtl, s).max(1)
     }
+    // One multiply operand the emitter wires exactly: a plain signal, a
+    // range that covers the whole signal, a bit of a 1-bit signal, or an
+    // add of two flat operands, which `emit_mac27` materializes into a
+    // temp bus before wiring (G128, hswish `x * (x + THREE)`).
+    fn mul_operand_ok(e: &RExpr<'_>, rtl: &Rtl) -> bool {
+        match e {
+            RExpr::Ident(_) => true,
+            RExpr::Range(s, lo, hi) => *lo == 0 && sig_w(rtl, s) == hi - lo + 1,
+            RExpr::Bit(s, _) => sig_w(rtl, s) == 1,
+            RExpr::Add(a, b) => add_operand_ok(a, rtl) && add_operand_ok(b, rtl),
+            _ => false,
+        }
+    }
+    // One side of a materializable add: a plain signal, a low-anchored
+    // range (its bits are the signal's low bits), or a constant.
+    fn add_operand_ok(e: &RExpr<'_>, rtl: &Rtl) -> bool {
+        match e {
+            RExpr::Ident(_) => true,
+            RExpr::Range(_, lo, _) => *lo == 0,
+            RExpr::Const { .. } => true,
+            _ => false,
+        }
+    }
+    fn addend_ok(e: &RExpr<'_>, rtl: &Rtl) -> bool {
+        match e {
+            RExpr::Ident(_) => true,
+            RExpr::Range(s, lo, hi) => *lo == 0 && sig_w(rtl, s) == hi - lo + 1,
+            RExpr::Bit(s, _) => sig_w(rtl, s) == 1,
+            RExpr::Const { val, .. } => *val == 0,
+            _ => false,
+        }
+    }
+    fn core_ok(e: &RExpr<'_>, rtl: &Rtl) -> bool {
+        fn mul_ok(e: &RExpr<'_>, rtl: &Rtl) -> bool {
+            match e {
+                RExpr::Mul(a, b) => mul_operand_ok(a, rtl) && mul_operand_ok(b, rtl),
+                _ => false,
+            }
+        }
+        match e {
+            RExpr::Mul(..) => mul_ok(e, rtl),
+            RExpr::Add(l, r) => {
+                (mul_ok(l, rtl) && addend_ok(r, rtl))
+                    || (mul_ok(r, rtl) && addend_ok(l, rtl))
+            }
+            _ => false,
+        }
+    }
+    fn is_hold(e: &RExpr<'_>, lhs: &str) -> bool {
+        match e {
+            RExpr::Ident(s) => *s == lhs,
+            RExpr::Bit(s, _) => *s == lhs,
+            RExpr::Range(s, _, _) => *s == lhs,
+            _ => false,
+        }
+    }
+    fn is_zero(e: &RExpr<'_>) -> bool {
+        matches!(e, RExpr::Const { val: 0, .. })
+    }
+    if core_ok(rhs, rtl) {
+        return true;
+    }
+    // Peel register-control muxes. A level peels only through a reset
+    // (0 in the taken arm) or a hold arm; a data mux stops the peel.
+    let mut cur = rhs;
+    while let RExpr::Mux(_, t, f) = cur {
+        if is_zero(t) {
+            cur = f;
+        } else if is_hold(t, lhs) {
+            cur = f;
+        } else if is_hold(f, lhs) {
+            cur = t;
+        } else {
+            return false;
+        }
+    }
+    cur as *const _ != rhs as *const _ && core_ok(cur, rtl)
 }
 
 fn drive_target(e: &RExpr<'_>, rtl: &Rtl) -> Result<(String, usize), String> {
@@ -23087,9 +23328,9 @@ fn synth_rtl_inner(rtl: &Rtl, is_top: bool) -> Result<Design, String> {
         // Coverage: a capped module still gets its small whole-RHS
         // multiplies as LUTs (the same lowering step 1 applies), instead
         // of a DSP per NBA or a dropped assign. Wide forms keep the
-        // emit_mac27 behaviour below; embedded (mux-wrapped) multiplies
-        // in a capped module are not spliced here, so they keep the DSP
-        // path, as before.
+        // emit_mac27 behaviour below, except a mux-wrapped form, which
+        // the DSP emitter cannot wire (it would drop the select), so it
+        // lowers to LUTs here through the Mux arm (G128 residual).
         let cap_wmap = ug901::mul_wmap(&rtl_owned);
         let mut cap_tag = 0usize;
         for (lhs, bit, rhs) in &rtl_owned.nbas {
@@ -23119,8 +23360,9 @@ fn synth_rtl_inner(rtl: &Rtl, is_top: bool) -> Result<Design, String> {
                     continue;
                 }
             }
-            if is_mac_rhs(rhs) {
-                emit_mac27(&mut d, format!("u_mac{n_mac}"), rhs, lhs, true);
+            if is_mac_rhs(rhs, lhs, &rtl_owned)
+                && emit_mac27(&mut d, format!("u_mac{n_mac}"), rhs, lhs, true, &rtl_owned)
+            {
                 n_mac += 1;
             }
         }
@@ -23196,8 +23438,9 @@ fn synth_rtl_inner(rtl: &Rtl, is_top: bool) -> Result<Design, String> {
         if sig_depth(rtl, lhs) > 0 {
             continue;
         }
-        if is_mac_rhs(rhs) {
-            emit_mac27(&mut d, format!("u_mac{n_mac}"), rhs, lhs, true);
+        if is_mac_rhs(rhs, lhs, rtl)
+            && emit_mac27(&mut d, format!("u_mac{n_mac}"), rhs, lhs, true, rtl)
+        {
             n_mac += 1;
             continue;
         }
@@ -23732,9 +23975,15 @@ fn synth_rtl_inner(rtl: &Rtl, is_top: bool) -> Result<Design, String> {
             }
             continue;
         }
-        // Comb multiply → DSP MAC (do not bitblast).
-        if expr_contains_mul(rhs) {
-            emit_mac27(&mut d, format!("u_mac{n_mac}"), rhs, lhs, false);
+        // Comb multiply → DSP MAC (do not bitblast). Gated on the same
+        // exact-shape check as the NBA path: a Sub root, a data mux, a
+        // non-signal addend, or a partial-range operand would silently
+        // lose its un-wirable part inside `emit_mac27` (G128), so those
+        // forms fall through to the LUT lowering below. Register-control
+        // muxes (clear / enable) around an exact core are accepted.
+        if is_mac_rhs(rhs, lhs, rtl)
+            && emit_mac27(&mut d, format!("u_mac{n_mac}"), rhs, lhs, false, rtl)
+        {
             n_mac += 1;
             continue;
         }
@@ -26783,18 +27032,34 @@ endmodule
 
     #[test]
     fn cov_const_wide_mul_stays_dsp() {
-        // The UG902 width rule reads the constant's DECLARED width: a 16-bit
-        // constant operand is at the DSP threshold even though its value is
-        // small. This pins the rule; cluster confirmation is still open.
+        // G128: a wide constant operand does NOT stay on the DSP. The
+        // UG902 width rule reads the constant's DECLARED width, so a
+        // 16-bit constant operand looks DSP-wide, but the legacy DSP
+        // emitter cannot wire a constant operand at all: `mul_ab`
+        // returns None for it, so B stays unconnected and the DSP would
+        // compute 0. The correct lowering is the LUT array multiplier,
+        // which materializes the constant bits exactly (values asserted
+        // here, mirroring the small-constant sim test above). The
+        // width-rule reading itself is unchanged; only the emitter's
+        // const-operand gap moves the form to LUTs. Cluster confirmation
+        // of the rule is still open.
         let src = r#"
 module mul(input [7:0] a, output [23:0] out);
   assign out = a * 16'd5;
 endmodule
 "#;
-        let d = synth_sv(src, "mul.sv").expect("synth");
+        let mut d = synth_sv(src, "mul.sv").expect("synth");
         let (luts, _, _, dsps) = g126_counts(&d);
-        assert_eq!(dsps, 1, "8-bit by 16-bit constant stays on DSP");
-        assert_eq!(luts, 0, "DSP path must not bitblast a wide-constant mul, got {luts}");
+        assert_eq!(dsps, 0, "wide-constant mul must not take the DSP path, got {dsps}");
+        assert!(luts > 0, "wide-constant mul must lower to LUTs, got {luts}");
+        g126_bit_blast_ports(&mut d);
+        let mut sim = helion_sim::Sim::new(&d);
+        for (a, _, _) in g126_vectors() {
+            g126_drive(&mut sim, "a", 8, a);
+            let got = g126_sample(&sim, "out", 24).expect("out must be driven");
+            let want = (a.wrapping_mul(5)) & 0xffffff;
+            assert_eq!(got, want, "const mul: {a} * 5 = {want}, sim gave {got}");
+        }
     }
 
     #[test]
@@ -27445,20 +27710,213 @@ endmodule
     }
 
     #[test]
-    fn cov_large_sub_16x16_stays_dsp() {
-        // Residual, pre-existing: a wide a*b-c still goes to emit_mac27,
-        // which wires P = A*B and drops the subtraction (accum_c only
-        // matches Add). This test pins the routing only; it deliberately
-        // does NOT assert values. Fixing the wide sub is G128 scope.
+    fn g128_wide_sub_16x16_lowers_to_luts_with_values() {
+        // G128: a wide `a*b - c` used to go to `emit_mac27`, which wired
+        // P = A*B with ALUMODE add and no C, so the subtraction was
+        // dropped from the netlist. The MAC gate now only accepts the
+        // exact DSP shapes, so the sub lowers to LUTs and the values are
+        // exact, including the wrap when the product is smaller than c.
         let src = r#"
 module sub(input [15:0] a, input [15:0] b, input [31:0] c, output [31:0] out);
   assign out = a * b - c;
 endmodule
 "#;
-        let d = synth_sv(src, "sub.sv").expect("synth");
+        let mut d = synth_sv(src, "sub.sv").expect("synth");
         let (luts, _, _, dsps) = g126_counts(&d);
-        assert_eq!(dsps, 1, "16x16 sub stays on DSP, got {dsps}");
-        assert_eq!(luts, 0, "DSP path must not bitblast a 16x16 sub, got {luts}");
+        assert_eq!(dsps, 0, "wide sub must not take the DSP path, got {dsps}");
+        assert!(luts > 0, "wide sub must lower to LUTs, got {luts}");
+        g126_bit_blast_ports(&mut d);
+        let mut sim = helion_sim::Sim::new(&d);
+        for (a, b, c) in [
+            (3u64, 4u64, 5u64),
+            (255, 255, 0),
+            (100, 100, 20_000),
+            (0xffff, 0xffff, 0x1234_5678),
+            (0, 5, 7),
+            (0x8000, 2, 1),
+        ] {
+            g126_drive(&mut sim, "a", 16, a);
+            g126_drive(&mut sim, "b", 16, b);
+            g126_drive(&mut sim, "c", 32, c);
+            let got = g126_sample(&sim, "out", 32).expect("out must be driven");
+            let want = (a.wrapping_mul(b).wrapping_sub(c)) & 0xffff_ffff;
+            assert_eq!(got, want, "sub: {a}*{b} - {c} = {want}, sim gave {got}");
+        }
+    }
+
+    #[test]
+    fn g128_wide_sub_range_operands_have_values() {
+        // G128: a range-operand multiply used to reach the same DSP gate,
+        // which connected the whole signal to the A/B pin instead of the
+        // slice. The gate now needs plain signals, so the slice lowers
+        // to LUTs and the high bits of the inputs must not leak in.
+        let src = r#"
+module mul(input [31:0] a, input [31:0] b, output [31:0] out);
+  assign out = a[15:0] * b[15:0];
+endmodule
+"#;
+        let mut d = synth_sv(src, "mul.sv").expect("synth");
+        let (_, _, _, dsps) = g126_counts(&d);
+        assert_eq!(dsps, 0, "range-operand mul must not take the DSP path, got {dsps}");
+        g126_bit_blast_ports(&mut d);
+        let mut sim = helion_sim::Sim::new(&d);
+        for (a, b) in [(0x0001_0002u64, 0x0003_0004u64), (0xffff_0001, 0x0002), (0, 0xffff), (0x1234, 0x5678)] {
+            g126_drive(&mut sim, "a", 32, a);
+            g126_drive(&mut sim, "b", 32, b);
+            let got = g126_sample(&sim, "out", 32).expect("out must be driven");
+            let want = ((a & 0xffff).wrapping_mul(b & 0xffff)) & 0xffff_ffff;
+            assert_eq!(got, want, "range mul: {a:#x}[15:0] * {b:#x}[15:0] = {want}, sim gave {got}");
+        }
+    }
+
+    #[test]
+    fn g128_wide_sub_reg_nba_has_values() {
+        // G128: the registered form went through the same DSP gate, so
+        // `q <= a*b - c` also lost its subtraction. It now lowers to
+        // LUTs behind the register and the values are exact.
+        let src = r#"
+module sub(input clk, input [15:0] a, input [15:0] b, input [31:0] c, output reg [31:0] q);
+  always @(posedge clk) q <= a * b - c;
+endmodule
+"#;
+        let mut d = synth_sv(src, "sub.sv").expect("synth");
+        let (_, _, _, dsps) = g126_counts(&d);
+        assert_eq!(dsps, 0, "registered wide sub must not take the DSP path, got {dsps}");
+        g126_bit_blast_ports(&mut d);
+        let mut sim = helion_sim::Sim::new(&d);
+        for (a, b, c) in [(3u64, 4u64, 5u64), (255, 255, 0), (100, 100, 20_000), (0xffff, 0xffff, 0x1234_5678)] {
+            g126_drive(&mut sim, "a", 16, a);
+            g126_drive(&mut sim, "b", 16, b);
+            g126_drive(&mut sim, "c", 32, c);
+            sim.step_posedge(10);
+            let got = g126_sample(&sim, "q", 32).expect("q must be driven");
+            let want = (a.wrapping_mul(b).wrapping_sub(c)) & 0xffff_ffff;
+            assert_eq!(got, want, "reg sub: {a}*{b} - {c} = {want}, sim gave {got}");
+        }
+    }
+
+    // G128 residual: a mux-wrapped wide MAC (`q = sel ? a*b + c : 0`).
+    // Before the Mux arm the matcher returned None, so the module capped
+    // on the mux-wrapped MAC itself and the cap path dropped the
+    // assignment (q undriven, 0 cells). The Mux arm exempts the module
+    // from the cap and lowers the form to LUTs: the MAC to a temp bus,
+    // then a per-bit AND with the select.
+    #[test]
+    fn g128_mux_wrapped_mac_16x16_lowers_to_luts_with_values() {
+        let src = r#"
+module t(input [15:0] a, input [15:0] b, input [31:0] c, input sel, output [31:0] q);
+  assign q = sel ? a * b + c : 0;
+endmodule
+"#;
+        let mut d = synth_sv(src, "t.sv").expect("synth");
+        assert_eq!(d.attrs.get("FLATTEN_CAP"), None, "the mux-wrapped MAC must not cap the module");
+        let (luts, carry4s, hffs, dsps) = g126_counts(&d);
+        assert_eq!(dsps, 0, "mux-wrapped wide MAC must not use a DSP (it would drop the select)");
+        assert_eq!(hffs, 0, "combinational mux-wrapped MAC has no flops");
+        assert_eq!(luts, 320, "mux-wrapped wide MAC is 320 LUTs, got {luts}");
+        assert_eq!(carry4s, 68, "mux-wrapped wide MAC is 68 Carry4, got {carry4s}");
+        g126_bit_blast_ports(&mut d);
+        let mut sim = helion_sim::Sim::new(&d);
+        for (a, b, c, sel) in [
+            (3u64, 5u64, 7u64, 1u64),
+            (3u64, 5u64, 7u64, 0u64),
+            (0x1234u64, 0x5678u64, 0x1111u64, 1u64),
+            (0x1234u64, 0x5678u64, 0x1111u64, 0u64),
+            (0xffffu64, 0xffffu64, 0xffff_ffffu64, 1u64),
+        ] {
+            g126_drive(&mut sim, "a", 16, a);
+            g126_drive(&mut sim, "b", 16, b);
+            g126_drive(&mut sim, "c", 32, c);
+            g126_drive(&mut sim, "sel", 1, sel);
+            let got = g126_sample(&sim, "q", 32).expect("q must be driven");
+            let want = if sel == 1 {
+                a.wrapping_mul(b).wrapping_add(c) & 0xffff_ffff
+            } else {
+                0
+            };
+            assert_eq!(got, want, "mux MAC: sel={sel} {a}*{b} + {c} = {want:#x}, sim gave {got:#x}");
+        }
+    }
+
+    #[test]
+    fn g128_mux_wrapped_mac_16x16_in_capped_module_has_values() {
+        // The module is capped by the leftover `r` cone, but the
+        // mux-wrapped wide MAC `q` must still lower to LUTs in the cap
+        // path instead of being dropped with the module.
+        let src = r#"
+module m(input [15:0] a, input [15:0] b, input [31:0] c, input sel,
+  input [15:0] x, input [15:0] y, input [15:0] z, input [15:0] w, input [31:0] v,
+  output [31:0] q, output [31:0] r);
+  assign q = sel ? a * b + c : 0;
+  assign r = (x * y) + (z * w) + v;
+endmodule
+"#;
+        let mut d = synth_sv(src, "m.sv").expect("synth");
+        assert_eq!(d.attrs.get("FLATTEN_CAP"), Some("1"), "the leftover cone must still cap the module");
+        let (luts, carry4s, hffs, dsps) = g126_counts(&d);
+        assert_eq!(dsps, 0, "capped mux-wrapped wide MAC must not use a DSP");
+        assert_eq!(hffs, 0, "capped mux-wrapped wide MAC has no flops");
+        assert_eq!(luts, 320, "capped mux-wrapped wide MAC is 320 LUTs, got {luts}");
+        assert_eq!(carry4s, 68, "capped mux-wrapped wide MAC is 68 Carry4, got {carry4s}");
+        g126_bit_blast_ports(&mut d);
+        let mut sim = helion_sim::Sim::new(&d);
+        for (a, b, c, sel) in [
+            (3u64, 5u64, 7u64, 1u64),
+            (3u64, 5u64, 7u64, 0u64),
+            (0x1234u64, 0x5678u64, 0x1111u64, 1u64),
+            (0x1234u64, 0x5678u64, 0x1111u64, 0u64),
+            (0xffffu64, 0xffffu64, 0xffff_ffffu64, 1u64),
+        ] {
+            g126_drive(&mut sim, "a", 16, a);
+            g126_drive(&mut sim, "b", 16, b);
+            g126_drive(&mut sim, "c", 32, c);
+            g126_drive(&mut sim, "sel", 1, sel);
+            let got = g126_sample(&sim, "q", 32).expect("q must be driven");
+            let want = if sel == 1 {
+                a.wrapping_mul(b).wrapping_add(c) & 0xffff_ffff
+            } else {
+                0
+            };
+            assert_eq!(got, want, "capped mux MAC: sel={sel} {a}*{b} + {c} = {want:#x}, sim gave {got:#x}");
+        }
+    }
+
+    #[test]
+    fn g128_mux_wrapped_mac_swapped_16x16_has_values() {
+        // The swapped data mux (`sel ? 0 : a*b + c`) is the same form
+        // with the select inverted: `!sel ? bit : 0`. It must lower to
+        // LUTs with exact values, not be dropped.
+        let src = r#"
+module t(input [15:0] a, input [15:0] b, input [31:0] c, input sel, output [31:0] q);
+  assign q = sel ? 0 : a * b + c;
+endmodule
+"#;
+        let mut d = synth_sv(src, "t.sv").expect("synth");
+        assert_eq!(d.attrs.get("FLATTEN_CAP"), None, "the swapped mux-wrapped MAC must not cap the module");
+        let (luts, _, hffs, dsps) = g126_counts(&d);
+        assert_eq!(dsps, 0, "swapped mux-wrapped wide MAC must not use a DSP");
+        assert_eq!(hffs, 0, "combinational swapped mux-wrapped MAC has no flops");
+        assert!(luts > 0, "swapped mux-wrapped wide MAC must lower to LUTs, got {luts}");
+        g126_bit_blast_ports(&mut d);
+        let mut sim = helion_sim::Sim::new(&d);
+        for (a, b, c, sel) in [
+            (3u64, 5u64, 7u64, 1u64),
+            (3u64, 5u64, 7u64, 0u64),
+            (0x1234u64, 0x5678u64, 0x1111u64, 1u64),
+            (0x1234u64, 0x5678u64, 0x1111u64, 0u64),
+        ] {
+            g126_drive(&mut sim, "a", 16, a);
+            g126_drive(&mut sim, "b", 16, b);
+            g126_drive(&mut sim, "c", 32, c);
+            g126_drive(&mut sim, "sel", 1, sel);
+            let got = g126_sample(&sim, "q", 32).expect("q must be driven");
+            let want = if sel == 0 {
+                a.wrapping_mul(b).wrapping_add(c) & 0xffff_ffff
+            } else {
+                0
+            };
+            assert_eq!(got, want, "swapped mux MAC: sel={sel} {a}*{b} + {c} = {want:#x}, sim gave {got:#x}");
+        }
     }
 
     #[test]

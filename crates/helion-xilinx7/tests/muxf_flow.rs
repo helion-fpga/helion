@@ -172,6 +172,9 @@ fn muxf_flow() {
     // pairs per LUT6. Moved packed counts: mmcm 155 to 149, pico 1405
     // to 1388, ibex 5336 to 5342 (6 cells shift MUXF to LUT there,
     // total cells flat); net minus 17 packed across the table.
+    // G78 rework (Dec 2, 2026): the two-phase reduction grouping
+    // folds the leftover pair into a reduction LUT. Moved packed
+    // counts: mmcm 149 to 147 (effective 33 to 31).
     // G139 lane (Dec 1, 2026): the MUXF pass promoted trees a slice
     // cannot build (a MUXF7 input is only the O6 of the two LUTs
     // beside it; no routing wire into I0/I1), so Vivado refused pico
@@ -200,7 +203,7 @@ fn muxf_flow() {
         ("rot_mm", "ip/h_rot_mm/h_rot_mm.v", "h_rot_mm", (199, 199, 3, 0)),
         ("carry", "tools/x7v/tests/micro_vhdl/carry_add_sub_cmp.vhd", "top", (42, 42, 1, 0)),
         ("edge_cnt", "ip/h_edge_cnt/h_edge_cnt.v", "h_edge_cnt", (22, 6, 1, 0)),
-        ("mmcm", "examples/zedboard_mmcm.sv", "zedboard_mmcm", (149, 33, 3, 0)),
+        ("mmcm", "examples/zedboard_mmcm.sv", "zedboard_mmcm", (147, 31, 3, 0)),
         ("hamming", "ip/h_hamming/h_hamming.v", "h_hamming", (84, 84, 8, 0)),
         ("iir", "ip/h_iir_biquad/h_iir_biquad.v", "h_iir_biquad", (176, 176, 1, 0)),
         // G168: a shared constant S LUT is cloned per carry pin (one letter each), +61 here.
@@ -212,10 +215,22 @@ fn muxf_flow() {
         ("pico", "examples/zedboard_pico_soc.sv,third_party/picorv32/picorv32.v", "zedboard_pico_soc", (1398, 1368, 6, 1)),
         ("ibex", "examples/ysyx_ibex.sv,examples/ibex_obs_wrap.sv", "ibex_obs_wrap", (5444, 5191, 17, 142)), // +1 S clone (G168)
     ];
+    let mut mmcm_effective = 0;
     for (name, paths, top, expect) in cases {
         let got = flow_one(name, paths, top);
         assert_eq!(got, *expect, "{name} FLOW table");
+        if *name == "mmcm" {
+            mmcm_effective = got.1;
+        }
     }
+    // G78 extra guard (the row closes on the standalone 64-bit `!=`
+    // mapping in v2_xilinx_mapping.rs, 26 LUTs): mmcm effective LUTs,
+    // carry route-throughs excluded, against Vivado 37 must be at most
+    // 1.5x. On this tree it is 31, or 0.84x.
+    assert!(
+        mmcm_effective * 2 <= 37 * 3,
+        "G78: mmcm effective {mmcm_effective} LUTs vs Vivado 37 is over 1.5x"
+    );
 }
 
 /// Idempotency check: the flow already applies the pass, so a second
