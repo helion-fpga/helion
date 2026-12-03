@@ -251,7 +251,7 @@ x86_64 zip. The empty-XDC `examples/counter.sv` gold is unchanged:
   runs, not on hardware; iCE40 and ECP5 bitstreams are not tested on boards.
 - Programming over the native FTDI engine is not verified on a board.
 - Four UltraScale+ tests still assert older behaviour (DSP48E2 lines
-  refused, an enable flop without CE) and fail (G176). Nine more need the
+  refused, an enable flop without CE) and fail (G176). Six more need the
   prjuray database at `~/workspace/prjuray-db-ref/zynqusp` and fail without
   it instead of skipping (G177).
 
