@@ -71,7 +71,9 @@ x86_64 zip. The empty-XDC `examples/counter.sv` gold is unchanged:
 - **VHDL** constant arrays as memories or ROM mux trees, `std.textio`, error
   messages that name their own file, and equivalent-register merging.
 - **Digilent Arty S7-25** (`xc7s25csga324-1`) as a board (`--board arty-s7-25`),
-  with part tests against prjxray-db and x7v coverage.
+  with part tests against prjxray-db and x7v coverage, contributed by
+  AssassinK786, who ran a Helion-built counter and PicoRV32 SoC on a Rev. E
+  board (PR 155).
 - **Zynq PS7 as a hard block** in pack, place, route and timing, with FCLK
   periods. `x7v` treats the PS7 as the design boundary, with AXI3 masters in
   co-simulation.
@@ -223,6 +225,13 @@ x86_64 zip. The empty-XDC `examples/counter.sv` gold is unchanged:
 - Generate-for loops with a negative step.
 - The IDE's synthesized schematic left the second output of a paired LUT
   (LUT6_2 O5) undriven; the bitstream was right (G175).
+- On Artix-7 and Spartan-7 parts, a clock leaf in an `HCLK_L_BOT_UTURN` or
+  `HCLK_R_BOT_UTURN` tile was written without its row clock buffer enable,
+  so block RAMs and flops in that clock row had no clock. A contributor found
+  it on an Arty S7-25 (80-RAM fill: fails from Helion, passes once the two
+  enables are added by hand). Helion now writes the enable, and `x7v`'s R4
+  rule checks those tiles (it passed the broken build before). Zynq has no
+  such tiles, so ZedBoard bitstreams are unchanged (G178).
 - Eight tests that failed on master at 4.0.
 
 ### Known limitations
@@ -246,9 +255,12 @@ x86_64 zip. The empty-XDC `examples/counter.sv` gold is unchanged:
   are not yet repeatable (G174).
 - Tri-state: one enable per inout bus; partial or internal tri-state is
   refused with an error.
-- Only the ZedBoard has run a Helion bitstream. The Arty A7-35T, Basys 3
-  and Nexys A7-100T are verified up to the openFPGALoader command Helion
-  runs, not on hardware; iCE40 and ECP5 bitstreams are not tested on boards.
+- The ZedBoard and the Arty S7-25 have run Helion bitstreams. On the Arty
+  S7-25 a contributor ran a counter and PicoRV32; the block RAM fix above has
+  not been back on that board in a full Helion build. The Arty A7-35T,
+  Basys 3 and Nexys A7-100T are verified up to the openFPGALoader command
+  Helion runs, not on hardware; iCE40 and ECP5 bitstreams are not tested on
+  boards.
 - Programming over the native FTDI engine is not verified on a board.
 - Four UltraScale+ tests still assert older behaviour (DSP48E2 lines
   refused, an enable flop without CE) and fail (G176). Six more need the

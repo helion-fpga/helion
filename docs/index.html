@@ -51,8 +51,8 @@
       <div class="wrap">
         <div class="hero-copy">
           <a class="pill" href="roadmap.html"><span class="tag">4.5</span> Helion-only bitstreams run on a real ZedBoard</a>
-          <h1>The whole FPGA flow, <span class="accent">open source</span>.</h1>
-          <p class="lede">Helion turns SystemVerilog, VHDL or C into a bitstream that configures an FPGA, the job Vivado does for Xilinx chips. It is open source, written from scratch in Rust, and runs on macOS, Linux and Windows. Its Xilinx 7-series bitstreams run on a real ZedBoard with no Vivado anywhere in the flow.</p>
+          <h1>ZedBoard designs, built <span class="accent">on your Mac</span>.</h1>
+          <p class="lede">Helion is an open-source FPGA toolchain that turns SystemVerilog, VHDL or C into a working bitstream, the job Vivado does for Xilinx chips. Vivado does not run on macOS; Helion does, natively on Apple Silicon, and also on Linux and Windows. On a ZedBoard (Zynq-7020), Helion-only bitstreams run a RISC-V SoC, 86% of the block RAM, 87% of the DSPs, HDMI video and the ARM talking to the fabric, with no AMD software anywhere in the flow.</p>
           <div class="btn-row">
             <a class="btn" href="start.html">Get started</a>
             <a class="btn secondary" href="https://github.com/helion-fpga/helion/releases/latest">Download</a>
@@ -180,11 +180,11 @@
             <tr><td><strong>HL10</strong> (simulated test fabric)</td><td><code>HL10T-C32-1</code>, <code>HL10T-DSP1</code>, <code>HL10S-C64-1</code>, <code>HL10M-C128-1</code></td><td><code>.hbits</code></td><td>Gold QoR tests; Helion's fabric model and simulator</td></tr>
             <tr><td><strong>Lattice iCE40</strong></td><td><code>ice40-hx8k</code></td><td>IceStorm <code>.asc</code></td><td>Round-trips through icepack and iceunpack</td></tr>
             <tr><td><strong>Lattice ECP5</strong></td><td><code>LFE5U-85F</code></td><td>Trellis text config</td><td>Accepted by <code>ecppack</code></td></tr>
-            <tr><td><strong>Xilinx 7-series</strong></td><td><code>xc7z020</code> (ZedBoard), <code>xc7a35t</code>, <code>xc7a100t</code>, <code>xc7s25</code></td><td>FASM, frames, <code>.bit</code></td><td><strong>Runs on a ZedBoard.</strong> Every bitstream is decoded and simulated against its RTL by <code>tools/x7v</code>. Needs the Project X-Ray database</td></tr>
+            <tr><td><strong>Xilinx 7-series</strong></td><td><code>xc7z020</code> (ZedBoard), <code>xc7a35t</code>, <code>xc7a100t</code>, <code>xc7s25</code></td><td>FASM, frames, <code>.bit</code></td><td><strong>Runs on a ZedBoard</strong>; a counter and PicoRV32 also ran on a contributor's Arty S7-25. Every bitstream can be decoded and simulated against its RTL by <code>tools/x7v</code>. Needs the Project X-Ray database (Helion downloads it)</td></tr>
             <tr><td><strong>Xilinx UltraScale+</strong> (experimental)</td><td><code>xczu3eg</code>, <code>xcku3p</code>, <code>xcvu3p</code></td><td><code>.bit</code> on <code>xczu3eg</code></td><td>Decode and simulation only; command line only</td></tr>
           </tbody>
         </table></div>
-        <p class="reveal" style="color:var(--muted)">HL10 is a simulated test fabric inside Helion, not a chip: its bitstreams run only on Helion's simulator, so examples and tests work without a board. Of the real chips, only the ZedBoard has run Helion bitstreams so far: the Arty, Basys and Nexys boards, iCE40 and ECP5 are checked by tools but not yet on hardware. <a href="architecture.html#parts">Part details</a>.</p>
+        <p class="reveal" style="color:var(--muted)">HL10 is a simulated test fabric inside Helion, not a chip: its bitstreams run only on Helion's simulator, so examples and tests work without a board. Of the real chips, the ZedBoard and the Arty S7-25 have run Helion bitstreams; the Arty A7, Basys and Nexys boards, iCE40 and ECP5 are checked by tools but not yet on hardware. <a href="architecture.html#parts">Part details</a>.</p>
       </section>
 
       <section class="section" aria-labelledby="gold">

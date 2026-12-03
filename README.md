@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <strong>An open-source FPGA toolchain, written in Rust: from SystemVerilog or VHDL<br>to a working bitstream, with no vendor tools. Runs on macOS, Linux and Windows.</strong>
+  <strong>Build ZedBoard designs on your Mac. Helion is an open-source FPGA toolchain<br>that takes SystemVerilog or VHDL to a working Zynq-7020 bitstream, with no Vivado.</strong>
 </p>
 
 <p align="center">
@@ -25,52 +25,80 @@
 
 ## What Helion is
 
-Helion is an FPGA toolchain: it turns your hardware description into a
-bitstream that configures an FPGA. It plays the same role as AMD Vivado or
-Lattice Diamond, but it is open source, written from scratch in Rust, and
-runs on macOS, Linux and Windows without any vendor software installed.
+Helion is an FPGA toolchain: it turns your SystemVerilog, VHDL or C into a
+bitstream that configures an FPGA, the job Vivado does for AMD/Xilinx chips.
+It is open source, written from scratch in Rust, and runs natively on macOS
+(Apple Silicon), Linux and Windows. Vivado does not run on macOS at all;
+Helion does.
 
-You give it SystemVerilog, VHDL or C. Helion synthesizes it, places and
-routes it on the chip, checks timing, and writes the bitstream. You can drive
-it three ways, all on the same engines:
+You drive it from a desktop IDE (`helion-ide`), a command-line tool
+(`helion`) or a Tcl console. All three use the same engines.
 
-- `helion`, a command-line tool;
-- `helion-ide`, a desktop IDE with a flow navigator, device floorplan,
-  schematic, timing, waveforms and a Hardware Manager;
-- a Tcl console, for scripts and CI.
+## The ZedBoard, from a Mac
 
-## What works today
+Helion's main target is the **Digilent ZedBoard (Zynq-7020,
+`xc7z020clg484-1`)**. Helion synthesizes, places, routes, times and writes
+the `.bit`, and programs the board, with no AMD software anywhere in the
+flow. These designs, built by Helion alone, have run on a ZedBoard:
 
-The headline for 4.5: **Helion builds Xilinx 7-series bitstreams that run on
-a real ZedBoard (Zynq-7020) with no Vivado anywhere in the flow.** An Ibex
-RISC-V SoC, 240 block RAMs, 192 DSP slices, an MMCM with three clock domains,
-the OLED display, HDMI video and the ARM core talking to the fabric over AXI
-have all run on the board from Helion-only bitstreams.
+| Part of the chip | What ran on the board |
+|---|---|
+| Logic | LUTs, flip-flops and CARRY4 carry chains, in every design below |
+| Processors in the fabric | Ibex RISC-V SoC at 38.89 MHz (Vivado's own Fmax for it); PicoRV32 SoC at 50 MHz |
+| Block RAM | 240 RAMB18 (86% of the chip) with initial contents, at 100 MHz |
+| DSP | 192 DSP48E1 (87% of the chip), at 100 MHz |
+| Clocking | An MMCM making 50, 125 and 25 MHz, global clock buffers, and a checked clock-domain crossing |
+| I/O | Board pins from your XDC file, including tri-state pins (the I2C bus that sets up the HDMI chip) |
+| Peripherals | OLED display, and HDMI video on a monitor (including a third-party VHDL design that Vivado builds, built unchanged). VGA, Pmod and audio designs build and pass `x7v`, but their outputs have not been watched on the board yet |
+| ARM (PS7) | The ARM reads and writes fabric registers over AXI (15/15 checks, driven by openocd) |
+
+Every 7-series bitstream can also be checked by
+[`tools/x7v`](tools/x7v), an independent decoder that simulates the
+bitstream against your RTL.
+
+**Getting started on a Mac:**
+
+1. Download `Helion-X.Y.Z-macos-arm64.zip` from the
+   [latest release](https://github.com/helion-fpga/helion/releases/latest),
+   move `Helion.app` to Applications, and run `xattr -cr /Applications/Helion.app`
+   once (the app is not notarized).
+2. Install the programmer: `brew install openfpgaloader`.
+3. Open Helion, then **Create Project**, pick the ZedBoard part and press
+   **Download database**. This fetches the open
+   [Project X-Ray](https://github.com/f4pga/prjxray) database (about 44 MB),
+   which Helion needs for 7-series chips. `helion-ide --fetch-xray-db` does the
+   same from a terminal.
+4. Open the bundled `zedboard_oled_demo` example from the Start page
+   (`examples/zedboard_oled_demo.prj` in a source checkout), press **Run**,
+   plug in the board's USB-JTAG port, and press **Program Device**. The OLED shows text and a
+   moving ball.
+
+**Not there yet on the ZedBoard:**
+
+- A single design that fills the whole chip (85% of LUTs, 86% of block RAM
+  and 87% of DSPs at once) does not finish routing.
+- Helion uses about 1.6x to 5x the LUTs Vivado uses for the same RTL.
+- Helion's timing numbers have not been checked against Vivado's. Its model
+  currently reports the Ibex SoC 7.0 ns short of 38.89 MHz, although the
+  board runs it at that speed (G166).
+- Program Device loads the FPGA fabric only. Software for the ARM is built
+  and loaded with your own tools.
+- ECO edits, partial reconfiguration, out-of-context runs, the power report
+  and the ILA/VIO debug cores work on the HL10 simulator only (see below),
+  not on 7-series parts.
+
+## Other boards and chips
 
 | Target | Status |
 |---|---|
-| **Xilinx 7-series** on a ZedBoard (`xc7z020`) | **Runs on hardware.** Built and flashed from the CLI or the IDE. Every bitstream is also decoded and simulated against its RTL by an independent checker, [`tools/x7v`](tools/x7v). |
-| Xilinx 7-series on Arty A7-35T, Arty S7-25, Basys 3, Nexys A7-100T | Builds and passes `x7v`; not yet run on hardware. |
-| Lattice iCE40 (`ice40-hx8k`) and ECP5 (`LFE5U-85F`) | Writes bitstreams that the open IceStorm and Trellis tools accept; not yet run on hardware. |
-| Xilinx UltraScale+ (`xczu3eg`, `xcku3p`, `xcvu3p`) | Experimental, command line only. Small designs produce bitstreams checked by decode and simulation; none has run on hardware. |
+| Xilinx 7-series: Arty S7-25 (`xc7s25`) | A counter and the PicoRV32 SoC run on the board ([tested by a contributor](https://github.com/helion-fpga/helion/pull/155) on a Rev. E board). The contributor's board bisect also found a missing clock-buffer bit that broke block RAM in one clock row; 4.5 fixes it, and a bitstream patched by hand with that bit passed all 80 block RAMs on the board. The fixed Helion build itself has not been back on the board yet |
+| Xilinx 7-series: Arty A7-35T, Basys 3, Nexys A7-100T | Builds and passes `x7v`; not yet run on hardware |
+| Lattice iCE40 (`ice40-hx8k`) and ECP5 (`LFE5U-85F`) | Writes bitstreams the open IceStorm and Trellis tools accept; not yet run on hardware. Helion does not program Lattice boards yet; it prints the `iceprog`/`openFPGALoader` command to use |
+| Xilinx UltraScale+ (`xczu3eg`, `xcku3p`, `xcvu3p`) | Experimental, command line only. Small designs produce bitstreams checked by decode and simulation; none has run on hardware |
 
 Helion also has a built-in simulated test fabric, HL10, which the examples
 and tests use when no board is involved. It is not a chip and not a product:
 its bitstreams run only on Helion's own simulator.
-
-The 7-series backend needs the open
-[Project X-Ray](https://github.com/f4pga/prjxray) database on disk;
-[`docs/xilinx-db.md`](docs/xilinx-db.md) says where to get it.
-
-**What does not work yet** (full list in the [changelog](CHANGELOG.md)):
-
-- Helion uses about 1.6x to 5x the LUTs Vivado uses for the same RTL.
-- A design that fills the whole ZedBoard (85% of LUTs, 86% of block RAM, 87%
-  of DSPs) does not finish routing.
-- Helion's timing numbers for 7-series have not been checked against Vivado's.
-- Programming through Helion's own FTDI JTAG driver is not verified on a
-  board; programming goes through [openFPGALoader](https://github.com/trabucayre/openFPGALoader),
-  which works.
 
 <p align="center">
   <img src="docs/screenshots/ide-summary.png" alt="Helion IDE Project Summary after a complete implementation run of the counter example" width="900"><br>
@@ -79,19 +107,27 @@ The 7-series backend needs the open
 
 ## Features
 
-- **Languages:** SystemVerilog (synthesizable IEEE 1800 subset), VHDL-2008
-  subset, and C through high-level synthesis.
-- **Synthesis:** logic optimization and LUT6 mapping, with carry chains, block
-  RAM, LUT RAM, shift registers and DSPs inferred from plain RTL.
-- **Implementation:** packing, placement, routing, design runs with
-  strategies and seeds, checkpoints, ECO edits and partial reconfiguration.
-- **Analysis:** static timing with XDC/SDC constraints, clock-domain-crossing
-  checks, utilization, power, DRC and methodology reports.
-- **Simulation and verification:** an event simulator, testbenches (including
-  a UVM subset), waveforms with protocol decoders, coverage, assertions and
-  SAT-based equivalence checking.
-- **Hardware and debug:** a Hardware Manager that programs boards through
-  openFPGALoader, plus ILA, VIO and JTAG-to-AXI debug cores.
+**On every target, including the ZedBoard**
+
+- **Languages:** SystemVerilog (synthesizable IEEE 1800 subset) and
+  VHDL-2008 subset. Designs that use unsupported constructs stop with an
+  error and a line number. C goes through high-level synthesis, which writes
+  SystemVerilog.
+- **Synthesis:** LUT6 mapping, with carry chains, block RAM, LUT RAM, shift
+  registers and DSPs inferred from plain RTL; Xilinx primitives such as
+  `RAMB36E1`, `DSP48E1` and `MMCME2_ADV` can also be instantiated directly.
+- **Implementation:** packing, placement, routing and bitstream writing, with
+  XDC pin and clock constraints.
+- **IDE views:** utilization, timing, schematic, the device floorplan, and
+  the Hardware Manager.
+- **Simulation and verification:** an event simulator, SystemVerilog and VHDL
+  testbenches (including a UVM subset), waveforms with protocol decoders,
+  coverage, assertions and SAT-based equivalence checking. These work on the
+  RTL, so they do not depend on the chip.
+
+**On the HL10 simulator only, for now:** ECO edits with incremental
+bitstreams, partial reconfiguration, out-of-context runs, the power report,
+and the ILA/VIO debug cores.
 
 The [user guide](https://helion-fpga.github.io/helion/use.html) covers each
 one.
