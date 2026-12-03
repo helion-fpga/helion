@@ -2077,9 +2077,19 @@ impl<'a> EmitDevice for XDevice<'a> {
             // neighbouring HCLK tile takes it through `HCLK_CK_INOUT_*`, and the
             // buffer still has to be on (G69: without it every INT_L column's
             // flops and block RAMs had no clock on silicon).
-            if (ttype == "HCLK_L" || ttype == "HCLK_R") && (p.dst_wire.starts_with("HCLK_LEAF_CLK_B_") || p.dst_wire.starts_with("HCLK_CK_INOUT_")) {
+            // `HCLK_{L,R}_BOT_UTURN` (artix7, spartan7; not zynq7) are aliases
+            // whose bits live under the base type. Missing this left the
+            // block RAMs in that clock row unclocked on an Arty S7-25
+            // (contributor's board bisect, helion-fpga/helion PR 155).
+            let hclk_base = match ttype.as_str() {
+                "HCLK_L" | "HCLK_L_BOT_UTURN" => Some("HCLK_L"),
+                "HCLK_R" | "HCLK_R_BOT_UTURN" => Some("HCLK_R"),
+                _ => None,
+            };
+            let leaf = p.dst_wire.starts_with("HCLK_LEAF_CLK_B_") || p.dst_wire.starts_with("HCLK_CK_INOUT_");
+            if let Some(base) = hclk_base.filter(|_| leaf) {
                 let f = format!("ENABLE_BUFFER.{}", p.src_wire);
-                if has(&ttype, &f) {
+                if has(base, &f) {
                     out.push(format!("{}.{f}", p.tile));
                 }
             }
@@ -2574,6 +2584,40 @@ mod tests {
         let pips = [pip("HCLK_R_X22Y26", "HCLK_CK_INOUT_R0", "HCLK_CK_BUFHCLK0"), pip("HCLK_L_X21Y26", "HCLK_LEAF_CLK_B_BOTL0", "HCLK_CK_OUTIN_L0")];
         let statics = xdev.clock_statics(&pips.iter().collect::<Vec<_>>());
         assert!(statics.iter().any(|f| f == "HCLK_R_X22Y26.ENABLE_BUFFER.HCLK_CK_BUFHCLK0"), "got {statics:?}");
+    }
+
+    /// The `HCLK_{L,R}_BOT_UTURN` tiles of Artix and Spartan-7 take their
+    /// bits from HCLK_L/HCLK_R: a leaf there needs the buffer enabled too.
+    /// Without it an Arty S7-25's 80-RAM fill failed on silicon and passed
+    /// once the two enables were added by hand (helion-fpga/helion PR 155).
+    /// SKIP when the database lacks the family.
+    #[test]
+    fn uturn_hclk_leaf_enables_its_row_clock_buffer() {
+        let root = default_db_root();
+        let fams = crate::parts::families(&root);
+        for (board, tiles) in [
+            ("arty-s7-25", ["HCLK_L_BOT_UTURN_X59Y78", "HCLK_R_BOT_UTURN_X60Y78"]),
+            ("arty-a7-35", ["HCLK_L_BOT_UTURN_X72Y130", "HCLK_R_BOT_UTURN_X73Y130"]),
+        ] {
+            let part = crate::parts::board(board).unwrap().part;
+            let Ok(p) = crate::parts::resolve(&root, &part) else {
+                eprintln!("SKIP {board}: {part} not in the database at {} ({fams:?})", root.display());
+                continue;
+            };
+            let mut dev = Device::load_part(&p).unwrap();
+            let maps = build_node_map(&mut dev);
+            let xdev = XDevice::new(&dev, maps);
+            let pip = |tile: &str, dst: &str, src: &str| RoutedPip { tile: tile.into(), src_wire: src.into(), dst_wire: dst.into(), is_pseudo: false };
+            let pips = [
+                pip(tiles[0], "HCLK_LEAF_CLK_B_TOPL0", "HCLK_CK_BUFHCLK10"),
+                pip(tiles[1], "HCLK_LEAF_CLK_B_TOP0", "HCLK_CK_BUFHCLK0"),
+            ];
+            let statics = xdev.clock_statics(&pips.iter().collect::<Vec<_>>());
+            for (t, b) in [(tiles[0], "HCLK_CK_BUFHCLK10"), (tiles[1], "HCLK_CK_BUFHCLK0")] {
+                let want = format!("{t}.ENABLE_BUFFER.{b}");
+                assert!(statics.contains(&want), "{board}: {want} missing from {statics:?}");
+            }
+        }
     }
 
     /// A row clock reaches a column through the HCLK tile whose own buffer

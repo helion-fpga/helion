@@ -127,10 +127,17 @@ def check(db: Db, dec: DesignDecode) -> ClockReport:
             if "ENABLE" in f and (t, f) not in needed_enables:
                 rep.extra.append(f"{t}.{f}")
 
-    # R4 leaf buffers and CMT USED.
+    # R4 leaf buffers and CMT USED. HCLK_{L,R}_BOT_UTURN (artix7, spartan7)
+    # are aliases of HCLK_L/HCLK_R with the same features; without them here
+    # a UTURN leaf with no ENABLE_BUFFER passed, and on an Arty S7-25 that
+    # left the block RAMs in its clock row unclocked (helion-fpga/helion PR 155).
+    def hclk_type(t):
+        ty = tg[t]["type"]
+        return ty.removesuffix("_BOT_UTURN")
+
     cmt_tiles = [c for c in tg if tg[c]["type"] in ("HCLK_CMT", "HCLK_CMT_L")]
     for t, fs in feats.items():
-        ty = tg[t]["type"]
+        ty = hclk_type(t)
         if ty not in ("HCLK_L", "HCLK_R"):
             continue
         for f in fs:
@@ -149,9 +156,9 @@ def check(db: Db, dec: DesignDecode) -> ClockReport:
                     rep.errors.append(f"R4 {c}: row uses BUFHCLK{n} (via {t}) but lacks HCLK_CMT_CK_BUFHCLK{n}_USED")
 
     # R5 leaves fed through the neighbouring HCLK tile.
-    hclk_at = {(tg[t]["grid_x"], tg[t]["grid_y"]): t for t in tg if tg[t]["type"] in ("HCLK_L", "HCLK_R")}
+    hclk_at = {(tg[t]["grid_x"], tg[t]["grid_y"]): t for t in tg if hclk_type(t) in ("HCLK_L", "HCLK_R")}
     for t, fs in sorted(feats.items()):
-        ty = tg[t]["type"]
+        ty = hclk_type(t)
         if ty not in ("HCLK_L", "HCLK_R"):
             continue
         side, other, dx = ("L", "HCLK_R", 1) if ty == "HCLK_L" else ("R", "HCLK_L", -1)
@@ -164,7 +171,7 @@ def check(db: Db, dec: DesignDecode) -> ClockReport:
             if buf > 11 or (side == "R" and n < 4):
                 continue  # regional (BUFR) clocks: R5 has no rule for them
             nb = hclk_at.get((tg[t]["grid_x"] + dx, tg[t]["grid_y"]))
-            if nb is None or tg[nb]["type"] != other:
+            if nb is None or hclk_type(nb) != other:
                 rep.errors.append(f"R5 {t}: leaf from HCLK_CK_OUTIN_{side}{n} but no {other} tile beside it")
             elif not has(nb, f"ENABLE_BUFFER.HCLK_CK_BUFHCLK{buf}"):
                 rep.errors.append(f"R5 {nb}: {t} takes BUFHCLK{buf} through it but it lacks ENABLE_BUFFER.HCLK_CK_BUFHCLK{buf}")
