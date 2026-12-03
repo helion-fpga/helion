@@ -84,11 +84,11 @@ pub fn release_pblock(s: &mut AppState, pblock: &str) {
 }
 
 /// `.prj` spelling of a module source: relative to the project directory
-/// when inside it, else absolute.
+/// when inside it (with `/`, so the project opens on every OS), else absolute.
 fn prj_source(s: &AppState, f: &Path) -> String {
     let dir = s.dfx.saved_to.as_deref().and_then(Path::parent);
     match dir.and_then(|d| f.strip_prefix(d).ok()) {
-        Some(rel) => rel.display().to_string(),
+        Some(rel) => rel.to_string_lossy().replace('\\', "/"),
         None => f.display().to_string(),
     }
 }

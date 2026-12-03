@@ -6659,7 +6659,7 @@ mod tests {
     #[test]
     fn read_sv_then_get_cells_returns_real_names() {
         let mut s = AppState::demo();
-        eval_command(&mut s, &format!("read_sv {}", counter_source().display()));
+        eval_command(&mut s, &format!("read_sv {{{}}}", counter_source().display()));
         assert!(
             lines(&s)
                 .iter()
@@ -6723,7 +6723,7 @@ mod tests {
     fn report_timing_reports_real_numbers() {
         let mut s = AppState::demo();
         s.project.part = "HL10T-C32-1".into();
-        eval_command(&mut s, &format!("read_sv {}", counter_source().display()));
+        eval_command(&mut s, &format!("read_sv {{{}}}", counter_source().display()));
         eval_command(&mut s, "report_timing");
         assert!(
             lines(&s).iter().any(|l| l.contains("Timing Report:"))
@@ -6786,7 +6786,7 @@ mod tests {
         s.editor.active = 0;
         s.editor.lines = vec!["module other(input a, output b); assign b = a; endmodule".into()];
         let src = counter_source();
-        eval_command(&mut s, &format!("read_sv {}", src.display()));
+        eval_command(&mut s, &format!("read_sv {{{}}}", src.display()));
         assert_eq!(s.runs.source, Some(src.clone()));
         eval_command(&mut s, "launch_runs synth_1");
         pump_until_idle(&mut s);
@@ -7484,7 +7484,7 @@ mod tests {
     fn with_counter(s: &mut AppState) {
         hl_part(s);
         let src = counter_source();
-        eval_command(s, &format!("read_sv {}", src.display()));
+        eval_command(s, &format!("read_sv {{{}}}", src.display()));
         assert!(
             has_line(s, "synth"),
             "read_sv must elaborate: {:?}",
@@ -7783,7 +7783,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let f = dir.join("lib.tcl");
         std::fs::write(&f, "proc fromfile {} {return sourced!}; fromfile").unwrap();
-        eval_command(&mut s, &format!("source {}", f.display()));
+        eval_command(&mut s, &format!("source {{{}}}", f.display()));
         assert!(has_line(&s, "sourced!"), "source: {:?}", lines(&s));
         eval_command(&mut s, "source /no/such/file.tcl");
         assert!(
@@ -8164,7 +8164,7 @@ mod tests {
         let mut s = AppState::demo();
         hl_part(&mut s);
         let src = counter_source();
-        eval_command(&mut s, &format!("read_verilog {}", src.display()));
+        eval_command(&mut s, &format!("read_verilog {{{}}}", src.display()));
         assert!(has_line(&s, "synth"), "got: {:?}", lines(&s));
         assert!(has_line(&s, "cells"), "got: {:?}", lines(&s));
         assert!(has_line(&s, "luts"), "got: {:?}", lines(&s));

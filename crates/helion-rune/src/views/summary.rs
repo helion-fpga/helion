@@ -1409,8 +1409,11 @@ mod tests {
     #[test]
     fn product_family_follows_the_part() {
         let mut p = init().project;
-        p.part = "xc7z020".into();
-        assert_eq!(product_family(&p), "Xilinx 7-Series");
+        // 7-series parts are offered only with the X-Ray database present.
+        if helion_targets::xilinx_db_present() {
+            p.part = "xc7z020".into();
+            assert_eq!(product_family(&p), "Xilinx 7-Series");
+        }
         p.part = "ice40-hx8k".into();
         assert_eq!(product_family(&p), "Lattice iCE40");
         p.part = "no-such-part".into();

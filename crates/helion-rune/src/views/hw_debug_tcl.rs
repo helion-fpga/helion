@@ -330,7 +330,7 @@ mod tests {
         let r = eval(&mut s, "run_hw_axi w r");
         assert!(r.contains("r OKAY 0000000a 0000000b"), "{r}");
         let ltx = std::env::temp_dir().join(format!("helion-rune-hwtcl-{}.ltx", std::process::id()));
-        eval(&mut s, &format!("write_debug_probes {}", ltx.display()));
+        eval(&mut s, &format!("write_debug_probes {{{}}}", ltx.display()));
         assert!(ltx.is_file());
         let _ = std::fs::remove_file(ltx);
     }

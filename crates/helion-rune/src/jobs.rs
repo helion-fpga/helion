@@ -602,7 +602,7 @@ mod tests {
         sync.project.part = "HL10T-C32-1".into();
         let src =
             std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/counter.sv");
-        crate::tcl::eval_command(&mut sync, &format!("read_sv {}", src.display()));
+        crate::tcl::eval_command(&mut sync, &format!("read_sv {{{}}}", src.display()));
         assert!(sync.tcl.design.is_some(), "read_sv elaborates");
         let mut s = sync.clone();
         let mut out = Vec::new();
