@@ -982,6 +982,15 @@ pub fn pack(netlist: &Design) -> Result<Packed7, String> {
     // G61: pair RAM32X1D primitives sharing a write port into one
     // SLICEM (the second moves to B/A); runs before the clock spine,
     // which renames the clock net the same way for both members.
+    // A ROM in LUT RAM has its write clock and enable tied off. It never
+    // writes, so its WCLK takes the logic's clock instead of becoming a
+    // clock of its own with no period ("const0_bufg", plasma SINE ROM).
+    let tied = |n: &str| const_nets.contains_key(n) || matches!(n, "const0" | "const1" | "$false" | "$true" | "GND" | "VCC" | "gnd" | "vcc");
+    if let Some(clk) = out.ffs.iter().map(|f| f.clk_net.clone()).find(|n| !tied(n)) {
+        for r in out.lutrams.iter_mut().filter(|r| tied(&r.clk)) {
+            r.clk = clk.clone();
+        }
+    }
     crate::lutram::co_pack_shared_write_ports(&mut out.lutrams);
     validate_iodelay_groups(&out)?;
     split_shared_carry_s_luts(&mut out);
