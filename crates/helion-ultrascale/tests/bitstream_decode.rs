@@ -568,7 +568,10 @@ fn cli_decode_missing_db_root_exits_nonzero() {
 
 /// prjuray-db family dir for the xczu3eg CLI test: same resolution
 /// as the binary tests (`$HELION_DECODE_DB_ROOT`, else the reference
-/// clone). Fails loud with the path when the clone is absent.
+/// clone). The two CLI tests below skip with a printed SKIP when the
+/// resolved root is absent (plain CI has no DB); the missing-root
+/// test (`cli_decode_missing_db_root_exits_nonzero`) still asserts the
+/// loud failure on an explicit bad root.
 fn zynqusp_db_root() -> PathBuf {
     if let Ok(p) = std::env::var("HELION_DECODE_DB_ROOT") {
         return PathBuf::from(p);
@@ -644,8 +647,16 @@ fn cli_decode_default_part_decodes_xczu3eg() {
     // block-0 frame and the decoder now explains band bits through
     // the N7 check (masked MAP-A, no RAM-mode LUT here so the mask
     // is all false), so no bit is unexplained.
-    let (bytes, _frames) = emit_xczu3eg_synthetic_bitstream();
     let db_root = zynqusp_db_root();
+    if !db_root.is_dir() {
+        println!(
+            "SKIP cli_decode_default_part_decodes_xczu3eg: DB root {} is absent; \
+             set HELION_DECODE_DB_ROOT or clone prjuray-db",
+            db_root.display()
+        );
+        return;
+    }
+    let (bytes, _frames) = emit_xczu3eg_synthetic_bitstream();
     let bit_path = temp_path("xczu3eg.bit");
     std::fs::write(&bit_path, &bytes).unwrap();
     let (ok, stdout, stderr) = run_cli(&[
@@ -686,8 +697,16 @@ fn cli_decode_flipped_band_bit_fails_loud_with_band_mismatch() {
     // (`parse_rejects_flipped_band_bit_with_named_error`).
     use helion_ultrascale::band_code::frame_band;
     use helion_ultrascale::bitgen::{DUMMY_WORD, SYNC_WORD, cmd, crc32c_step, reg};
-    let (bytes, frames) = emit_xczu3eg_synthetic_bitstream();
     let db_root = zynqusp_db_root();
+    if !db_root.is_dir() {
+        println!(
+            "SKIP cli_decode_flipped_band_bit_fails_loud_with_band_mismatch: DB root {} is absent; \
+             set HELION_DECODE_DB_ROOT or clone prjuray-db",
+            db_root.display()
+        );
+        return;
+    }
+    let (bytes, frames) = emit_xczu3eg_synthetic_bitstream();
     let stored_before = frame_band(&frames[&0x20c]);
     let mut words: Vec<u32> = bytes
         .chunks_exact(4)
