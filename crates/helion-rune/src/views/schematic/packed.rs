@@ -73,12 +73,16 @@ pub fn stages(b: &helion_targets::xdc_flow::Built) -> (SchematicNetlist, Schemat
 
     // LUTs: a dual LUT is a LUT6 on O6 and a LUT5 on O5 (into its carry).
     let duals: HashSet<&str> = p.dual_luts.iter().map(String::as_str).collect();
-    let o5 = |lut: &str| format!("{lut}__o5");
+    // Every dual LUT's O5 net is in `lut62_o5`: `{lut}__o5` for a carry DI
+    // absorption, the absorbed LUT's own output net for a LUT6_2 pair (G72).
+    let o5 = |lut: &str| p.lut62_o5.get(lut).cloned().unwrap_or_else(|| format!("{lut}__o5"));
     for l in &p.luts {
         let (s, bel) = site(&l.name);
         // (cell, output net, inputs read, BEL, I5 for its half)
         let halves: Vec<(String, String, usize, Option<String>, bool)> = if duals.contains(l.name.as_str()) {
-            vec![(l.name.clone(), l.output_net.clone(), 5, bel.cloned(), true), (format!("{}__lut5", l.name), o5(&l.name), 5, bel.map(|b| b.replace("6LUT", "5LUT")), false)]
+            // A pair may connect I5, which feeds O6 only.
+            let o6_inputs = if l.input_nets[5].as_deref().is_some_and(|n| !is_const(n)) { 6 } else { 5 };
+            vec![(l.name.clone(), l.output_net.clone(), o6_inputs, bel.cloned(), true), (format!("{}__lut5", l.name), o5(&l.name), 5, bel.map(|b| b.replace("6LUT", "5LUT")), false)]
         } else {
             vec![(l.name.clone(), l.output_net.clone(), 6, bel.cloned(), true)]
         };
