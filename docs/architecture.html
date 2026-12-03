@@ -133,7 +133,7 @@
           </svg>
           <figcaption>HL10T-C32-1 as described in <code>devices/helion/parts/HL10T-C32-1.toml</code>. Empty-XDC counter gold: <span class="gold">WNS_PS=9640</span>.</figcaption>
         </figure>
-        <p>HL10T-C32-1 grid: x=0 IO, x=1 clock spine (8 global clocks), x=2..33 CLB, x=34 IO; y=0 IO, y=1..32 interior, y=33 IO. Speed grade 1. There is no HL10 silicon; HL10 bitstreams load into Helion's fabric model and simulator.</p>
+        <p>HL10T-C32-1 grid: x=0 IO, x=1 clock spine (8 global clocks), x=2..33 CLB, x=34 IO; y=0 IO, y=1..32 interior, y=33 IO. Speed grade 1. HL10 is a simulated test fabric, not a chip; HL10 bitstreams load into Helion's fabric model and simulator.</p>
 
         <h2 id="hnf">Netlist and checkpoints</h2>
         <p>HNF is Helion's netlist format. Cells, nets and ports carry attributes such as <code>DONT_TOUCH</code>, <code>mark_debug</code> and <code>LOC</code>; <code>(* keep *)</code> and <code>(* mark_debug *)</code> in RTL flow into it. <code>helion hnf file.sv</code> writes a netlist that round-trips. Checkpoints (<code>.hckp</code>) embed the netlist, and restoring one must reproduce the same bitstream hash.</p>

@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>Helion: an open-source FPGA toolchain</title>
-  <meta name="description" content="Helion is an open-source FPGA toolchain written in Rust: synthesis, place and route, timing, simulation, bitstreams and hardware debug in one CLI and desktop IDE, with no vendor tools. Its Xilinx 7-series bitstreams run on a real ZedBoard; it also targets iCE40, ECP5, UltraScale+ (experimental) and its own HL10 architecture.">
+  <meta name="description" content="Helion is an open-source FPGA toolchain written in Rust: synthesis, place and route, timing, simulation, bitstreams and hardware debug in one CLI and desktop IDE, with no vendor tools. Its Xilinx 7-series bitstreams run on a real ZedBoard; it also targets UltraScale+ (experimental), iCE40 and ECP5.">
   <meta name="theme-color" content="#fbfaf8" media="(prefers-color-scheme: light)">
   <meta name="theme-color" content="#0f1013" media="(prefers-color-scheme: dark)">
   <link rel="canonical" href="https://helion-fpga.github.io/helion/">
@@ -14,7 +14,7 @@
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="Helion">
   <meta property="og:title" content="Helion: an open-source FPGA toolchain">
-  <meta property="og:description" content="Helion is an open-source FPGA toolchain written in Rust: synthesis, place and route, timing, simulation, bitstreams and hardware debug in one CLI and desktop IDE, with no vendor tools. Its Xilinx 7-series bitstreams run on a real ZedBoard; it also targets iCE40, ECP5, UltraScale+ (experimental) and its own HL10 architecture.">
+  <meta property="og:description" content="Helion is an open-source FPGA toolchain written in Rust: synthesis, place and route, timing, simulation, bitstreams and hardware debug in one CLI and desktop IDE, with no vendor tools. Its Xilinx 7-series bitstreams run on a real ZedBoard; it also targets UltraScale+ (experimental), iCE40 and ECP5.">
   <meta property="og:image" content="https://helion-fpga.github.io/helion/brand/og.png">
   <meta name="twitter:card" content="summary_large_image">
   <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -66,7 +66,7 @@
         <div class="stats" aria-label="At a glance">
           <div class="stat"><b>240</b><span>block RAMs (86% of the chip) filled and running on a ZedBoard from a Helion-only bitstream</span></div>
           <div class="stat"><b class="gold">9640 ps</b><span>gold WNS on <code>counter.sv</code>, checked in CI</span></div>
-          <div class="stat"><b>5</b><span>FPGA families: Xilinx 7-series, UltraScale+, iCE40, ECP5 and Helion HL10</span></div>
+          <div class="stat"><b>4</b><span>FPGA families: Xilinx 7-series and UltraScale+, Lattice iCE40 and ECP5</span></div>
           <div class="stat"><b>0</b><span>vendor tools needed, from RTL to bitstream</span></div>
         </div>
       </div>
@@ -82,7 +82,7 @@
         <div class="gallery">
           <figure class="reveal">
             <div class="shot"><img src="screenshots/ide-device.png" alt="Device view of the Ibex core on the die" width="1440" height="900" loading="lazy"></div>
-            <figcaption><strong>Device.</strong> Ibex on the HL10S die: placed cells, net spans, I/O ports. A core this size does not yet place and route completely, and the IDE says so.</figcaption>
+            <figcaption><strong>Device.</strong> Ibex on HL10S, Helion's simulated test fabric: placed cells, net spans, I/O ports. A core this size does not yet place and route completely, and the IDE says so.</figcaption>
           </figure>
           <figure class="reveal">
             <div class="shot"><img src="screenshots/ide-timing.png" alt="Timing analysis view" width="1440" height="900" loading="lazy"></div>
@@ -125,7 +125,7 @@
               <li>Packing, placement and PathFinder routing; pblock regions</li>
               <li>Design runs with strategies, seed sweeps and checkpoints</li>
               <li>ECO edits with incremental bitstreams; partial reconfiguration (DFX)</li>
-              <li>Bitstreams for Xilinx 7-series, UltraScale+, iCE40, ECP5 and HL10</li>
+              <li>Bitstreams for Xilinx 7-series, UltraScale+, Lattice iCE40 and ECP5</li>
             </ul>
           </div>
           <div class="card reveal">
@@ -172,19 +172,19 @@
         <div class="section-head">
           <span class="eyebrow">Devices</span>
           <h2 id="devices">Supported device families</h2>
-          <p>HL10 is Helion's own architecture, defined in the Helion architecture database (HAD). The vendor-family backends are built only on open bitstream documentation.</p>
+          <p>Every backend is built only on open bitstream documentation. HL10, at the bottom, is a simulated test fabric inside Helion, not a chip.</p>
         </div>
         <div class="table-wrap reveal"><table>
           <thead><tr><th>Family</th><th>Parts</th><th>Output</th><th>Checked against</th></tr></thead>
           <tbody>
-            <tr><td><strong>Helion HL10</strong></td><td><code>HL10T-C32-1</code>, <code>HL10T-DSP1</code>, <code>HL10S-C64-1</code>, <code>HL10M-C128-1</code></td><td><code>.hbits</code></td><td>Gold QoR tests; Helion's fabric model and simulator</td></tr>
+            <tr><td><strong>HL10</strong> (simulated test fabric)</td><td><code>HL10T-C32-1</code>, <code>HL10T-DSP1</code>, <code>HL10S-C64-1</code>, <code>HL10M-C128-1</code></td><td><code>.hbits</code></td><td>Gold QoR tests; Helion's fabric model and simulator</td></tr>
             <tr><td><strong>Lattice iCE40</strong></td><td><code>ice40-hx8k</code></td><td>IceStorm <code>.asc</code></td><td>Round-trips through icepack and iceunpack</td></tr>
             <tr><td><strong>Lattice ECP5</strong></td><td><code>LFE5U-85F</code></td><td>Trellis text config</td><td>Accepted by <code>ecppack</code></td></tr>
             <tr><td><strong>Xilinx 7-series</strong></td><td><code>xc7z020</code> (ZedBoard), <code>xc7a35t</code>, <code>xc7a100t</code>, <code>xc7s25</code></td><td>FASM, frames, <code>.bit</code></td><td><strong>Runs on a ZedBoard.</strong> Every bitstream is decoded and simulated against its RTL by <code>tools/x7v</code>. Needs the Project X-Ray database</td></tr>
             <tr><td><strong>Xilinx UltraScale+</strong> (experimental)</td><td><code>xczu3eg</code>, <code>xcku3p</code>, <code>xcvu3p</code></td><td><code>.bit</code> on <code>xczu3eg</code></td><td>Decode and simulation only; command line only</td></tr>
           </tbody>
         </table></div>
-        <p class="reveal" style="color:var(--muted)">HL10 is Helion's own architecture for developing the tools; there is no HL10 chip, and its bitstreams run on Helion's fabric model. Of the real chips, only the ZedBoard has run Helion bitstreams so far: the Arty, Basys and Nexys boards, iCE40 and ECP5 are checked by tools but not yet on hardware. <a href="architecture.html#parts">Part details</a>.</p>
+        <p class="reveal" style="color:var(--muted)">HL10 is a simulated test fabric inside Helion, not a chip: its bitstreams run only on Helion's simulator, so examples and tests work without a board. Of the real chips, only the ZedBoard has run Helion bitstreams so far: the Arty, Basys and Nexys boards, iCE40 and ECP5 are checked by tools but not yet on hardware. <a href="architecture.html#parts">Part details</a>.</p>
       </section>
 
       <section class="section" aria-labelledby="gold">

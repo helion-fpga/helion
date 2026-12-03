@@ -1,6 +1,6 @@
 # Helion
 
-> Helion is an open-source FPGA toolchain written in Rust: synthesis, packing, placement, PathFinder routing, static timing, bitstreams, simulation and hardware debug, in one CLI (`helion`) and one desktop IDE (`helion-ide`). Its Xilinx 7-series bitstreams run on a ZedBoard. It also targets Xilinx UltraScale+ (experimental), Lattice iCE40 and ECP5, and HL10, Helion's own architecture with no silicon. It is not a vendor-tool wrapper.
+> Helion is an open-source FPGA toolchain written in Rust: synthesis, packing, placement, PathFinder routing, static timing, bitstreams, simulation and hardware debug, in one CLI (`helion`) and one desktop IDE (`helion-ide`). Its Xilinx 7-series bitstreams run on a ZedBoard. It also targets Xilinx UltraScale+ (experimental), Lattice iCE40 and ECP5, HL10 is a simulated test fabric for development, not a chip. It is not a vendor-tool wrapper.
 
 - Home: https://helion-fpga.github.io/helion/index.html
 - Get started (install, build): https://helion-fpga.github.io/helion/start.html

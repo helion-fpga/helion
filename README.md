@@ -53,7 +53,10 @@ have all run on the board from Helion-only bitstreams.
 | Xilinx 7-series on Arty A7-35T, Arty S7-25, Basys 3, Nexys A7-100T | Builds and passes `x7v`; not yet run on hardware. |
 | Lattice iCE40 (`ice40-hx8k`) and ECP5 (`LFE5U-85F`) | Writes bitstreams that the open IceStorm and Trellis tools accept; not yet run on hardware. |
 | Xilinx UltraScale+ (`xczu3eg`, `xcku3p`, `xcvu3p`) | Experimental, command line only. Small designs produce bitstreams checked by decode and simulation; none has run on hardware. |
-| Helion HL10 | Helion's own FPGA architecture, used to develop and test the tools. There is no HL10 chip: its bitstreams run on Helion's built-in fabric model. |
+
+Helion also has a built-in simulated test fabric, HL10, which the examples
+and tests use when no board is involved. It is not a chip and not a product:
+its bitstreams run only on Helion's own simulator.
 
 The 7-series backend needs the open
 [Project X-Ray](https://github.com/f4pga/prjxray) database on disk;
@@ -145,8 +148,8 @@ On macOS, `./scripts/build-macos-app.sh` assembles `dist/Helion.app`.
 
 ## Quickstart
 
-**Try it with no board.** The counter example builds for Helion's own HL10
-architecture and simulates, so it needs nothing but Helion:
+**Try it with no board.** The counter example builds for HL10, the
+simulated test fabric, so it needs nothing but Helion:
 
 ```bash
 helion run examples/counter.sv --cycles 16

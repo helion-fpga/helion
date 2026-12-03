@@ -2,7 +2,8 @@
 
 Helion is an open-source FPGA toolchain. It targets Xilinx 7-series (its
 bitstreams run on a ZedBoard), Xilinx UltraScale+ (experimental), Lattice
-iCE40 and ECP5, and HL10, its own architecture for developing the tools. This file says what the
+iCE40 and ECP5. HL10 is a simulated test fabric used to develop the tools,
+not a chip. This file says what the
 next release delivers, what comes after it, and what has shipped. The
 website mirrors it at
 [helion-fpga.github.io/helion/roadmap.html](https://helion-fpga.github.io/helion/roadmap.html);
@@ -105,7 +106,7 @@ Ordered roughly by priority. None of these are promised for a date.
 
 ## Legal fence (every release)
 
-- Original Helion architecture and CAD. Public vendor user guides are a
+- Original Helion CAD code. Public vendor user guides are a
   capability checklist, never source to copy.
 - No proprietary vendor IP, libraries or databases. Vendor-family backends
   are built only on open bitstream documentation (Project X-Ray, IceStorm,
