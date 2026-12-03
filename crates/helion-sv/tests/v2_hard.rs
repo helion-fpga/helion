@@ -495,3 +495,167 @@ fn g130_whole_memory_write_falls_back_to_flops() {
         assert_eq!(got, (din + 1) & 63, "whole-memory write: din={din} must give dout={}", (din + 1) & 63);
     }
 }
+
+/// G12 guard: a 2048x9 memory uses the RAMB18E1 9-bit mode (one cell, the
+/// ninth bit on the parity pins), not a RAMB36 or two RAMB18s.
+#[test]
+fn bram_parity_uses_nine_bit_mode() {
+    let (d, _) = synth(
+        "module bram_parity (input clk, input we, input [10:0] a, input [8:0] di, output reg [8:0] q);
+           logic [8:0] mem [0:2047];
+           initial for (int i = 0; i < 2048; i++) mem[i] = 9'(i * 37 + 5);
+           always @(posedge clk) begin if (we) mem[a] <= di; q <= mem[a]; end
+         endmodule",
+    );
+    assert_eq!(boxes(&d), vec![("mem_bram0".to_string(), "RAMB18E1".to_string())]);
+    assert!(!d.cells.iter().any(|c| matches!(c.kind, CellKind::Hff)), "no flops: the RAM's output latch is q");
+    assert_eq!(attr(&d, "mem_bram0", "READ_WIDTH_A"), Some("9"));
+    assert_eq!(attr(&d, "mem_bram0", "WRITE_WIDTH_A"), Some("9"));
+    assert_eq!(net(&d, "mem_bram0", "DIPADIP0").as_deref(), Some("di_8"), "the ninth write bit rides the parity pin");
+    assert_eq!(net(&d, "mem_bram0", "DIADI7").as_deref(), Some("di_7"));
+    assert!(net(&d, "mem_bram0", "DOPADOP0").is_some(), "the ninth read bit comes off the parity pin");
+    assert_eq!(net(&d, "mem_bram0", "WEA0").as_deref(), Some("we"));
+    assert_eq!(net(&d, "mem_bram0", "WEA1").as_deref(), Some("we"), "the parity enable follows the byte enable");
+    // Contents: mem[i] = i * 37 + 5, low byte in INIT_00, bit 8 in INITP_00.
+    let hex256 = |w: [u64; 4]| format!("256'h{:016X}{:016X}{:016X}{:016X}", w[3], w[2], w[1], w[0]);
+    let mut init = [0u64; 4];
+    for a in 0..32 {
+        init[a / 8] |= (((a * 37 + 5) & 0xFF) as u64) << ((a % 8) * 8);
+    }
+    assert_eq!(attr(&d, "mem_bram0", "INIT_00"), Some(hex256(init).as_str()));
+    let mut initp = [0u64; 4];
+    for a in 0..256 {
+        initp[a / 64] |= (((a * 37 + 5) >> 8 & 1) as u64) << (a % 64);
+    }
+    assert_eq!(attr(&d, "mem_bram0", "INITP_00"), Some(hex256(initp).as_str()));
+}
+
+/// G12 guard: a read register followed by a second register stage uses the
+/// block RAM's output register (DOx_REG) instead of an external flop.
+#[test]
+fn bram_doreg_uses_output_register() {
+    let (d, _) = synth(
+        "module bram_doreg (input clk, input we, input re, input [9:0] a, input [7:0] di, output reg [7:0] q);
+           logic [7:0] mem [0:1023];
+           logic [7:0] q1;
+           always @(posedge clk) begin if (we) mem[a] <= di; if (re) q1 <= mem[a]; end
+           always @(posedge clk) if (re) q <= q1;
+         endmodule",
+    );
+    assert_eq!(boxes(&d), vec![("mem_bram0".to_string(), "RAMB18E1".to_string())]);
+    assert!(!d.cells.iter().any(|c| matches!(c.kind, CellKind::Hff)), "no flops: q1 is the RAM latch, q is its output register");
+    // The read is the second port (the write takes A): its output register
+    // is DOB_REG, enabled by the second stage.
+    assert_eq!(attr(&d, "mem_bram0", "DOA_REG"), Some("0"));
+    assert_eq!(attr(&d, "mem_bram0", "DOB_REG"), Some("1"));
+    assert_eq!(net(&d, "mem_bram0", "ENBWREN").as_deref(), Some("re"), "the array read is enabled by the first stage");
+    assert_eq!(net(&d, "mem_bram0", "REGCEB").as_deref(), Some("re"), "the output register is enabled by the second stage");
+    assert_eq!(net(&d, "mem_bram0", "CLKBWRCLK").as_deref(), Some("clk"));
+    assert!(net(&d, "mem_bram0", "DOBDO0").is_some());
+}
+
+/// G12 guard (stretch): a gated clock with DOx_REG = 1 folds the gate
+/// into the output register's enable, not just EN. The output register
+/// clocks on the root clock, so REGCEB must be the second-stage enable AND
+/// the gate, or the cell would load on edges the RTL gates off.
+#[test]
+fn bram_doreg_gated_clock_folds_into_regce() {
+    let (d, _) = synth(
+        "module gated_doreg (input clk, input en, input we, input re, input [9:0] a, input [7:0] di, output reg [7:0] q);
+           logic en_q;
+           logic gclk;
+           always_latch if (!clk) en_q <= en;
+           assign gclk = en_q & clk;
+           logic [7:0] mem [0:1023];
+           logic [7:0] q1;
+           always @(posedge gclk) begin if (we) mem[a] <= di; if (re) q1 <= mem[a]; end
+           always @(posedge gclk) if (re) q <= q1;
+         endmodule",
+    );
+    assert_eq!(boxes(&d), vec![("mem_bram0".to_string(), "RAMB18E1".to_string())]);
+    assert!(!d.cells.iter().any(|c| matches!(c.kind, CellKind::Hff)), "no flops: the pipe still folds into the output register");
+    assert_eq!(attr(&d, "mem_bram0", "DOB_REG"), Some("1"));
+    assert_eq!(net(&d, "mem_bram0", "CLKBWRCLK").as_deref(), Some("clk"), "the cell clock is the root clock, not the gated net");
+    let regce = net(&d, "mem_bram0", "REGCEB").expect("the output register has an enable pin");
+    assert_ne!(regce, "re", "REGCEB must be the folded enable, not the plain second-stage enable");
+    let (init, mut ins) = g130_lut_and_inputs(&d, &regce);
+    // 0x8888... is the AND of I0 and I1, independent of I2..I5.
+    assert_eq!(init, 0x8888_8888_8888_8888, "REGCEB is re AND the gate enable, got init {init:#x}");
+    ins.sort();
+    assert_eq!(ins, vec!["en".to_string(), "re".to_string()], "REGCEB folds re with the gate data, got {ins:?}");
+}
+
+/// G12 guard: a synchronous reset on the read register uses the block RAM's
+/// output-latch reset (RSTRAM, SRVAL_A) instead of falling back to LUT RAM.
+#[test]
+fn bram_rstram_uses_output_latch_reset() {
+    let (d, _) = synth(
+        "module bram_rstram (input clk, input rst, input we, input [9:0] a, input [7:0] di, output reg [7:0] q);
+           logic [7:0] mem [0:1023];
+           always @(posedge clk) begin
+             if (we) mem[a] <= di;
+             if (rst) q <= 8'd0; else q <= mem[a];
+           end
+         endmodule",
+    );
+    assert_eq!(boxes(&d), vec![("mem_bram0".to_string(), "RAMB18E1".to_string())]);
+    assert!(!d.cells.iter().any(|c| matches!(c.kind, CellKind::Hff)), "no flops: the RAM's output latch is q");
+    assert_eq!(net(&d, "mem_bram0", "RSTRAMARSTRAM").as_deref(), Some("rst"));
+    assert_eq!(attr(&d, "mem_bram0", "SRVAL_A"), Some("18'h00000"));
+    assert_eq!(attr(&d, "mem_bram0", "READ_WIDTH_A"), Some("9"));
+    assert_eq!(net(&d, "mem_bram0", "ENARDEN").as_deref(), Some("const1"), "the reset acts even when the read holds");
+    // An asynchronous reset cannot use the synchronous RSTRAM pin: the
+    // memory must not come back as a RAMB with RSTRAM wired to the reset.
+    // (The block leads with `if (rst)`: the elaborator tells the clock
+    // from the asynchronous controls by the leading `if`.)
+    let (d2, _) = synth(
+        "module bram_arst (input clk, input rst, input we, input [9:0] a, input [7:0] di, output reg [7:0] q);
+           logic [7:0] mem [0:1023];
+           always @(posedge clk or posedge rst) begin
+             if (rst) q <= 8'd0;
+             else begin
+               if (we) mem[a] <= di;
+               q <= mem[a];
+             end
+           end
+         endmodule",
+    );
+    assert!(
+        !boxes(&d2).iter().any(|(n, m)| m == "RAMB18E1" && net(&d2, n, "RSTRAMARSTRAM").as_deref() == Some("rst")),
+        "an async reset must not ride the synchronous RSTRAM pin: {:?}",
+        boxes(&d2)
+    );
+}
+
+/// G12 guard: a 72-bit simple-dual-port memory is one RAMB36E1 in SDP mode
+/// (read on A, write on B), not five RAMB18s.
+#[test]
+fn bram_sdp72_is_one_ramb36() {
+    let (d, _) = synth(
+        "module bram_sdp72 (input clk, input we, input re, input [8:0] wa, input [8:0] ra, input [71:0] wd, output logic [71:0] q);
+           logic [71:0] mem [0:511];
+           always_ff @(posedge clk) if (we) mem[wa] <= wd;
+           always_ff @(posedge clk) if (re) q <= mem[ra];
+         endmodule",
+    );
+    assert_eq!(boxes(&d), vec![("mem_bram0".to_string(), "RAMB36E1".to_string())]);
+    assert!(!d.cells.iter().any(|c| matches!(c.kind, CellKind::Hff)), "no flops: the RAM's output latch is q");
+    assert_eq!(attr(&d, "mem_bram0", "RAM_MODE"), Some("SDP"));
+    assert_eq!(attr(&d, "mem_bram0", "READ_WIDTH_A"), Some("72"));
+    assert_eq!(attr(&d, "mem_bram0", "WRITE_WIDTH_B"), Some("72"));
+    assert_eq!(attr(&d, "mem_bram0", "READ_WIDTH_B"), Some("0"));
+    assert_eq!(attr(&d, "mem_bram0", "WRITE_WIDTH_A"), Some("0"));
+    // The 72-bit word rides both ports' data pins: low half on A, high on B.
+    assert_eq!(net(&d, "mem_bram0", "DIADI0").as_deref(), Some("wd_0"));
+    assert_eq!(net(&d, "mem_bram0", "DIBDI0").as_deref(), Some("wd_32"));
+    assert_eq!(net(&d, "mem_bram0", "DIPADIP0").as_deref(), Some("wd_64"));
+    assert_eq!(net(&d, "mem_bram0", "DIPBDIP0").as_deref(), Some("wd_68"));
+    assert!(net(&d, "mem_bram0", "DOADO0").is_some());
+    assert!(net(&d, "mem_bram0", "DOBDO0").is_some());
+    assert!(net(&d, "mem_bram0", "DOPADOP0").is_some());
+    assert!(net(&d, "mem_bram0", "DOPBDOP0").is_some());
+    assert_eq!(net(&d, "mem_bram0", "WEBWE0").as_deref(), Some("we"));
+    assert_eq!(net(&d, "mem_bram0", "WEBWE7").as_deref(), Some("we"));
+    assert_eq!(net(&d, "mem_bram0", "ENBWREN").as_deref(), Some("const1"));
+    assert_eq!(net(&d, "mem_bram0", "ENARDEN").as_deref(), Some("re"));
+}

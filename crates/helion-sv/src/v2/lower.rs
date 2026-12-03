@@ -2645,10 +2645,13 @@ fn hard_clock_pins(module: &str) -> &'static [(&'static str, &'static [&'static 
         "RAM32X1S" | "RAM32X1D" | "RAM64X1S" | "RAM64X1D" | "RAM128X1S" | "RAM128X1D"
         | "RAM256X1S" | "RAM256X1D" | "RAM32M" | "RAM64M" => &[("WCLK", &["WE"])],
         // Block RAM: one clock and one enable per port. The enable also
-        // gates the synchronous read, so folding into it covers both.
+        // gates the synchronous read, so folding into it covers both. The
+        // output register pins fold too: with DOx_REG = 1 the output
+        // register clocks on the root clock, so its enable and reset must
+        // carry the gate or the cell would act on edges the RTL gates off.
         "RAMB18E1" | "RAMB36E1" => &[
-            ("CLKARDCLK", &["ENARDEN"]),
-            ("CLKBWRCLK", &["ENBWREN"]),
+            ("CLKARDCLK", &["ENARDEN", "REGCEAREGCE", "RSTREGARSTREG"]),
+            ("CLKBWRCLK", &["ENBWREN", "REGCEB", "RSTREGB"]),
         ],
         // DSP48E1: the inference already passes the root clock (a gated
         // clock refuses the registered-operand path), so there is never
