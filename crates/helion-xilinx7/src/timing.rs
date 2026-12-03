@@ -225,11 +225,13 @@ pub const LUT_PS: u32 = 124;
 /// its own arc per input pin and per LUT position, and it is slower: X-Ray's
 /// `timings/slicel.sdf`, cell `LUT5`, slow max, gives
 ///
-///            I0   I1   I2   I3   I4
-///   A5LUT   152  152  150  150  118
-///   B5LUT   152  152  152  150  119
-///   C5LUT   154  154  153  153  120
-///   D5LUT   149  150  149  149  117
+/// ```text
+///          I0   I1   I2   I3   I4
+/// A5LUT   152  152  150  150  118
+/// B5LUT   152  152  152  150  119
+/// C5LUT   154  154  153  153  120
+/// D5LUT   149  150  149  149  117
+/// ```
 ///
 /// The table holds the worst of the four positions per pin, because the
 /// placer assigns BEL letters freely. Timing an O5 path with `LUT_PS` (124)
@@ -253,9 +255,11 @@ pub const FF_CKQ_TWO_LOAD_PS: u32 = 518;
 /// setup arcs across the reference designs (`cell_arcs.tsv`) run from -118
 /// to +275 ps, and the value depends on which BEL the flop sits on:
 ///
-///            A     B     C     D
-///   FF     275   270   270   269
-///   5FF    255   264   220   217
+/// ```text
+///        A     B     C     D
+/// FF     275   270   270   269
+/// 5FF    255   264   220   217
+/// ```
 ///
 /// The old single value of 47 ps was the 95th percentile, so 5% of D setups
 /// were understated by up to 228 ps -- the "5% of D setups unexplained" this
