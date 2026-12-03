@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <title>Helion: open-source FPGA CAD and an original FPGA family</title>
-  <meta name="description" content="Helion is an original FPGA family and the open-source CAD suite that targets it: synthesis, place and route, timing, simulation, bitstreams and hardware debug in one Rust CLI and desktop IDE. Supports HL10, iCE40, ECP5 and Xilinx 7-series.">
+  <title>Helion: an open-source FPGA toolchain</title>
+  <meta name="description" content="Helion is an open-source FPGA toolchain written in Rust: synthesis, place and route, timing, simulation, bitstreams and hardware debug in one CLI and desktop IDE, with no vendor tools. Its Xilinx 7-series bitstreams run on a real ZedBoard; it also targets iCE40, ECP5, UltraScale+ (experimental) and its own HL10 architecture.">
   <meta name="theme-color" content="#fbfaf8" media="(prefers-color-scheme: light)">
   <meta name="theme-color" content="#0f1013" media="(prefers-color-scheme: dark)">
   <link rel="canonical" href="https://helion-fpga.github.io/helion/">
@@ -13,8 +13,8 @@
   <link rel="apple-touch-icon" href="brand/apple-touch-icon.png">
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="Helion">
-  <meta property="og:title" content="Helion: open-source FPGA CAD and an original FPGA family">
-  <meta property="og:description" content="Helion is an original FPGA family and the open-source CAD suite that targets it: synthesis, place and route, timing, simulation, bitstreams and hardware debug in one Rust CLI and desktop IDE. Supports HL10, iCE40, ECP5 and Xilinx 7-series.">
+  <meta property="og:title" content="Helion: an open-source FPGA toolchain">
+  <meta property="og:description" content="Helion is an open-source FPGA toolchain written in Rust: synthesis, place and route, timing, simulation, bitstreams and hardware debug in one CLI and desktop IDE, with no vendor tools. Its Xilinx 7-series bitstreams run on a real ZedBoard; it also targets iCE40, ECP5, UltraScale+ (experimental) and its own HL10 architecture.">
   <meta property="og:image" content="https://helion-fpga.github.io/helion/brand/og.png">
   <meta name="twitter:card" content="summary_large_image">
   <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -50,9 +50,9 @@
       <div class="hero-grid" aria-hidden="true"></div>
       <div class="wrap">
         <div class="hero-copy">
-          <a class="pill" href="roadmap.html"><span class="tag">4.0</span> New IDE, iCE40 and ECP5 backends, native JTAG</a>
+          <a class="pill" href="roadmap.html"><span class="tag">4.5</span> Helion-only bitstreams run on a real ZedBoard</a>
           <h1>The whole FPGA flow, <span class="accent">open source</span>.</h1>
-          <p class="lede">Helion is an original FPGA family (HL10) and the open-source CAD suite that targets it, written in Rust. Synthesize, place, route, analyze timing, simulate and program from one CLI or one desktop IDE. It is not a vendor-tool wrapper: no vendor tools, libraries or databases are involved.</p>
+          <p class="lede">Helion turns SystemVerilog, VHDL or C into a bitstream that configures an FPGA, the job Vivado does for Xilinx chips. It is open source, written from scratch in Rust, and runs on macOS, Linux and Windows. Its Xilinx 7-series bitstreams run on a real ZedBoard with no Vivado anywhere in the flow.</p>
           <div class="btn-row">
             <a class="btn" href="start.html">Get started</a>
             <a class="btn secondary" href="https://github.com/helion-fpga/helion/releases/latest">Download</a>
@@ -64,9 +64,9 @@
           <figcaption>The Project Summary in <code>helion-ide</code> after a full run of <code>examples/counter.prj</code>: synthesized, placed, routed and timed.</figcaption>
         </figure>
         <div class="stats" aria-label="At a glance">
-          <div class="stat"><b>4</b><span>device families: HL10, iCE40, ECP5, Xilinx 7-series</span></div>
+          <div class="stat"><b>240</b><span>block RAMs (86% of the chip) filled and running on a ZedBoard from a Helion-only bitstream</span></div>
           <div class="stat"><b class="gold">9640 ps</b><span>gold WNS on <code>counter.sv</code>, checked in CI</span></div>
-          <div class="stat"><b>30 MHz</b><span>JTAG chain scans verified on a real ZedBoard</span></div>
+          <div class="stat"><b>5</b><span>FPGA families: Xilinx 7-series, UltraScale+, iCE40, ECP5 and Helion HL10</span></div>
           <div class="stat"><b>0</b><span>vendor tools needed, from RTL to bitstream</span></div>
         </div>
       </div>
@@ -125,7 +125,7 @@
               <li>Packing, placement and PathFinder routing; pblock regions</li>
               <li>Design runs with strategies, seed sweeps and checkpoints</li>
               <li>ECO edits with incremental bitstreams; partial reconfiguration (DFX)</li>
-              <li>Bitstreams for HL10, iCE40, ECP5 and Xilinx 7-series</li>
+              <li>Bitstreams for Xilinx 7-series, UltraScale+, iCE40, ECP5 and HL10</li>
             </ul>
           </div>
           <div class="card reveal">
@@ -149,8 +149,8 @@
           <div class="card reveal">
             <h3><span class="icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 2v6M15 2v6M6 8h12v3a6 6 0 0 1-12 0V8zM12 17v5"/></svg></span>Hardware and debug</h3>
             <ul>
-              <li>Hardware Manager: simulated cable, openFPGALoader, native FTDI JTAG</li>
-              <li>JTAG chain scans verified on a real ZedBoard, 1 to 30 MHz</li>
+              <li>Hardware Manager: builds and programs ZedBoard designs through openFPGALoader</li>
+              <li>Native FTDI JTAG: chain scans verified on a ZedBoard, 1 to 30 MHz</li>
               <li>ILA, VIO and JTAG-to-AXI over any JTAG cable</li>
               <li>Configuration memory: erase, program, verify, read back</li>
             </ul>
@@ -180,10 +180,11 @@
             <tr><td><strong>Helion HL10</strong></td><td><code>HL10T-C32-1</code>, <code>HL10T-DSP1</code>, <code>HL10S-C64-1</code>, <code>HL10M-C128-1</code></td><td><code>.hbits</code></td><td>Gold QoR tests; Helion's fabric model and simulator</td></tr>
             <tr><td><strong>Lattice iCE40</strong></td><td><code>ice40-hx8k</code></td><td>IceStorm <code>.asc</code></td><td>Round-trips through icepack and iceunpack</td></tr>
             <tr><td><strong>Lattice ECP5</strong></td><td><code>LFE5U-85F</code></td><td>Trellis text config</td><td>Accepted by <code>ecppack</code></td></tr>
-            <tr><td><strong>Xilinx 7-series</strong></td><td><code>xc7a35t</code></td><td>FASM, frames, <code>.bit</code></td><td>prjxray FASM-to-frames; needs the Project X-Ray database</td></tr>
+            <tr><td><strong>Xilinx 7-series</strong></td><td><code>xc7z020</code> (ZedBoard), <code>xc7a35t</code>, <code>xc7a100t</code>, <code>xc7s25</code></td><td>FASM, frames, <code>.bit</code></td><td><strong>Runs on a ZedBoard.</strong> Every bitstream is decoded and simulated against its RTL by <code>tools/x7v</code>. Needs the Project X-Ray database</td></tr>
+            <tr><td><strong>Xilinx UltraScale+</strong> (experimental)</td><td><code>xczu3eg</code>, <code>xcku3p</code>, <code>xcvu3p</code></td><td><code>.bit</code> on <code>xczu3eg</code></td><td>Decode and simulation only; command line only</td></tr>
           </tbody>
         </table></div>
-        <p class="reveal" style="color:var(--muted)">There is no HL10 silicon: HL10 bitstreams run on Helion's fabric model. iCE40, ECP5 and 7-series bitstreams are checked against the open toolchains but have not yet been tested on boards. <a href="architecture.html#parts">Part details</a>.</p>
+        <p class="reveal" style="color:var(--muted)">HL10 is Helion's own architecture for developing the tools; there is no HL10 chip, and its bitstreams run on Helion's fabric model. Of the real chips, only the ZedBoard has run Helion bitstreams so far: the Arty, Basys and Nexys boards, iCE40 and ECP5 are checked by tools but not yet on hardware. <a href="architecture.html#parts">Part details</a>.</p>
       </section>
 
       <section class="section" aria-labelledby="gold">
@@ -215,7 +216,7 @@ LED[16]=0000000111111110    <span class="c"># same bits in the fabric model and 
         <div class="grid two">
           <div class="card reveal">
             <h3>Prebuilt</h3>
-            <p><code>Helion.app</code> for Apple Silicon and tarballs for macOS arm64 and Linux x86_64 on every tagged release, with <code>SHA256SUMS.txt</code>.</p>
+            <p><code>Helion.app</code> for Apple Silicon, tarballs for macOS arm64 and Linux x86_64, and a zip for Windows x86_64 on every tagged release, with <code>SHA256SUMS.txt</code>.</p>
             <div class="btn-row" style="margin-bottom:0"><a class="btn" href="https://github.com/helion-fpga/helion/releases/latest">Latest release</a></div>
           </div>
           <div class="card reveal">
@@ -238,7 +239,7 @@ cargo build --release --locked -p helion-cli -p helion-rune</code></pre>
         <div class="grid three">
           <a class="card reveal" href="get-involved.html"><h3>Get involved</h3><p>Where to ask, what to work on, and how to land a first patch.</p></a>
           <a class="card reveal" href="contribute.html"><h3>Contribute code</h3><p>The code map, the checks every pull request runs, and the legal fence.</p></a>
-          <a class="card reveal" href="roadmap.html"><h3>Roadmap</h3><p>What 4.0 delivers and what comes next, without dates we cannot keep.</p></a>
+          <a class="card reveal" href="roadmap.html"><h3>Roadmap</h3><p>What 4.5 delivers and what comes next, without dates we cannot keep.</p></a>
         </div>
       </section>
     </div>
@@ -249,7 +250,7 @@ cargo build --release --locked -p helion-cli -p helion-rune</code></pre>
       <div class="footer-grid">
         <div class="footer-brand">
           <a class="brand" href="index.html"><img src="brand/mark-48.png" alt="" width="30" height="30"><span>Helion</span></a>
-          <p>Open-source FPGA CAD and an original FPGA family, written in Rust.</p>
+          <p>An open-source FPGA toolchain, written in Rust.</p>
         </div>
         <div>
           <h4>Product</h4>

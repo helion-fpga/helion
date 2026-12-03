@@ -1,7 +1,8 @@
 # Helion roadmap
 
-Helion is an original FPGA architecture (HL10) and an in-repo CAD suite that
-targets it and other open-documented FPGA families. This file says what the
+Helion is an open-source FPGA toolchain. It targets Xilinx 7-series (its
+bitstreams run on a ZedBoard), Xilinx UltraScale+ (experimental), Lattice
+iCE40 and ECP5, and HL10, its own architecture for developing the tools. This file says what the
 next release delivers, what comes after it, and what has shipped. The
 website mirrors it at
 [helion-fpga.github.io/helion/roadmap.html](https://helion-fpga.github.io/helion/roadmap.html);
@@ -26,7 +27,7 @@ updates the QoR tests and says why.
 
 ## 4.5: what it delivers
 
-Released 2026-11-25. The details are in the [changelog](CHANGELOG.md#450--2026-11-25).
+Released 2026-12-02. The details are in the [changelog](CHANGELOG.md#450--2026-12-02).
 Helion-only ZedBoard bitstreams run Ibex, block RAM and DSP fills, an MMCM
 design, the OLED and the PS7 over AXI on the board; the IDE builds and
 programs them; `tools/x7v` decodes and co-simulates every one against its

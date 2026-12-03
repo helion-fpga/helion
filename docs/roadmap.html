@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>Helion roadmap</title>
-  <meta name="description" content="What Helion 4.0 delivers (Rune IDE, iCE40 and ECP5, UVM and VHDL testbenches, native JTAG) and what comes next, with every shipped release.">
+  <meta name="description" content="What Helion 4.5 delivers (Helion-only bitstreams running on a ZedBoard, the v2 SystemVerilog front end, experimental UltraScale+, Windows builds) and what comes next, with every shipped release.">
   <meta name="theme-color" content="#fbfaf8" media="(prefers-color-scheme: light)">
   <meta name="theme-color" content="#0f1013" media="(prefers-color-scheme: dark)">
   <link rel="canonical" href="https://helion-fpga.github.io/helion/roadmap.html">
@@ -14,7 +14,7 @@
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="Helion">
   <meta property="og:title" content="Helion roadmap">
-  <meta property="og:description" content="What Helion 4.0 delivers (Rune IDE, iCE40 and ECP5, UVM and VHDL testbenches, native JTAG) and what comes next, with every shipped release.">
+  <meta property="og:description" content="What Helion 4.5 delivers (Helion-only bitstreams running on a ZedBoard, the v2 SystemVerilog front end, experimental UltraScale+, Windows builds) and what comes next, with every shipped release.">
   <meta property="og:image" content="https://helion-fpga.github.io/helion/brand/og.png">
   <meta name="twitter:card" content="summary_large_image">
   <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -55,8 +55,9 @@
         <p>On this page</p>
         <ul>
           <li><a href="#releases">Releases</a></li>
-          <li><a href="#v4">What 4.0 delivers</a></li>
-          <li><a href="#next">After 4.0</a></li>
+          <li><a href="#v45">What 4.5 delivers</a></li>
+          <li><a href="#v4">What 4.0 delivered</a></li>
+          <li><a href="#next">What comes next</a></li>
         </ul>
       </nav>
       <article class="prose">
@@ -64,6 +65,7 @@
         <div class="table-wrap"><table>
           <thead><tr><th>Release</th><th>Status</th><th>Theme</th></tr></thead>
           <tbody>
+            <tr><td><a href="https://github.com/helion-fpga/helion/releases/tag/v4.5.0">4.5</a></td><td><span class="badge ok">Shipped</span></td><td>Xilinx 7-series bitstreams running on a ZedBoard, IDE builds and programs ZedBoard designs, independent bitstream checker (<code>x7v</code>), v2 SystemVerilog front end, experimental UltraScale+, Windows zip</td></tr>
             <tr><td><a href="https://github.com/helion-fpga/helion/releases/tag/v4.0.0">4.0</a></td><td><span class="badge ok">Shipped</span></td><td>Rune IDE, iCE40 and ECP5 backends, UVM and VHDL testbenches, self-contained build, native JTAG on real hardware</td></tr>
             <tr><td><a href="https://github.com/helion-fpga/helion/releases/tag/v3.0.0">3.0</a></td><td><span class="badge ok">Shipped</span></td><td>Xilinx 7-series backend; SAT equivalence, SVA, CDC; Physical View 2.0</td></tr>
             <tr><td><a href="https://github.com/helion-fpga/helion/releases/tag/v2.5.0">2.5</a></td><td><span class="badge ok">Shipped</span></td><td>Cross-probing, Tcl console, design runs, checkpoints, ILA</td></tr>
@@ -74,7 +76,18 @@
         </table></div>
         <p>The gold lock holds across all of them: empty-XDC <code>examples/counter.sv</code> reports <span class="gold">WNS_PS=9640</span> and simulates to <code>LED[16]=0000000111111110</code>.</p>
 
-        <h2 id="v4">What 4.0 delivers</h2>
+        <h2 id="v45">What 4.5 delivers</h2>
+        <ul>
+          <li><strong>Real hardware.</strong> Helion-only bitstreams run on a ZedBoard (Zynq-7020): an Ibex RISC-V SoC at 38.89 MHz, 240 block RAMs and 192 DSP slices at 100 MHz, an MMCM with three clock domains, the OLED display, HDMI video, and the ARM core reading and writing fabric registers over AXI.</li>
+          <li><strong>The IDE builds and programs ZedBoard designs</strong> through openFPGALoader, and its bitstream equals the command line's.</li>
+          <li><strong>An independent checker.</strong> <code>tools/x7v</code> decodes any 7-series bitstream using only the Project X-Ray database and simulates it against the RTL. On eight Vivado bitstreams it finds no unexplained bits.</li>
+          <li><strong>A new SystemVerilog front end</strong> (v2), now the default, with carry, block RAM, LUT RAM, shift register and DSP inference.</li>
+          <li><strong>More of the 7-series chip:</strong> tri-state pins, LUT6_2 pairing, shift registers, block RAM modes, the Zynq PS7, and board files for the Arty A7-35T, Arty S7-25, Basys 3 and Nexys A7-100T (not yet tested on hardware).</li>
+          <li><strong>Experimental UltraScale+</strong> on the command line: small designs on <code>xczu3eg</code> produce bitstreams checked by decode and simulation.</li>
+          <li><strong>A Windows x86_64 zip</strong> beside the macOS and Linux builds.</li>
+        </ul>
+
+        <h2 id="v4">What 4.0 delivered</h2>
         <ul>
           <li><strong>A new IDE.</strong> <code>helion-ide</code> is rebuilt on the Rune UI framework, with Flow Navigator, Sources, Summary, device view with I/O planning and pblocks, schematic, timing, waveform, simulation, coverage, Hardware Manager, IP catalog and block design, HLS, ECO, DFX and out-of-context runs, reports, a Tcl console, a command palette and language templates.</li>
           <li><strong>Two Lattice backends.</strong> iCE40-HX8K on IceStorm data and ECP5 LFE5U-85F on Trellis data, next to HL10 and Xilinx 7-series.</li>
@@ -86,17 +99,19 @@
         </ul>
         <p>Every change is listed in the <a href="https://github.com/helion-fpga/helion/blob/master/CHANGELOG.md">changelog</a>.</p>
 
-        <h2 id="next">After 4.0</h2>
+        <h2 id="next">What comes next</h2>
         <p>Ordered roughly by priority. None of these has a date.</p>
         <h3>Hardware</h3>
         <ul>
           <li>Verify programming over the native FTDI cable on a board (scanning is verified; programming is not).</li>
           <li>Status readback when programming through openFPGALoader.</li>
-          <li>Load iCE40, ECP5 and 7-series bitstreams on real boards; today they are checked against the open toolchains only.</li>
+          <li>Run the Arty, Basys and Nexys boards, iCE40, ECP5 and UltraScale+ on hardware; today only the ZedBoard has run Helion bitstreams.</li>
+          <li>Route a design that fills the whole ZedBoard (85% of LUTs, 86% of block RAM, 87% of DSPs).</li>
         </ul>
         <h3>Quality of results</h3>
         <ul>
-          <li>Calibrate the timing models against measured data, then make pack, place and route fully timing-driven. The 7-series model is preliminary.</li>
+          <li>Close the LUT-count gap with Vivado (Helion uses about 1.6x to 5x the LUTs for the same RTL).</li>
+          <li>Check Helion's 7-series timing against Vivado's and calibrate the models against measured data.</li>
           <li>Bring the optimization passes added in the October campaign (priority-cut mapping, SAT sweeping, carry-chain extraction, timing-driven routing, detailed placement, path-based analysis) into the default flow, each behind the QoR tests.</li>
           <li>Close the remaining buckets from the 1,000-design corpus: latch cells, primitive wrappers, enable folding.</li>
         </ul>
@@ -122,7 +137,7 @@
       <div class="footer-grid">
         <div class="footer-brand">
           <a class="brand" href="index.html"><img src="brand/mark-48.png" alt="" width="30" height="30"><span>Helion</span></a>
-          <p>Open-source FPGA CAD and an original FPGA family, written in Rust.</p>
+          <p>An open-source FPGA toolchain, written in Rust.</p>
         </div>
         <div>
           <h4>Product</h4>
