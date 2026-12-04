@@ -70,14 +70,20 @@ fn check(name: &str, paths: &str, top: &str) {
 }
 
 /// The checks below mean something only while designs still pack MUXFs.
-/// The v2 flow calls `helion_ir::pack_muxf7_muxf8_trees` (82fe5df8), so pico
-/// packs them today; if a change stops it doing so, this fails instead of the
-/// MUXF checks passing on an empty set.
+/// The v2 flow calls `helion_ir::pack_muxf7_muxf8_trees` (82fe5df8). Ibex
+/// packs about 200 (its register file's read muxes); pico and mask_gen did
+/// until the required-time cover (Dec 3, 2026) left them none. If a change
+/// stops Ibex doing so, this fails instead of the MUXF checks passing on an
+/// empty set.
 #[test]
-fn the_muxf_guards_are_not_vacuous() {
-    let p = pack("examples/zedboard_pico_soc.sv,third_party/picorv32/picorv32.v", "zedboard_pico_soc");
-    eprintln!("pico packs {} MUXFs", p.muxfs.len());
-    assert!(!p.muxfs.is_empty(), "pico packs no MUXF, so the MUXF input checks would prove nothing");
+fn ibex_muxes_have_their_own_luts() {
+    // Same define as `muxf_flow`; the other designs here do not read it.
+    unsafe { std::env::set_var("HELION_DEFINES", "VERILATOR") };
+    let p = pack("examples/ysyx_ibex.sv,examples/ibex_obs_wrap.sv", "ibex_obs_wrap");
+    eprintln!("ibex packs {} MUXFs", p.muxfs.len());
+    assert!(!p.muxfs.is_empty(), "ibex packs no MUXF, so the MUXF input checks would prove nothing");
+    let bad = muxf_problems(&p);
+    assert!(bad.is_empty(), "ibex: {} MUXF inputs the slice cannot build:\n{}", bad.len(), bad.join("\n"));
 }
 
 #[test]

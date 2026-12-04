@@ -207,25 +207,36 @@ fn muxf_flow() {
     // Merge of fm/mnist-gaps (Dec 2, 2026): equivalent registers are one
     // flop (55d8b25b), so ibex packs 5028 to 5012, effective 4775 to 4759;
     // no other row moved.
+    // Required-time cover (Dec 3, 2026): logic off a root's critical path
+    // trades spare levels for area and exact recovery really derefs the
+    // cut it replaces: hamming 62 to 59, popcount 50 to 48, mask_gen 115
+    // + 4 MUXF to 117 + 0, pico 1313 to 1262 (its one MUXF7 gone), ibex
+    // 5012 to 4580 (effective 4759 to 4327, MUXF 142 to 200; LUT levels
+    // without carry arrival 17 to 18, the arrival-aware depth the mapper
+    // caps is unchanged).
     let cases: &[(&str, &str, &str, (usize, usize, usize, usize))] = &[
         ("rot_mm", "ip/h_rot_mm/h_rot_mm.v", "h_rot_mm", (197, 197, 3, 0)),
         ("carry", "tools/x7v/tests/micro_vhdl/carry_add_sub_cmp.vhd", "top", (42, 42, 1, 0)),
         ("edge_cnt", "ip/h_edge_cnt/h_edge_cnt.v", "h_edge_cnt", (21, 5, 1, 0)),
         ("mmcm", "examples/zedboard_mmcm.sv", "zedboard_mmcm", (145, 29, 3, 0)),
-        ("hamming", "ip/h_hamming/h_hamming.v", "h_hamming", (62, 62, 8, 0)),
+        ("hamming", "ip/h_hamming/h_hamming.v", "h_hamming", (59, 59, 8, 0)),
         ("iir", "ip/h_iir_biquad/h_iir_biquad.v", "h_iir_biquad", (171, 171, 1, 0)),
         ("dsp_wide_regs", "tools/svcheck/tests_hard/dsp_wide_regs.sv", "dsp_wide_regs", (1190, 1190, 1, 0)),
-        ("popcount", "ip/h_popcount/h_popcount.v", "h_popcount", (50, 50, 8, 0)),
+        ("popcount", "ip/h_popcount/h_popcount.v", "h_popcount", (48, 48, 8, 0)),
         ("serv", "examples/serv/serv_aligner.v", "serv_aligner", (65, 34, 1, 0)),
         ("dsp_comb", "tools/svcheck/tests_hard/dsp_comb.sv", "dsp_comb", (82, 70, 2, 0)),
-        ("mask_gen", "ip/h_mask_gen/h_mask_gen.v", "h_mask_gen", (115, 115, 4, 4)),
-        ("pico", "examples/zedboard_pico_soc.sv,third_party/picorv32/picorv32.v", "zedboard_pico_soc", (1313, 1283, 6, 1)),
-        ("ibex", "examples/ysyx_ibex.sv,examples/ibex_obs_wrap.sv", "ibex_obs_wrap", (5012, 4759, 17, 142)),
+        ("mask_gen", "ip/h_mask_gen/h_mask_gen.v", "h_mask_gen", (117, 117, 4, 0)),
+        ("pico", "examples/zedboard_pico_soc.sv,third_party/picorv32/picorv32.v", "zedboard_pico_soc", (1262, 1232, 6, 0)),
+        ("ibex", "examples/ysyx_ibex.sv,examples/ibex_obs_wrap.sv", "ibex_obs_wrap", (4580, 4327, 18, 200)),
     ];
+    let mut bad = Vec::new();
     for (name, paths, top, expect) in cases {
         let got = flow_one(name, paths, top);
-        assert_eq!(got, *expect, "{name} FLOW table");
+        if got != *expect {
+            bad.push(format!("{name}: got {got:?}, table says {expect:?}"));
+        }
     }
+    assert!(bad.is_empty(), "FLOW table:\n{}", bad.join("\n"));
 }
 
 /// Idempotency check: the flow already applies the pass, so a second

@@ -682,8 +682,8 @@ fn manual_popcount32_is_a_lut_tree() {
     assert_eq!(carries(&d), 0, "popcount tree uses no Carry4");
     assert_eq!(
         count(&d, |k| matches!(k, CellKind::Lut6 { .. })),
-        56,
-        "popcount32 tree LUTs"
+        58,
+        "popcount32 tree LUTs (required-time cover, Dec 3, 2026: was 56)"
     );
     bit_blast_ports(&mut d);
     let mut sim = helion_sim::Sim::new(&d);
@@ -724,8 +724,8 @@ fn manual_hamming32_is_a_lut_tree() {
     assert_eq!(carries(&d), 0, "hamming tree uses no Carry4");
     assert_eq!(
         count(&d, |k| matches!(k, CellKind::Lut6 { .. })),
-        73,
-        "hamming32 tree LUTs"
+        67,
+        "hamming32 tree LUTs (required-time cover, Dec 3, 2026: was 73)"
     );
     bit_blast_ports(&mut d);
     let mut sim = helion_sim::Sim::new(&d);
@@ -1062,8 +1062,8 @@ fn one_hot_shl32_is_a_barrel_shifter() {
         .filter(|c| matches!(c.kind, CellKind::Lut6 { .. }) && !c.is_muxf())
         .count();
     let muxf = d.cells.iter().filter(|c| c.is_muxf()).count();
-    assert_eq!(packable, 84, "shl32 barrel packable LUTs");
-    assert_eq!(muxf, 8, "shl32 barrel MUXF cells");
+    assert_eq!(packable, 92, "shl32 barrel packable LUTs (required-time cover, Dec 3, 2026: was 84 + 8 MUXF)");
+    assert_eq!(muxf, 0, "shl32 barrel MUXF cells");
     bit_blast_ports(&mut d);
     let mut sim = helion_sim::Sim::new(&d);
     for (v, n) in [
@@ -1103,8 +1103,8 @@ fn one_hot_shr32_is_a_barrel_shifter() {
         .filter(|c| matches!(c.kind, CellKind::Lut6 { .. }) && !c.is_muxf())
         .count();
     let muxf = d.cells.iter().filter(|c| c.is_muxf()).count();
-    assert_eq!(packable, 92, "shr32 barrel packable LUTs");
-    assert_eq!(muxf, 0, "shr32 barrel MUXF cells");
+    assert_eq!(packable, 84, "shr32 barrel packable LUTs (required-time cover, Dec 3, 2026: was 92 + 0 MUXF)");
+    assert_eq!(muxf, 8, "shr32 barrel MUXF cells");
     bit_blast_ports(&mut d);
     let mut sim = helion_sim::Sim::new(&d);
     for (v, n) in [
@@ -1228,8 +1228,8 @@ fn incomplete_one_hot_shift_is_not_a_barrel_shifter() {
     let d = synth(&src, "t");
     assert_eq!(
         count(&d, |k| matches!(k, CellKind::Lut6 { .. })),
-        410,
-        "31-arm shift stays one-hot"
+        407,
+        "31-arm shift stays one-hot (required-time cover, Dec 3, 2026: was 410)"
     );
 }
 
@@ -1656,10 +1656,11 @@ fn ibex_alu_bneg_fusion() {
     assert_eq!(carries(d), 9, "ibex_alu keeps its 9 Carry4 adder chain");
     assert_eq!(
         count(d, |k| matches!(k, CellKind::Lut6 { .. })),
-        545,
+        544,
         "ibex_alu B-negation fusion (unfused is 665; G139 Dec 1, 2026: \
          the 48 illegal pass-1 promotions are gone, so the Lut6-kind \
-         total falls 641 to 545)"
+         total falls 641 to 545; required-time cover, Dec 3, 2026: \
+         545 to 544)"
     );
     assert_eq!(s.depth, 9, "ibex_alu depth stays 9");
 }
