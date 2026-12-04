@@ -272,6 +272,15 @@ pub const FF_SETUP_BY_BEL_PS: [u32; 4] = [275, 270, 270, 269];
 pub const FF_SETUP_5FF_BY_BEL_PS: [u32; 4] = [255, 264, 220, 217];
 /// The worst D setup over every BEL and slice type.
 pub const FF_SETUP_PS: u32 = 275;
+/// D setup when D comes from the same slice's LUT (`xFFMUX.O6`/`O5`, no
+/// routing): 0 ps. The per-BEL values above are what the vendor charges when
+/// D arrives through the bypass pin (AX..DX) from the fabric: over 3,234 such
+/// paths in the reference reports its setup is p50 67, p95 271, max 334 ps.
+/// From the slice's own LUT it charges *less than nothing*: over 8,085 such
+/// paths it is a credit, p50 -62, p99 -13 ps. Charging 275 ps there made every
+/// LUT-to-flop endpoint ~300 ps pessimistic (G100); 0 stays on the
+/// pessimistic side of every one of them.
+pub const FF_SETUP_LOCAL_LUT_PS: u32 = 0;
 /// A flop's D setup, by its BEL name (`"AFF"`, `"D5FF"`, ...). G90.
 pub fn ff_setup_ps(bel: &str) -> u32 {
     let letter = bel.chars().next().unwrap_or('A');
@@ -367,37 +376,43 @@ pub const CLOCK_PAD_PS: u32 = 973;
 pub const CLOCK_BUFH_PS: u32 = 1936;
 pub const CLOCK_TREE_PS: u32 = 973;
 
-/// What the router's delay misses on a fabric connection, in ps, for a driver
-/// and load slice `d` sites apart (Manhattan).
-///
-/// The router sums X-Ray's pip delays only: this database has no wire
-/// resistance/capacitance for 568 of INT's 600 wires, and no site-pin delay.
-/// Against a vendor-routed PicoRV32 (20,261 loads) its delays were 50-60% low
-/// at every distance (median 668 vs 1,373 ps at 5-9 sites). This is the
-/// least-error fit of the per-distance medians (mean error 71 ps over d = 0-19);
-/// past 13 sites long wires take over and the gap stops growing.
-pub fn net_extra_ps(d: u32) -> u32 {
-    130 + 95 * d.min(13)
-}
+/// Site-pin delay of slice LUT inputs 1-6, ps (X-Ray `tile_type_CLBL*.json`
+/// `site_pins`, slow max): the worst of A-D over the four CLB tile types, at
+/// most 28 ps above the best. Every other site pin is 0-1 ps.
+pub const LUT_PIN_PS: [u32; 6] = [540, 520, 377, 317, 137, 22];
 
-/// `net_extra_ps` between two sites, or its value at 6 sites (the median
-/// connection) when either is not a slice (block RAM, DSP and I/O sites have
-/// their own coordinate grids).
-fn net_extra_between(a: Option<&str>, b: &str) -> u32 {
-    let xy = |s: &str| s.starts_with("SLICE_").then(|| crate::place::parse_site_xy(s)).flatten();
-    match (a.and_then(xy), xy(b)) {
-        (Some((ax, ay)), Some((bx, by))) => net_extra_ps(ax.abs_diff(bx) + ay.abs_diff(by)),
-        _ => net_extra_ps(6),
+/// Site-pin delay of load pin `pin` at `site`: a slice LUT input `A1`..`D6`,
+/// else 0 (a DSP's `A1` is a data bit, not a LUT input).
+pub fn site_pin_ps(site: &str, pin: &str) -> u32 {
+    match pin.as_bytes() {
+        [b'A'..=b'D', n @ b'1'..=b'6'] if site.starts_with("SLICE") => LUT_PIN_PS[(n - b'1') as usize],
+        _ => 0,
     }
 }
-/// The correction [`analyze`] adds to the router's delay for a load on
-/// `load_site` of a net whose driver sits on `driver_site`: [`net_extra_ps`]
-/// between the two, [`net_extra_ps`] at 6 sites when either is not a slice,
-/// or that when the driver site is unknown (the extractor
-/// `examples/timing_compare.rs` reports with this, so its numbers are the
-/// timer's and cannot drift from them).
-pub fn net_extra_for(driver_site: Option<&str>, load_site: &str) -> u32 {
-    net_extra_between(driver_site, load_site)
+
+/// What the router's delay `route_ps` misses on a routed connection, ps: the
+/// load's site-pin delay (`site_pin_ps`, which the router leaves out) plus an
+/// eighth of the pip sum.
+///
+/// Fitted by pricing Vivado's own routes the way the router does (X-Ray pip
+/// delay + 15 ps per pip) on 66,073 sinks of six vendor builds (blinky, bram,
+/// dsp_prims, ibex, mmcm, pico; all nets): Vivado's slow-max delay is that sum
+/// plus the site-pin delay to a median 9 ps; what is left grows with fanout
+/// and path length, which the eighth covers. Every design's median error is
+/// then pessimistic (46-85 ps), and so is every fanout and length class but
+/// 65+ loads (17 ps optimistic); 23% of sinks are optimistic, p90 39 ps.
+/// The distance correction it replaces (130 + 95 per slice up to 13) was
+/// 348 ps off at the median on the same sinks, about 900 ps pessimistic past
+/// 13 slices, and 600 ps on block RAM, DSP and I/O loads.
+pub fn net_extra_ps(route_ps: u32, pin_ps: u32) -> u32 {
+    route_ps / 8 + pin_ps
+}
+/// The correction [`analyze`] adds to the router's delay `route_ps` for load
+/// pin `load_pin` on `load_site` (the extractor `examples/timing_compare.rs`
+/// reports with this, so its numbers are the timer's and cannot drift from
+/// them).
+pub fn net_extra_for(route_ps: u32, load_site: &str, load_pin: &str) -> u32 {
+    net_extra_ps(route_ps, site_pin_ps(load_site, load_pin))
 }
 
 /// Block RAM, slow corner from X-Ray's `timings/BRAM_L.sdf`: CLK -> DO
@@ -412,16 +427,20 @@ pub const BRAM_SETUP_PS: u32 = 737;
 pub const FF_CKQ_MIN_PS: u32 = 99;
 pub const LUT_MIN_PS: u32 = 45;
 pub const CARRY_MIN_PS: u32 = 60;
-/// D hold, by the flop's BEL letter (G90: hold was not modelled per BEL at
-/// all). The vendor's 11,083 flop D hold arcs run 0..356 ps and correlate
-/// with the BEL: the four main positions hold at 356 ps and the 5-LUT
-/// positions at 343 ps. The old flat 181 ps understated every one of them,
-/// by up to 175 ps, which is why hold looked safer than it is.
-pub const FF_HOLD_BY_BEL_PS: [u32; 4] = [356, 356, 356, 356];
-/// The 5-LUT flop positions hold at 343 ps.
-pub const FF_HOLD_5FF_BY_BEL_PS: [u32; 4] = [343, 343, 343, 343];
+/// D hold at the fast corner, by the flop's BEL letter (G101). The hold
+/// analysis runs at the fast corner (every data arc is scaled by the
+/// vendor's 0.452 ratio), and the vendor checks hold there too: over 15,087
+/// D hold paths in the reference reports (all "Min at Fast Process Corner")
+/// it charges p50 99 ps and at most 134 ps, from the slice's own LUT (max
+/// 134) or through the bypass (max 131). The 356 / 343 ps used before were
+/// the largest hold arcs in the vendor's cell table over every corner (G90),
+/// a slow-corner figure set against fast-corner data, which put a false
+/// ~220 ps hold violation on every flop-to-flop hop.
+pub const FF_HOLD_BY_BEL_PS: [u32; 4] = [134, 134, 134, 134];
+/// The 5-LUT flop positions: the same fast-corner maximum.
+pub const FF_HOLD_5FF_BY_BEL_PS: [u32; 4] = [134, 134, 134, 134];
 /// The worst D hold over every BEL and slice type.
-pub const FF_HOLD_PS: u32 = 356;
+pub const FF_HOLD_PS: u32 = 134;
 pub const BRAM_HOLD_PS: u32 = 360;
 
 /// The fast/slow delay ratio the vendor's hold analysis uses: every delay on
@@ -938,8 +957,14 @@ fn clock_path_ps(domain: &str) -> u32 {
 /// charges the largest skew in the reference dumps. That is the pessimistic
 /// side and it is bounded: the whole term is 35 + 394 + 278 = 707 ps, against
 /// the 973 ps of clock path this used to charge on every path regardless.
+// G100: the vendor's SKEW is DCD - SCD + CPR -- clock pessimism removal is
+// already inside it, and it is a credit (it raises the required time), not a
+// charge. On Helion's own routes (blinky, oled; Vivado 2017.3) the path
+// reports read CPR +0.394..+0.459 ns and SKEW -0.224..+0.017 ns, so charging
+// CLOCK_PESSIMISM_PS on top of the worst skew made the clock side 707 ps
+// against the vendor's 52..259.
 fn clock_terms_ps(_domain: &str) -> u32 {
-    CLOCK_UNCERTAINTY_PS + CLOCK_PESSIMISM_PS + CLOCK_SKEW_MAX_PS
+    CLOCK_UNCERTAINTY_PS + CLOCK_SKEW_MAX_PS
 }
 
 /// Paths launched by the flops of clock `domain`, timed against `period_ps`.
@@ -1021,7 +1046,7 @@ fn analyze_domain(routed: &Routed7, domain: &str, period_ps: u32) -> Result<Anal
             return SITE_INTERNAL_PS;
         }
         match routed.load_delays.get(&(net.to_string(), site.to_string(), pin.to_string())) {
-            Some(&d) => d + net_extra_between(drv_site.get(net).copied(), site),
+            Some(&d) => d + net_extra_ps(d, site_pin_ps(site, pin)),
             None => UNKNOWN_ROUTE_PS,
         }
     };
@@ -1373,6 +1398,12 @@ fn arrival<'a>(
         // reads column 4 + i, so `CARRY_S_PS[k][4 + i]` is the S_k -> COi
         // arc; every table here uses that same layout.
         let out = match j {
+            // G100: a data tap (the net is Oi) reads column i. Both kinds of
+            // tap are `Some(i)` in `carry_by_net`, and every one used to read
+            // the CO column: CIN -> O0 was timed as CIN -> CO0 (271 ps
+            // against the vendor's 223 on blinky's cnt_24), S1 -> O1 as
+            // S1 -> CO1 (469 against 205).
+            Some(i) if c.o_nets.get(*i).and_then(|o| o.as_deref()) == Some(net) => *i,
             Some(i) => 4 + *i,
             // The cascade-out net is carry bit 3.
             None => 7,
@@ -1455,7 +1486,9 @@ fn endpoints_of<'a>(
         let internal_d = matches!(crate::place::ff_d_source(pff, placed), crate::place::FfDSource::LutO6 | crate::place::FfDSource::CarryXor | crate::place::FfDSource::LutO5);
         let letter = pff.bel.chars().next().unwrap_or('A');
         let d_pin = if internal_d { format!("{letter}FF_D") } else { format!("{letter}X") };
-        jobs.push((ff.d_net.as_str(), pff.site.as_str(), d_pin.clone(), internal_d, ff_setup_ps(&pff.bel), format!("{} {d_pin}", ff.name)));
+        let src = crate::place::ff_d_source(pff, placed);
+        let setup = if matches!(src, crate::place::FfDSource::LutO6 | crate::place::FfDSource::LutO5) { FF_SETUP_LOCAL_LUT_PS } else { ff_setup_ps(&pff.bel) };
+        jobs.push((ff.d_net.as_str(), pff.site.as_str(), d_pin.clone(), internal_d, setup, format!("{} {d_pin}", ff.name)));
         if let Some(ce) = &ff.ce_net {
             jobs.push((ce.as_str(), pff.site.as_str(), "CE".into(), false, FF_CE_SETUP_PS, format!("{} CE", ff.name)));
         }
@@ -1728,7 +1761,7 @@ mod tests {
     /// The arcs the vendor timer was measured to charge: a LUT input that
     /// arrives on a carry sum bit (AMUX..DMUX) costs `LUT_XMUX_PS`, one from a
     /// flop `LUT_PS`; the sum bit takes S0 -> O0 from the per-bit table; every
-    /// routed connection adds `net_extra_ps` of its slice distance; flops
+    /// routed connection adds `net_extra_ps` of its pip sum and pin; flops
     /// launch at `FF_CKQ_PS`. Pins the measured values, so a "tidy-up" back
     /// to the old 303 ps clock-to-Q or one LUT delay for all inputs fails here.
     /// G91: the CARRY4 arc tables against the vendor's own SDF
@@ -1753,22 +1786,22 @@ mod tests {
         assert_eq!(FF_SETUP_BY_BEL_PS, [275, 270, 270, 269], "vendor max per BEL");
         assert_eq!(FF_SETUP_5FF_BY_BEL_PS, [255, 264, 220, 217], "the 5FF positions are faster");
         assert!(FF_SETUP_BY_BEL_PS.iter().all(|&p| p > 200), "every real D setup is above 200 ps");
-        // Hold: 356 ps on the main positions, 343 on the 5FF ones.
-        assert_eq!(FF_HOLD_BY_BEL_PS, [356; 4]);
-        assert_eq!(FF_HOLD_5FF_BY_BEL_PS, [343; 4]);
-        assert!(FF_HOLD_BY_BEL_PS.iter().all(|&p| p > 181), "the old flat hold was too small everywhere");
+        // Hold (G101): the vendor's fast-corner maximum over 15,087 reported D
+        // hold paths, on every position; never below any reported path.
+        assert_eq!(FF_HOLD_BY_BEL_PS, [134; 4]);
+        assert_eq!(FF_HOLD_5FF_BY_BEL_PS, [134; 4]);
 
         // The lookup picks the right entry by BEL and type.
         assert_eq!(ff_setup_ps("AFF"), 275);
         assert_eq!(ff_setup_ps("DFF"), 269);
         assert_eq!(ff_setup_ps("D5FF"), 217);
         assert_eq!(ff_setup_ps("C5FF"), 220);
-        assert_eq!(ff_hold_ps("BFF"), 356);
-        assert_eq!(ff_hold_ps("A5FF"), 343);
+        assert_eq!(ff_hold_ps("BFF"), 134);
+        assert_eq!(ff_hold_ps("A5FF"), 134);
         // An unknown BEL letter falls back to the worst position, never a
         // smaller value.
         assert_eq!(ff_setup_ps(""), 275);
-        assert_eq!(ff_hold_ps("ZFF"), 356);
+        assert_eq!(ff_hold_ps("ZFF"), 134);
 
         // The worst-case constants the paths use are the table maxima.
         assert_eq!(FF_SETUP_PS, *FF_SETUP_BY_BEL_PS.iter().max().unwrap());
@@ -1792,10 +1825,15 @@ mod tests {
         // Pessimism is the reference median, skew the reference maximum.
         assert_eq!(CLOCK_PESSIMISM_PS, 394);
         assert_eq!(CLOCK_SKEW_MAX_PS, 278);
-        // The term a path pays, and where it sits in the vendor's range.
+        // The term a path pays (G100): the vendor's slack is period - data -
+        // setup - uncertainty + SKEW, and SKEW = DCD - SCD + CPR already holds
+        // the pessimism removal, as a credit. Without the two clock delays the
+        // clock side costs uncertainty - skew, at worst 35 + 278 = 313 ps over
+        // the reference paths (skew -278..+48). Charging CPR on top as a cost
+        // made it 707 ps.
         let t = clock_terms_ps("clk") as f64 / 1000.0;
-        assert!((t - 0.707).abs() < 0.001, "35 + 394 + 278 ps: {t}");
-        assert!(t >= 0.345 && t <= 0.593 + 0.2, "within reach of the vendor's 345..593 ps: {t}");
+        assert!((t - 0.313).abs() < 0.001, "35 + 278 ps: {t}");
+        assert!(t >= (CLOCK_UNCERTAINTY_PS as f64 + 278.0) / 1000.0 - 0.001, "never below the vendor's worst clock side: {t}");
         // The old flat margin alone was below every real path.
         assert!(MARGIN_PS as f64 / 1000.0 < 0.345, "235 ps is under the 345 ps minimum");
         // And the old clock side (margin + whole clock path) was far above
@@ -1806,7 +1844,7 @@ mod tests {
         // the worst-case skew is charged everywhere rather than pretending a
         // regional-buffer domain is tighter.
         for d in ["clk", "clk_bufg", "clk_bufh", "mmcm_clkout0"] {
-            assert_eq!(clock_terms_ps(d), CLOCK_UNCERTAINTY_PS + CLOCK_PESSIMISM_PS + CLOCK_SKEW_MAX_PS, "{d}");
+            assert_eq!(clock_terms_ps(d), CLOCK_UNCERTAINTY_PS + CLOCK_SKEW_MAX_PS, "{d}");
         }
     }
 
@@ -1965,28 +2003,28 @@ mod tests {
         // flop inputs (n1/AX, n2/BX) take their routed arcs, which a filter
         // used to drop and price at `UNKNOWN_ROUTE_PS`. The measured
         // total is 12 ps above the constant sum (FF_CKQ_PS + SITE_INTERNAL_PS
-        // + CARRY_S_PS[0][0] + 500 + net_extra_ps(2) + LUT_XMUX_PS + 500
-        // + net_extra_ps(4) = 2868 ps at the last measurement); that 12 ps is
+        // + CARRY_S_PS[0][0] + 500 + net_extra + LUT_XMUX_PS + 500
+        // + net_extra; G124: net_extra is an eighth of the pips plus the load's
+        // site-pin delay, no longer a charge by distance); that 12 ps is
         // unexplained. What is pinned below is what the model deliberately
         // guarantees; the exact total stays open until the residue is found.
         // worst_path is [launch, LUT, flop input]: indices 2 - 1 and 3 - 2.
         let (to_lut, lut_wire, to_ff) = (a.worst_path[2].arrival_ps - a.worst_path[1].arrival_ps, a.worst_path[2].wire_ps, a.worst_path[3].arrival_ps - a.worst_path[2].arrival_ps);
         // The LUT input's arc is the routed one, and so is the flop input's
-        // (G166): 500 ps routed plus two slices of distance, never the
-        // unknown-route price.
+        // (G166): 500 ps routed plus an eighth (AX has no site-pin delay),
+        // never the unknown-route price.
         assert_eq!(to_lut - lut_wire, LUT_XMUX_PS, "{:?}", a.worst_path);
-        assert_eq!(to_ff, 500 + net_extra_ps(2), "{:?}", a.worst_path);
+        assert_eq!(to_ff, 500 + net_extra_ps(500, 0), "{:?}", a.worst_path);
         assert_ne!(to_ff, UNKNOWN_ROUTE_PS, "{:?}", a.worst_path);
         assert_eq!(a.endpoints, 2, "{:?}", a.worst_path);
-        // The carry step is S->CO0 on carry bit 0 (column 4), not S->O0:
-        // this path leaves the chain on its carry output, so it pays
-        // CARRY_S_PS[0][4] (340 ps from the SDF). It used to pay
-        // CARRY_S_PS[0][0], the O0 arc, because every tap was timed with one
-        // column; see `carry_arcs_are_per_bit` (G91).
-        let via_carry = FF_CKQ_PS + SITE_INTERNAL_PS + CARRY_S_PS[0][4] + lut_wire + LUT_XMUX_PS + to_ff;
+        // The carry step is S0->O0: l1 reads o0, the chain's sum output, so
+        // it pays CARRY_S_PS[0][0]. G100: every tap was once timed with the
+        // CO column (S0->CO0 here, CARRY_S_PS[0][4]) because sum and carry
+        // taps share `Some(i)` in carry_by_net; see `carry_arcs_are_per_bit`.
+        let via_carry = FF_CKQ_PS + SITE_INTERNAL_PS + CARRY_S_PS[0][0] + lut_wire + LUT_XMUX_PS + to_ff;
         // Within 12 ps of the constant sum: the residue is open (see above).
-        // G92: the clock side is now the vendor's three terms
-        // (uncertainty + pessimism + skew), not MARGIN_PS plus the whole
+        // G92/G100: the clock side is uncertainty plus the worst skew (the
+        // pessimism removal is inside the skew), not MARGIN_PS plus the whole
         // clock network delay.
         let clk = clock_terms_ps("clk");
         let pred = 10_000 - (FF_SETUP_PS + clk + via_carry) as i64;
@@ -1996,7 +2034,7 @@ mod tests {
         r.placed.packed.ffs.retain(|f| f.name != "f1");
         let a = analyze_clocks(&r, &|_| Some(10_000)).unwrap();
         assert_eq!(a.endpoints, 1, "{:?}", a.worst_path);
-        assert_eq!((FF_CKQ_PS, LUT_PS, LUT_SECOND_PS, LUT_XMUX_PS, MARGIN_PS, CLOCK_TREE_PS, net_extra_ps(0), net_extra_ps(13), net_extra_ps(40)), (456, 124, 299, 299, 235, 973, 130, 1365, 1365));
+        assert_eq!((FF_CKQ_PS, LUT_PS, LUT_SECOND_PS, LUT_XMUX_PS, MARGIN_PS, CLOCK_TREE_PS), (456, 124, 299, 299, 235, 973));
     }
 
     /// A LUT whose path enters on a pin that is not the LUT's last arrival pays
@@ -2050,7 +2088,6 @@ mod tests {
         // source's placement gives it: `LUT_PS` from the same slice,
         // `LUT_XMUX_PS` from another.
         let launch = (FF_SETUP_PS + MARGIN_PS + CLOCK_TREE_PS) as i64;
-        let out = 300 + net_extra_ps(3) + 300;
         let mk = |l_x: i32, src: crate::place::PlacedFf, net: &str| {
             let mut r = Routed7::default();
             let p = &mut r.placed;
@@ -2066,7 +2103,7 @@ mod tests {
             ];
             let _ = src;
             for (n, site) in [("n1", "SLICE_X6Y0"), ("n2", "SLICE_X8Y0")] {
-                r.load_delays.insert((n.into(), site.into(), "A2".into()), net_extra_ps(1));
+                r.load_delays.insert((n.into(), site.into(), "A2".into()), 225);
             }
             r
         };
@@ -2106,36 +2143,87 @@ mod tests {
         let a = analyze(&routed, 10_000).unwrap();
         let h = &a.hold;
         assert_eq!(h.endpoints, 2, "pa is a pad: a's D is not timed");
-        // A routed connection one site long at the fast corner: the router's
-        // delay plus the measured wire correction, both scaled by the
-        // vendor's 0.452 corner ratio (G101; this used to be the LUT's
-        // 45/124, which understated every hold delay).
-        let wire = |routed_ps: u32| fast_ps(routed_ps + net_extra_ps(1)) as i64;
-        // a -> b: 99 + (248 + 225)*452/1000 = 313 against the vendor's real
-        // hold of 356 ps (G90: it was 181, and 313 beat that). A flop feeding
-        // a flop one site away violates hold by 44 ps, which is what the
-        // vendor's own numbers say.
+        // A routed connection at the fast corner: the router's delay plus the
+        // G124 correction (an eighth of it; AX has no site-pin delay), both
+        // scaled by the vendor's 0.452 corner ratio (G101; this used to be
+        // the LUT's 45/124, which understated every hold delay).
+        let wire = |routed_ps: u32| fast_ps(routed_ps + net_extra_ps(routed_ps, 0)) as i64;
+        // a -> b: 99 + (248 + 31)*452/1000 = 225 against the vendor's
+        // fast-corner D hold of at most 134 ps (G101): holds by 91 ps.
         assert_eq!(h.whs_ps, FF_CKQ_MIN_PS as i64 + wire(248) - FF_HOLD_PS as i64, "{:?}", h.worst_path);
         assert!(h.worst_path.first().unwrap().what.starts_with("a (flop Q"), "{:?}", h.worst_path);
-        assert_eq!((h.failing_endpoints, h.ths_ps), (1, h.whs_ps));
-        // Through the LUT, the faster input (qb, 45 ps of wire) wins.
+        assert!(h.whs_ps > 0, "a routed flop-to-flop hop holds: {}", h.whs_ps);
+        assert_eq!((h.failing_endpoints, h.ths_ps), (0, 0));
+        // With no pip delay nothing is left of the wire: 99 against 134 ps,
+        // a violation, which is what a flop feeding a flop with only a bare
+        // wire between them is.
         let mut slow = routed.clone();
         slow.load_delays.insert(("qa".into(), "SLICE_X1Y0".into(), "AX".into()), 0);
         let h = analyze(&slow, 10_000).unwrap().hold;
-        // With no pip delay only the correction is left: 99 + 225*452/1000
-        // = 200, against the vendor's real hold of 356 ps (G90; it was 181,
-        // and 200 beat that). So this path violates hold by 156 ps, which is
-        // what the vendor's data says about a flop feeding a flop across one
-        // site with only a wire between them.
         assert_eq!(h.whs_ps, FF_CKQ_MIN_PS as i64 + wire(0) - FF_HOLD_PS as i64);
         assert!(h.whs_ps < 0, "a bare wire between two flops is a real hold risk: {}", h.whs_ps);
         assert_eq!((h.failing_endpoints, h.ths_ps), (1, h.whs_ps));
-        // c's D through the LUT: 99 + 45 + 45 + 45 = 234 ps of fast-corner
-        // delay against the vendor's 356 ps hold. One fast LUT is no longer
-        // enough to make a flop-to-flop path hold (G90); before this it beat
-        // a 181 ps hold and looked safe.
+        // c's D through the LUT (the faster input, qb): 99 + 45 + 45 + 45 =
+        // 234 ps of fast-corner delay, which covers the 134 ps hold.
         let c_path = 99 + 45 + LUT_MIN_PS as i64 + 45 - FF_HOLD_PS as i64;
-        assert!(c_path < 0, "one fast LUT does not cover the real hold time: {c_path}");
+        assert!(c_path > 0, "one fast LUT covers the fast-corner hold: {c_path}");
+    }
+
+    /// G100: a flop whose D comes from its own slice's LUT pays no setup; the
+    /// vendor reports a credit there (p99 -13 ps over 8,085 paths). Through
+    /// the bypass pin it pays the per-BEL value (vendor p95 271 ps). Same LUT,
+    /// same slice, the flop on the LUT's letter or on another: the slacks
+    /// differ by the bypass setup less the in-slice delay the local path pays.
+    #[test]
+    fn d_setup_depends_on_where_d_comes_from() {
+        let ff = |name: &str, d: &str, q: &str| crate::pack::PackedFf {
+            name: name.into(), d_net: d.into(), q_net: q.into(), clk_net: "clk".into(),
+            ce_net: None, sr_net: None, init: false, srval: false, sr_async: false,
+        };
+        let mk = |bel: &str| {
+            let mut r = Routed7::default();
+            let p = &mut r.placed;
+            p.packed.ffs = vec![ff("f0", "x", "q0"), ff("f1", "n", "q1")];
+            p.ffs = vec![
+                crate::place::PlacedFf { name: "f0".into(), tile: "CLBLL_L_X0Y0".into(), site: "SLICE_X0Y0".into(), bel: "AFF".into() },
+                crate::place::PlacedFf { name: "f1".into(), tile: "CLBLL_L_X4Y0".into(), site: "SLICE_X4Y0".into(), bel: bel.into() },
+            ];
+            p.packed.luts = vec![crate::pack::PackedLut { name: "l".into(), init: 2, input_nets: [Some("q0".into()), None, None, None, None, None], output_net: "n".into() }];
+            p.luts = vec![crate::place::PlacedLut { name: "l".into(), init: 2, tile: "CLBLL_L_X4Y0".into(), site: "SLICE_X4Y0".into(), bel: "A6LUT".into() }];
+            r.load_delays.insert(("q0".into(), "SLICE_X4Y0".into(), "A1".into()), 500);
+            r.load_delays.insert(("n".into(), "SLICE_X4Y0".into(), "BX".into()), 0);
+            r
+        };
+        let local = mk("AFF");
+        assert!(matches!(crate::place::ff_d_source(&local.placed.ffs[1], &local.placed), crate::place::FfDSource::LutO6));
+        let bypass = mk("BFF");
+        assert!(matches!(crate::place::ff_d_source(&bypass.placed.ffs[1], &bypass.placed), crate::place::FfDSource::Bypass));
+        let (l, b) = (analyze_clocks(&local, &|_| Some(10_000)).unwrap(), analyze_clocks(&bypass, &|_| Some(10_000)).unwrap());
+        assert_eq!(FF_SETUP_LOCAL_LUT_PS, 0);
+        assert_eq!(l.wns_ps - b.wns_ps, ff_setup_ps("BFF") as i64 - SITE_INTERNAL_PS as i64, "local {:?} / bypass {:?}", l.worst_path, b.worst_path);
+    }
+
+    /// G124 guard: a routed connection costs its pip sum, an eighth more, and
+    /// the load's site-pin delay, not a charge by distance. On Vivado's own
+    /// routes this was pessimistic at the median on every one of six designs;
+    /// a ~10-pip long-line hop (2,000 ps of pips) must stay near Vivado's
+    /// 2.4-2.6 ns, not the 3.4 ns the old flat 1,365 ps past 13 slices gave,
+    /// and a short hop into A1 must keep A1's 540 ps pin delay.
+    #[test]
+    fn net_extra_is_priced_by_wires_and_pin_not_distance() {
+        assert_eq!(LUT_PIN_PS, [540, 520, 377, 317, 137, 22]);
+        assert_eq!((site_pin_ps("SLICE_X3Y4", "A1"), site_pin_ps("SLICE_X3Y4", "D6"), site_pin_ps("SLICE_X3Y4", "C3")), (540, 22, 377));
+        // Not LUT inputs: bypass, clock enable, a DSP data bit, a block RAM address.
+        for (site, pin) in [("SLICE_X3Y4", "AX"), ("SLICE_X3Y4", "CE"), ("DSP48_X0Y0", "A1"), ("RAMB36_X0Y0", "ADDRARDADDR3")] {
+            assert_eq!(site_pin_ps(site, pin), 0, "{site}.{pin}");
+        }
+        assert_eq!((net_extra_ps(0, 0), net_extra_ps(800, 0), net_extra_ps(800, 540)), (0, 100, 640));
+        let long_line = 2_000 + net_extra_ps(2_000, site_pin_ps("SLICE_X0Y0", "A3"));
+        assert!((2_400..=3_000).contains(&long_line), "long-line hop charged {long_line} ps");
+        // Monotonic in the pip sum: a longer route is never charged less.
+        for d in (0..5_000).step_by(7) {
+            assert!(d + 1 + net_extra_ps(d + 1, 0) > d + net_extra_ps(d, 0));
+        }
     }
 
     /// A PS7 port clock no flop shares is still a domain: its input is
@@ -2165,10 +2253,10 @@ mod tests {
         let period = |c: &str| (c == "clk_a").then_some(10_000);
         let a = analyze_clocks(&routed, &period).unwrap();
         // ARADDR clock-to-out 1438 + LUT input wire (unknown) + LUT + 2000 to RDATA (setup 550).
-        // The LUT is not placed, so the RDATA connection gets the median-distance extra.
-        // The launch also pays the clock terms (G92: uncertainty + pessimism
-        // + skew, not the whole clock network delay).
-        let t = 1438 + UNKNOWN_ROUTE_PS + LUT_PS + 2000 + net_extra_ps(6);
+        // RDATA is no LUT input: its connection adds only an eighth of its
+        // pips (G124). The launch also pays the clock terms (G92: uncertainty
+        // + pessimism + skew, not the whole clock network delay).
+        let t = 1438 + UNKNOWN_ROUTE_PS + LUT_PS + 2000 + net_extra_ps(2000, 0);
         let clk = clock_terms_ps("clk_a");
         assert_eq!((a.endpoints, a.wns_ps), (1, 10_000 - 550 - clk as i64 - t as i64), "{:?}", a.worst_path);
         let mut into_ff = routed.clone();

@@ -86,7 +86,7 @@ fn main() {
     for (net, site, pin) in keys {
         let pips = routed.load_delays[&(net.clone(), site.clone(), pin.clone())];
         let d = drv_site.get(net.as_str()).copied().unwrap_or("?");
-        let extra = helion_xilinx7::timing::net_extra_for(Some(d), &site);
+        let extra = helion_xilinx7::timing::net_extra_for(pips, &site, &pin);
         rows.push(format!("{net}\t{site}\t{pin}\t{}\t{pips}\t{d}", pips as u64 + extra as u64));
     }
     std::fs::write(format!("{prefix}.tsv"), rows.join("\n") + "\n").expect("write tsv");
