@@ -134,6 +134,23 @@ fn lut_function(lut: &PackedLut, a6: Option<bool>) -> (Vec<usize>, u64) {
     (pins, init)
 }
 
+/// Whether a `k`-input INIT depends on its input `j`.
+fn lut_reads(init: u64, k: usize, j: usize) -> bool {
+    (0..1u64 << k).any(|a| a & (1 << j) == 0 && (init >> a) & 1 != (init >> (a | 1 << j)) & 1)
+}
+
+/// `(pins, init)` cut down to the pins in `keep`; every dropped pin must be
+/// one the INIT does not read (it is read at 0).
+fn restrict(pins: &[usize], init: u64, keep: &[usize]) -> (Vec<usize>, u64) {
+    let pos: Vec<usize> = keep.iter().map(|q| pins.iter().position(|p| p == q).expect("kept pin")).collect();
+    let mut out = 0u64;
+    for a in 0..1u64 << pos.len() {
+        let old = pos.iter().enumerate().fold(0u64, |acc, (j, &p)| acc | ((a >> j) & 1) << p);
+        out |= ((init >> old) & 1) << a;
+    }
+    (keep.to_vec(), out)
+}
+
 struct Out {
     names: Names,
     /// Raw nets some exported cell drives.
@@ -319,8 +336,21 @@ pub fn export(
         } else {
             vec![(l.name.clone(), None, l.output_net.clone(), bel.map(str::to_string))]
         };
-        for (cell, a6, out_net, bel) in halves {
-            let (pins, init) = lut_function(l, a6);
+        // A LUT6_2's halves share A1-A5, but each half is a cell of its own:
+        // a half lists only the pins its function reads, or Vivado times
+        // arcs that do not exist (the O5 half carried every O6 pin, 645 fake
+        // inputs on the Ibex SoC). A pin neither half reads stays on O6,
+        // where it was routed.
+        let funcs: Vec<(Vec<usize>, u64)> = halves.iter().map(|h| lut_function(l, h.1)).collect();
+        let used: Vec<Vec<usize>> = funcs.iter().map(|(p, i)| p.iter().enumerate().filter(|&(j, _)| lut_reads(*i, p.len(), j)).map(|(_, &q)| q).collect()).collect();
+        for (h, (cell, _, out_net, bel)) in halves.into_iter().enumerate() {
+            let (pins, init) = if funcs.len() == 2 {
+                let other = &used[1 - h];
+                let keep: Vec<usize> = funcs[h].0.iter().copied().filter(|q| used[h].contains(q) || (h == 0 && !other.contains(q))).collect();
+                restrict(&funcs[h].0, funcs[h].1, &keep)
+            } else {
+                funcs[h].clone()
+            };
             let y = o.wire(&out_net);
             if pins.is_empty() {
                 // A constant: Vivado ties it off; there is no cell to place.
@@ -911,10 +941,24 @@ mod tests {
         };
         let nets = [None, Some("1"), Some("0"), Some("x")];
         for _ in 0..2000 {
-            let init = rnd();
+            let mut init = rnd();
+            // Make some LUTs ignore an input, so `restrict` has one to drop.
+            if rnd() % 2 == 0 {
+                let j = (rnd() % 6) as u32;
+                let low: u64 = (0..64u32).filter(|a| a & (1 << j) == 0).fold(0, |m, a| m | 1 << a);
+                init = (init & low) | (init & low) << (1u32 << j);
+            }
             let ins: [Option<&str>; 6] = std::array::from_fn(|_| nets[(rnd() % 4) as usize]);
             let l = lut(init, ins, "y");
             let (pins, f) = lut_function(&l, None);
+            // Cut to the pins it reads, it is still the same function.
+            let used: Vec<usize> = pins.iter().enumerate().filter(|&(j, _)| lut_reads(f, pins.len(), j)).map(|(_, &q)| q).collect();
+            let (rp, rf) = restrict(&pins, f, &used);
+            for a in 0..64u64 {
+                let k = pins.iter().enumerate().fold(0u64, |acc, (j, &p)| acc | ((a >> p) & 1) << j);
+                let r = rp.iter().enumerate().fold(0u64, |acc, (j, &p)| acc | ((a >> p) & 1) << j);
+                assert_eq!((f >> k) & 1, (rf >> r) & 1, "restrict: init {init:x} ins {ins:?} addr {a}");
+            }
             for a in 0..64u64 {
                 let phys = (0..6).fold(0u64, |acc, i| {
                     let bit = match ins[i] {
@@ -990,7 +1034,8 @@ mod tests {
         let f = export(&d, &placed, &ports, "create_clock -period 10 [get_ports clk]\nset_false_path -to [get_cells x]\nset_property PACKAGE_PIN T22 [get_ports {led[7]}]\nset_property IOSTANDARD LVCMOS33 [get_ports {a led*}]\n", "t", "xc7z020clg484-1", "t").unwrap();
         let v = &f.verilog;
         assert!(v.contains("LUT2 #(.INIT(4'h6)) s0_lut (.O(s0), .I0(a_1), .I1(q))"), "{v}");
-        assert!(v.contains("LUT2 #(.INIT(4'ha)) s0_lut__lut5 (.O(s0_lut__o5), .I0(a_1), .I1(q))"), "{v}");
+        // The O5 half reads only A1: it lists A1 alone, not the O6 half's A2.
+        assert!(v.contains("LUT1 #(.INIT(2'h2)) s0_lut__lut5 (.O(s0_lut__o5), .I0(a_1))"), "{v}");
         assert!(v.contains(".DI({1'b0, 1'b0, 1'b0, s0_lut__o5})"), "{v}");
         assert!(v.contains("FDCE #(.INIT(1'b0), .IS_C_INVERTED(1'b1)) q_reg (.C(clk_bufg), .CE(1'b1), .CLR(a_1)"), "{v}");
         assert!(v.contains("IBUF ib_a (.I(a), .O(a_1))") && v.contains("OBUF ob_y (.I(q), .O(y))"), "{v}");
@@ -1000,6 +1045,7 @@ mod tests {
         for want in [
             "set_property BEL B5LUT [get_cells s0_lut__lut5]",
             "set_property LOCK_PINS {I0:A1 I1:A2} [get_cells s0_lut]",
+            "set_property LOCK_PINS {I0:A1} [get_cells s0_lut__lut5]",
             "set_property BEL BFF [get_cells q_reg]\nset_property LOC SLICE_X1Y1 [get_cells q_reg]",
             "set_property BEL CARRY4 [get_cells c0]",
             "# dropped: set_false_path -to [get_cells x]",
