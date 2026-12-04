@@ -589,7 +589,8 @@ pub fn export(
         for (r, v) in &b.initp_rows {
             params.push(p(&format!("INITP_{r:02X}"), hex(v)));
         }
-        ir_instance(&mut o, &cell_pins, prim, &b.name, params, &[])?;
+        let clocks: Vec<(&str, &str)> = b.pins.iter().filter(|(pin, _, _)| pin.starts_with("CLK") || pin.starts_with("REGCLK")).map(|(pin, n, _)| (pin.as_str(), n.as_str())).collect();
+        ir_instance(&mut o, &cell_pins, prim, &b.name, params, &[], &clocks)?;
         let id = o.cell(&b.name);
         o.fix(&id, pb.map(|x| x.site.as_str()), None);
     }
@@ -624,7 +625,8 @@ pub fn export(
         ];
         // Modes Helion holds as cell configuration are constant pins.
         let consts = [("OPMODE", 7, d.opmode as u64), ("ALUMODE", 4, d.alumode as u64), ("INMODE", 5, d.inmode as u64)];
-        ir_instance(&mut o, &cell_pins, "DSP48E1", &d.name, params, &consts)?;
+        let clocks: Vec<(&str, &str)> = d.pins.iter().filter(|(pin, _, _)| pin.starts_with("CLK")).map(|(pin, n, _)| (pin.as_str(), n.as_str())).collect();
+        ir_instance(&mut o, &cell_pins, "DSP48E1", &d.name, params, &consts, &clocks)?;
         let id = o.cell(&d.name);
         o.fix(&id, pd.map(|x| x.site.as_str()), None);
     }
@@ -656,7 +658,7 @@ pub fn export(
             params.push(p(&format!("CLKOUT{i}_PHASE"), format!("{:.3}", c.clkout_phase[i])));
             params.push(p(&format!("CLKOUT{i}_DUTY_CYCLE"), format!("{:.3}", if c.clkout_duty[i] > 0.0 { c.clkout_duty[i] } else { 0.5 })));
         }
-        ir_instance(&mut o, &cell_pins, if mmcm { "MMCME2_ADV" } else { "PLLE2_ADV" }, &c.name, params, &[])?;
+        ir_instance(&mut o, &cell_pins, if mmcm { "MMCME2_ADV" } else { "PLLE2_ADV" }, &c.name, params, &[], &[])?;
         let id = o.cell(&c.name);
         o.fix(&id, pc.map(|x| x.site.as_str()), None);
     }
@@ -683,7 +685,7 @@ pub fn export(
             .flatten()
             .map(|(k, v)| (k.clone(), if v.contains('\'') { v.clone() } else { format!("{}'h{}", if r.module.starts_with("RAM32X") { 32 } else { 64 }, v.trim_start_matches("0x")) }))
             .collect();
-        ir_instance(&mut o, &cell_pins, &r.module, &r.name, params, &[])?;
+        ir_instance(&mut o, &cell_pins, &r.module, &r.name, params, &[], &[("WCLK", &r.clk), ("CLK", &r.clk)])?;
         let id = o.cell(&r.name);
         o.fix(&id, placed.lutrams.iter().find(|x| x.name == r.name).map(|x| x.site.as_str()), None);
     }
@@ -835,6 +837,10 @@ fn is_output_pin(prim: &str, pin: &str) -> bool {
 /// One instance whose pins come from the source netlist: `NAME[i]` pins
 /// gather into buses (missing input bits 0), other pins connect by name.
 /// `consts` ties whole buses the source leaves open to a constant.
+/// `clocks` are the cell's clock pins as pack left them: pack moves every
+/// clock pin of a fabric clock onto the BUFG it inserts, which the source
+/// netlist does not show (a LUT RAM exported on the unbuffered net had
+/// Vivado refuse Helion's clock route and report 2.4 ns of skew).
 fn ir_instance(
     o: &mut Out,
     cell_pins: &HashMap<String, Vec<(String, String)>>,
@@ -842,8 +848,14 @@ fn ir_instance(
     name: &str,
     params: Vec<(String, String)>,
     consts: &[(&str, usize, u64)],
+    clocks: &[(&str, &str)],
 ) -> Result<(), String> {
-    let pins = cell_pins.get(name).cloned().unwrap_or_default();
+    let mut pins = cell_pins.get(name).cloned().unwrap_or_default();
+    for (pin, net) in &mut pins {
+        if let Some((_, n)) = clocks.iter().find(|(p, _)| p == pin) {
+            *net = n.to_string();
+        }
+    }
     let mut buses: BTreeMap<String, BTreeMap<usize, String>> = BTreeMap::new();
     let mut scalars: BTreeMap<String, String> = BTreeMap::new();
     let known = buses_of(prim);
@@ -1017,11 +1029,12 @@ mod tests {
         };
         packed.iobs = vec![iob("ib_a", IobDir::In, "a"), iob("ob_y", IobDir::Out, "q"), iob("ibuf_clk", IobDir::In, "clk_ibuf")];
         // A block RAM whose source pins name bus bits without brackets.
-        packed.brams.push(crate::pack::PackedBram { name: "ram".into(), read_width_a: 18, ..Default::default() });
+        // Pack moved its clock pin from the pad's net onto the BUFG's.
+        packed.brams.push(crate::pack::PackedBram { name: "ram".into(), read_width_a: 18, pins: vec![("CLKARDCLK".into(), "clk_bufg".into(), false)], ..Default::default() });
         d.add_cell("ram", helion_ir::CellKind::Bram18e1 { read_width_a: 18, read_width_b: 18, write_width_a: 18, write_width_b: 18 });
         d.connect("q", "ram", "ADDRARDADDR13");
         d.connect("rd0", "ram", "DOADO0");
-        d.connect("clk_bufg", "ram", "CLKARDCLK");
+        d.connect("clk_ibuf", "ram", "CLKARDCLK");
         packed.bufgs.push(crate::pack::PackedBufg { name: "bufg_clk".into(), in_net: "clk_ibuf".into(), out_net: "clk_bufg".into(), ..Default::default() });
         let placed = Placed7 {
             luts: vec![PlacedLut { name: "s0_lut".into(), init: 0, tile: "T".into(), site: "SLICE_X1Y1".into(), bel: "B6LUT".into() }],
