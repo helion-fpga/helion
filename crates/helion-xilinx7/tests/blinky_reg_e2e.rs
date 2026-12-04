@@ -352,26 +352,28 @@ fn blinky_reg_carry_e2e_fasm() {
         47,
         "24 compute plus 16 pad-fill plus 3 tail-fill plus 3 transit B/C/D plus LD0 (head S0 and transit S0 have their own shapes)"
     );
-    // Head S0 is the inverted propagate (NOT Q0 on A3, golden Y39X0
-    // ALUT shape): CYINIT is const-0, so a passthrough would stick bit
-    // 0 and freeze the chain on silicon.
+    // Head S0 is the inverted propagate (NOT Q0, the golden Y39X0 ALUT
+    // function): CYINIT is const-0, so a passthrough would stick bit 0 and
+    // freeze the chain on silicon. `pack::assign_lut_pins` puts its one
+    // input on A5, the fastest pin an S LUT may use (A6 stays free), where
+    // the golden had it on A3.
     assert!(
-        fasm_text.contains("CLBLM_R_X71Y39.SLICEM_X0.ALUT.INIT[63:0] = 64'h0F0F0F0F0F0F0F0F"),
-        "head S0 NOT-I2 INIT"
+        fasm_text.contains("CLBLM_R_X71Y39.SLICEM_X0.ALUT.INIT[63:0] = 64'h0000FFFF0000FFFF"),
+        "head S0 NOT-I4 INIT"
     );
-    // Transit S0 is AND(Q1 on I3/A4, float-high A6): the same ALUT shape,
+    // Transit S0 is AND(Q1 on I4/A5, float-high A6): the same ALUT shape,
     // reading as a Q1 passthrough under float-high. G149 moved it from
     // CLBLM_R_X71Y39.SLICEL_X1 -- the sideways step between the two halves
     // of one CLB, which no cascade wire reaches -- to the site one tile up
     // the same column, CLBLM_R_X71Y40.SLICEM_X0. The encoding is unchanged;
     // only the site it lands on is now reachable.
     assert!(
-        fasm_text.contains("CLBLM_R_X71Y40.SLICEM_X0.ALUT.INIT[63:0] = 64'hFF00FF00FF00FF00"),
+        fasm_text.contains("CLBLM_R_X71Y40.SLICEM_X0.ALUT.INIT[63:0] = 64'hFFFF0000FFFF0000"),
         "transit S0 AND INIT one column step up"
     );
     // And it is not emitted at the unreachable half-slice any more.
     assert!(
-        !fasm_text.contains("CLBLM_R_X71Y39.SLICEL_X1.ALUT.INIT[63:0] = 64'hFF00FF00FF00FF00"),
+        !fasm_text.contains("CLBLM_R_X71Y39.SLICEL_X1.ALUT.INIT[63:0] = 64'hFFFF0000FFFF0000"),
         "the transit must not sit on the sideways half-slice"
     );
     // Part always-on bits from required_features.fasm: static, not
