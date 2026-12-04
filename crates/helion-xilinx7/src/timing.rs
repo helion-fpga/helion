@@ -381,38 +381,56 @@ pub const CLOCK_TREE_PS: u32 = 973;
 /// most 28 ps above the best. Every other site pin is 0-1 ps.
 pub const LUT_PIN_PS: [u32; 6] = [540, 520, 377, 317, 137, 22];
 
+/// Site-pin delay of the other slice inputs, ps: bypass `AX`..`DX`, and
+/// clock enable and set/reset. What Vivado's net delay holds beyond the pips
+/// and the fanout term on Helion's own routes (PicoRV32 and the Ibex SoC,
+/// 2026-12-04): AX..DX median 192 and 214 ps, CE 301 and 221, SR 295 on Ibex
+/// (-41 on PicoRV32's 92). They were charged nothing.
+pub const BYPASS_PIN_PS: u32 = 205;
+pub const CONTROL_PIN_PS: u32 = 260;
+/// Input pins of a DSP48 or block RAM, ps: the same residual on the Ibex
+/// SoC's DSP inputs (48 connections, median 201, p10 176).
+// shortcut: block RAM pins take the DSP figure, no block RAM was in the two designs measured; refit when a RAM design is timed on Helion's routes in Vivado.
+pub const HARD_PIN_PS: u32 = 200;
+
 /// Site-pin delay of load pin `pin` at `site`: a slice LUT input `A1`..`D6`,
-/// else 0 (a DSP's `A1` is a data bit, not a LUT input).
+/// a bypass or control input, an input of a DSP or block RAM (a DSP's `A1`
+/// is a data bit, not a LUT input), else 0.
 pub fn site_pin_ps(site: &str, pin: &str) -> u32 {
     match pin.as_bytes() {
-        [b'A'..=b'D', n @ b'1'..=b'6'] if site.starts_with("SLICE") => LUT_PIN_PS[(n - b'1') as usize],
+        _ if site.starts_with("DSP48") || site.starts_with("RAMB") => HARD_PIN_PS,
+        _ if !site.starts_with("SLICE") => 0,
+        [b'A'..=b'D', n @ b'1'..=b'6'] => LUT_PIN_PS[(n - b'1') as usize],
+        [b'A'..=b'D', b'X'] => BYPASS_PIN_PS,
+        b"CE" | b"SR" => CONTROL_PIN_PS,
         _ => 0,
     }
 }
 
-/// What the router's delay `route_ps` misses on a routed connection, ps: the
-/// load's site-pin delay (`site_pin_ps`, which the router leaves out) plus an
-/// eighth of the pip sum.
+/// What a net's load count adds to each of its connections, ps: `(loads up
+/// to, ps)`. Vivado's slow-max net delay minus the pip sum and the site-pin
+/// delay, on Helion's own routes fixed in Vivado (27,011 LUT-input
+/// connections of PicoRV32 and the Ibex SoC, cluster jobs 27025-27026):
+/// the median by load count was -48/-50 ps at one load, -43/-44 at two,
+/// -29/-25 at 3-4, -13/+5 at 5-8, +37/+29 at 9-16, +70/+95 at 17-32,
+/// +97/+133 at 33-64 and +194/+266 above. Each entry is the larger of the
+/// two, so the timer leans late: with their mean it read the Ibex SoC 0.11
+/// and 0.13 ns better than Vivado on two placements. Route length explains
+/// none of it (one or two loads: -45 to -49 ps at every length).
+pub const FANOUT_PS: [(u32, i32); 8] = [(1, -48), (2, -43), (4, -25), (8, 5), (16, 37), (32, 95), (64, 133), (u32::MAX, 266)];
+
+/// Delay of one routed connection, ps: the router's pip sum `route_ps`, the
+/// load's site-pin delay (`site_pin_ps`, which the router leaves out) and the
+/// net's fanout term.
 ///
-/// Fitted by pricing Vivado's own routes the way the router does (X-Ray pip
-/// delay + 15 ps per pip) on 66,073 sinks of six vendor builds (blinky, bram,
-/// dsp_prims, ibex, mmcm, pico; all nets): Vivado's slow-max delay is that sum
-/// plus the site-pin delay to a median 9 ps; what is left grows with fanout
-/// and path length, which the eighth covers. Every design's median error is
-/// then pessimistic (46-85 ps), and so is every fanout and length class but
-/// 65+ loads (17 ps optimistic); 23% of sinks are optimistic, p90 39 ps.
-/// The distance correction it replaces (130 + 95 per slice up to 13) was
-/// 348 ps off at the median on the same sinks, about 900 ps pessimistic past
-/// 13 slices, and 600 ps on block RAM, DSP and I/O loads.
-pub fn net_extra_ps(route_ps: u32, pin_ps: u32) -> u32 {
-    route_ps / 8 + pin_ps
-}
-/// The correction [`analyze`] adds to the router's delay `route_ps` for load
-/// pin `load_pin` on `load_site` (the extractor `examples/timing_compare.rs`
-/// reports with this, so its numbers are the timer's and cannot drift from
-/// them).
-pub fn net_extra_for(route_ps: u32, load_site: &str, load_pin: &str) -> u32 {
-    net_extra_ps(route_ps, site_pin_ps(load_site, load_pin))
+/// This replaces `route_ps * 9 / 8 + pin`. The flat eighth overcharged every
+/// low-fanout net by about 100-135 ps and undercharged the widest by about
+/// 100, so a critical path, mostly low-fanout hops, read 1.1-1.25 ns longer
+/// than Vivado times it on the same routes (Ibex SoC -0.425 against +0.713
+/// ns, PicoRV32 11.026 against 12.271 ns).
+pub fn net_ps(route_ps: u32, pin_ps: u32, fanout: u32) -> u32 {
+    let fan = FANOUT_PS.iter().find(|(up_to, _)| fanout <= *up_to).map_or(0, |f| f.1);
+    (route_ps as i32 + pin_ps as i32 + fan).max(0) as u32
 }
 
 /// Block RAM, slow corner from X-Ray's `timings/BRAM_L.sdf`: CLK -> DO
@@ -1040,13 +1058,17 @@ fn analyze_domain(routed: &Routed7, domain: &str, period_ps: u32) -> Result<Anal
     // took flop bypass pins AX..DX for LUT pins), which priced most fabric
     // connections at UNKNOWN_ROUTE_PS: the Ibex SoC's worst path was a chain
     // of 1.200 ns hops and its slack fell 8.7 ns with no change in routing.
+    let mut fanout: HashMap<&str, u32> = HashMap::new();
+    for (net, _, _) in routed.load_delays.keys() {
+        *fanout.entry(net.as_str()).or_default() += 1;
+    }
     let route = |net: &str, site: &str, pin: &str, internal: bool| -> u32 {
         // F7/F8 inputs come from the slice's own LUTs.
         if internal || pin.starts_with("F7F8_") {
             return SITE_INTERNAL_PS;
         }
         match routed.load_delays.get(&(net.to_string(), site.to_string(), pin.to_string())) {
-            Some(&d) => d + net_extra_ps(d, site_pin_ps(site, pin)),
+            Some(&d) => net_ps(d, site_pin_ps(site, pin), fanout.get(net).copied().unwrap_or(1)),
             None => UNKNOWN_ROUTE_PS,
         }
     };
@@ -1761,7 +1783,7 @@ mod tests {
     /// The arcs the vendor timer was measured to charge: a LUT input that
     /// arrives on a carry sum bit (AMUX..DMUX) costs `LUT_XMUX_PS`, one from a
     /// flop `LUT_PS`; the sum bit takes S0 -> O0 from the per-bit table; every
-    /// routed connection adds `net_extra_ps` of its pip sum and pin; flops
+    /// routed connection is `net_ps` of its pip sum, pin and fanout; flops
     /// launch at `FF_CKQ_PS`. Pins the measured values, so a "tidy-up" back
     /// to the old 303 ps clock-to-Q or one LUT delay for all inputs fails here.
     /// G91: the CARRY4 arc tables against the vendor's own SDF
@@ -2011,10 +2033,10 @@ mod tests {
         // worst_path is [launch, LUT, flop input]: indices 2 - 1 and 3 - 2.
         let (to_lut, lut_wire, to_ff) = (a.worst_path[2].arrival_ps - a.worst_path[1].arrival_ps, a.worst_path[2].wire_ps, a.worst_path[3].arrival_ps - a.worst_path[2].arrival_ps);
         // The LUT input's arc is the routed one, and so is the flop input's
-        // (G166): 500 ps routed plus an eighth (AX has no site-pin delay),
-        // never the unknown-route price.
+        // (G166): 500 ps routed plus the bypass pin and the one-load fanout
+        // term, never the unknown-route price.
         assert_eq!(to_lut - lut_wire, LUT_XMUX_PS, "{:?}", a.worst_path);
-        assert_eq!(to_ff, 500 + net_extra_ps(500, 0), "{:?}", a.worst_path);
+        assert_eq!(to_ff, net_ps(500, BYPASS_PIN_PS, 1), "{:?}", a.worst_path);
         assert_ne!(to_ff, UNKNOWN_ROUTE_PS, "{:?}", a.worst_path);
         assert_eq!(a.endpoints, 2, "{:?}", a.worst_path);
         // The carry step is S0->O0: l1 reads o0, the chain's sum output, so
@@ -2143,26 +2165,25 @@ mod tests {
         let a = analyze(&routed, 10_000).unwrap();
         let h = &a.hold;
         assert_eq!(h.endpoints, 2, "pa is a pad: a's D is not timed");
-        // A routed connection at the fast corner: the router's delay plus the
-        // G124 correction (an eighth of it; AX has no site-pin delay), both
+        // A routed connection at the fast corner: the slow-corner connection
+        // delay (pips, the bypass pin, the fanout term of qa's two loads)
         // scaled by the vendor's 0.452 corner ratio (G101; this used to be
         // the LUT's 45/124, which understated every hold delay).
-        let wire = |routed_ps: u32| fast_ps(routed_ps + net_extra_ps(routed_ps, 0)) as i64;
-        // a -> b: 99 + (248 + 31)*452/1000 = 225 against the vendor's
-        // fast-corner D hold of at most 134 ps (G101): holds by 91 ps.
+        let wire = |routed_ps: u32| fast_ps(net_ps(routed_ps, BYPASS_PIN_PS, 2)) as i64;
+        // a -> b against the vendor's fast-corner D hold of at most 134 ps
+        // (G101): it holds.
         assert_eq!(h.whs_ps, FF_CKQ_MIN_PS as i64 + wire(248) - FF_HOLD_PS as i64, "{:?}", h.worst_path);
         assert!(h.worst_path.first().unwrap().what.starts_with("a (flop Q"), "{:?}", h.worst_path);
         assert!(h.whs_ps > 0, "a routed flop-to-flop hop holds: {}", h.whs_ps);
         assert_eq!((h.failing_endpoints, h.ths_ps), (0, 0));
-        // With no pip delay nothing is left of the wire: 99 against 134 ps,
-        // a violation, which is what a flop feeding a flop with only a bare
-        // wire between them is.
+        // With no pip delay only the pin is left of the wire: less margin,
+        // and it is the worst hold path of the design.
+        let routed_whs = h.whs_ps;
         let mut slow = routed.clone();
         slow.load_delays.insert(("qa".into(), "SLICE_X1Y0".into(), "AX".into()), 0);
         let h = analyze(&slow, 10_000).unwrap().hold;
         assert_eq!(h.whs_ps, FF_CKQ_MIN_PS as i64 + wire(0) - FF_HOLD_PS as i64);
-        assert!(h.whs_ps < 0, "a bare wire between two flops is a real hold risk: {}", h.whs_ps);
-        assert_eq!((h.failing_endpoints, h.ths_ps), (1, h.whs_ps));
+        assert!(h.whs_ps < routed_whs, "a bare wire leaves less hold margin: {} against {routed_whs}", h.whs_ps);
         // c's D through the LUT (the faster input, qb): 99 + 45 + 45 + 45 =
         // 234 ps of fast-corner delay, which covers the 134 ps hold.
         let c_path = 99 + 45 + LUT_MIN_PS as i64 + 45 - FF_HOLD_PS as i64;
@@ -2200,29 +2221,40 @@ mod tests {
         assert!(matches!(crate::place::ff_d_source(&bypass.placed.ffs[1], &bypass.placed), crate::place::FfDSource::Bypass));
         let (l, b) = (analyze_clocks(&local, &|_| Some(10_000)).unwrap(), analyze_clocks(&bypass, &|_| Some(10_000)).unwrap());
         assert_eq!(FF_SETUP_LOCAL_LUT_PS, 0);
-        assert_eq!(l.wns_ps - b.wns_ps, ff_setup_ps("BFF") as i64 - SITE_INTERNAL_PS as i64, "local {:?} / bypass {:?}", l.worst_path, b.worst_path);
+        // The bypass path also pays its connection (no pips here: the bypass
+        // pin and the one-load fanout term).
+        assert_eq!(l.wns_ps - b.wns_ps, ff_setup_ps("BFF") as i64 + net_ps(0, BYPASS_PIN_PS, 1) as i64 - SITE_INTERNAL_PS as i64, "local {:?} / bypass {:?}", l.worst_path, b.worst_path);
     }
 
-    /// G124 guard: a routed connection costs its pip sum, an eighth more, and
+    /// G124 guard: a routed connection costs its pip sum, its fanout term, and
     /// the load's site-pin delay, not a charge by distance. On Vivado's own
     /// routes this was pessimistic at the median on every one of six designs;
     /// a ~10-pip long-line hop (2,000 ps of pips) must stay near Vivado's
     /// 2.4-2.6 ns, not the 3.4 ns the old flat 1,365 ps past 13 slices gave,
     /// and a short hop into A1 must keep A1's 540 ps pin delay.
     #[test]
-    fn net_extra_is_priced_by_wires_and_pin_not_distance() {
+    fn a_connection_is_priced_by_wires_pin_and_fanout() {
         assert_eq!(LUT_PIN_PS, [540, 520, 377, 317, 137, 22]);
         assert_eq!((site_pin_ps("SLICE_X3Y4", "A1"), site_pin_ps("SLICE_X3Y4", "D6"), site_pin_ps("SLICE_X3Y4", "C3")), (540, 22, 377));
-        // Not LUT inputs: bypass, clock enable, a DSP data bit, a block RAM address.
-        for (site, pin) in [("SLICE_X3Y4", "AX"), ("SLICE_X3Y4", "CE"), ("DSP48_X0Y0", "A1"), ("RAMB36_X0Y0", "ADDRARDADDR3")] {
-            assert_eq!(site_pin_ps(site, pin), 0, "{site}.{pin}");
+        // Bypass and control inputs have their own pin delay (they were
+        // charged nothing), and so do DSP and block RAM inputs, whatever
+        // their name; a pad or PS7 pin has none.
+        assert_eq!((site_pin_ps("SLICE_X3Y4", "AX"), site_pin_ps("SLICE_X3Y4", "CE"), site_pin_ps("SLICE_X3Y4", "SR")), (BYPASS_PIN_PS, CONTROL_PIN_PS, CONTROL_PIN_PS));
+        for (site, pin) in [("DSP48_X0Y0", "A1"), ("RAMB36_X0Y0", "ADDRARDADDR3"), ("DSP48_X0Y0", "CE")] {
+            assert_eq!(site_pin_ps(site, pin), HARD_PIN_PS, "{site}.{pin}");
         }
-        assert_eq!((net_extra_ps(0, 0), net_extra_ps(800, 0), net_extra_ps(800, 540)), (0, 100, 640));
-        let long_line = 2_000 + net_extra_ps(2_000, site_pin_ps("SLICE_X0Y0", "A3"));
-        assert!((2_400..=3_000).contains(&long_line), "long-line hop charged {long_line} ps");
-        // Monotonic in the pip sum: a longer route is never charged less.
-        for d in (0..5_000).step_by(7) {
-            assert!(d + 1 + net_extra_ps(d + 1, 0) > d + net_extra_ps(d, 0));
+        assert_eq!((site_pin_ps("IOB_X0Y0", "O"), site_pin_ps("PS7_X0Y0", "MAXIGP0RDATA0")), (0, 0));
+        // Pips, pin and the fanout term: a one-load net is charged less than
+        // its pips and pin, the widest net 266 ps more, never below zero.
+        assert_eq!((net_ps(0, 0, 1), net_ps(800, 0, 1), net_ps(800, 540, 1), net_ps(800, 540, 100)), (0, 752, 1292, 1606));
+        let long_line = net_ps(2_000, site_pin_ps("SLICE_X0Y0", "A3"), 1);
+        assert!((2_300..=3_000).contains(&long_line), "long-line hop charged {long_line} ps");
+        // A longer route is never charged less, nor is a wider net.
+        for d in (60..5_000).step_by(7) {
+            assert!(net_ps(d + 1, 0, 3) > net_ps(d, 0, 3));
+        }
+        for f in 1..200 {
+            assert!(net_ps(700, 22, f + 1) >= net_ps(700, 22, f), "fanout {f}");
         }
     }
 
@@ -2253,10 +2285,10 @@ mod tests {
         let period = |c: &str| (c == "clk_a").then_some(10_000);
         let a = analyze_clocks(&routed, &period).unwrap();
         // ARADDR clock-to-out 1438 + LUT input wire (unknown) + LUT + 2000 to RDATA (setup 550).
-        // RDATA is no LUT input: its connection adds only an eighth of its
-        // pips (G124). The launch also pays the clock terms (G92: uncertainty
+        // RDATA is no slice input: its connection is its pips and the
+        // one-load fanout term (G124). The launch also pays the clock terms (G92: uncertainty
         // + pessimism + skew, not the whole clock network delay).
-        let t = 1438 + UNKNOWN_ROUTE_PS + LUT_PS + 2000 + net_extra_ps(2000, 0);
+        let t = 1438 + UNKNOWN_ROUTE_PS + LUT_PS + net_ps(2000, 0, 1);
         let clk = clock_terms_ps("clk_a");
         assert_eq!((a.endpoints, a.wns_ps), (1, 10_000 - 550 - clk as i64 - t as i64), "{:?}", a.worst_path);
         let mut into_ff = routed.clone();

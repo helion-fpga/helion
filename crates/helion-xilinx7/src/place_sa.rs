@@ -74,9 +74,10 @@ const TIMING_EXP: i32 = 4;
 /// That is the router's own delay (pip delays only: least-squares fit
 /// 517 + 23 ps per slice over 6,352 routed PicoRV32 loads; the slope is
 /// rounded up to 30 so a tile column never costs under 60 ps, see below) plus the
-/// timer's `net_extra_ps` of it, the part the pips miss, so the placer and the
-/// timer agree on which paths are critical. The placer does not know the load
-/// pin, so it takes `PIN_PS`, the mean site-pin delay over routed loads.
+/// an eighth of it and a pin delay, for what the pips miss. The placer knows
+/// neither the load pin nor the final fanout, so it takes `PIN_PS`, the mean
+/// site-pin delay over routed loads, and a flat eighth where the timer has a
+/// fanout term (`timing::net_ps`).
 /// Distance is counted in slices: a tile column holds two slice columns, a
 /// tile row one slice row.
 ///
@@ -88,7 +89,7 @@ const TIMING_EXP: i32 = 4;
 pub fn wire_ps(dx: i32, dy: i32) -> i64 {
     let d = 2 * dx.unsigned_abs() + dy.unsigned_abs();
     let route = WIRE_BASE_PS + WIRE_SLICE_PS * d as i64;
-    route + crate::timing::net_extra_ps(route as u32, PIN_PS) as i64
+    route + route / 8 + PIN_PS as i64
 }
 const WIRE_BASE_PS: i64 = 517;
 const WIRE_SLICE_PS: i64 = 30;
@@ -1213,7 +1214,7 @@ mod tests {
     /// routing, and monotonic in distance.
     #[test]
     fn wire_model_matches_the_timer_and_stays_above_the_routing_cliff() {
-        assert_eq!(wire_ps(0, 0), 517 + crate::timing::net_extra_ps(517, PIN_PS) as i64);
+        assert_eq!(wire_ps(0, 0), 517 + 517 / 8 + PIN_PS as i64);
         assert_eq!(wire_ps(3, 4) - wire_ps(0, 0), (517 + 300) * 9 / 8 - 517 * 9 / 8, "3 tile columns + 4 rows = 10 slices");
         for d in 0..64 {
             assert!(wire_ps(d + 1, 0) - wire_ps(d, 0) >= 60, "per-tile slope under the routing cliff at {d}");

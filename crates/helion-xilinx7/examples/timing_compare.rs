@@ -41,13 +41,13 @@ fn main() {
     let mut log = |l: &str| eprintln!("{l}");
     let built = helion_xilinx7::xdc_flow::run(
         srcs,
-        &xdc_text,
+        xdc,
         bit,
         Some(top),
         ignore,
         "v2",
         "xc7z020clg484-1",
-        Some((prefix.clone(), true)),
+        Some((prefix.clone(), false)),
         &mut log,
     )
     .expect("build")
@@ -83,11 +83,15 @@ fn main() {
     let mut rows: Vec<String> = vec!["net\tsite\tpin\tps\tpips_ps\tdrv_site".into()];
     let mut keys: Vec<_> = routed.load_delays.keys().cloned().collect();
     keys.sort();
-    for (net, site, pin) in keys {
+    let mut fanout: HashMap<&str, u32> = HashMap::new();
+    for (net, _, _) in &keys {
+        *fanout.entry(net.as_str()).or_default() += 1;
+    }
+    for (net, site, pin) in &keys {
         let pips = routed.load_delays[&(net.clone(), site.clone(), pin.clone())];
         let d = drv_site.get(net.as_str()).copied().unwrap_or("?");
-        let extra = helion_xilinx7::timing::net_extra_for(pips, &site, &pin);
-        rows.push(format!("{net}\t{site}\t{pin}\t{}\t{pips}\t{d}", pips as u64 + extra as u64));
+        let ps = helion_xilinx7::timing::net_ps(pips, helion_xilinx7::timing::site_pin_ps(site, pin), fanout[net.as_str()]);
+        rows.push(format!("{net}\t{site}\t{pin}\t{ps}\t{pips}\t{d}"));
     }
     std::fs::write(format!("{prefix}.tsv"), rows.join("\n") + "\n").expect("write tsv");
     let period = (built.period_ns * 1000.0).round() as u32;
