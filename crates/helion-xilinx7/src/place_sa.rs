@@ -968,21 +968,23 @@ pub fn refine(out: &mut Placed7, device: &dyn DeviceQuery) {
             Loc::At(..) => unreachable!("criticality resolves fixed points itself"),
         };
         let (conn, _) = g.criticality(&site_of, &|s: usize| (sites[s].2, sites[s].3));
-        // G71: keep each connection's own criticality for the router, not just
-        // the net's worst. A site identifies a connection's sink; `Loc::At`
-        // (a fixed point such as a pad or block pin) has no slice, so those
-        // connections stay on the per-net value.
+        // G71: keep each connection's own criticality, not just the net's
+        // worst, for the router and for the LUT pin order. A slice site
+        // identifies a connection's sink; `Loc::At` (a fixed point such as a
+        // pad or block pin) has no slice, so those stay on the per-net value.
         for ((net, to), c) in g.conns().iter().zip(&conn) {
             let name = g.names[*net as usize].clone();
             let e = net_crit.entry(name.clone()).or_insert(0.0);
             *e = e.max(*c as f32);
-            if let Loc::Site(s) = to {
-                // `sites` is (tile, site name, x, y): key on the site name,
-                // which is what the router's endpoints carry.
-                let site = sites[*s].1.clone();
-                let e = out.sink_crit.entry((name, site)).or_insert(0.0);
-                *e = e.max(*c as f32);
-            }
+            let s = match to {
+                Loc::Site(s) => *s,
+                Loc::Unit(u) => pos[*u as usize] / 4,
+                Loc::At(..) => continue,
+            };
+            // `sites` is (tile, site name, x, y): key on the site name,
+            // which is what the router's endpoints carry.
+            let e = out.sink_crit.entry((name, sites[s].1.clone())).or_insert(0.0);
+            *e = e.max(*c as f32);
         }
     }
     if debug {

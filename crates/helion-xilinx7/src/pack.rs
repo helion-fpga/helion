@@ -1071,9 +1071,9 @@ fn pack_iobuf(
 /// LUT whose xCY0 DI is O5) keeps A6 unconnected, reading 1.
 fn assign_lut_pins(packed: &mut Packed7) {
     use std::collections::HashMap;
-    // shortcut: criticality is logic depth from pack (LUT, carry and wide-mux
-    // levels), not post-placement slack; RAM, DSP and flop outputs count as
-    // depth 0. Upgrade with a timed re-pin before routing.
+    // Logic depth from pack (LUT, carry and wide-mux levels; RAM, DSP and
+    // flop outputs count as depth 0) stands in for slack here; placement
+    // re-pins by the criticality it measures (`place::repin_by_criticality`).
     let mut cells: Vec<(Vec<&str>, Vec<&str>)> = Vec::new(); // (input nets, output nets)
     for l in &packed.luts {
         let outs = std::iter::once(l.output_net.as_str()).chain(packed.lut62_o5.get(&l.name).map(|s| s.as_str())).collect();
@@ -1107,21 +1107,32 @@ fn assign_lut_pins(packed: &mut Packed7) {
         }
     }
     let net_depth = |x: &str| drv.get(x).map_or(0, |&j| depth[j] + 1);
+    let plans = plan_lut_pins(packed, &|_, x| net_depth(x) as u64);
+    apply_lut_pins(packed, plans);
+}
+
+/// For every LUT that may be re-pinned: (index, its connected pins sorted
+/// by `rank` of the net on each, lowest first, and how many pins it may
+/// use). The highest rank ends on the fastest pin.
+pub(crate) fn plan_lut_pins(packed: &Packed7, rank: &dyn Fn(&PackedLut, &str) -> u64) -> Vec<(usize, Vec<usize>, usize)> {
     let s_nets: HashSet<&str> = packed.carries.iter().flat_map(|c| c.s_nets.iter().flatten()).map(|s| s.as_str()).collect();
-    let plans: Vec<(usize, Vec<usize>, usize)> = packed
+    packed
         .luts
         .iter()
         .enumerate()
         .map(|(i, l)| {
             let free = if packed.dual_luts.contains(&l.name) || s_nets.contains(l.output_net.as_str()) { 5 } else { 6 };
             let mut order: Vec<usize> = (0..6).filter(|&p| l.input_nets[p].is_some()).collect();
-            order.sort_by_key(|&p| net_depth(l.input_nets[p].as_deref().unwrap()));
+            order.sort_by_key(|&p| rank(l, l.input_nets[p].as_deref().unwrap()));
             (i, order, free)
         })
         // A LUT that must keep A6 free but already reads it (a carry
         // pass-through: O6 = A6, its DI is not O5) stays as it is.
         .filter(|(i, order, free)| order.len() <= *free && !(*free == 5 && packed.luts[*i].input_nets[5].is_some()))
-        .collect();
+        .collect()
+}
+
+pub(crate) fn apply_lut_pins(packed: &mut Packed7, plans: Vec<(usize, Vec<usize>, usize)>) {
     for (i, order, free) in plans {
         move_lut_pins(&mut packed.luts[i], &order, free);
     }

@@ -305,6 +305,24 @@ pub struct PlacedSrl {
     pub is_clk_inverted: bool,
 }
 
+/// Re-pin every LUT by the criticality placement measured for each of its
+/// inputs: the most critical takes the fastest pin (A6 is 22 ps, A1 540 ps).
+/// Pack ordered them by logic depth, which does not know the wires.
+fn repin_by_criticality(out: &mut Placed7) {
+    let site: HashMap<&str, &str> = out.luts.iter().map(|l| (l.name.as_str(), l.site.as_str())).collect();
+    let plans = crate::pack::plan_lut_pins(&out.packed, &|l, net| {
+        let at = site.get(l.name.as_str()).and_then(|s| out.sink_crit.get(&(net.to_string(), s.to_string())));
+        (at.or_else(|| out.net_crit.get(net)).copied().unwrap_or(0.0) * 1e6) as u64
+    });
+    crate::pack::apply_lut_pins(&mut out.packed, plans);
+    let init: HashMap<&str, u64> = out.packed.luts.iter().map(|l| (l.name.as_str(), l.init)).collect();
+    for l in &mut out.luts {
+        if let Some(&i) = init.get(l.name.as_str()) {
+            l.init = i;
+        }
+    }
+}
+
 /// A placed `MUXF7` or `MUXF8`.
 #[derive(Clone, Debug)]
 pub struct PlacedMuxf {
@@ -1356,6 +1374,7 @@ fn place_hinted(
     }
 
     crate::place_sa::refine(&mut out, device);
+    repin_by_criticality(&mut out);
     // Seat replicated hard-block driver copies back inside their own group's
     // column. The annealer's cost is a per-net bounding box, and a copy plus a
     // column of RAMs already spans ~20 rows, so the copy's own x has almost no
@@ -2602,6 +2621,26 @@ mod tests {
         out.ffs[1].bel = "DFF".into();
         let err = check_one_cell_per_bel(&out).unwrap_err();
         assert!(err.contains("lfsr_31_reg") && err.contains("por_reg_rep13") && err.contains("SLICE_X37Y32.DFF"), "got: {err}");
+    }
+
+    /// The input placement found most critical takes the fastest pin, the
+    /// function is unchanged, and the placed INIT (what emit writes) follows.
+    #[test]
+    fn the_most_critical_input_takes_the_fastest_pin() {
+        // y = easy & !crit, with `crit` on A5 and `easy` on A6.
+        let init = (0..64u64).filter(|a| a >> 5 & 1 == 1 && a >> 4 & 1 == 0).fold(0, |m, a| m | 1 << a);
+        let mut out = Placed7::default();
+        out.packed.luts.push(crate::pack::PackedLut { name: "l".into(), init, input_nets: [None, None, None, None, Some("crit".into()), Some("easy".into())], output_net: "y".into() });
+        out.luts.push(PlacedLut { name: "l".into(), init, tile: "T".into(), site: "SLICE_X1Y1".into(), bel: "A6LUT".into() });
+        out.sink_crit.insert(("crit".into(), "SLICE_X1Y1".into()), 0.9);
+        out.sink_crit.insert(("easy".into(), "SLICE_X1Y1".into()), 0.2);
+        repin_by_criticality(&mut out);
+        let l = &out.packed.luts[0];
+        assert_eq!((l.input_nets[4].as_deref(), l.input_nets[5].as_deref()), (Some("easy"), Some("crit")));
+        for a in 0..64u64 {
+            assert_eq!(l.init >> a & 1, (a >> 4 & 1) & (1 - (a >> 5 & 1)), "y = easy & !crit at address {a}");
+        }
+        assert_eq!(out.luts[0].init, l.init, "emit writes the placed INIT");
     }
 
     struct FakeDevice;
