@@ -459,12 +459,17 @@ def model_slice(x: Extractor, s: Site, nl: Netlist):
         if c in ram or c in shift:
             continue
         init = _lut_init(s, c)
+        # A6 tied to a constant (a LUT6_2 pair ties it high) makes O6 one
+        # half of the INIT: a pin only the other half reads is not an O6
+        # input, or a loop that O5 closes and O6 ignores turns O6 to X.
+        a6 = x.inp(s, f"{c}6", f"{c}LUT input") if init != 0 and _depends(init, 5) else "1'b1"
+        half = {"1'b1": init >> 32, "1'b0": init & 0xFFFFFFFF}.get(a6)
         ins6, ins5 = [], []
         for k in range(6):
-            dep6 = _depends(init, k)
+            dep6 = _depends(init, k) if half is None or k == 5 else _depends(half, k, 5)
             dep5 = k < 5 and _depends(init & 0xFFFFFFFF, k, 5)
             used = (init != 0) and (dep6 or dep5)
-            v = x.inp(s, f"{c}{k+1}", f"{c}LUT input", matters=used) if used else "1'b1"
+            v = a6 if k == 5 else x.inp(s, f"{c}{k+1}", f"{c}LUT input", matters=used) if used else "1'b1"
             # An output reads only the inputs it depends on: an X on another
             # input (a loop O6 closes but O5 ignores) must not make it X.
             ins6.append(v if dep6 else "1'b1")
