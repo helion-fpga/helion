@@ -264,15 +264,31 @@ pub fn refine(out: &mut Placed7, device: &dyn DeviceQuery) {
     let site_idx: HashMap<&str, usize> = sites.iter().enumerate().map(|(i, s)| (s.1.as_str(), i)).collect();
     let letter = |bel: &str| LETTERS.iter().position(|c| bel.starts_with(*c));
 
-    // Slices that stay as they are: wide-mux and shift-register slices,
-    // carry slices outside adder chains, and any slice whose LUTs or FFs are
-    // not one per letter.
+    // Slices that stay as they are: shift-register slices, carry slices
+    // outside adder chains, and any slice whose LUTs or FFs are not one per
+    // letter.
     let mut blocked: HashSet<usize> = HashSet::new();
-    for s in out.muxfs.iter().map(|m| m.site.as_str()).chain(out.srls.iter().map(|s| s.site.as_str())) {
+    for s in out.srls.iter().map(|s| s.site.as_str()) {
         if let Some(&si) = site_idx.get(s) {
             blocked.insert(si);
         }
     }
+    // A wide-mux slice (MUXF7/MUXF8 over its own LUTs) moves whole. It used
+    // to stay where the constructive pass dropped it, in the first free
+    // slice: the Ibex register file's read muxes sat 33 columns from the
+    // flops they read, one 6 ns hop on the worst path. One that shares its
+    // slice with a carry stays put, as before.
+    let carry_sites: HashSet<&str> = out.carries.iter().map(|c| c.site.as_str()).collect();
+    let mut wide: Vec<usize> = Vec::new();
+    for m in &out.muxfs {
+        let Some(&si) = site_idx.get(m.site.as_str()) else { continue };
+        if carry_sites.contains(m.site.as_str()) {
+            blocked.insert(si);
+        } else if !wide.contains(&si) {
+            wide.push(si);
+        }
+    }
+    wide.retain(|si| !blocked.contains(si));
     // An adder chain is a plain cascade (COUT of SLICE_XxYy feeds CIN of
     // SLICE_XxY(y+1)): each run of its slices up one column moves whole.
     let sxy: Vec<Option<(i32, i32)>> = sites.iter().map(|s| crate::place::parse_site_xy(&s.1)).collect();
@@ -301,9 +317,13 @@ pub fn refine(out: &mut Placed7, device: &dyn DeviceQuery) {
             _ => runs.push(vec![si]),
         }
     }
-    let in_run: HashSet<usize> = chain.iter().map(|c| c.2).collect();
+    let mut in_run: HashSet<usize> = chain.iter().map(|c| c.2).collect();
     if in_run.len() != chain.len() {
         return; // two carries in one slice: leave the placement as it is
+    }
+    for &si in &wide {
+        in_run.insert(si);
+        runs.push(vec![si]);
     }
     // A LUT RAM slice moves whole, like a one-slice chain run, between SLICEMs only.
     let slicem = device.slicem_sites();
@@ -465,6 +485,15 @@ pub fn refine(out: &mut Placed7, device: &dyn DeviceQuery) {
         let Some(site) = carry_site.get(c.name.as_str()) else { continue };
         let nets = c.o_nets.iter().flatten().chain(c.s_nets.iter().flatten()).chain(c.di_nets.iter().flatten()).chain(c.co_net.iter()).chain(std::iter::once(&c.ci_net));
         for net in nets {
+            if let Some(p) = locate(site, "") {
+                pins.entry(net.as_str()).or_default().push(p);
+            }
+        }
+    }
+    let muxf_site: HashMap<&str, &str> = out.muxfs.iter().map(|m| (m.name.as_str(), m.site.as_str())).collect();
+    for m in &packed.muxfs {
+        let Some(site) = muxf_site.get(m.name.as_str()) else { continue };
+        for net in [&m.i0_net, &m.i1_net, &m.s_net, &m.o_net] {
             if let Some(p) = locate(site, "") {
                 pins.entry(net.as_str()).or_default().push(p);
             }
@@ -990,6 +1019,9 @@ pub fn refine(out: &mut Placed7, device: &dyn DeviceQuery) {
     for r in out.lutrams.iter_mut() {
         relocate(&mut r.tile, &mut r.site);
     }
+    for m in out.muxfs.iter_mut() {
+        relocate(&mut m.tile, &mut m.site);
+    }
     for (u, &slot) in pos.iter().enumerate().take(n) {
         let (tile, site) = (&sites[slot / 4].0, &sites[slot / 4].1);
         let k = LETTERS[slot % 4];
@@ -1063,6 +1095,18 @@ fn timing_graph<'a>(
         }
         let outs = c.o_nets.iter().chain(&c.co_nets).flatten().chain(c.co_net.iter()).map(|n| id(n)).collect();
         cells.push(TCell { ins, outs, loc: at, delay: CARRY_S_TO_O_PS as i64 });
+    }
+    // A wide mux is on the path between its LUTs and whatever reads it:
+    // without it the path ends at the LUT and nothing pulls the two together.
+    let muxf_at: HashMap<&str, &str> = out.muxfs.iter().map(|m| (m.name.as_str(), m.site.as_str())).collect();
+    for m in &packed.muxfs {
+        let Some(at) = muxf_at.get(m.name.as_str()).and_then(|s| loc(s, "")) else { continue };
+        let delay = match m.kind {
+            crate::pack::MuxfKind::Muxf7 => crate::timing::MUXF7_PS,
+            crate::pack::MuxfKind::Muxf8 => crate::timing::MUXF8_PS,
+        };
+        let ins = [&m.i0_net, &m.i1_net, &m.s_net].map(|n| (id(n), false)).to_vec();
+        cells.push(TCell { ins, outs: vec![id(&m.o_net)], loc: at, delay: delay as i64 });
     }
     let mut ff_q = Vec::new();
     let mut ends = Vec::new();
@@ -1201,6 +1245,66 @@ mod tests {
         assert_eq!(g.ends.len(), 1, "A0 captures");
         assert!(matches!(g.ends[0].1, Loc::At(147, 155)));
         assert!(matches!(g.drv[g.hard_q[0].0 as usize], Some(Loc::At(147, 155))));
+    }
+
+    /// A wide-mux slice moves with the anneal, as one slice, toward what it
+    /// talks to. It used to stay where the constructive pass dropped it
+    /// (the Ibex register file's read muxes, 33 columns from their flops).
+    #[test]
+    fn a_wide_mux_slice_moves_whole_to_its_nets() {
+        use crate::pack::{MuxfKind, PackedLut, PackedMuxf};
+        use crate::place::{PlacedDsp, PlacedLut, PlacedMuxf};
+        /// One row of 40 slices; the DSP sits at column 0.
+        struct Row;
+        impl DeviceQuery for Row {
+            fn iob_site_for_pin(&self, _: &str) -> Option<(String, String)> {
+                None
+            }
+            fn bufg_site(&self) -> Option<(String, String)> {
+                None
+            }
+            fn ramb_site(&self) -> Option<(String, String)> {
+                None
+            }
+            fn dsp_site(&self) -> Option<(String, String)> {
+                None
+            }
+            fn tile_xy(&self, _: &str) -> Option<(i32, i32)> {
+                Some((0, 0))
+            }
+            fn slice_near(&self, _: i32, _: i32, _: &HashSet<String>) -> Option<(String, String)> {
+                None
+            }
+            fn anchor_slice(&self, _: &str, _: &HashSet<String>) -> Option<(String, String)> {
+                None
+            }
+            fn slice_above(&self, _: &str, _: &HashSet<String>) -> Option<(String, String)> {
+                None
+            }
+            fn all_slices(&self) -> Vec<(String, String, i32, i32)> {
+                (0..40).map(|x| (format!("CLB_X{x}Y0"), format!("SLICE_X{x}Y0"), x, 0)).collect()
+            }
+        }
+        // DSP output `a` selects between two LUTs of `a` through a MUXF7
+        // and a flop registers the result. The mux slice starts 30 columns
+        // from the DSP.
+        let mut p = Placed7::default();
+        let far = ("CLB_X30Y0".to_string(), "SLICE_X30Y0".to_string());
+        for (name, out, bel) in [("l0", "p", "A6LUT"), ("l1", "q", "B6LUT")] {
+            p.packed.luts.push(PackedLut { name: name.into(), init: 2, input_nets: [None, None, None, None, None, Some("a".into())], output_net: out.into() });
+            p.luts.push(PlacedLut { name: name.into(), init: 2, tile: far.0.clone(), site: far.1.clone(), bel: bel.into() });
+        }
+        p.packed.muxfs.push(PackedMuxf { name: "m".into(), kind: MuxfKind::Muxf7, i0_net: "p".into(), i1_net: "q".into(), s_net: "a".into(), o_net: "y".into() });
+        p.muxfs.push(PlacedMuxf { name: "m".into(), kind: MuxfKind::Muxf7, tile: far.0.clone(), site: far.1.clone(), bel: "F7AMUX".into() });
+        p.packed.ffs.push(PackedFf { name: "g".into(), d_net: "y".into(), q_net: "z".into(), clk_net: "clk".into(), ce_net: None, sr_net: None, init: false, srval: false, sr_async: false });
+        p.ffs.push(PlacedFf { name: "g".into(), tile: "CLB_X31Y0".into(), site: "SLICE_X31Y0".into(), bel: "AFF".into() });
+        p.packed.dsps.push(crate::pack::PackedDsp { name: "u".into(), pins: vec![("P0".into(), "a".into(), true)], ..Default::default() });
+        p.dsps.push(PlacedDsp { name: "u".into(), tile: "DSP".into(), site: "DSP48_X0Y0".into(), opmode: 0, alumode: 0 });
+        refine(&mut p, &Row);
+        let x = crate::place::parse_site_xy(&p.muxfs[0].site).unwrap().0;
+        assert!(x <= 3, "the mux slice stayed at column {x}, 30 columns from the DSP it reads");
+        assert!(p.luts.iter().all(|l| l.site == p.muxfs[0].site), "the mux and its two LUTs share a slice: {:?}", p.luts);
+        assert_eq!((p.luts[0].bel.as_str(), p.luts[1].bel.as_str()), ("A6LUT", "B6LUT"), "its LUTs keep their letters");
     }
 
     #[test]
