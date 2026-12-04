@@ -293,6 +293,37 @@ fn search_tries(pf: Option<i32>) -> Vec<(bool, i32, bool)> {
     }
 }
 
+/// Drop the dead branches of every routed net: a pip onto an interconnect
+/// segment (`*BEG*`, `LH*`, `LV*` in an INT tile) that no other pip of the
+/// net continues from, or onto a bounce (`*_ALT*`, `*_BOUNCE*`) nothing
+/// reads, drives nothing. Rerouting a load leaves them behind
+/// (36 of PicoRV32's 1,447 nets had one); they cost a wire, load the net,
+/// and Vivado refuses the route as an antenna. `key` names the conductor a
+/// wire belongs to; a net with a wire it does not know is left alone.
+/// Returns the pips dropped.
+fn prune_stubs(nets: &mut [RoutedNet7], key: &dyn Fn(&str, &str) -> Option<u64>) -> usize {
+    let segment = |p: &RoutedPip| p.tile.starts_with("INT_") && (["BEG", "_ALT", "_BOUNCE"].iter().any(|s| p.dst_wire.contains(s)) || p.dst_wire.starts_with("LH") || p.dst_wire.starts_with("LV"));
+    let mut dropped = 0;
+    for n in nets {
+        let RouteKind::Pips(pips) = &mut n.kind else { continue };
+        let Some(mut keys) = pips.iter().map(|p| Some((key(&p.tile, &p.src_wire)?, key(&p.tile, &p.dst_wire)?))).collect::<Option<Vec<(u64, u64)>>>() else { continue };
+        loop {
+            let read: HashSet<u64> = keys.iter().map(|k| k.0).collect();
+            let dead: Vec<bool> = pips.iter().zip(&keys).map(|(p, k)| segment(p) && !read.contains(&k.1)).collect();
+            let n_dead = dead.iter().filter(|d| **d).count();
+            if n_dead == 0 {
+                break;
+            }
+            let mut at = dead.iter();
+            pips.retain(|_| !*at.next().unwrap());
+            let mut at = dead.iter();
+            keys.retain(|_| !*at.next().unwrap());
+            dropped += n_dead;
+        }
+    }
+    dropped
+}
+
 /// What [`route_net`] returns, as its error, when [`FREE_ONLY`] is set and a
 /// load has no free path: the caller leaves the net for PathFinder.
 const NO_FREE_PATH: &str = "route: no free path (left for PathFinder)";
@@ -1135,6 +1166,7 @@ pub fn route(placed: &Placed7, device: &dyn RouteQuery) -> Result<Routed7, Strin
     if rips > 0 {
         eprintln!("route: congestion resolved with {rips} rip-ups");
     }
+    prune_stubs(&mut nets, &|tile, wire| device.node_key(tile, wire));
     Ok(Routed7 {
         placed: placed.clone(),
         nets,
@@ -1884,6 +1916,45 @@ mod tests {
     use super::*;
     use crate::pack::{IobDir, Packed7, PackedBufg, PackedCarry, PackedFf, PackedIob, PackedLut};
     use crate::place::{Placed7, PlacedBufg, PlacedCarry, PlacedFf, PlacedIob, PlacedLut};
+
+
+    /// A branch that ends on a routing segment nothing reads is dropped,
+    /// with the pips that only led to it; branches that reach a pin stay.
+    #[test]
+    fn dead_branches_are_pruned() {
+        let pip = |tile: &str, src: &str, dst: &str| RoutedPip { tile: tile.into(), src_wire: src.into(), dst_wire: dst.into(), is_pseudo: false };
+        let mut nets = vec![RoutedNet7 {
+            net: "n".into(),
+            kind: RouteKind::Pips(vec![
+                pip("INT_R_X1Y1", "LOGIC_OUTS3", "NR1BEG3"), // live: continues below
+                pip("INT_R_X1Y2", "NR1END3", "IMUX28"),
+                pip("CLBLL_R_X1Y2", "CLBLL_IMUX28", "CLBLL_LL_C4"),
+                pip("INT_R_X1Y1", "LOGIC_OUTS3", "NN6BEG3"), // dead: a chain of two
+                pip("INT_R_X1Y7", "NN6END3", "NW2BEG3"),
+                pip("INT_R_X1Y2", "NR1END3", "FAN_ALT5"), // dead: a bounce nothing reads
+                pip("INT_R_X1Y2", "FAN_ALT5", "FAN_BOUNCE5"),
+            ]),
+        }];
+        // Wires of one conductor share a key.
+        let key = |tile: &str, wire: &str| -> Option<u64> {
+            Some(match (tile, wire) {
+                (_, "LOGIC_OUTS3") => 1,
+                ("INT_R_X1Y1", "NR1BEG3") | ("INT_R_X1Y2", "NR1END3") => 2,
+                (_, "IMUX28") | (_, "CLBLL_IMUX28") => 3,
+                (_, "CLBLL_LL_C4") => 4,
+                ("INT_R_X1Y1", "NN6BEG3") | ("INT_R_X1Y7", "NN6END3") => 5,
+                (_, "NW2BEG3") => 6,
+                (_, "FAN_ALT5") => 7,
+                (_, "FAN_BOUNCE5") => 8,
+                _ => return None,
+            })
+        };
+        assert_eq!(prune_stubs(&mut nets, &key), 4);
+        let RouteKind::Pips(left) = &nets[0].kind else { unreachable!() };
+        assert_eq!(left.iter().map(|p| p.dst_wire.as_str()).collect::<Vec<_>>(), ["NR1BEG3", "IMUX28", "CLBLL_LL_C4"]);
+        // A wire the device does not know: the net is left as it is.
+        assert_eq!(prune_stubs(&mut nets, &|_, _| None), 0);
+    }
 
     struct FakeRouter;
     impl RouteQuery for FakeRouter {
