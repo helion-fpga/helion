@@ -388,17 +388,21 @@ pub const LUT_PIN_PS: [u32; 6] = [540, 520, 377, 317, 137, 22];
 /// (-41 on PicoRV32's 92). They were charged nothing.
 pub const BYPASS_PIN_PS: u32 = 205;
 pub const CONTROL_PIN_PS: u32 = 260;
-/// Input pins of a DSP48 or block RAM, ps: the same residual on the Ibex
-/// SoC's DSP inputs (48 connections, median 201, p10 176).
-// shortcut: block RAM pins take the DSP figure, no block RAM was in the two designs measured; refit when a RAM design is timed on Helion's routes in Vivado.
-pub const HARD_PIN_PS: u32 = 200;
+/// Input pins of a DSP48, ps: the same residual on DSP inputs (median 201 on
+/// the Ibex SoC's 48 connections, 207 on the DSP fill's 9,984).
+pub const DSP_PIN_PS: u32 = 200;
+/// Input pins of a block RAM, ps: the RAM fill on Helion's routes (job
+/// 27029, 9,360 connections), median 61: data 46, address 75-81, write
+/// enable and enable 136-162.
+pub const BRAM_PIN_PS: u32 = 60;
 
 /// Site-pin delay of load pin `pin` at `site`: a slice LUT input `A1`..`D6`,
 /// a bypass or control input, an input of a DSP or block RAM (a DSP's `A1`
 /// is a data bit, not a LUT input), else 0.
 pub fn site_pin_ps(site: &str, pin: &str) -> u32 {
     match pin.as_bytes() {
-        _ if site.starts_with("DSP48") || site.starts_with("RAMB") => HARD_PIN_PS,
+        _ if site.starts_with("DSP48") => DSP_PIN_PS,
+        _ if site.starts_with("RAMB") => BRAM_PIN_PS,
         _ if !site.starts_with("SLICE") => 0,
         [b'A'..=b'D', n @ b'1'..=b'6'] => LUT_PIN_PS[(n - b'1') as usize],
         [b'A'..=b'D', b'X'] => BYPASS_PIN_PS,
@@ -415,9 +419,21 @@ pub fn site_pin_ps(site: &str, pin: &str) -> u32 {
 /// -29/-25 at 3-4, -13/+5 at 5-8, +37/+29 at 9-16, +70/+95 at 17-32,
 /// +97/+133 at 33-64 and +194/+266 above. Each entry is the larger of the
 /// two, so the timer leans late: with their mean it read the Ibex SoC 0.11
-/// and 0.13 ns better than Vivado on two placements. Route length explains
+/// and 0.13 ns better than Vivado on two placements. 65-128 loads keeps the
+/// 266 ps first fitted for everything above 64 (its own median is 173/179);
+/// 129-1,024 is the Ibex SoC's mean over three buckets (483, 306, 265 ps). Route length explains
 /// none of it (one or two loads: -45 to -49 ps at every length).
-pub const FANOUT_PS: [(u32, i32); 8] = [(1, -48), (2, -43), (4, -25), (8, 5), (16, 37), (32, 95), (64, 133), (u32::MAX, 266)];
+pub const FANOUT_PS: [(u32, i32); 9] = [(1, -48), (2, -43), (4, -25), (8, 5), (16, 37), (32, 95), (64, 133), (128, 266), (WIDE_NET_LOADS, 340)];
+
+/// Above this many loads a connection is charged in proportion to its pips
+/// ([`WIDE_NET_PERCENT`]), not by the table. Measured on one net, the
+/// 6,957-load reset of the DSP fill (3,329 connections, job 27028): Vivado's
+/// delay less the pin is 1.30 times the pips at the median, 1.45 at the 90th
+/// percentile. With the table's flat 266 ps Helion read that design 0.43 ns
+/// better than Vivado (3.920 against 3.493 ns); at the median's 30% it reads
+/// 3.349, at 45% 2.931.
+pub const WIDE_NET_LOADS: u32 = 1024;
+pub const WIDE_NET_PERCENT: u32 = 30;
 
 /// Delay of one routed connection, ps: the router's pip sum `route_ps`, the
 /// load's site-pin delay (`site_pin_ps`, which the router leaves out) and the
@@ -429,8 +445,10 @@ pub const FANOUT_PS: [(u32, i32); 8] = [(1, -48), (2, -43), (4, -25), (8, 5), (1
 /// than Vivado times it on the same routes (Ibex SoC -0.425 against +0.713
 /// ns, PicoRV32 11.026 against 12.271 ns).
 pub fn net_ps(route_ps: u32, pin_ps: u32, fanout: u32) -> u32 {
-    let fan = FANOUT_PS.iter().find(|(up_to, _)| fanout <= *up_to).map_or(0, |f| f.1);
-    (route_ps as i32 + pin_ps as i32 + fan).max(0) as u32
+    match FANOUT_PS.iter().find(|(up_to, _)| fanout <= *up_to) {
+        Some(&(_, fan)) => (route_ps as i32 + pin_ps as i32 + fan).max(0) as u32,
+        None => route_ps + route_ps * WIDE_NET_PERCENT / 100 + pin_ps,
+    }
 }
 
 /// Block RAM, slow corner from X-Ray's `timings/BRAM_L.sdf`: CLK -> DO
@@ -2240,13 +2258,13 @@ mod tests {
         // charged nothing), and so do DSP and block RAM inputs, whatever
         // their name; a pad or PS7 pin has none.
         assert_eq!((site_pin_ps("SLICE_X3Y4", "AX"), site_pin_ps("SLICE_X3Y4", "CE"), site_pin_ps("SLICE_X3Y4", "SR")), (BYPASS_PIN_PS, CONTROL_PIN_PS, CONTROL_PIN_PS));
-        for (site, pin) in [("DSP48_X0Y0", "A1"), ("RAMB36_X0Y0", "ADDRARDADDR3"), ("DSP48_X0Y0", "CE")] {
-            assert_eq!(site_pin_ps(site, pin), HARD_PIN_PS, "{site}.{pin}");
-        }
+        assert_eq!((site_pin_ps("DSP48_X0Y0", "A1"), site_pin_ps("DSP48_X0Y0", "CE"), site_pin_ps("RAMB36_X0Y0", "ADDRARDADDR3")), (DSP_PIN_PS, DSP_PIN_PS, BRAM_PIN_PS));
         assert_eq!((site_pin_ps("IOB_X0Y0", "O"), site_pin_ps("PS7_X0Y0", "MAXIGP0RDATA0")), (0, 0));
         // Pips, pin and the fanout term: a one-load net is charged less than
-        // its pips and pin, the widest net 266 ps more, never below zero.
+        // its pips and pin, a 100-load net 266 ps more, never below zero; a
+        // net past 1,024 loads pays 30% of its pips instead.
         assert_eq!((net_ps(0, 0, 1), net_ps(800, 0, 1), net_ps(800, 540, 1), net_ps(800, 540, 100)), (0, 752, 1292, 1606));
+        assert_eq!((net_ps(2_000, 200, 1_000), net_ps(2_000, 200, 5_000)), (2_540, 2_800));
         let long_line = net_ps(2_000, site_pin_ps("SLICE_X0Y0", "A3"), 1);
         assert!((2_300..=3_000).contains(&long_line), "long-line hop charged {long_line} ps");
         // A longer route is never charged less, nor is a wider net.
