@@ -843,6 +843,12 @@ pub fn run_with_io(
         ta.endpoints,
         ta.fmax_mhz()
     );
+    say!(log, "zedbit timing: hold: worst slack {:.3} ns ({} of {} endpoints failing)", ta.hold.whs_ps as f64 / 1000.0, ta.hold.failing_endpoints, ta.hold.endpoints);
+    if ta.hold.whs_ps < 0 {
+        for st in &ta.hold.worst_path {
+            say!(log, "  hold {:>6.3} ns  wire {:>6.3}  {}", st.arrival_ps as f64 / 1000.0, st.wire_ps as f64 / 1000.0, st.what);
+        }
+    }
     // Each hop's routed wire next to the placer's estimate (none for dedicated carry cascades).
     let mut prev: Option<(i32, i32)> = None;
     for st in &ta.worst_path {

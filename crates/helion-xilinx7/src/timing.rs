@@ -457,10 +457,17 @@ pub fn net_ps(route_ps: u32, pin_ps: u32, fanout: u32) -> u32 {
 pub const BRAM_CKO_PS: u32 = 2454;
 pub const BRAM_SETUP_PS: u32 = 737;
 
-// Hold (min-delay) arcs, fast corner, from the same X-Ray SDF files: the
-// minimum of the first triple (`FF_INIT` CLK->Q, `LUT6` A*->O6, `CARRY4`
-// S0->O0, `FF_INIT` HOLD DIN) and the block RAM's largest ADDR hold.
-pub const FF_CKQ_MIN_PS: u32 = 99;
+// Hold (min-delay) arcs, fast corner. LUT and CARRY4 are the minimum of the
+// first triple in X-Ray's SDF (`LUT6` A*->O6, `CARRY4` S0->O0). Clock-to-Q
+// and the hard blocks' hold are what Vivado charges on Helion's routes
+// (hold reports of four designs, jobs 27030-27033): FDRE/FDCE/FDSE C->Q
+// 141 ps (164-175 on some), RAMB18E1 address hold 183 ps, DSP48E1 A/B hold
+// 66-82 ps, a LUT RAM's write address 310 ps. The SDF's 99 ps clock-to-Q
+// and 360 ps block RAM hold put 4,785 false failures on the RAM fill.
+pub const FF_CKQ_MIN_PS: u32 = 141;
+/// Clock-to-Q of a flop in a SLICEM, fast corner: 164 ps in every one of
+/// the 104 such launches of Vivado's hold reports, 141 in the 495 others.
+pub const FF_CKQ_MIN_SLICEM_PS: u32 = 164;
 pub const LUT_MIN_PS: u32 = 45;
 pub const CARRY_MIN_PS: u32 = 60;
 /// D hold at the fast corner, by the flop's BEL letter (G101). The hold
@@ -477,7 +484,33 @@ pub const FF_HOLD_BY_BEL_PS: [u32; 4] = [134, 134, 134, 134];
 pub const FF_HOLD_5FF_BY_BEL_PS: [u32; 4] = [134, 134, 134, 134];
 /// The worst D hold over every BEL and slice type.
 pub const FF_HOLD_PS: u32 = 134;
-pub const BRAM_HOLD_PS: u32 = 360;
+/// More D hold through the bypass pin: Vivado charges up to 72 ps there
+/// (345 paths straight from a flop, jobs 27037-27040) on a net delay
+/// without the pin, and [`BYPASS_PIN_PS`] at the fast corner takes 70 of
+/// the 134 back.
+pub const FF_HOLD_BYPASS_PS: u32 = 8;
+pub const BRAM_HOLD_PS: u32 = 183;
+pub const DSP_HOLD_PS: u32 = 82;
+// shortcut: only the write address was seen in a report; the data and enable pins take the same figure.
+pub const LUTRAM_HOLD_PS: u32 = 310;
+
+/// A routed connection at the fast corner, as a percentage of its pips plus
+/// its site-pin delay (no fanout term). Against Vivado's FAST_MIN on 29,866
+/// short connections (under 700 ps of pips) of four designs on Helion's
+/// routes: at 34% Helion is later than Vivado on 21% of them (p90 +15 ps,
+/// p99 +38), at 40% on half. The hold check wants the early side, so 34;
+/// the 0.452 it used with the slow model was late on most short nets (median
+/// +52 to +96 ps by design), which hides hold violations.
+pub const FAST_WIRE_PERCENT: u32 = 34;
+/// A LUT input at the fast corner, ps on top of 34% of the pips and of the
+/// net's fanout term over its one-load value ([`FANOUT_PS`], no further
+/// than 32 loads): the least Vivado's FAST_MIN leaves over 48,379 LUT-input
+/// connections of the same four designs. 34% of the slow pin delay
+/// ([`LUT_PIN_PS`]: 184 down to 7 ps) was up to 74 ps late there, and the
+/// DSP fill failed hold in Vivado by 11 ps on a flop -> LUT -> flop path
+/// Helion passed (job 27045).
+pub const LUT_PIN_MIN_PS: [i32; 6] = [90, 106, 54, 31, -11, -44];
+pub const LUT_PIN_MIN_LOADS: u32 = 32;
 
 /// The fast/slow delay ratio the vendor's hold analysis uses: every delay on
 /// a hold path, cell or route, is multiplied by this.
@@ -685,10 +718,60 @@ pub struct Analysis {
     pub hold: Hold,
 }
 
+/// What the hold check charges a path whose launch and capture clock pins
+/// hang off different row-clock lines ([`clock_branch`]), ps at the fast
+/// corner: the clock net's max less its min delay, which Vivado credits
+/// back only as far as the two clock paths are one. From its hold reports
+/// on Helion's routes (jobs 27030-27033, 27037-27040): 255-272 ps between
+/// two lines, whether of two clock regions or of one (the router then put
+/// one clock on lines 0 and 10 of each region, and two flops of one column
+/// on either). At 265 five paths of the DSP fill that Helion passed by
+/// under 1 ps failed in Vivado by 6-11.
+pub const HOLD_CLOCK_OCV_PS: u32 = 272;
+/// The same between two pins on one line: 0-39 ps in those reports (39
+/// between SLICE_X65Y59 and SLICE_X80Y59, 13 inside one tile).
+pub const HOLD_CLOCK_LINE_PS: u32 = 40;
+
+/// The branch of its clock a site's clock pin hangs off: the row-clock
+/// line the router recorded ([`Routed7::clock_lines`]), else its leaf by
+/// name ([`clock_leaf`]: a clock routed by the fixed recipe).
+fn clock_branch(lines: &HashMap<String, String>, site: &str) -> String {
+    lines.get(site).cloned().unwrap_or_else(|| clock_leaf(site))
+}
+
+/// The clock leaf a site's clock pin hangs off: one per interconnect column
+/// (two slice columns) and half clock region (25 rows above or below the
+/// HCLK row). A DSP or block RAM is on its own.
+pub fn clock_leaf(site: &str) -> String {
+    match crate::place::parse_site_xy(site) {
+        Some((x, y)) if site.starts_with("SLICE") => format!("leaf {} {}", x / 2, y / 25),
+        _ => site.to_string(),
+    }
+}
+
+/// How much later than a slice in clock regions 0-1 a clock pin sees its
+/// edge, ps at the fast corner (Vivado `get_net_delays` FAST_MIN on Helion's
+/// clock routes, four designs, 19,022 clock pins): slices of region rows 0
+/// and 1 at a median 607-617, of row 2 at 689-692; DSP48 pins 68-83 later
+/// than slices of their row, block RAM pins 14-31 by net delay and 47-65 by
+/// the skew Vivado reports into them (the larger is used: late capture is
+/// what breaks hold).
+// shortcut: measured on xc7z020 with the clock on BUFGCTRL_X0Y0, by region row; another part or BUFG needs its own table (clock delays from the routed clock tree).
+pub fn clock_late_ps(site: &str) -> u32 {
+    let (kind, row) = match crate::place::parse_site_xy(site) {
+        Some((_, y)) if site.starts_with("SLICE") => (0, y),
+        Some((_, y)) if site.starts_with("DSP48") || site.starts_with("RAMB18") => (if site.starts_with("DSP48") { 83 } else { 65 }, y * 5 / 2),
+        Some((_, y)) if site.starts_with("RAMB36") => (65, y * 5),
+        _ => (0, 0),
+    };
+    kind + if row >= 100 { 85 } else { 0 }
+}
+
 /// Hold (min-delay) result: shortest arrival through fast-corner arcs
-/// against the endpoint's hold time, launch and capture clocks arriving
-/// together (the ideal clock tree the setup check also assumes; setup folds
-/// skew into [`MARGIN_PS`], hold takes it as zero).
+/// against the endpoint's hold time. The capture clock may be later than
+/// the launch clock ([`clock_late_ps`]), and between two sites the clock
+/// net's own spread counts against the path ([`HOLD_CLOCK_OCV_PS`]), as
+/// Vivado checks it (G181); setup folds skew into [`MARGIN_PS`].
 #[derive(Clone, Debug, Default)]
 pub struct Hold {
     /// Worst hold slack (ps); 0 with no endpoint.
@@ -701,6 +784,10 @@ pub struct Hold {
     pub worst_path: Vec<PathStep>,
     /// Clock domain of that endpoint.
     pub clock: String,
+    /// Failing endpoints a longer wire can fix: the last routed connection
+    /// on the shortest path, `(net, load site, load pin)`, and how much more
+    /// fast-corner delay it needs, ps.
+    pub short: Vec<(String, String, String, u32)>,
 }
 
 impl Hold {
@@ -713,6 +800,7 @@ impl Hold {
         self.ths_ps += o.ths_ps;
         self.endpoints += o.endpoints;
         self.failing_endpoints += o.failing_endpoints;
+        self.short.extend(o.short);
     }
 }
 
@@ -1090,6 +1178,22 @@ fn analyze_domain(routed: &Routed7, domain: &str, period_ps: u32) -> Result<Anal
             None => UNKNOWN_ROUTE_PS,
         }
     };
+    // The same connection at the fast corner, for the hold check.
+    let route_min = |net: &str, site: &str, pin: &str, internal: bool| -> u32 {
+        if internal || pin.starts_with("F7F8_") {
+            return fast_ps(SITE_INTERNAL_PS);
+        }
+        match routed.load_delays.get(&(net.to_string(), site.to_string(), pin.to_string())) {
+            Some(&d) => match pin.as_bytes() {
+                [b'A'..=b'D', n @ b'1'..=b'6'] if site.starts_with("SLICE") => {
+                    let loads = fanout.get(net).copied().unwrap_or(1).min(LUT_PIN_MIN_LOADS);
+                    ((net_ps(d, (-FANOUT_PS[0].1) as u32, loads) * FAST_WIRE_PERCENT / 100) as i32 + LUT_PIN_MIN_PS[(n - b'1') as usize]).max(0) as u32
+                }
+                _ => (d + site_pin_ps(site, pin)) * FAST_WIRE_PERCENT / 100,
+            },
+            None => fast_ps(UNKNOWN_ROUTE_PS),
+        }
+    };
     // Arrival at a net's driver output, with the path that produced it.
     let mut memo: HashMap<String, (u32, Vec<PathStep>)> = HashMap::new();
     // Block RAM ports, timed like flops: every RAM output launches paths
@@ -1211,7 +1315,7 @@ fn analyze_domain(routed: &Routed7, domain: &str, period_ps: u32) -> Result<Anal
             dsp_comb.insert(n, arc);
         }
     }
-    let (mut ends, hold) = endpoints_of(routed, domain, &bram_in, &bram_out, &dsp_in, &dsp_out, &lr, &dsp_comb, &site_of, &lut_by_out, &ff_by_q, &carry_by_net, &lut_letter, &route, &drv_site, &xy_of)?;
+    let (mut ends, hold) = endpoints_of(routed, domain, &bram_in, &bram_out, &dsp_in, &dsp_out, &lr, &dsp_comb, &site_of, &lut_by_out, &ff_by_q, &carry_by_net, &lut_letter, &route, &route_min, &drv_site, &xy_of)?;
     // Clock path delay from this domain's clock pin to its flops, charged
     // once per path launch. The vendor models it as clock latency on both
     // sides and then assumes the two are equal, so a routed design's slack
@@ -1261,7 +1365,7 @@ fn analyze_domain(routed: &Routed7, domain: &str, period_ps: u32) -> Result<Anal
 /// unconstrained for the same reason.
 #[allow(clippy::too_many_arguments)]
 fn hold_of<'a>(
-    placed: &'a Placed7,
+    routed: &'a Routed7,
     packed: &'a Packed7,
     domain: &str,
     bram_in: &[(&'a str, &'a str, String)],
@@ -1277,7 +1381,10 @@ fn hold_of<'a>(
     lr: &'a HashMap<&'a str, crate::lutram::ReadArc<'a>>,
     dsp_comb: &'a HashMap<&'a str, &'a DspArc<'a>>,
 ) -> Hold {
-    let ctx = HoldCtx { lut_by_out, ff_by_q, carry_by_net, site_of, lut_letter, route, bram_out, dsp_out, lr, dsp_comb };
+    let placed = &routed.placed;
+    // The M site of a CLBLM tile is the even slice column.
+    let slicem: HashSet<&str> = placed.ffs.iter().filter(|f| f.tile.starts_with("CLBLM") && crate::place::parse_site_xy(&f.site).is_some_and(|(x, _)| x % 2 == 0)).map(|f| f.site.as_str()).collect();
+    let ctx = HoldCtx { lut_by_out, ff_by_q, carry_by_net, site_of, lut_letter, route, bram_out, dsp_out, lr, dsp_comb, slicem, lines: &routed.clock_lines, clock_src: packed.bufgs.iter().flat_map(|b| [Some(b.in_net.as_str()), b.in1_net.as_deref()]).flatten().collect() };
     let mut hold_ends: Vec<(&str, &str, String, bool, u32, String)> = Vec::new(); // (net, site, pin, internal, hold, endpoint)
     for pff in &placed.ffs {
         let Some(ff) = packed.ffs.iter().find(|f| f.name == pff.name && f.clk_net == domain) else { continue };
@@ -1286,7 +1393,7 @@ fn hold_of<'a>(
         let d_pin = if internal_d { format!("{letter}FF_D") } else { format!("{letter}X") };
         // G90: hold depends on the BEL -- a 5FF position holds at 343 ps, the
         // four main positions at 356 ps.
-        let hold = ff_hold_ps(&pff.bel);
+        let hold = ff_hold_ps(&pff.bel) + if internal_d { 0 } else { FF_HOLD_BYPASS_PS };
         hold_ends.push((ff.d_net.as_str(), pff.site.as_str(), d_pin.clone(), internal_d, hold, format!("{} {d_pin}", ff.name)));
         // CE and SR hold are below zero in the SDF; checked against 0.
         for (n, pin) in [(ff.ce_net.as_deref(), "CE"), (ff.sr_net.as_deref().filter(|_| !ff.sr_async), "SR")] {
@@ -1297,30 +1404,43 @@ fn hold_of<'a>(
     }
     for (net, site, pin, _, clk) in crate::lutram::write_ends(placed) {
         if clk == domain {
-            hold_ends.push((net, site, pin.into(), false, 0, format!("{site}.{pin}")));
+            hold_ends.push((net, site, pin.into(), false, LUTRAM_HOLD_PS, format!("{site}.{pin}")));
         }
     }
     for (net, site, sp) in bram_in {
         hold_ends.push((net, site, sp.clone(), false, BRAM_HOLD_PS, format!("{site}.{sp}")));
     }
     for (net, site, pin, _, _) in dsp_in {
-        hold_ends.push((net, site, pin.clone(), false, 0, format!("{site}.{pin}")));
+        hold_ends.push((net, site, pin.clone(), false, DSP_HOLD_PS, format!("{site}.{pin}")));
     }
     let _ = packed;
     let mut hold = Hold { clock: domain.to_string(), ..Hold::default() };
-    let mut hmemo: HashMap<String, Option<(u32, Vec<PathStep>)>> = HashMap::new();
+    let mut hmemo: HashMap<String, Vec<HoldCand>> = HashMap::new();
     for &(net, site, ref pin, internal, hold_ps, ref what) in &hold_ends {
-        let Some((a, mut p)) = min_arrival(net, &mut hmemo, &ctx) else { continue };
-        let w = fast_ps(route(net, site, pin, internal));
-        let slack = (a + w) as i64 - hold_ps as i64;
+        let w = route(net, site, pin, internal);
+        // The worst of the (at most two) launches kept: one on the capture
+        // clock's branch pays the small clock spread, the other the large.
+        let worst = min_arrival(net, &mut hmemo, &ctx)
+            .into_iter()
+            .map(|c| {
+                let clock = clock_late_ps(site) + if c.launch == clock_branch(&routed.clock_lines, site) { HOLD_CLOCK_LINE_PS } else { HOLD_CLOCK_OCV_PS };
+                ((c.at + w) as i64 - hold_ps as i64 - clock as i64, c)
+            })
+            .min_by_key(|x| x.0);
+        let Some((slack, c)) = worst else { continue };
         hold.endpoints += 1;
         if slack < 0 {
             hold.failing_endpoints += 1;
             hold.ths_ps += slack;
+            let conn = if internal { c.conn.clone() } else { Some((net.to_string(), site.to_string(), pin.clone())) };
+            if let Some((n, s, p)) = conn {
+                hold.short.push((n, s, p, (-slack) as u32));
+            }
         }
         if hold.endpoints == 1 || slack < hold.whs_ps {
             hold.whs_ps = slack;
-            p.push(PathStep { what: format!("{what} (hold {hold_ps} ps)"), arrival_ps: a + w, wire_ps: w, xy: None });
+            let mut p = c.path;
+            p.push(PathStep { what: format!("{what} (hold {hold_ps} ps)"), arrival_ps: c.at + w, wire_ps: w, xy: None });
             hold.worst_path = p;
         }
     }
@@ -1513,6 +1633,7 @@ fn endpoints_of<'a>(
     carry_by_net: &HashMap<&'a str, (&'a crate::pack::PackedCarry, Option<usize>)>,
     lut_letter: &HashMap<&'a str, char>,
     route: &dyn Fn(&str, &str, &str, bool) -> u32,
+    route_min: &dyn Fn(&str, &str, &str, bool) -> u32,
     drv_site: &HashMap<&'a str, &'a str>,
     xy_of: &HashMap<&'a str, (i32, i32)>,
 ) -> Result<(Vec<(String, String, EndpointProduct, u32)>, Hold), String> {
@@ -1570,7 +1691,7 @@ fn endpoints_of<'a>(
         let w = route(net, site, &pin, internal);
         ends.push((endpoint.clone(), site.to_string(), EndpointProduct { t: t + w, w, path: p, ep_site: site.to_string(), ep_xy: xy_of.get(site).copied() }, setup));
     }
-    let hold = hold_of(placed, packed, domain, bram_in, dsp_in, &site_of, &route, &lut_by_out, &ff_by_q, &carry_by_net, &lut_letter, bram_out, dsp_out, lr, dsp_comb);
+    let hold = hold_of(routed, packed, domain, bram_in, dsp_in, &site_of, route_min, &lut_by_out, &ff_by_q, &carry_by_net, &lut_letter, bram_out, dsp_out, lr, dsp_comb);
     Ok((ends, hold))
 }
 
@@ -1586,83 +1707,123 @@ struct HoldCtx<'a> {
     dsp_out: &'a HashMap<&'a str, (String, u32)>,
     lr: &'a HashMap<&'a str, crate::lutram::ReadArc<'a>>,
     dsp_comb: &'a HashMap<&'a str, &'a DspArc<'a>>,
+    /// SLICEM sites holding a flop.
+    slicem: HashSet<&'a str>,
+    lines: &'a HashMap<String, String>,
+    /// Nets into a clock buffer.
+    clock_src: HashSet<&'a str>,
 }
 
-/// Shortest arrival at a net through fast-corner arcs, with its path; None
-/// when no clocked element launches into it (pads, constants). A loop was
-/// already refused by the setup pass, so a revisit simply ends the walk.
-fn min_arrival(net: &str, memo: &mut HashMap<String, Option<(u32, Vec<PathStep>)>>, c: &HoldCtx) -> Option<(u32, Vec<PathStep>)> {
+/// One way into a net for the hold check: when it arrives (the launch
+/// clock's lateness included), the path, the clock leaf that launched it
+/// (`clock_leaf`), and the last routed connection on the way.
+#[derive(Clone)]
+struct HoldCand {
+    at: u32,
+    path: Vec<PathStep>,
+    launch: String,
+    conn: Option<(String, String, String)>,
+}
+
+/// Earliest arrivals at a net through fast-corner arcs: the earliest, and
+/// the earliest from another clock leaf (which of the two is worse at an
+/// endpoint depends on whether the endpoint shares the launch's leaf). Empty
+/// when no clocked element launches into the net (pads, constants). A loop
+/// was already refused by the setup pass, so a revisit simply ends the walk.
+fn min_arrival(net: &str, memo: &mut HashMap<String, Vec<HoldCand>>, c: &HoldCtx) -> Vec<HoldCand> {
     if let Some(x) = memo.get(net) {
         return x.clone();
     }
-    memo.insert(net.to_string(), None);
+    memo.insert(net.to_string(), Vec::new());
     let step = |what: String, t: u32, w: u32| PathStep { what, arrival_ps: t, wire_ps: w, xy: None };
-    // Keep the earliest of a cell's timed inputs: (arrival incl. wire, path, wire).
-    let pick = |best: &mut Option<(u32, Vec<PathStep>, u32)>, cand: Option<(u32, Vec<PathStep>)>, w: u32| {
-        if let Some((a, p)) = cand {
-            if best.as_ref().is_none_or(|b| a + w < b.0) {
-                *best = Some((a + w, p, w));
+    let launch = |what: String, t: u32, site: &str| HoldCand { at: t + clock_late_ps(site), path: vec![step(what, t, 0)], launch: clock_branch(c.lines, site), conn: None };
+    // A cell's timed inputs: each candidate through a connection of delay
+    // `w` (routed to `to` unless inside the site), keeping the two earliest
+    // from different clock leaves; the `u32` is the kept candidate's wire.
+    fn keep(best: &mut Vec<(HoldCand, u32)>, cands: Vec<HoldCand>, w: u32, to: Option<(&str, &str, &str)>) {
+        for mut cand in cands {
+            cand.at += w;
+            if let Some((n, s, p)) = to {
+                cand.conn = Some((n.to_string(), s.to_string(), p.to_string()));
+            }
+            match best.iter().position(|b| b.0.launch == cand.launch) {
+                Some(i) if cand.at < best[i].0.at => best[i] = (cand, w),
+                Some(_) => {}
+                None => best.push((cand, w)),
             }
         }
+        best.sort_by_key(|b| b.0.at);
+        best.truncate(2);
+    }
+    let through = |best: Vec<(HoldCand, u32)>, what: &dyn Fn() -> String, cell: u32| -> Vec<HoldCand> {
+        best.into_iter()
+            .map(|(mut cand, w)| {
+                cand.at += cell;
+                cand.path.push(step(what(), cand.at, w));
+                cand
+            })
+            .collect()
     };
     let r = if let Some((what, cko)) = c.dsp_out.get(net) {
-        Some((fast_ps(*cko), vec![step(what.clone(), fast_ps(*cko), 0)]))
+        vec![launch(what.clone(), fast_ps(*cko), what)]
     } else if let Some(b) = c.bram_out.get(net) {
-        let t = fast_ps(BRAM_CKO_PS);
-        Some((t, vec![step(format!("{} (block RAM DO)", b.0), t, 0)]))
+        vec![launch(format!("{} (block RAM DO)", b.0), fast_ps(BRAM_CKO_PS), b.0)]
     } else if let Some(d) = c.dsp_comb.get(net) {
-        let mut best = d.launch.map(|t| (fast_ps(t), vec![step(format!("{} (DSP48E1 output)", d.name), fast_ps(t), 0)], 0));
+        let mut best: Vec<(HoldCand, u32)> = d.launch.map(|t| (launch(format!("{} (DSP48E1 output)", d.name), fast_ps(t), d.site), 0)).into_iter().collect();
         for &(inn, pin, ps) in &d.ins {
-            let cand = min_arrival(inn, memo, c).map(|(a, mut p)| {
-                p.push(step(format!("{} (DSP48E1 {pin} -> P)", d.name), a, 0));
-                (a + fast_ps(ps), p)
-            });
-            pick(&mut best, cand, fast_ps((c.route)(inn, d.site, pin, false)));
+            let cands = min_arrival(inn, memo, c)
+                .into_iter()
+                .map(|mut cand| {
+                    cand.path.push(step(format!("{} (DSP48E1 {pin} -> P)", d.name), cand.at, 0));
+                    cand.at += fast_ps(ps);
+                    cand
+                })
+                .collect();
+            keep(&mut best, cands, (c.route)(inn, d.site, pin, false), Some((inn, d.site, pin)));
         }
-        best.map(|(t, p, _)| (t, p))
+        best.into_iter().map(|b| b.0).collect()
     } else if let Some(r) = c.lr.get(net) {
-        let t = fast_ps(r.cko_ps);
-        let mut best = Some((t, vec![step(format!("{} (LUT RAM, clock {}, {})", r.name, r.clk, r.site), t, 0)], 0));
+        let mut best = vec![(launch(format!("{} (LUT RAM, clock {}, {})", r.name, r.clk, r.site), fast_ps(r.cko_ps), r.site), 0)];
         for (inn, pin) in &r.ins {
-            let cand = min_arrival(inn, memo, c).map(|(a, p)| (a + fast_ps(r.read_ps), p));
-            pick(&mut best, cand, fast_ps((c.route)(inn, r.site, pin, false)));
+            let cands = min_arrival(inn, memo, c).into_iter().map(|mut cand| { cand.at += fast_ps(r.read_ps); cand }).collect();
+            keep(&mut best, cands, (c.route)(inn, r.site, pin, false), Some((inn, r.site, pin)));
         }
-        best.map(|(t, p, _)| (t, p))
+        best.into_iter().map(|b| b.0).collect()
     } else if let Some(f) = c.ff_by_q.get(net) {
         let site = c.site_of.get(f.name.as_str()).copied().unwrap_or("?");
-        Some((FF_CKQ_MIN_PS, vec![step(format!("{} (flop Q, clock {}, {site})", f.name, f.clk_net), FF_CKQ_MIN_PS, 0)]))
+        let ckq = if c.slicem.contains(site) { FF_CKQ_MIN_SLICEM_PS } else { FF_CKQ_MIN_PS };
+        let mut l = launch(format!("{} (flop Q, clock {}, {site})", f.name, f.clk_net), ckq, site);
+        // A flop that is a clock's source launches that clock: Vivado
+        // credits nothing of the flop's own clock path back, even into the
+        // flop itself (PicoRV32's divide-by-two, -0.055 ns in job 27040).
+        if c.clock_src.contains(net) {
+            l.launch = format!("source of clock {net}");
+        }
+        vec![l]
     } else if let Some(l) = c.lut_by_out.get(net) {
         let site = c.site_of.get(l.name.as_str()).copied().unwrap_or("");
         let letter = c.lut_letter.get(l.name.as_str()).copied().unwrap_or('A');
-        let mut best = None;
+        let mut best = Vec::new();
         for (k, inn) in l.input_nets.iter().enumerate() {
             let Some(inn) = inn else { continue };
-            let cand = min_arrival(inn, memo, c);
-            pick(&mut best, cand, fast_ps((c.route)(inn, site, &format!("{letter}{}", k + 1), false)));
+            let pin = format!("{letter}{}", k + 1);
+            keep(&mut best, min_arrival(inn, memo, c), (c.route)(inn, site, &pin, false), Some((inn, site, &pin)));
         }
-        best.map(|(t, mut p, w)| {
-            p.push(step(format!("{} (LUT, {site})", l.name), t + LUT_MIN_PS, w));
-            (t + LUT_MIN_PS, p)
-        })
+        through(best, &|| format!("{} (LUT, {site})", l.name), LUT_MIN_PS)
     } else if let Some((carry, j)) = c.carry_by_net.get(net) {
         let site = c.site_of.get(carry.name.as_str()).copied().unwrap_or("");
-        let mut best = None;
+        let mut best = Vec::new();
         for s in carry.s_nets.iter().take(j.map(|j| j + 1).unwrap_or(4)).flatten() {
-            let cand = min_arrival(s, memo, c);
-            pick(&mut best, cand, fast_ps((c.route)(s, site, "S", true)));
+            keep(&mut best, min_arrival(s, memo, c), (c.route)(s, site, "S", true), None);
         }
         if carry.cyinit.is_none() && !carry.ci_net.is_empty() {
             let cascade = c.carry_by_net.get(carry.ci_net.as_str()).map(|(_, j)| j.is_none()).unwrap_or(false);
-            let w = if cascade { 0 } else { fast_ps((c.route)(&carry.ci_net, site, "AX", false)) };
-            let cand = min_arrival(&carry.ci_net, memo, c);
-            pick(&mut best, cand, w);
+            let (w, to) = if cascade { (0, None) } else { ((c.route)(&carry.ci_net, site, "AX", false), Some((carry.ci_net.as_str(), site, "AX"))) };
+            keep(&mut best, min_arrival(&carry.ci_net, memo, c), w, to);
         }
-        best.map(|(t, mut p, w)| {
-            p.push(step(format!("{} (CARRY4, {site})", carry.name), t + CARRY_MIN_PS, w));
-            (t + CARRY_MIN_PS, p)
-        })
+        through(best, &|| format!("{} (CARRY4, {site})", carry.name), CARRY_MIN_PS)
     } else {
-        None
+        Vec::new()
     };
     memo.insert(net.to_string(), r.clone());
     r
@@ -1792,7 +1953,7 @@ mod tests {
                 ..Default::default()
             },
             nets: vec![],
-         load_delays: Default::default(), graph_clocks: false, net_pins: Default::default() };
+         load_delays: Default::default(), graph_clocks: false, net_pins: Default::default(), clock_lines: Default::default() };
         let err = report_timing(&routed, &tm, 10_000).expect_err("cycle must fail");
         assert!(err.contains("cycle"), "{err}");
         let _ = &mut packed;
@@ -2174,38 +2335,60 @@ mod tests {
         let mut routed = Routed7::default();
         routed.placed.packed.ffs = vec![ff("a", "pa", "qa"), ff("b", "qa", "qb"), ff("c", "x", "qc")];
         routed.placed.packed.luts.push(crate::pack::PackedLut { name: "l".into(), init: 2, input_nets: [Some("qa".into()), Some("qb".into()), None, None, None, None], output_net: "x".into() });
-        routed.placed.ffs = vec![pff("a", "SLICE_X0Y0"), pff("b", "SLICE_X1Y0"), pff("c", "SLICE_X2Y0")];
+        routed.placed.ffs = vec![pff("a", "SLICE_X0Y0"), pff("b", "SLICE_X2Y0"), pff("c", "SLICE_X5Y0")];
         routed.placed.luts.push(crate::place::PlacedLut { name: "l".into(), init: 2, tile: "CLBLL_L_X10Y10".into(), site: "SLICE_X3Y0".into(), bel: "A6LUT".into() });
-        routed.load_delays.insert(("qa".into(), "SLICE_X1Y0".into(), "AX".into()), 248);
+        routed.load_delays.insert(("qa".into(), "SLICE_X2Y0".into(), "AX".into()), 248);
         routed.load_delays.insert(("qa".into(), "SLICE_X3Y0".into(), "A1".into()), 992);
         routed.load_delays.insert(("qb".into(), "SLICE_X3Y0".into(), "A2".into()), 124);
-        routed.load_delays.insert(("x".into(), "SLICE_X2Y0".into(), "AX".into()), 124);
+        routed.load_delays.insert(("x".into(), "SLICE_X5Y0".into(), "AX".into()), 124);
         let a = analyze(&routed, 10_000).unwrap();
         let h = &a.hold;
         assert_eq!(h.endpoints, 2, "pa is a pad: a's D is not timed");
-        // A routed connection at the fast corner: the slow-corner connection
-        // delay (pips, the bypass pin, the fanout term of qa's two loads)
-        // scaled by the vendor's 0.452 corner ratio (G101; this used to be
-        // the LUT's 45/124, which understated every hold delay).
-        let wire = |routed_ps: u32| fast_ps(net_ps(routed_ps, BYPASS_PIN_PS, 2)) as i64;
-        // a -> b against the vendor's fast-corner D hold of at most 134 ps
-        // (G101): it holds.
-        assert_eq!(h.whs_ps, FF_CKQ_MIN_PS as i64 + wire(248) - FF_HOLD_PS as i64, "{:?}", h.worst_path);
+        // A routed connection at the fast corner: 34% of its pips and its
+        // pin (`FAST_WIRE_PERCENT`), no fanout term.
+        let wire = |routed_ps: u32| ((routed_ps + BYPASS_PIN_PS) * FAST_WIRE_PERCENT / 100) as i64;
+        // a -> b, two slices: the D hold (at most 134 ps, G101) and the clock
+        // net's spread between two sites (G181) against 141 ps of clock-to-Q
+        // and the wire. 248 ps of pips is not enough: Vivado reports the same
+        // on Helion's routes of the RAM and DSP fills.
+        let across = |routed_ps: u32| FF_CKQ_MIN_PS as i64 + wire(routed_ps) - (FF_HOLD_PS + FF_HOLD_BYPASS_PS) as i64 - HOLD_CLOCK_OCV_PS as i64;
+        assert_eq!(h.whs_ps, across(248), "{:?}", h.worst_path);
         assert!(h.worst_path.first().unwrap().what.starts_with("a (flop Q"), "{:?}", h.worst_path);
-        assert!(h.whs_ps > 0, "a routed flop-to-flop hop holds: {}", h.whs_ps);
-        assert_eq!((h.failing_endpoints, h.ths_ps), (0, 0));
-        // With no pip delay only the pin is left of the wire: less margin,
-        // and it is the worst hold path of the design.
-        let routed_whs = h.whs_ps;
-        let mut slow = routed.clone();
-        slow.load_delays.insert(("qa".into(), "SLICE_X1Y0".into(), "AX".into()), 0);
-        let h = analyze(&slow, 10_000).unwrap().hold;
-        assert_eq!(h.whs_ps, FF_CKQ_MIN_PS as i64 + wire(0) - FF_HOLD_PS as i64);
-        assert!(h.whs_ps < routed_whs, "a bare wire leaves less hold margin: {} against {routed_whs}", h.whs_ps);
-        // c's D through the LUT (the faster input, qb): 99 + 45 + 45 + 45 =
-        // 234 ps of fast-corner delay, which covers the 134 ps hold.
-        let c_path = 99 + 45 + LUT_MIN_PS as i64 + 45 - FF_HOLD_PS as i64;
-        assert!(c_path > 0, "one fast LUT covers the fast-corner hold: {c_path}");
+        assert!(h.whs_ps < 0, "a short hop between two slices fails hold: {}", h.whs_ps);
+        // The connection to lengthen, and by how much, is reported.
+        assert!(h.short.contains(&("qa".into(), "SLICE_X2Y0".into(), "AX".into(), (-h.whs_ps) as u32)), "{:?}", h.short);
+        // A longer wire holds.
+        let mut long = routed.clone();
+        long.load_delays.insert(("qa".into(), "SLICE_X2Y0".into(), "AX".into()), 900);
+        let hl = analyze(&long, 10_000).unwrap().hold;
+        assert!(hl.short.iter().all(|s| s.0 != "qa"), "{:?}", hl.short);
+        // Then b -> LUT -> c is the worst. Its LUT input at the fast corner
+        // is 34% of the pips and the least Vivado gives that pin, not 34% of
+        // the slow pin delay (G181: 177 ps on A2, which hid a failing path).
+        assert_eq!(hl.whs_ps, FF_CKQ_MIN_PS as i64 + 124 * 34 / 100 + LUT_PIN_MIN_PS[1] as i64 + LUT_MIN_PS as i64 + wire(124) - (FF_HOLD_PS + FF_HOLD_BYPASS_PS) as i64 - HOLD_CLOCK_OCV_PS as i64, "{:?}", hl.worst_path);
+        assert_eq!((LUT_PIN_MIN_PS, LUT_PIN_MIN_LOADS), ([90, 106, 54, 31, -11, -44], 32));
+        // With b in SLICE_X1Y0, on a's clock leaf (one tile holds X0 and
+        // X1), the same hop pays the small clock spread and holds.
+        let mut same = routed.clone();
+        same.placed.ffs[1].site = "SLICE_X1Y0".into();
+        same.load_delays.insert(("qa".into(), "SLICE_X1Y0".into(), "AX".into()), 248);
+        let hs = analyze(&same, 10_000).unwrap().hold;
+        assert!(hs.short.iter().all(|s| s.0 != "qa"), "a hop inside one clock leaf needs no fix: {:?}", hs.short);
+        // Where the router recorded the row-clock lines they decide, not the
+        // names: a and b on one line hold, on two lines they fail as above.
+        let lines = |b: &str| {
+            let mut r = routed.clone();
+            r.clock_lines = HashMap::from([("SLICE_X0Y0".to_string(), "HROW.R0".to_string()), ("SLICE_X2Y0".to_string(), b.to_string())]);
+            analyze(&r, 10_000).unwrap().hold
+        };
+        assert!(lines("HROW.R0").short.iter().all(|s| s.0 != "qa"), "one line");
+        assert_eq!(lines("HROW.R10").whs_ps, across(248), "two lines");
+        assert_eq!((HOLD_CLOCK_LINE_PS, HOLD_CLOCK_OCV_PS, FF_HOLD_BYPASS_PS), (40, 272, 8));
+        assert_eq!((clock_leaf("SLICE_X0Y0"), clock_leaf("SLICE_X1Y24"), clock_leaf("SLICE_X2Y0"), clock_leaf("SLICE_X1Y25")), ("leaf 0 0".to_string(), "leaf 0 0".to_string(), "leaf 1 0".to_string(), "leaf 0 1".to_string()));
+        assert_eq!(clock_leaf("DSP48_X0Y3"), "DSP48_X0Y3");
+        // A capture clock in region row 2, or on a DSP or block RAM, is later.
+        assert_eq!((clock_late_ps("SLICE_X3Y99"), clock_late_ps("SLICE_X3Y100"), clock_late_ps("DSP48_X0Y10"), clock_late_ps("DSP48_X0Y40"), clock_late_ps("RAMB18_X0Y0"), clock_late_ps("RAMB36_X0Y25")), (0, 85, 83, 168, 65, 150));
+        assert_eq!((FF_CKQ_MIN_PS, BRAM_HOLD_PS, DSP_HOLD_PS, FAST_WIRE_PERCENT), (141, 183, 82, 34));
     }
 
     /// G100: a flop whose D comes from its own slice's LUT pays no setup; the

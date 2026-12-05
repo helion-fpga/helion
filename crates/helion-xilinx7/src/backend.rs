@@ -103,7 +103,9 @@ impl Backend for Xilinx7Backend {
 
     fn route(&self, placed: &Self::Placed) -> Result<Self::Routed, String> {
         let xdev = self.xdevice(&placed.packed.bufgs);
-        crate::route::route(placed, &xdev)
+        let mut routed = crate::route::route(placed, &xdev)?;
+        crate::route::fix_hold(&mut routed, &xdev);
+        Ok(routed)
     }
 
     fn bitstream(&self, routed: &Self::Routed) -> Result<Self::Bitstream, String> {

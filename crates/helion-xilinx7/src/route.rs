@@ -11,7 +11,7 @@
 //!   `SHIFTOUT1/2→SHIFTIN1/2`, `IDELAYE2`/`ODELAYE2` `DATAOUT→DDLY`).
 
 use crate::place::{parse_site_xy, Placed7};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 /// Wire classes one route search may use.
 #[derive(Clone, Copy, Debug, Default)]
@@ -52,6 +52,13 @@ pub struct RouteOpts {
     /// default: Vivado drives a tile's leaves from the tile's own buffer,
     /// and on the XC7S25 the columns clocked through the link do not run.
     pub hclk_link: bool,
+    /// Hold fix: the route is to take at least this long, ps. A wire is
+    /// entered once, by its earliest arrival, so near the pin the search
+    /// refuses the arrivals that could still come in sooner.
+    pub min_ps: u32,
+    /// How near the pin, ps, a wire has to be for `min_ps` to hold its
+    /// arrivals back ([`HOLD_NEAR_PS`]).
+    pub near_ps: u32,
 }
 
 /// What the router needs from the device model.
@@ -75,6 +82,13 @@ pub trait RouteQuery {
     fn contested(&self, _net: &str, _pips: &[RoutedPip]) -> Vec<String> {
         Vec::new()
     }
+    /// Build the occupancy index from `claimed` now (a search does it on
+    /// demand), so [`RouteQuery::set_owner`] has one to change.
+    fn sync_claims(&self, _claimed: &HashMap<(String, String), String>) {}
+    /// Hand the nodes of `wires` to `net`, or free them (`None`), in the
+    /// occupancy index alone: the hold fix bans and frees wires around one
+    /// connection without touching the claim map.
+    fn set_owner(&self, _wires: &[(String, String)], _net: Option<&str>) {}
     /// Claims were removed from the claim map: drop any derived index.
     fn release_claims(&self, _nets: &[String], _claimed_len: usize) {}
     /// The electrical node a tile wire belongs to (wires of one node are one
@@ -212,6 +226,11 @@ pub struct Routed7 {
     /// Site pins of every routed net (driver and loads), as the router
     /// collected them; pins shared inside a site appear once.
     pub net_pins: HashMap<String, Vec<Endpoint>>,
+    /// The row-clock line each clocked site hangs off (`tile.wire` of the
+    /// HROW output its clock route passes; the site's own name when its
+    /// clock pins are on two lines). The hold check charges the clock
+    /// net's spread between two lines.
+    pub clock_lines: HashMap<String, String>,
 }
 
 /// A routing endpoint: site + pin + whether it's a driver.
@@ -322,6 +341,195 @@ fn prune_stubs(nets: &mut [RoutedNet7], key: &dyn Fn(&str, &str) -> Option<u64>)
         }
     }
     dropped
+}
+
+/// Hold fixing (G181): lengthen the connections the hold check finds too
+/// short, until none is left or nothing more can be lengthened. A short path
+/// whose capture clock is later than its launch clock (another clock leaf, a
+/// later clock region, a DSP or block RAM clock pin) fails hold however slow
+/// the clock; Vivado reported 174 such endpoints on Helion's routes of the
+/// RAM fill and 48 on the DSP fill. Returns the connections lengthened.
+pub fn fix_hold(routed: &mut Routed7, device: &dyn RouteQuery) -> usize {
+    let mut fixed = 0;
+    // Connections no longer route was found for: not tried again.
+    let mut stuck: HashSet<(String, String, String)> = HashSet::new();
+    for _ in 0..4 {
+        // Hold does not depend on the period; crossings are not this pass's business.
+        let Ok(a) = crate::timing::analyze_clocks_async(routed, &|_| Some(1_000_000), &|_, _| true) else { break };
+        let n = lengthen(routed, device, &a.hold.short, &mut stuck);
+        fixed += n;
+        if n == 0 {
+            break;
+        }
+    }
+    prune_stubs(&mut routed.nets, &|tile, wire| device.node_key(tile, wire));
+    fixed
+}
+
+/// How far back from the pin, ps, the hold fix's floor reaches
+/// ([`RouteOpts::near_ps`]) at most. Going round gains up to about twice
+/// the reach (575 ps was the largest gain needed, a flop beside its block
+/// RAM); a route that starts inside it has to leave first, and overshoots
+/// a small gain by up to 180 ps, so a reach no wider than the gain is
+/// tried first.
+const HOLD_NEAR_PS: u32 = 400;
+/// Net the hold fix parks on wires a search may not enter.
+const HOLD_BAN: &str = "__hold_ban";
+/// The hold fix searches this many tiles around the connection.
+const HOLD_BBOX: i32 = 8;
+
+/// Give each `(net, load site, load pin, fast-corner ps short)` a longer
+/// route: the part of the net that serves only that pin is routed again
+/// from the rest of the net with a floor on its delay
+/// ([`RouteOpts::min_ps`]), so the search comes in by the nearest way that
+/// is late enough. (`timing::FAST_WIRE_PERCENT` turns
+/// the shortfall into pips.) `load_delays` follows. Returns how many
+/// connections it changed.
+fn lengthen(routed: &mut Routed7, device: &dyn RouteQuery, short: &[(String, String, String, u32)], stuck: &mut HashSet<(String, String, String)>) -> usize {
+    let key = |tile: &str, wire: &str| device.node_key(tile, wire);
+    // The claim map as routing left it. It is not kept up to date below:
+    // its size must stay the one the occupancy index was built for, and
+    // every change goes to the index directly (`set_owner`).
+    let mut claimed: HashMap<(String, String), String> = HashMap::new();
+    for n in &routed.nets {
+        if let RouteKind::Pips(pips) = &n.kind {
+            for p in pips {
+                for w in [&p.src_wire, &p.dst_wire] {
+                    if !is_power_wire(w) {
+                        claimed.entry((p.tile.clone(), w.clone())).or_insert_with(|| n.net.clone());
+                    }
+                }
+            }
+        }
+    }
+    device.sync_claims(&claimed);
+    let index: HashMap<String, usize> = routed.nets.iter().enumerate().map(|(i, n)| (n.net.clone(), i)).collect();
+    // One request per connection, the largest.
+    let mut want: BTreeMap<(&str, &str, &str), u32> = BTreeMap::new();
+    for (net, site, pin, ps) in short {
+        if stuck.contains(&(net.clone(), site.clone(), pin.clone())) {
+            continue;
+        }
+        let e = want.entry((net, site, pin)).or_insert(0);
+        *e = (*e).max(*ps);
+    }
+    let wires_of = |pips: &[RoutedPip]| -> Vec<(String, String)> { pips.iter().flat_map(|p| [(p.tile.clone(), p.src_wire.clone()), (p.tile.clone(), p.dst_wire.clone())]).filter(|w| !is_power_wire(&w.1)).collect() };
+    // Arrival at every wire the driver reaches over a net's pips less `skip`.
+    let arrive_of = |pips: &[RoutedPip], keys: &[(u64, u64)], driver: usize, skip: &[usize]| -> HashMap<u64, u32> {
+        let mut arrive: HashMap<u64, u32> = HashMap::from([(keys[driver].0, 0)]);
+        let mut grew = true;
+        while grew {
+            grew = false;
+            for (i, p) in pips.iter().enumerate() {
+                if skip.contains(&i) || arrive.contains_key(&keys[i].1) {
+                    continue;
+                }
+                if let (Some(&a), Some(c)) = (arrive.get(&keys[i].0), device.pip_cost(&p.tile, &p.src_wire, &p.dst_wire)) {
+                    arrive.insert(keys[i].1, a + c);
+                    grew = true;
+                }
+            }
+        }
+        arrive
+    };
+    let mut done = 0;
+    for ((net, site, pin), fast_ps) in want {
+        let Some(&ni) = index.get(net) else { continue };
+        let RouteKind::Pips(pips) = &routed.nets[ni].kind else { continue };
+        let Some(keys) = pips.iter().map(|p| Some((key(&p.tile, &p.src_wire)?, key(&p.tile, &p.dst_wire)?))).collect::<Option<Vec<(u64, u64)>>>() else { continue };
+        let Some(&old_ps) = routed.load_delays.get(&(net.to_string(), site.to_string(), pin.to_string())) else { continue };
+        let sinks = device.wire_for_site_pin(site, pin);
+        let Some(mut at) = sinks.iter().filter_map(|(t, w)| key(t, w)).find(|k| keys.iter().any(|x| x.1 == *k)) else { continue };
+        // The pips that serve only this pin, load end first. An `*_ALT`
+        // wire is the pin's one way in: where the net also branches off it
+        // (its bounce), that branch moves with it.
+        let mut out: Vec<usize> = Vec::new();
+        while let Some(i) = keys.iter().position(|x| x.1 == at) {
+            out.push(i);
+            at = keys[i].0;
+            if keys.iter().enumerate().any(|(o, x)| x.0 == at && !out.contains(&o)) && !pips[i].src_wire.contains("_ALT") {
+                break;
+            }
+        }
+        if !out.iter().any(|&i| pips[i].tile.starts_with("INT_")) {
+            continue;
+        }
+        // Arrival at every wire the net keeps, from the driver.
+        let Some(driver) = (0..pips.len()).find(|&i| !keys.iter().any(|x| x.1 == keys[i].0)) else { continue };
+        let arrive = arrive_of(pips, &keys, driver, &out);
+        let tree: Vec<(String, String, u32)> = pips
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !out.contains(i))
+            .flat_map(|(i, p)| [(p.tile.clone(), p.src_wire.clone(), keys[i].0), (p.tile.clone(), p.dst_wire.clone(), keys[i].1)])
+            .filter_map(|(t, w, k)| Some((t, w, *arrive.get(&k)?)))
+            .collect();
+        let kept: HashSet<u64> = keys.iter().enumerate().filter(|(i, _)| !out.contains(i)).flat_map(|(_, x)| [x.0, x.1]).collect();
+        let src = (pips[driver].tile.clone(), pips[driver].src_wire.clone());
+        let old: Vec<RoutedPip> = out.iter().map(|&i| pips[i].clone()).collect();
+        let need = old_ps + fast_ps * 100 / crate::timing::FAST_WIRE_PERCENT + 40;
+        // The old route's own wires are free for the new one.
+        let own: Vec<(String, String)> = wires_of(&old).into_iter().filter(|(t, w)| key(t, w).is_some_and(|k| !kept.contains(&k))).collect();
+        device.set_owner(&own, None);
+        // What hangs off a wire that moves has no arrival yet: the search
+        // neither starts from it nor enters it.
+        let moving: HashSet<u64> = out.iter().flat_map(|&i| [keys[i].0, keys[i].1]).collect();
+        let behind: Vec<(String, String)> = pips
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !out.contains(i))
+            .flat_map(|(i, p)| [(p.tile.clone(), p.src_wire.clone(), keys[i].0), (p.tile.clone(), p.dst_wire.clone(), keys[i].1)])
+            .filter(|(_, _, k)| !arrive.contains_key(k) && !moving.contains(k))
+            .map(|(t, w, _)| (t, w))
+            .collect();
+        device.set_owner(&behind, Some(HOLD_BAN));
+        let mut found = None;
+        let narrow = (need - old_ps).clamp(150, HOLD_NEAR_PS);
+        for near_ps in [narrow, HOLD_NEAR_PS] {
+            let opts = RouteOpts { allow_byp: pin.len() == 2 && pin.ends_with('X'), bbox: HOLD_BBOX, min_ps: need, near_ps, ..Default::default() };
+            if let Some(Some((path, arr))) = device.route_fast((&src.0, &src.1), &tree, &sinks, opts, net, &claimed) {
+                let ps = arr.iter().map(|a| a.1).max().unwrap_or(0);
+                if ps >= need {
+                    found = Some((path, ps));
+                    break;
+                }
+            }
+            if narrow == HOLD_NEAR_PS {
+                break;
+            }
+        }
+        device.set_owner(&behind, Some(net));
+        let Some((path, ps)) = found else {
+            device.set_owner(&own, Some(net));
+            stuck.insert((net.to_string(), site.to_string(), pin.to_string()));
+            continue;
+        };
+        device.set_owner(&wires_of(&path), Some(net));
+        let RouteKind::Pips(pips) = &mut routed.nets[ni].kind else { unreachable!() };
+        let mut i = 0;
+        pips.retain(|_| {
+            i += 1;
+            !out.contains(&(i - 1))
+        });
+        pips.extend(path);
+        routed.load_delays.insert((net.to_string(), site.to_string(), pin.to_string()), ps);
+        // The loads behind a wire that moved arrive later too.
+        if !behind.is_empty() {
+            let keys: Vec<(u64, u64)> = pips.iter().filter_map(|p| Some((key(&p.tile, &p.src_wire)?, key(&p.tile, &p.dst_wire)?))).collect();
+            if let Some(driver) = (0..pips.len()).find(|&i| !keys.iter().any(|x| x.1 == keys[i].0)).filter(|_| keys.len() == pips.len()) {
+                let arrive = arrive_of(pips, &keys, driver, &[]);
+                for e in routed.net_pins.get(net).into_iter().flatten().filter(|e| !e.is_driver) {
+                    if let Some(&a) = device.wire_for_site_pin(&e.site, &e.pin).iter().find_map(|(t, w)| arrive.get(&key(t, w)?)) {
+                        routed.load_delays.insert((net.to_string(), e.site.clone(), e.pin.clone()), a);
+                    }
+                }
+            }
+        }
+        done += 1;
+    }
+    // The index no longer matches any claim map: the next search rebuilds it.
+    device.release_claims(&[], usize::MAX);
+    done
 }
 
 /// What [`route_net`] returns, as its error, when [`FREE_ONLY`] is set and a
@@ -1167,13 +1375,42 @@ pub fn route(placed: &Placed7, device: &dyn RouteQuery) -> Result<Routed7, Strin
         eprintln!("route: congestion resolved with {rips} rip-ups");
     }
     prune_stubs(&mut nets, &|tile, wire| device.node_key(tile, wire));
+    let clock_lines = clock_lines(&nets, &net_eps, device);
     Ok(Routed7 {
         placed: placed.clone(),
         nets,
         load_delays,
         graph_clocks,
         net_pins: net_eps,
+        clock_lines,
     })
+}
+
+/// See [`Routed7::clock_lines`]: each clock load's route walked back to
+/// its HROW output.
+fn clock_lines(nets: &[RoutedNet7], pins: &HashMap<String, Vec<Endpoint>>, device: &dyn RouteQuery) -> HashMap<String, String> {
+    let mut out: HashMap<String, String> = HashMap::new();
+    for n in nets {
+        let RouteKind::Pips(pips) = &n.kind else { continue };
+        if !device.is_clock_net(&n.net) {
+            continue;
+        }
+        let into: HashMap<u64, &RoutedPip> = pips.iter().filter_map(|p| Some((device.node_key(&p.tile, &p.dst_wire)?, p))).collect();
+        for e in pins.get(&n.net).into_iter().flatten().filter(|e| !e.is_driver) {
+            let mut at = device.wire_for_site_pin(&e.site, &e.pin).iter().find_map(|(t, w)| device.node_key(t, w).filter(|k| into.contains_key(k)));
+            // (Bounded: a route is a tree, but a loop must not hang this.)
+            for _ in 0..pips.len() {
+                let Some(p) = at.and_then(|k| into.get(&k)) else { break };
+                if p.dst_wire.starts_with("CLK_HROW_CK_MUX_OUT_") {
+                    let line = format!("{}.{}", p.tile, p.dst_wire);
+                    out.entry(e.site.clone()).and_modify(|l| if *l != line { *l = e.site.clone() }).or_insert(line);
+                    break;
+                }
+                at = device.node_key(&p.tile, &p.src_wire);
+            }
+        }
+    }
+    out
 }
 
 /// PathFinder (McMurchie and Ebeling, 1995) over the signal nets: they may

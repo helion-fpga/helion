@@ -111,6 +111,9 @@ const LA_S: usize = (2 * LA_R + 1) as usize;
 /// past the reach.
 const LA_WINDOW: i32 = LA_R + 6;
 const PIP_BASE: u32 = 15;
+/// What a clock search pays, ps, to open a second row-clock line where the
+/// clock has one: more than any path over the leaves of the first.
+const SECOND_LINE_PS: u32 = 100_000;
 // Estimated cost to go per tile. A hex costs about 27 ps per tile
 // (pip delay + PIP_BASE over 6 tiles); at 90 the search was close to
 // greedy and extended whichever tree wire lay nearest the load, so
@@ -480,26 +483,10 @@ impl<'a> XDevice<'a> {
     /// A* over integer wire ids: same wire rules as `route::bfs_route`
     /// (power/clock and BYP_ALT wires, foreign claims, CLB pseudo-pips).
     /// Search state lives in flat per-wire arrays stamped per search.
-    fn astar(
-        &self,
-        src: (&str, &str),
-        tree: &[(String, String, u32)],
-        sinks: &[(String, String)],
-        opts: crate::route::RouteOpts,
-        net: &str,
-        claimed: &HashMap<(String, String), String>,
-    ) -> Option<Option<(Vec<RoutedPip>, Vec<(u32, u32)>)>> {
-        use std::cmp::Reverse;
-        let (allow_power, allow_byp, no_int, clock) = (opts.allow_power, opts.allow_byp, opts.no_int, opts.clock);
-        use std::collections::BinaryHeap;
-        let start = self.wire_id_of(src.0, src.1)?;
-        let targets: Vec<u32> = sinks.iter().filter_map(|(t, w)| self.wire_id_of(t, w)).collect();
-        if targets.is_empty() {
-            return None;
-        }
+    /// Owner id per wire (0 = free), nets interned: rebuilt from `claimed`
+    /// when its size is not the one the index was built for.
+    fn ensure_owner(&self, claimed: &HashMap<(String, String), String>) {
         let n = self.wire_to_tile.len();
-        // Claims: owner id per wire (0 = free), nets interned.
-        {
             let mut cache = self.claim_cache.borrow_mut();
             if cache.0 != claimed.len() {
                 let mut m = HashMap::with_capacity(claimed.len());
@@ -522,7 +509,27 @@ impl<'a> XDevice<'a> {
                     self.mark_owner(vec, id, oid);
                 }
             }
+    }
+
+    fn astar(
+        &self,
+        src: (&str, &str),
+        tree: &[(String, String, u32)],
+        sinks: &[(String, String)],
+        opts: crate::route::RouteOpts,
+        net: &str,
+        claimed: &HashMap<(String, String), String>,
+    ) -> Option<Option<(Vec<RoutedPip>, Vec<(u32, u32)>)>> {
+        use std::cmp::Reverse;
+        let (allow_power, allow_byp, no_int, clock) = (opts.allow_power, opts.allow_byp, opts.no_int, opts.clock);
+        use std::collections::BinaryHeap;
+        let start = self.wire_id_of(src.0, src.1)?;
+        let targets: Vec<u32> = sinks.iter().filter_map(|(t, w)| self.wire_id_of(t, w)).collect();
+        if targets.is_empty() {
+            return None;
         }
+        let n = self.wire_to_tile.len();
+        self.ensure_owner(claimed);
         let own = self.owner.borrow();
         let my = own.1.get(net).copied().unwrap_or(u32::MAX);
         // Clock nets keep their wires: they are never displaced.
@@ -565,6 +572,10 @@ impl<'a> XDevice<'a> {
         let hist = self.history.borrow();
         let pf = self.pf.borrow();
         let extra = |id: u32| -> u32 {
+            // The hold fix's floor is on delay, so its costs are delay only.
+            if opts.min_ps > 0 {
+                return 0;
+            }
             let h = hist.get(id as usize).copied().unwrap_or(0) as u32;
             let mut c = h * HISTORY_PS;
             if let Some((occ, ps)) = pf.as_ref() {
@@ -675,6 +686,36 @@ impl<'a> XDevice<'a> {
             ap.1[key] = b as u8;
             b
         };
+        // Hold fix (`RouteOpts::min_ps`): the shortest delay from a wire to
+        // the target, for the wires within `near_ps` of it. Such a wire
+        // takes no arrival that could still come in under `min_ps`.
+        let mut rem: HashMap<u32, u32> = HashMap::new();
+        if opts.min_ps > 0 {
+            let mut back: BinaryHeap<Reverse<(u32, u32)>> = targets.iter().map(|&t| Reverse((0, t))).collect();
+            while let Some(Reverse((r, w))) = back.pop() {
+                if rem.contains_key(&w) {
+                    continue;
+                }
+                let nid = self.wire_to_node[w as usize];
+                let one = [w];
+                for &m in if nid == u32::MAX { &one[..] } else { self.node_wires(nid) } {
+                    rem.insert(m, r);
+                    let (ti, wi) = self.wire_to_tile[m as usize];
+                    let base = self.device.wire_id(ti, 0).unwrap_or(0);
+                    let Some(name) = self.device.wires(ti).and_then(|ws| ws.get(wi as usize)) else { continue };
+                    for p in self.device.pips_into(ti, name) {
+                        let s = base + p.src;
+                        let r2 = r + p.delay_ps as u32 + PIP_BASE;
+                        if p.usable && !(p.is_pseudo && flags[s as usize] & 4 != 0) && flags[s as usize] & 64 == 0 && r2 <= opts.near_ps {
+                            back.push(Reverse((r2, s)));
+                        }
+                    }
+                }
+            }
+        }
+        // Only out of an INT wire: what a site's own output wire drives is
+        // the one way out of the source.
+        let early = |from: u32, g: u32, m: u32| flags[from as usize] & 8 != 0 && rem.get(&m).is_some_and(|r| g + r < opts.min_ps);
         let mut heap: BinaryHeap<Reverse<(u32, u32, u32)>> = BinaryHeap::new();
         macro_rules! seen {
             ($id:expr) => {
@@ -709,6 +750,12 @@ impl<'a> XDevice<'a> {
                 }
             }
         }
+        // The row-clock lines the clock already has, by HROW tile and side
+        // (`L`/`R`). A second one there is the last resort: Vivado credits
+        // clock delay back only as far as two clock paths are one, and
+        // between two lines of one buffer it charged 0.27 ns of skew where
+        // one line gives 0.04 (G181; line 0 and line 10 in every region).
+        let lines: Vec<(usize, u8)> = tree.iter().filter(|_| clock).filter_map(|(t, w, _)| Some((self.tile_idx(t)?, *w.strip_prefix("CLK_HROW_CK_MUX_OUT_")?.as_bytes().first()?))).collect();
         // Search region: the box spanned by the sinks, the net's source and
         // the nearest wire of its tree. Without the source a far load could
         // only branch off the tree near it.
@@ -774,7 +821,7 @@ impl<'a> XDevice<'a> {
                             continue;
                         }
                         let gm = g.saturating_add(extra(m));
-                        if sb.closed[m as usize] == stampv {
+                        if sb.closed[m as usize] == stampv || early(id, gm, m) {
                             continue;
                         }
                         if !seen!(m) || gm < sb.best[m as usize] {
@@ -801,11 +848,17 @@ impl<'a> XDevice<'a> {
                 if !allowed(dst) || !inside(dst) || !leads_to_target(dst) {
                     continue;
                 }
-                let ng = g.saturating_add(pip.delay_ps as u32 + PIP_BASE).saturating_add(extra(dst));
+                let mut ng = g.saturating_add(pip.delay_ps as u32 + PIP_BASE).saturating_add(extra(dst));
+                if lines.iter().any(|l| l.0 == ti) {
+                    let side = self.device.wires(ti).and_then(|ws| ws.get(pip.dst as usize)).and_then(|w| w.strip_prefix("CLK_HROW_CK_MUX_OUT_")).and_then(|s| s.as_bytes().first().copied());
+                    if side.is_some_and(|s| lines.contains(&(ti, s))) {
+                        ng = ng.saturating_add(SECOND_LINE_PS);
+                    }
+                }
                 if seen!(dst) && sb.parent[dst as usize] == u32::MAX {
                     continue;
                 }
-                if sb.closed[dst as usize] == stampv {
+                if sb.closed[dst as usize] == stampv || early(id, ng, dst) {
                     continue;
                 }
                 if !seen!(dst) || ng < sb.best[dst as usize] {
@@ -1200,6 +1253,32 @@ impl<'a> DeviceQuery for XDevice<'a> {
 }
 
 impl<'a> RouteQuery for XDevice<'a> {
+    fn sync_claims(&self, claimed: &HashMap<(String, String), String>) {
+        self.ensure_owner(claimed);
+    }
+
+    fn set_owner(&self, wires: &[(String, String)], net: Option<&str>) {
+        let mut own = self.owner.borrow_mut();
+        let oid = match net {
+            Some(n) => {
+                let len = own.1.len() as u32;
+                *own.1.entry(n.to_string()).or_insert(len)
+            }
+            None => 0,
+        };
+        for (t, w) in wires {
+            let Some(id) = self.wire_id_of(t, w) else { continue };
+            let nid = self.wire_to_node.get(id as usize).copied().unwrap_or(u32::MAX);
+            let one = [id];
+            let members: &[u32] = if nid == u32::MAX { &one } else { self.node_wires(nid) };
+            for &m in members.iter().chain(one.iter()) {
+                if let Some(slot) = own.0.get_mut(m as usize) {
+                    *slot = oid;
+                }
+            }
+        }
+    }
+
     fn note_claims(&self, net: &str, wires: &[(String, String)], claimed_len: usize) {
         let mut cache = self.claim_cache.borrow_mut();
         if cache.0 != usize::MAX && cache.0 + wires.len() != claimed_len {
@@ -2647,6 +2726,62 @@ mod tests {
         assert!(statics.iter().any(|f| f == "HCLK_R_X22Y26.ENABLE_BUFFER.HCLK_CK_BUFHCLK0"), "the buffer is enabled in the same tile: {statics:?}");
         // With the link allowed the search takes it for this column: the rule above is what keeps it off.
         assert!(route(true).is_some_and(|p| p.iter().any(link)), "the test column no longer tempts the search onto the link");
+    }
+
+    /// G181: a clock that has a row-clock line in an HROW tile's half
+    /// keeps to it. Left alone the search opens whichever line is quickest
+    /// for the column (lines 0-7 enter HCLK_R tiles, 8-11 HCLK_L tiles), so
+    /// one clock ran on two lines per region and Vivado charged 0.27 ns of
+    /// skew between flops of one column.
+    #[test]
+    fn a_clock_keeps_to_its_row_clock_line() {
+        let (dev, maps) = test_z020();
+        let xdev = XDevice::new(dev, maps.clone());
+        let src = ("CLK_HROW_BOT_R_X87Y26", "CLK_HROW_R_CK_GCLK0");
+        let sinks = vec![("INT_L_X6Y3".to_string(), "CLK_L0".to_string())];
+        let route = |tree: &[(String, String, u32)]| {
+            let opts = crate::route::RouteOpts { clock: true, ..Default::default() };
+            xdev.route_fast(src, tree, &sinks, opts, "clk", &HashMap::new()).flatten().map(|(pips, _)| pips).expect("a clock path")
+        };
+        let opened = |pips: &[RoutedPip]| pips.iter().filter_map(|p| p.dst_wire.strip_prefix("CLK_HROW_CK_MUX_OUT_").map(str::to_string)).collect::<Vec<_>>();
+        let seed = (src.0.to_string(), src.1.to_string(), 0u32);
+        let first = opened(&route(&[seed.clone()]));
+        assert_eq!(first.len(), 1, "a fresh clock opens one line: {first:?}");
+        // The line the search did not pick, of the other kind, same side.
+        let (side, n) = first[0].split_at(1);
+        let other = format!("CLK_HROW_CK_MUX_OUT_{side}{}", if n.parse::<u32>().unwrap() < 8 { 10 } else { 0 });
+        let pips = route(&[seed, (src.0.to_string(), other.clone(), 100)]);
+        assert_eq!(opened(&pips), Vec::<String>::new(), "the clock has {other}; the path opened another line: {pips:?}");
+    }
+
+    /// G181: a search with a delay floor (`RouteOpts::min_ps`) comes in at
+    /// or over it by a route not much longer, where the plain search takes
+    /// the short way: a flop beside its load, the case the hold fix is for
+    /// (banning the short route and searching again gained 20-70 ps a try).
+    #[test]
+    fn a_search_with_a_delay_floor_goes_round() {
+        use crate::route::RouteQuery;
+        let (dev, maps) = test_z020();
+        let xdev = XDevice::new(dev, maps.clone());
+        let (st, sw) = xdev.site_pin_wire("SLICE_X30Y40", "AQ").expect("AQ wire");
+        for pin in ["AX", "A3"] {
+            let sinks = xdev.wire_for_site_pin("SLICE_X31Y41", pin);
+            let route = |min_ps: u32, near_ps: u32| {
+                let opts = crate::route::RouteOpts { allow_byp: pin == "AX", bbox: 8, min_ps, near_ps, ..Default::default() };
+                xdev.route_fast((&st, &sw), &[(st.clone(), sw.clone(), 0)], &sinks, opts, "n", &HashMap::new()).flatten().map(|(_, arr)| arr.iter().map(|a| a.1).max().unwrap())
+            };
+            let short = route(0, 0).expect("a path");
+            for more in [100, 300, 600] {
+                let got = route(short + more, 400).expect("a longer path");
+                assert!(got >= short + more && got <= short + more + 200, "{pin}: {short} ps plain, asked {more} more, got {got}");
+            }
+            // Holding back only the pin's own input wires is finer where it
+            // works, and here it does not: every wire into them is reached
+            // too early. The hold fix falls back to the wide reach.
+            if pin == "AX" {
+                assert_eq!(route(short + 100, 150), None);
+            }
+        }
     }
 
     #[test]
