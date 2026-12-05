@@ -255,6 +255,20 @@ impl TGraph {
     }
 }
 
+/// The column a move of `dx` columns from `col` lands in. A column with no
+/// slice in the target row (`has` false: the Zynq's configuration gap, six
+/// columns wide above row 50) is hopped over, the way the move goes.
+/// Rejecting such a move froze every lane of the fill that was half on each
+/// side of the gap once the window was narrower than it: 224 of 1,040
+/// lanes, 6,474 of the 8,697 nets crossing the gap (G77).
+fn hop(col: i32, dx: i32, cols: usize, has: impl Fn(usize) -> bool) -> i32 {
+    let mut cx = col + dx;
+    while dx != 0 && cx >= 0 && (cx as usize) < cols && !has(cx as usize) {
+        cx += dx.signum();
+    }
+    cx
+}
+
 pub fn refine(out: &mut Placed7, device: &dyn DeviceQuery) {
     let sites = device.all_slices();
     // `HELION_PLACE_NO_ANNEAL`: keep the constructive placement (to tell its
@@ -729,8 +743,9 @@ pub fn refine(out: &mut Placed7, device: &dyn DeviceQuery) {
         let (fx, fy) = xy(from);
         let rx = ((max_rx as f64 * window).ceil() as i32).max(1);
         let ry = ((max_ry as f64 * window).ceil() as i32).max(2);
-        let cx = col_of[&fx] as i32 + (rng.below((2 * rx + 1) as usize) as i32 - rx);
+        let dx = rng.below((2 * rx + 1) as usize) as i32 - rx;
         let cy = fy + (rng.below((2 * ry + 1) as usize) as i32 - ry);
+        let cx = hop(col_of[&fx] as i32, dx, cols.len(), |c| grid.contains_key(&(c, cy)));
         if cx < 0 {
             return (0, false);
         }
@@ -1308,6 +1323,18 @@ mod tests {
         assert!(x <= 3, "the mux slice stayed at column {x}, 30 columns from the DSP it reads");
         assert!(p.luts.iter().all(|l| l.site == p.muxfs[0].site), "the mux and its two LUTs share a slice: {:?}", p.luts);
         assert_eq!((p.luts[0].bel.as_str(), p.luts[1].bel.as_str()), ("A6LUT", "B6LUT"), "its LUTs keep their letters");
+    }
+
+    /// G77: a move whose target column has no slice in that row lands on
+    /// the first column beyond, so cells cross the Zynq's gap however narrow
+    /// the window is.
+    #[test]
+    fn a_move_hops_over_a_hole_in_its_row() {
+        let has = |c: usize| !(15..=25).contains(&c);
+        assert_eq!((hop(14, 1, 41, has), hop(14, 4, 41, has)), (26, 26), "east over the hole");
+        assert_eq!(hop(27, -3, 41, has), 14, "and west");
+        assert_eq!((hop(5, 2, 41, has), hop(5, 0, 41, has), hop(30, -2, 41, has)), (7, 5, 28), "a column that exists is kept");
+        assert!(hop(1, -3, 41, has) < 0 && hop(39, 5, 41, has) >= 41, "off the device stays off");
     }
 
     #[test]
