@@ -61,6 +61,13 @@ const ANCHOR_FANOUT_WEIGHT: i64 = 2;
 /// they reach everywhere whatever the placement, and cost time per move.
 const MAX_PINS: usize = 96;
 
+/// Nets above this many pins get no per-connection timing pull. A reset with
+/// thousands of sinks pulled every flop of the DSP fill toward its driver at
+/// up to 23 per tile, against 10 for the flop's own DSP: lanes sat 87 rows
+/// from their DSP and one seed in four missed 100 MHz (G77). Ibex has no
+/// timed net this wide, so its placement is unchanged.
+const TIMING_MAX_PINS: usize = 1024;
+
 const LETTERS: [char; 4] = ['A', 'B', 'C', 'D'];
 
 /// Weight per tile of a connection: `INTERNAL_WEIGHT * GAIN * crit^EXP`,
@@ -634,6 +641,10 @@ pub fn refine(out: &mut Placed7, device: &dyn DeviceQuery) {
             Loc::At(x, y) => (None, Some((x, y))),
         };
         for (net, sink) in g.conns() {
+            if pins.get(g.names[net as usize].as_str()).is_some_and(|p| p.len() > TIMING_MAX_PINS) {
+                conn_net.push(None);
+                continue;
+            }
             let Some(from) = g.drv[net as usize] else {
                 conn_net.push(None);
                 continue;
