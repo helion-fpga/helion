@@ -589,8 +589,8 @@ pub fn export(
         for (r, v) in &b.initp_rows {
             params.push(p(&format!("INITP_{r:02X}"), hex(v)));
         }
-        let clocks: Vec<(&str, &str)> = b.pins.iter().filter(|(pin, _, _)| pin.starts_with("CLK") || pin.starts_with("REGCLK")).map(|(pin, n, _)| (pin.as_str(), n.as_str())).collect();
-        ir_instance(&mut o, &cell_pins, prim, &b.name, params, &[], &clocks)?;
+        let ins: Vec<(&str, &str)> = b.pins.iter().filter(|p| !p.2).map(|(pin, n, _)| (pin.as_str(), n.as_str())).collect();
+        ir_instance(&mut o, &cell_pins, prim, &b.name, params, &[], &ins)?;
         let id = o.cell(&b.name);
         o.fix(&id, pb.map(|x| x.site.as_str()), None);
     }
@@ -625,8 +625,8 @@ pub fn export(
         ];
         // Modes Helion holds as cell configuration are constant pins.
         let consts = [("OPMODE", 7, d.opmode as u64), ("ALUMODE", 4, d.alumode as u64), ("INMODE", 5, d.inmode as u64)];
-        let clocks: Vec<(&str, &str)> = d.pins.iter().filter(|(pin, _, _)| pin.starts_with("CLK")).map(|(pin, n, _)| (pin.as_str(), n.as_str())).collect();
-        ir_instance(&mut o, &cell_pins, "DSP48E1", &d.name, params, &consts, &clocks)?;
+        let ins: Vec<(&str, &str)> = d.pins.iter().filter(|p| !p.2).map(|(pin, n, _)| (pin.as_str(), n.as_str())).collect();
+        ir_instance(&mut o, &cell_pins, "DSP48E1", &d.name, params, &consts, &ins)?;
         let id = o.cell(&d.name);
         o.fix(&id, pd.map(|x| x.site.as_str()), None);
     }
@@ -837,10 +837,12 @@ fn is_output_pin(prim: &str, pin: &str) -> bool {
 /// One instance whose pins come from the source netlist: `NAME[i]` pins
 /// gather into buses (missing input bits 0), other pins connect by name.
 /// `consts` ties whole buses the source leaves open to a constant.
-/// `clocks` are the cell's clock pins as pack left them: pack moves every
-/// clock pin of a fabric clock onto the BUFG it inserts, which the source
-/// netlist does not show (a LUT RAM exported on the unbuffered net had
-/// Vivado refuse Helion's clock route and report 2.4 ns of skew).
+/// `packed` are the cell's input pins as pack left them, which the source
+/// netlist does not show: pack moves every clock pin of a fabric clock onto
+/// the BUFG it inserts (a LUT RAM exported on the unbuffered net had Vivado
+/// refuse Helion's clock route and report 2.4 ns of skew) and moves block
+/// RAM address pins onto replicated drivers (641 `cnt_N_repK` nets of the
+/// RAM fill had no load in the export, so Vivado dropped them).
 fn ir_instance(
     o: &mut Out,
     cell_pins: &HashMap<String, Vec<(String, String)>>,
@@ -848,11 +850,11 @@ fn ir_instance(
     name: &str,
     params: Vec<(String, String)>,
     consts: &[(&str, usize, u64)],
-    clocks: &[(&str, &str)],
+    packed: &[(&str, &str)],
 ) -> Result<(), String> {
     let mut pins = cell_pins.get(name).cloned().unwrap_or_default();
     for (pin, net) in &mut pins {
-        if let Some((_, n)) = clocks.iter().find(|(p, _)| p == pin) {
+        if let Some((_, n)) = packed.iter().find(|(p, _)| p == pin) {
             *net = n.to_string();
         }
     }
@@ -1030,7 +1032,7 @@ mod tests {
         packed.iobs = vec![iob("ib_a", IobDir::In, "a"), iob("ob_y", IobDir::Out, "q"), iob("ibuf_clk", IobDir::In, "clk_ibuf")];
         // A block RAM whose source pins name bus bits without brackets.
         // Pack moved its clock pin from the pad's net onto the BUFG's.
-        packed.brams.push(crate::pack::PackedBram { name: "ram".into(), read_width_a: 18, pins: vec![("CLKARDCLK".into(), "clk_bufg".into(), false)], ..Default::default() });
+        packed.brams.push(crate::pack::PackedBram { name: "ram".into(), read_width_a: 18, pins: vec![("CLKARDCLK".into(), "clk_bufg".into(), false), ("ADDRARDADDR13".into(), "q_rep0".into(), false)], ..Default::default() });
         d.add_cell("ram", helion_ir::CellKind::Bram18e1 { read_width_a: 18, read_width_b: 18, write_width_a: 18, write_width_b: 18 });
         d.connect("q", "ram", "ADDRARDADDR13");
         d.connect("rd0", "ram", "DOADO0");
@@ -1052,7 +1054,7 @@ mod tests {
         assert!(v.contains(".DI({1'b0, 1'b0, 1'b0, s0_lut__o5})"), "{v}");
         assert!(v.contains("FDCE #(.INIT(1'b0), .IS_C_INVERTED(1'b1)) q_reg (.C(clk_bufg), .CE(1'b1), .CLR(a_1)"), "{v}");
         assert!(v.contains("IBUF ib_a (.I(a), .O(a_1))") && v.contains("OBUF ob_y (.I(q), .O(y))"), "{v}");
-        assert!(v.contains(".ADDRARDADDR({q, 1'b0, 1'b0, 1'b0, 1'b0, 1'b0, 1'b0, 1'b0, 1'b0, 1'b0, 1'b0, 1'b0, 1'b0, 1'b0})"), "{v}");
+        assert!(v.contains(".ADDRARDADDR({q_rep0, 1'b0, 1'b0, 1'b0, 1'b0, 1'b0, 1'b0, 1'b0, 1'b0, 1'b0, 1'b0, 1'b0, 1'b0, 1'b0})"), "{v}");
         assert!(v.contains(".DOADO({ram__nc_DOADO15,") && v.contains("ram__nc_DOADO1, rd0})") && v.contains(".CLKARDCLK(clk_bufg)"), "{v}");
         let x = &f.xdc;
         for want in [
