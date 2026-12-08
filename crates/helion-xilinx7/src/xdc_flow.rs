@@ -891,7 +891,10 @@ pub fn run_with_io(
     // constraints do in Vivado; without one either, 10 ns.
     let cmt_in = packed.cmts.iter().find(|c| c.clkin1_net.as_ref().is_some_and(|n| packed.iobs.iter().any(|i| &i.net == n)));
     let mut period = xdc_period_ps(&xdc).or(cmt_in.map(|c| (c.clkin1_period_ns * 1000.0).round() as u32)).unwrap_or(10_000);
-    let mut fclk = crate::ps7::fclk_periods(&xdc, &packed.ps7s)?;
+    let (mut fclk, untimed) = crate::ps7::fclk_periods(&xdc, &packed.ps7s, 10_000)?;
+    for c in &untimed {
+        say!(log, "zedbit: warning: PS7 clock {c} has no create_clock: it is timed at 10 ns (Vivado leaves it untimed)");
+    }
     // Flops on both clock edges: a path from one edge to the other has half
     // a period. The analysis has one period for every path, so it is run
     // at half the clock period, which is safe for all of them.

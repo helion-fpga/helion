@@ -4479,6 +4479,12 @@ fn insert_clock_spine(netlist: &Design, packed: &mut Packed7) -> Result<(), Stri
                 }
             }
         }
+        // The processor block's own clock inputs (MAXIGP0ACLK ...) on that net.
+        for (_, n, is_out) in packed.ps7s.iter_mut().flat_map(|p| p.pins.iter_mut()) {
+            if !*is_out && n == from {
+                *n = to.to_string();
+            }
+        }
     }
 
     for clk_net in clk_nets {
@@ -4500,7 +4506,11 @@ fn insert_clock_spine(netlist: &Design, packed: &mut Packed7) -> Result<(), Stri
         // keeps the source period, an inverter of a source-clock LUT
         // doubles nothing, and an unrecognised combination falls back to
         // the source period rather than an invented one.
-        if packed.ffs.iter().any(|f| f.q_net == clk_net) || packed.luts.iter().any(|l| l.output_net == clk_net) || cmt_outs.contains(&clk_net) {
+        // So does a clock the processor block makes (PS7 FCLKCLK wired to
+        // the flops with no BUFG in the source): it leaves the PS7 on a
+        // fabric output, and Vivado buffers it the same way.
+        let from_ps7 = packed.ps7s.iter().flat_map(|p| p.pins.iter()).any(|(_, net, is_out)| *is_out && *net == clk_net);
+        if from_ps7 || packed.ffs.iter().any(|f| f.q_net == clk_net) || packed.luts.iter().any(|l| l.output_net == clk_net) || cmt_outs.contains(&clk_net) {
             let bufg_out = format!("{clk_net}_bufg");
             rewire(packed, &clk_net, &bufg_out);
             packed.bufgs.push(PackedBufg {
@@ -4844,6 +4854,35 @@ mod tests {
         for port in ["scl_o", "scl_t"] {
             assert!(packed.iobs.iter().any(|i| i.dir == IobDir::In && i.net == port), "no input pad for {port}: {:?}", packed.iobs.iter().map(|i| &i.net).collect::<Vec<_>>());
         }
+    }
+
+    /// Web corpus (resnet-on-fpga): PS7 FCLKCLK wired to the flops with no
+    /// BUFG in the source is buffered like a clock made in the fabric; it
+    /// was refused with "has no matching top-level input port".
+    #[test]
+    fn pack_buffers_a_clock_the_ps7_makes() {
+        if crate::ps7::ports().is_err() {
+            return; // no device database here
+        }
+        let mut d = Design::new("ps");
+        d.add_port("d", PortDir::In);
+        d.add_port("q", PortDir::Out);
+        d.add_cell("ps7", CellKind::BlackBox { module: intern("PS7") });
+        d.connect("fclk", "ps7", "FCLKCLK0");
+        d.connect("fclk", "ps7", "MAXIGP0ACLK");
+        d.add_cell("u_ff", CellKind::Hff);
+        d.connect("d", "u_ff", "D");
+        d.connect("fclk", "u_ff", "CLK");
+        d.connect("qn", "u_ff", "Q");
+        d.add_cell("u_out", CellKind::IobOut);
+        d.connect("qn", "u_out", "I");
+        d.connect("q", "u_out", "PAD");
+        let packed = pack(&d).unwrap();
+        assert!(packed.bufgs.iter().any(|b| b.in_net == "fclk" && b.out_net == "fclk_bufg"), "bufgs: {:?}", packed.bufgs.iter().map(|b| &b.in_net).collect::<Vec<_>>());
+        assert_eq!(packed.ffs[0].clk_net, "fclk_bufg");
+        // The PS7's own clock input follows; its clock output stays the buffer's input.
+        let pin = |p: &str| packed.ps7s[0].pins.iter().find(|x| x.0 == p).map(|x| x.1.as_str());
+        assert_eq!((pin("MAXIGP0ACLK"), pin("FCLKCLK0")), (Some("fclk_bufg"), Some("fclk")));
     }
 
     /// G135: a user BUFG fed straight from a port gets an input pad for

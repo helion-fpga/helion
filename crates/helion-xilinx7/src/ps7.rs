@@ -271,16 +271,23 @@ pub fn timing_ends(p: &PackedPs7) -> Result<(Vec<(&str, &str, u32, &str)>, Vec<(
 /// Period (ps) of each PS7 fabric clock on a net (`FCLKCLK<n>`), from the
 /// XDC's `create_clock -period <ns> ... [get_pins <cell>/FCLKCLK[<n>]]`: the
 /// PS programs the rate (ps7_init), so only the XDC can say what it is.
-pub fn fclk_periods(xdc: &str, ps7s: &[PackedPs7]) -> Result<HashMap<String, u32>, String> {
+/// A clock with no `create_clock` gets `default_ps` and is named in the
+/// second result (Vivado builds such a design and leaves the clock untimed).
+pub fn fclk_periods(xdc: &str, ps7s: &[PackedPs7], default_ps: u32) -> Result<(HashMap<String, u32>, Vec<String>), String> {
     let mut out = HashMap::new();
+    let mut untimed = Vec::new();
     for p in ps7s {
         for (pin, net, _) in p.pins.iter().filter(|(pin, _, is_out)| *is_out && pin.starts_with("FCLKCLK")) {
             let bit = &pin["FCLKCLK".len()..];
-            let line = xdc
+            let Some(line) = xdc
                 .lines()
                 .map(|l| l.split('#').next().unwrap_or(""))
                 .find(|l| l.trim_start().starts_with("create_clock") && l.contains("get_pins") && l.contains(&format!("FCLKCLK[{bit}]")))
-                .ok_or_else(|| format!("XDC: PS7 {}/FCLKCLK[{bit}] drives net `{net}` but has no create_clock", p.name))?;
+            else {
+                untimed.push(format!("{}/FCLKCLK[{bit}]", p.name));
+                out.insert(net.clone(), default_ps);
+                continue;
+            };
             let toks: Vec<&str> = line.split_whitespace().collect();
             let ns = toks
                 .iter()
@@ -291,7 +298,7 @@ pub fn fclk_periods(xdc: &str, ps7s: &[PackedPs7]) -> Result<HashMap<String, u32
             out.insert(net.clone(), (ns * 1000.0).round() as u32);
         }
     }
-    Ok(out)
+    Ok((out, untimed))
 }
 
 #[cfg(test)]
@@ -357,9 +364,10 @@ mod tests {
     fn fclk_period_comes_from_its_create_clock() {
         let p = PackedPs7 { name: "ps7".into(), pins: vec![("FCLKCLK0".into(), "fclk_0".into(), true), ("FCLKCLKTRIGN1".into(), "t".into(), false)], ties: Vec::new() };
         let xdc = "# create_clock -period 5 [get_pins ps7/FCLKCLK[0]]\ncreate_clock -period 20.000 -name f [get_pins ps7/FCLKCLK[1]]\ncreate_clock -period 10.000 -name f0 [get_pins ps7/FCLKCLK[0]]\n";
-        assert_eq!(fclk_periods(xdc, std::slice::from_ref(&p)).unwrap(), HashMap::from([("fclk_0".to_string(), 10_000)]));
-        let e = fclk_periods("create_clock -period 8 [get_ports clk]\n", &[p]).unwrap_err();
-        assert!(e.contains("FCLKCLK[0]") && e.contains("no create_clock"), "{e}");
+        assert_eq!(fclk_periods(xdc, std::slice::from_ref(&p), 7_000).unwrap(), (HashMap::from([("fclk_0".to_string(), 10_000)]), vec![]));
+        // No create_clock for it: the default period, and the clock is named.
+        let (periods, untimed) = fclk_periods("create_clock -period 8 [get_ports clk]\n", &[p], 7_000).unwrap();
+        assert_eq!((periods, untimed), (HashMap::from([("fclk_0".to_string(), 7_000)]), vec!["ps7/FCLKCLK[0]".to_string()]));
     }
 
     #[test]
