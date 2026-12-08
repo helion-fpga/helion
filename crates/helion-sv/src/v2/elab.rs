@@ -915,10 +915,7 @@ impl Elab {
         if targets.len() != 1 || lo != 0 || w != self.sigs[sig as usize].ty.w() {
             return self.err(format!("partial assignment to inout port '{name}' is not supported: assign the whole port at once"));
         }
-        if self.inout_drv.contains_key(&sig) {
-            return self.err(format!("'{name}' has more than one driver"));
-        }
-        let (data, oe) = match rhs {
+        let (mut data, mut oe) = match rhs {
             Expr::Cond(c, a, b) => {
                 let za = expr_is_all_z(a);
                 let zb = expr_is_all_z(b);
@@ -939,6 +936,17 @@ impl Elab {
             }
             _ => (self.tristate_branch(rhs, ty, total, sc, env)?, self.dag.bit(true)),
         };
+        // Several tristate drivers of one wire are a bus: whichever is
+        // enabled drives it. Two enabled at once is contention in the
+        // source (X in simulation); the earlier one wins here. A driver
+        // that is never high-Z next to another one is still an error.
+        if let Some(&(d0, oe0)) = self.inout_drv.get(&sig) {
+            if self.dag.as_const(oe0).is_some() || self.dag.as_const(oe).is_some() {
+                return self.err(format!("'{name}' has more than one driver"));
+            }
+            data = self.dag.mux(oe0, d0, data);
+            oe = self.dag.or(oe0, oe);
+        }
         self.inout_drv.insert(sig, (data, oe));
         Ok(())
     }

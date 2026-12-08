@@ -31,6 +31,14 @@ fn is_id(c: u8) -> bool {
     c.is_ascii_alphanumeric() || c == b'_' || c == b'$'
 }
 
+/// Is the comment `synthesis|pragma|synopsys <word>` on this line?
+fn translate(line: &str, word: &str) -> bool {
+    line.match_indices("//").chain(line.match_indices("/*")).any(|(i, _)| {
+        let mut w = line[i + 2..].split(|c: char| c.is_whitespace() || c == '*').filter(|s| !s.is_empty());
+        matches!(w.next().map(|s| s.to_ascii_lowercase()).as_deref(), Some("synthesis" | "pragma" | "synopsys")) && w.next().is_some_and(|s| s.eq_ignore_ascii_case(word))
+    })
+}
+
 impl Pre {
     pub fn new(dirs: Vec<PathBuf>, defines: &[(String, String)]) -> Self {
         let mut d = HashMap::new();
@@ -261,6 +269,7 @@ impl Pre {
         let lines: Vec<&str> = text.split('\n').collect();
         let mut li = 0usize;
         let mut in_block_comment = false;
+        let mut off = false;
         while li < lines.len() {
             let lineno = li as u32 + 1;
             let raw = lines[li].trim_end_matches('\r');
@@ -274,12 +283,20 @@ impl Pre {
                 out.push('\n');
                 continue;
             }
+            // Vivado drops the source between `// synthesis translate_off` and
+            // `translate_on`, directives and includes too.
+            // shortcut: whole lines, code beside the comment on its line goes too; split the line if a design has that.
+            if off || translate(raw, "translate_off") {
+                off = !(off && translate(raw, "translate_on"));
+                out.push('\n');
+                continue;
+            }
             let trimmed = raw.trim_start();
             if !trimmed.starts_with('`') {
                 if emitting(&stack) {
                     let extra = self.expand_joined(raw, &lines, &mut li, name, lineno, out)?;
                     if let Some(p) = raw.rfind("/*") {
-                        if !raw[p..].contains("*/") && !raw[..p].contains("//") {
+                        if !raw[p..].contains("*/") && !raw[..p + 1].contains("//") {
                             in_block_comment = true;
                         }
                     }
@@ -437,6 +454,26 @@ pub fn decode_lines(msg: &str, files: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// HLS tops include their simulation-only deadlock monitors this way.
+    #[test]
+    fn translate_off_regions_are_dropped_with_their_includes() {
+        let src = "wire a;\n// synthesis translate_off\n`include \"missing.vh\"\ninitial wait(x);\n// synthesis translate_on\nwire b;\n/* pragma translate_off */\nwire c;\n//synopsys translate_on\nwire d; // translate_off is only a word here\nwire e;\n";
+        let mut out = String::new();
+        Pre::new(vec![], &[]).run(src, "t.sv", &mut out).unwrap();
+        let lines: Vec<&str> = out.split('\n').collect();
+        assert_eq!(lines[..11], ["wire a;", "", "", "", "", "wire b;", "", "", "", "wire d; // translate_off is only a word here", "wire e;"]);
+    }
+
+    /// Web corpus: `//****` is a line comment, not the start of a block comment.
+    #[test]
+    fn a_line_comment_of_stars_does_not_open_a_block_comment() {
+        let src = "`define W 4\n//*****\nwire [`W-1:0] a;\n";
+        let mut out = String::new();
+        Pre::new(vec![], &[]).run(src, "t.sv", &mut out).unwrap();
+        let lines: Vec<&str> = out.split('\n').collect();
+        assert_eq!(lines[2], "wire [4-1:0] a;");
+    }
 
     #[test]
     fn conditionals_and_macros_keep_lines() {

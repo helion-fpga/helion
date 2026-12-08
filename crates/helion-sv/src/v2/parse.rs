@@ -1505,9 +1505,13 @@ impl P {
                 }
                 self.expect_op(";")?;
             }
-            "and" | "or" | "xor" | "nand" | "nor" | "xnor" | "not" | "buf" => {
+            "and" | "or" | "xor" | "nand" | "nor" | "xnor" | "not" | "buf" | "bufif0" | "bufif1" | "notif0" | "notif1" => {
                 // Gate primitive: `and g1 (y, a, b);`
                 self.bump();
+                // A drive strength, `(pull1, strong0)`: synthesis ignores it, as Vivado does.
+                if self.is_op("(") && matches!(self.peek_at(1), T::Id(s) if ["supply", "strong", "pull", "weak", "highz"].iter().any(|p| matches!(s.strip_prefix(p), Some("0" | "1")))) {
+                    self.skip_parens()?;
+                }
                 self.skip_delay()?;
                 loop {
                     if matches!(self.peek(), T::Id(_)) {
@@ -1522,6 +1526,19 @@ impl P {
                     self.expect_op(")")?;
                     if ins.is_empty() {
                         return self.err("gate without inputs");
+                    }
+                    // `bufif1 (y, a, en)`: y is a while en is 1 (0 for bufif0) and
+                    // high-Z otherwise; notif drives ~a.
+                    if let Some(on) = k.strip_prefix("bufif").or(k.strip_prefix("notif")) {
+                        let Ok([a, en]) = <[Expr; 2]>::try_from(ins) else { return self.err("a tri-state gate takes one input and one enable") };
+                        let a = if k.starts_with("not") { Expr::Unary("~", Box::new(a)) } else { a };
+                        let z = Expr::Num(Num { bits: vec![true], xz: vec![true], sized: false, signed: false, fill: true });
+                        let (t, f) = if on == "1" { (a, z) } else { (z, a) };
+                        out.push(Item::Assign { lhs: y, rhs: Expr::Cond(Box::new(en), Box::new(t), Box::new(f)), line });
+                        if !self.eat_op(",") {
+                            break;
+                        }
+                        continue;
                     }
                     let (op, inv) = match k.as_str() {
                         "and" => ("&", false),

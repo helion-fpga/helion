@@ -851,6 +851,36 @@ fn io_buffers_take_vivados_parameters() {
     );
 }
 
+/// Tri-state gate primitives, with the drive strength and delay Vivado
+/// ignores: the same hardware as the conditional assignment.
+#[test]
+fn tri_state_gate_primitives() {
+    let shape = |body: &str| {
+        let (d, _) = synth(&format!("module t(input a, input en, inout y, inout w); {body} endmodule"));
+        let mut cells: Vec<String> = d.cells.iter().map(|c| format!("{:?}", c.kind)).collect();
+        cells.sort();
+        cells
+    };
+    let gates = shape("bufif1 (pull1, strong0) #1 g1 (y, a, en); notif0 g2 (w, a, en);");
+    assert_eq!(gates, shape("assign y = en ? a : 1'bz; assign w = en ? 1'bz : ~a;"));
+    assert!(!gates.is_empty());
+}
+
+/// Several tristate drivers of one inout wire are a bus, as in Vivado:
+/// the enabled one drives. A driver that is never high-Z beside another
+/// is still two drivers.
+#[test]
+fn several_tristate_drivers_of_one_wire_are_a_bus() {
+    let shape = |body: &str| {
+        let mut cells: Vec<String> = synth(&format!("module t(input a, b, ea, eb, inout y); {body} endmodule")).0.cells.iter().map(|c| format!("{:?}", c.kind)).collect();
+        cells.sort();
+        cells
+    };
+    assert_eq!(shape("assign y = ea ? a : 1'bz; assign y = eb ? b : 1'bz;"), shape("assign y = (ea | eb) ? (ea ? a : b) : 1'bz;"));
+    let e = helion_sv::synth_sv_v2("module t(input a, b, ea, inout y); assign y = ea ? a : 1'bz; assign y = b; endmodule", "t.sv", None).err().expect("two drivers");
+    assert!(e.contains("more than one driver"), "{e}");
+}
+
 /// A PULLUP, PULLDOWN or KEEPER primitive puts its pull on the port it
 /// hangs on (the pad gets it); on a net inside the design it does nothing.
 #[test]
