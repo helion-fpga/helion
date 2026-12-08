@@ -42,6 +42,22 @@ use helion_backend::Backend;
 use helion_ir::{resolve, CellKind, Design};
 use crate::backend::Xilinx7Backend;
 
+/// An error about the SystemVerilog generated from VHDL, with each net
+/// (`hv_nN`) named as the VHDL source names it: the generated file says
+/// so in the comment after the declaration.
+fn vhdl_names(e: &str, sv: &str) -> String {
+    let mut e = e.to_string();
+    for l in sv.lines() {
+        if !e.contains("'hv_n") {
+            break;
+        }
+        let Some((decl, name)) = l.split_once("; // ") else { continue };
+        let Some(hv) = decl.split_whitespace().find(|t| t.starts_with("hv_n")) else { continue };
+        e = e.replace(&format!("'{hv}'"), &format!("'{name}'")).replace(&format!("'{hv}_"), &format!("'{name}_"));
+    }
+    e
+}
+
 fn is_vhdl(path: &str) -> bool {
     path.ends_with(".vhd") || path.ends_with(".vhdl")
 }
@@ -166,7 +182,7 @@ fn synth_v2(paths: &[&str], ips: &[crate::ip::Ip], top: Option<&str>, log: &mut 
         // it has to be named as the top.
         let flat = sv.split_once("module ").map(|(_, r)| r.split(|c: char| !(c.is_alphanumeric() || c == '_')).next().unwrap_or("").to_string());
         let ip_sv: String = ips.iter().map(|ip| format!("{}{}", ip.sv, ip.upper_case_wrapper())).collect();
-        helion_sv::synth_sv_v2(&format!("{sv}\n{ip_sv}"), "vhdl.sv", flat.as_deref().filter(|_| !ips.is_empty()))?
+        helion_sv::synth_sv_v2(&format!("{sv}\n{ip_sv}"), "vhdl.sv", flat.as_deref().filter(|_| !ips.is_empty())).map_err(|e| vhdl_names(&e, &sv))?
     } else {
         // IP first: with no top named, a tie goes to the last module read.
         let mut sources: Vec<(String, String)> = ips.iter().map(|ip| (format!("{}.xci", ip.module), ip.sv.clone())).collect();
@@ -1091,6 +1107,34 @@ mod tests {
 
     const PAD: &str = "create_clock -period 3.000 -name gclk [get_ports gclk]";
     const FCLK: &str = "create_clock -period 10.000 -name fclk0 [get_pins ps7/FCLKCLK[0]]";
+
+    /// Web corpus: a register two clocked processes assign. Vivado removes it
+    /// when nothing reads it; where it is read it is an error.
+    #[test]
+    fn a_signal_two_processes_assign_is_an_error_only_where_it_is_read() {
+        let src = |q: &str| {
+            format!(
+                "library ieee; use ieee.std_logic_1164.all;
+            entity t is port (clk, a, b : in std_logic; q : out std_logic); end;
+            architecture x of t is signal r : std_logic_vector(3 downto 0); begin q <= {q};
+              process (clk) begin if rising_edge(clk) then r <= a & a & a & a; end if; end process;
+              process (clk) begin if rising_edge(clk) then r(1 downto 0) <= b & b; end if; end process;
+            end;"
+            )
+        };
+        let (sv, _) = helion_zb_front::vhdl_to_sv(&src("a"), Some("t")).unwrap();
+        helion_sv::synth_sv_v2(&sv, "vhdl.sv", None).expect("an unread signal with two drivers builds");
+        let (sv, _) = helion_zb_front::vhdl_to_sv(&src("r(0)"), Some("t")).unwrap();
+        let e = helion_sv::synth_sv_v2(&sv, "vhdl.sv", None).err().expect("read: two drivers");
+        assert!(e.contains("has more than one driver"), "{e}");
+    }
+
+    #[test]
+    fn errors_about_generated_systemverilog_name_the_vhdl_signal() {
+        let sv = "  wire [3:0] hv_n6; // other\n  wire [3:0] hv_n62; // u.slv_reg1\n  reg [7:0] hv_n7 [0:2]; // u.mem\n";
+        assert_eq!(vhdl_names("vhdl.sv: line 9: 'hv_n62_1' has more than one driver", sv), "vhdl.sv: line 9: 'u.slv_reg1_1' has more than one driver");
+        assert_eq!(vhdl_names("'hv_n7' is odd", sv), "'u.mem' is odd");
+    }
 
     /// G129: the timing half. A clock made by a LUT (`clk & en`) is given
     /// the period of the pad clock it gates, so it is timed rather than

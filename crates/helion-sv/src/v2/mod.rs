@@ -124,7 +124,7 @@ fn run(sources: &[(String, String)], top: Option<&str>, defines: &[(String, Stri
         }
         rtl::rtl_design(&flat_rtl)
     };
-    let (mut design, mut st, undriven) = lower::lower(&flat)?;
+    let (mut design, mut st, undriven) = lower::lower(&flat).map_err(&fix)?;
     if hard() && srl::on() {
         srl::infer(&mut design, &mut st);
     }

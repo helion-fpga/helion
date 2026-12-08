@@ -161,6 +161,10 @@ pub struct Elab {
     inout_alias: HashMap<String, u32>,
     /// Signals already driven by a process that used them as a loop variable.
     loop_drv: HashSet<u32>,
+    /// Second drivers of a bit, judged once the design is whole: (signal, bit, driver, line).
+    multi: Vec<(u32, u32, Drv, u32)>,
+    /// Those of `multi` left with two changing drivers (see `Flat::multi`).
+    multi_live: HashMap<(u32, u32), (u32, Drv)>,
 }
 
 /// Vendor cells a design may instantiate without defining them, as the
@@ -225,6 +229,8 @@ impl Elab {
             inout_drv: HashMap::new(),
             inout_alias: HashMap::new(),
             loop_drv: HashSet::new(),
+            multi: Vec::new(),
+            multi_live: HashMap::new(),
         };
         for m in src.modules {
             e.order.push(m.name.clone());
@@ -754,9 +760,87 @@ impl Elab {
                     self.err(format!("input '{name}' is assigned inside the design"))
                 }
             }
+            Drv::Comb(..) | Drv::Reg(_) if matches!(d, Drv::Comb(..) | Drv::Reg(_)) => {
+                self.multi.push((sig, bit, d, self.line));
+                Ok(())
+            }
             _ => {
                 let name = super::lower::bit_name(&s.name, s.drv.len() as u32, bit);
                 self.err(format!("'{name}' has more than one driver"))
+            }
+        }
+    }
+
+    /// The constant a driver of `sig[bit]` is stuck at: a constant
+    /// expression, or a flop that only ever loads its power-up value.
+    fn stuck(&mut self, sig: u32, bit: u32, d: Drv) -> Option<bool> {
+        let init = self.sigs[sig as usize].init.clone();
+        let v = match d {
+            Drv::Comb(v, b) => {
+                let n = self.dag.slice(v, b, 1);
+                return self.dag.as_const(n).map(|k| k[0]);
+            }
+            Drv::Reg(r) => self.regs.get(r as usize)?.d,
+            _ => return None,
+        };
+        let mut hold = |g: &mut super::dag::Dag, n: N| -> Option<N> { matches!(*g.op(n), super::dag::Op::Read(s) | super::dag::Op::Hold(s) if s == sig).then(|| g.konst(init[..g.w(n) as usize].to_vec())) };
+        let v = self.dag.subst(v, &mut hold, &mut HashMap::new());
+        let b = self.dag.slice(v, bit, 1);
+        self.dag.as_const(b).map(|k| k[0]).filter(|k| *k == init[bit as usize])
+    }
+
+    /// A bit with two drivers, as Vivado builds it (Synth 8-5559): where
+    /// one driver is a constant the bit is tied to it and the other driver
+    /// is ignored; two drivers that both change are an error once the bit
+    /// is read (Vivado removes an unread register before it looks).
+    fn resolve_multi(&mut self) {
+        let mut said: HashSet<u32> = HashSet::new();
+        for (sig, bit, second, line) in std::mem::take(&mut self.multi) {
+            let first = self.sigs[sig as usize].drv[bit as usize];
+            let name = self.sigs[sig as usize].name.clone();
+            // Already merged into the first driver (see below).
+            if matches!(second, Drv::Reg(b) if !self.regs[b as usize].mask[bit as usize]) {
+                continue;
+            }
+            // A flop that no path loads (`if (1'b0) q <= ...`, the unused
+            // write port of an HLS memory) is not a driver.
+            let mut idle = |d: Drv| -> bool {
+                let Drv::Reg(r) = d else { return false };
+                let Some(r) = self.regs.get(r as usize).filter(|r| r.arst.is_none()) else { return false };
+                let (dn, w) = (r.d, r.mask.len() as u32);
+                let q = self.dag.read(sig, w);
+                self.dag.slice(dn, bit, 1) == self.dag.slice(q, bit, 1)
+            };
+            if idle(second) {
+                continue;
+            }
+            if idle(first) {
+                self.sigs[sig as usize].drv[bit as usize] = second;
+                continue;
+            }
+            // Two clocked blocks writing one memory are its two write
+            // ports (HLS, in flops when it is too small for RAM): one
+            // register, the later block winning where both write a word.
+            if let (Drv::Reg(a), Drv::Reg(b)) = (first, second) {
+                let unpacked = matches!(&*self.sigs[sig as usize].ty, Ty::Array { packed: false, .. });
+                let (ra, rb) = (&self.regs[a as usize], &self.regs[b as usize]);
+                if unpacked && a != b && (ra.clk, ra.negedge) == (rb.clk, rb.negedge) && ra.arst.is_none() && rb.arst.is_none() {
+                    let (da, db, mb) = (ra.d, rb.d, rb.mask.clone());
+                    let mut under = |g: &mut super::dag::Dag, n: N| -> Option<N> { matches!(*g.op(n), super::dag::Op::Read(s) | super::dag::Op::Hold(s) if s == sig).then(|| g.slice(da, 0, g.w(n))) };
+                    self.regs[a as usize].d = self.dag.subst(db, &mut under, &mut HashMap::new());
+                    self.regs[a as usize].mask.iter_mut().zip(&mb).for_each(|(x, y)| *x |= y);
+                    self.regs[b as usize].mask.iter_mut().for_each(|m| *m = false);
+                    self.sigs[sig as usize].drv.iter_mut().filter(|d| **d == second).for_each(|d| *d = first);
+                    continue;
+                }
+            }
+            let Some(k) = self.stuck(sig, bit, first).or(self.stuck(sig, bit, second)) else {
+                self.multi_live.entry((sig, bit)).or_insert((line, second));
+                continue;
+            };
+            self.sigs[sig as usize].drv[bit as usize] = Drv::Comb(self.dag.konst(vec![k]), 0);
+            if said.insert(sig) {
+                self.warnings.push(format!("line {line}: '{name}' has more than one driver; one of them is the constant {}, so the signal is tied to it and the other driver is ignored, as Vivado does", k as u8));
             }
         }
     }
@@ -1224,6 +1308,7 @@ impl Elab {
         let m = self.pick_top(top)?;
         let sc = self.new_scope(self.unit_scope, String::new());
         let ports = self.module_body(&m, sc, &HashMap::new(), true)?;
+        self.resolve_multi();
         let mut fp = Vec::new();
         for (name, dir, sig) in ports {
             let w = self.sigs[sig as usize].ty.w();
@@ -1253,6 +1338,6 @@ impl Elab {
                 SigInfo { name: s.name, hier: s.hier, index, w: s.drv.len() as u32, drv: s.drv, init: s.init, debug: s.debug }
             })
             .collect();
-        Ok((Flat { top: m.name.clone(), dag: self.dag, sigs, ports: fp, regs: self.regs, latches: self.latches, instances: self.instances, hard: self.hard }, self.warnings))
+        Ok((Flat { top: m.name.clone(), dag: self.dag, sigs, ports: fp, regs: self.regs, latches: self.latches, instances: self.instances, hard: self.hard, multi: self.multi_live }, self.warnings))
     }
 }

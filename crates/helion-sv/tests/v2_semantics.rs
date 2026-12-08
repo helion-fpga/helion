@@ -656,3 +656,121 @@ fn a_port_declared_again_in_the_body_is_the_same_signal() {
         assert_eq!((sim.get("q"), sim.get("w")), (v, 1 - v));
     }
 }
+
+/// A signal with two drivers, one of them a flop that is only ever reset:
+/// Vivado ties the signal to the constant and ignores the other driver
+/// (Synth 8-5559). Three web corpus designs are written this way. Two
+/// drivers that both change are an error only where the signal is read:
+/// Vivado removes an unread register first (two more corpus designs).
+#[test]
+fn a_constant_second_driver_wins_as_in_vivado() {
+    let (d, warnings) = synth(
+        "module m (input clk, input rst_n, input rst, input a, output reg n, output reg [1:0] c, output y);
+           always @(posedge clk, negedge rst_n) if (!rst_n) n <= 1'b0;
+           always @(a) n = a;
+           always @(posedge clk) c <= c + 2'd1;
+           always @(negedge clk) if (rst) c <= 2'd0;
+           reg t = 1'b1;
+           always @(posedge n) t <= ~t;
+           assign y = n | c[0] | c[1] | ~t;
+         endmodule",
+    );
+    assert!(!d.cells.iter().any(|c| matches!(c.kind, CellKind::Hff)), "a flop clocked by the tied-off signal never loads");
+    assert!(warnings.iter().any(|w| w.contains("'n' has more than one driver") && w.contains("constant 0")), "{warnings:?}");
+    assert!(warnings.iter().any(|w| w.contains("'c' has more than one driver")), "{warnings:?}");
+    let mut sim = Sim::new(&d);
+    for v in [1, 0, 1, 1] {
+        sim.set("rst_n", 1, 1);
+        sim.set("a", 1, v);
+        sim.settle();
+        sim.clock();
+        sim.settle();
+        assert_eq!((sim.get("n"), sim.get("c"), sim.get("y")), (0, 0, 0));
+    }
+    let e = helion_sv::synth_sv_v2(
+        "module m (input clk, input a, input b, output reg q);
+           always @(posedge clk) q <= a;
+           always @(posedge clk) if (b) q <= ~q;
+         endmodule",
+        "t.sv",
+        None,
+    )
+    .err()
+    .expect("two drivers that both change");
+    assert!(e.contains("line 3: 'q' has more than one driver"), "{e}");
+    let (d, _) = synth(
+        "module m (input clk, input a, input b, output y);
+           reg q;
+           always @(posedge clk) q <= a;
+           always @(posedge clk) if (b) q <= ~q;
+           assign y = a & b;
+         endmodule",
+    );
+    assert!(!d.cells.iter().any(|c| matches!(c.kind, CellKind::Hff)), "the unread register is gone");
+    // A write that can never happen is not a driver (HLS memories).
+    let (d, warnings) = synth(
+        "module m (input clk, input we, input [1:0] wa, input [1:0] ra, input [3:0] di, output [3:0] y);
+           reg [3:0] mem [0:2];
+           always_ff @(posedge clk) begin if (1'b0) mem[ra][0 +: 4] <= 4'h0; end
+           always_ff @(posedge clk) begin if (we) mem[wa][0 +: 4] <= di; end
+           assign y = mem[ra];
+         endmodule",
+    );
+    assert!(!warnings.iter().any(|w| w.contains("more than one driver")), "{warnings:?}");
+    let mut sim = Sim::new(&d);
+    for (a, v) in [(0, 5), (1, 9), (2, 3)] {
+        sim.set("we", 1, 1);
+        sim.set("wa", 2, a);
+        sim.set("di", 4, v);
+        sim.settle();
+        sim.clock();
+        sim.set("ra", 2, a);
+        sim.settle();
+        assert_eq!(sim.get("y"), v);
+    }
+    // Two blocks that load the same value are one register.
+    let (d, _) = synth(
+        "module m (input clk, input rst_n, input en, output reg v);
+           always @(posedge clk) if (~rst_n) v <= 0; else if (en == 1) v <= ~v;
+           always @(posedge clk) begin
+             if (~rst_n) v <= 0;
+             else if (en == 1) begin if (v == 1) v <= 0; else v <= 1; end
+           end
+         endmodule",
+    );
+    assert_eq!(d.cells.iter().filter(|c| matches!(c.kind, CellKind::Hff)).count(), 1);
+    // Two blocks that both write a small memory are its two write ports.
+    let (d, _) = synth(
+        "module m (input clk, input we, input [1:0] wa, input [3:0] di, input we2, input [1:0] wa2, input [3:0] di2, input [1:0] ra, output [3:0] y);
+           reg [3:0] mem [0:2];
+           always_ff @(posedge clk) begin if (we) mem[wa][0 +: 2] <= di[1:0]; if (we) mem[wa][2 +: 2] <= di[3:2]; end
+           always_ff @(posedge clk) begin if (we2) mem[wa2] <= di2; end
+           assign y = mem[ra];
+           // Wide enough that merging once per bit would never finish.
+           reg [31:0] big [0:7];
+           always_ff @(posedge clk) if (we) big[wa] <= {8{di}};
+           always_ff @(posedge clk) if (we2) big[wa2] <= {8{di2}};
+           wire [31:0] bq = big[ra];
+         endmodule",
+    );
+    let mut sim = Sim::new(&d);
+    let mut model = [0u64; 3];
+    for (we, wa, di, we2, wa2, di2) in [(1, 0, 5, 0, 0, 0), (0, 0, 0, 1, 1, 9), (1, 2, 3, 1, 0, 6), (1, 1, 7, 1, 1, 12), (0, 2, 1, 0, 2, 2)] {
+        for (n, w, v) in [("we", 1, we), ("wa", 2, wa), ("di", 4, di), ("we2", 1, we2), ("wa2", 2, wa2), ("di2", 4, di2)] {
+            sim.set(n, w, v);
+        }
+        sim.settle();
+        sim.clock();
+        if we == 1 {
+            model[wa as usize] = di;
+        }
+        if we2 == 1 {
+            model[wa2 as usize] = di2;
+        }
+        for a in 0..3 {
+            sim.set("ra", 2, a);
+            sim.settle();
+            assert_eq!(sim.get("y"), model[a as usize], "word {a}");
+        }
+    }
+}

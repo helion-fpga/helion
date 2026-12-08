@@ -312,21 +312,6 @@ fn range(w: u32) -> String {
 
 impl Elab {
     fn check_drivers(&self) -> R<()> {
-        for net in &self.nets {
-            let mut d: Vec<&Drv> = net.drivers.iter().collect();
-            d.sort_by_key(|x| x.lo);
-            for p in d.windows(2) {
-                if p[0].lo + p[0].w > p[1].lo {
-                    return err(
-                        p[1].line,
-                        format!(
-                            "signal `{}` has more than one driver (also driven at line {}); resolved multiple drivers are not synthesizable",
-                            net.name, p[0].line
-                        ),
-                    );
-                }
-            }
-        }
         for p in &self.top_ports {
             if matches!(p.dir, Mode::In | Mode::InOut) && !self.nets[p.net as usize].drivers.is_empty() {
                 return err(
@@ -922,6 +907,16 @@ impl Elab {
                 segs.push((d.lo, d.w, s));
             }
             segs.sort_by_key(|s| s.0);
+            // Two drivers on one bit: each is written as its own assignment
+            // and the SystemVerilog front end judges it as Vivado does (an
+            // error only where the signal is read).
+            if segs.windows(2).any(|p| p[0].0 + p[0].1 > p[1].0) {
+                for (lo, w, s) in segs {
+                    let part = if net.w == 1 { String::new() } else { format!("[{lo} +: {w}]") };
+                    writeln!(v, "  assign {}{part} = {s};", net_name[&ni]).unwrap();
+                }
+                continue;
+            }
             let mut parts: Vec<String> = Vec::new();
             let mut pos = 0u32;
             for (lo, w, s) in segs {

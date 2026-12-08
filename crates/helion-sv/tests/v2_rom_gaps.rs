@@ -220,7 +220,7 @@ fn a_loop_integer_shared_by_two_blocks_is_not_two_drivers() {
         )
     };
     synth(&src("")).expect("a shared loop integer must build");
-    let e = synth(&src("q = 0;")).err().expect("two blocks assigning q must be refused");
+    let e = synth(&src("q = d;")).err().expect("two blocks assigning q must be refused");
     assert!(e.contains("more than one driver"), "{e}");
 }
 
@@ -318,8 +318,9 @@ fn a_small_ram_with_two_write_ports_is_block_ram() {
     .expect("a write that needs both halves of an enable term must share the port");
     assert!(!boxes(&d).is_empty(), "no block RAM cell when the enable has an AND term");
     // A write that can happen while the read is off cannot share its port:
-    // three ports, no block RAM, and two processes driving flops is refused.
-    let e = synth(
+    // three ports, no block RAM. The two processes are the two write ports
+    // of a memory built from flops.
+    let (d, _) = synth(
         "module m (input clk, ce, input [3:0] we0, we1, input [2:0] a0, a1, input [31:0] d0, d1, output reg [31:0] q0, q1);
            reg [31:0] mem [0:7];
            always_ff @(posedge clk) if (we0[0]) mem[a0] <= d0;

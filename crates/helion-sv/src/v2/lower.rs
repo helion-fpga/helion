@@ -433,6 +433,10 @@ pub struct Flat {
     pub latches: Vec<Latch>,
     pub instances: Vec<(String, String, Vec<(String, String)>)>,
     pub hard: Vec<Hard>,
+    /// Bits with two drivers that both change, with the line and the second
+    /// driver: an error once something reads the bit (Vivado drops them
+    /// unread), unless the two are registers that load the same value.
+    pub multi: HashMap<(u32, u32), (u32, Drv)>,
 }
 
 pub fn bit_name(sig: &str, w: u32, bit: u32) -> String {
@@ -583,6 +587,11 @@ struct RotateSpec {
 }
 
 impl<'a> Blaster<'a> {
+    fn const_clock(&self, r: u32) -> bool {
+        let (dag, clk) = (&self.flat.dag, self.flat.regs[r as usize].clk);
+        dag.as_const(clk).is_some() || matches!(dag.op(clk), Op::Read(s) if matches!(self.flat.sigs[*s as usize].drv[0], Drv::Comb(v, _) if dag.as_const(v).is_some()))
+    }
+
     fn read_bit(&mut self, sig: u32, bit: u32) -> Result<Lit, String> {
         if let Some(&l) = self.sig_bit.get(&(sig, bit)) {
             return Ok(l);
@@ -598,6 +607,11 @@ impl<'a> Blaster<'a> {
                 let l = self.aig.input();
                 self.pi_name.push((l, sig, bit));
                 l
+            }
+            // A flop whose clock is a constant never loads: it holds its
+            // power-up value (a clock Vivado tied off, as above).
+            Drv::Reg(r) if self.const_clock(r) => {
+                if s.init[bit as usize] { TRUE } else { FALSE }
             }
             Drv::Reg(_) => {
                 let l = self.aig.input();
@@ -634,6 +648,21 @@ impl<'a> Blaster<'a> {
             }
         };
         self.sig_bit.insert((sig, bit), l);
+        if let Some(&(line, second)) = self.flat.multi.get(&(sig, bit)) {
+            // Two registers that load the same value on the same clock are
+            // one register (Vivado: Synth 8-4765, "equivalent ... and
+            // driving same net").
+            let same = match (s.drv[bit as usize], second) {
+                (Drv::Reg(a), Drv::Reg(b)) => {
+                    let (ra, rb) = (&self.flat.regs[a as usize], &self.flat.regs[b as usize]);
+                    (ra.clk, ra.negedge, ra.arst, ra.arst_mask[bit as usize]) == (rb.clk, rb.negedge, rb.arst, rb.arst_mask[bit as usize]) && self.bit(ra.d, bit)? == self.bit(rb.d, bit)?
+                }
+                _ => false,
+            };
+            if !same {
+                return Err(format!("line {line}: '{}' has more than one driver", bit_name(&s.name, s.drv.len() as u32, bit)));
+            }
+        }
         Ok(l)
     }
 
@@ -3517,6 +3546,7 @@ mod tests {
             latches: vec![],
             instances: vec![],
             hard: vec![],
+            multi: HashMap::new(),
         };
         let (d, st, _) = lower(&flat).unwrap();
         assert!(st.luts <= 3, "3-bit add is 3 LUTs of at most 6 inputs, got {}", st.luts);
