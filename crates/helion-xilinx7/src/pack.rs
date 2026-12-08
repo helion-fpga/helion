@@ -3947,6 +3947,8 @@ fn insert_input_buffers(netlist: &Design, packed: &mut Packed7) -> Result<(), St
             read.insert(i.net.clone());
         }
     }
+    // A pad's tristate control is read too (a port wired straight to an IOBUF's T).
+    read.extend(packed.iob_tri.values().filter_map(|(t, _)| t.clone()));
     for s in &packed.srls {
         read.insert(s.d_net.clone());
         read.extend(s.ce_net.iter().cloned());
@@ -4819,6 +4821,29 @@ mod tests {
         let packed = pack(&d).unwrap();
         assert!(packed.brams[0].pins.iter().any(|(p, n, _)| p == "ENARDEN" && n == "en"), "pins: {:?}", packed.brams[0].pins);
         assert!(packed.iobs.iter().any(|i| i.dir == IobDir::In && i.net == "en"), "iobs: {:?}", packed.iobs.iter().map(|i| &i.net).collect::<Vec<_>>());
+    }
+
+    /// Web corpus (smart-serving-car-zynq `iic_iobuf`): ports wired straight
+    /// to an IOBUF's I and T get their input pads; the T port had none and
+    /// routing stopped with `net scl_t has 0 drivers ... IOB.T`.
+    #[test]
+    fn pack_gives_ports_read_only_by_a_tristate_pad_their_input_pads() {
+        let mut d = Design::new("iobuf");
+        for (n, dir) in [("scl_o", PortDir::In), ("scl_t", PortDir::In), ("scl_io", PortDir::Inout), ("scl_i", PortDir::Out)] {
+            d.add_port(n, dir);
+        }
+        d.add_cell("u_buf", CellKind::BlackBox { module: intern("IOBUF") });
+        d.connect("scl_o", "u_buf", "I");
+        d.connect("scl_t", "u_buf", "T");
+        d.connect("scl_io", "u_buf", "IO");
+        d.connect("scl_i_n", "u_buf", "O");
+        d.add_cell("u_out", CellKind::IobOut);
+        d.connect("scl_i_n", "u_out", "I");
+        d.connect("scl_i", "u_out", "PAD");
+        let packed = pack(&d).unwrap();
+        for port in ["scl_o", "scl_t"] {
+            assert!(packed.iobs.iter().any(|i| i.dir == IobDir::In && i.net == port), "no input pad for {port}: {:?}", packed.iobs.iter().map(|i| &i.net).collect::<Vec<_>>());
+        }
     }
 
     /// G135: a user BUFG fed straight from a port gets an input pad for
