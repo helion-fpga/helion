@@ -358,6 +358,9 @@ pub struct Reg {
     pub d: N,
     pub init: Vec<bool>,
     pub arst: Option<Arst>,
+    /// A latch, not a flop: `clk` is the gate, and the value follows `d`
+    /// while it is 1.
+    pub latch: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -439,6 +442,8 @@ pub struct Elab {
     pub ret_strs: Vec<Option<String>>,
     /// (VHDL name, SV name) for top-level names that are SV keywords.
     pub renames: Vec<(String, String)>,
+    /// Warnings ("line N: ..."), for [`super::take_warnings`].
+    pub warnings: Vec<String>,
     /// Top-level inout ports (G172), by pad net: the nets that collect the
     /// driven data and the output enable. Reads of the port see the pad
     /// net, which nothing drives; assignments land on the two others, and
@@ -551,6 +556,7 @@ impl Elab {
             ret_vtys: Vec::new(),
             ret_strs: Vec::new(),
             renames: Vec::new(),
+            warnings: Vec::new(),
             inout: HashMap::new(),
             prims: Vec::new(),
             tio_files: Vec::new(),

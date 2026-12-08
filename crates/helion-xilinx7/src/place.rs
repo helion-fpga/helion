@@ -442,6 +442,8 @@ pub struct CtrlSet {
     pub sr_async: bool,
     /// Falling-edge clock (the slice's clock inverter).
     pub clk_inv: bool,
+    /// Latches, not flops (the slice's latch mode).
+    pub latch: bool,
 }
 
 impl CtrlSet {
@@ -452,6 +454,7 @@ impl CtrlSet {
             sr: ff.sr_net.clone(),
             sr_async: ff.sr_async && ff.sr_net.is_some(),
             clk_inv: packed.negedge_ffs.contains(&ff.name),
+            latch: packed.latch_ffs.contains(&ff.name),
         }
     }
 }
@@ -2921,7 +2924,7 @@ mod tests {
     #[test]
     fn place_keeps_clock_edges_in_separate_slices() {
         let mut p = packed_blinky();
-        for (i, name) in ["u_ff_n", "u_ff_p"].iter().enumerate() {
+        for (i, name) in ["u_ff_n", "u_ff_p", "u_ff_l"].iter().enumerate() {
             p.ffs.push(PackedFf {
                 name: (*name).into(),
                 d_net: format!("x{i}"),
@@ -2935,8 +2938,12 @@ mod tests {
             });
         }
         p.negedge_ffs.insert("u_ff_n".into());
+        // G190: latch mode is per slice too.
+        p.latch_ffs.insert("u_ff_l".into());
         let placed = place(&p, &FakeDevice).unwrap();
         let site = |n: &str| placed.ffs.iter().find(|f| f.name == n).unwrap().site.clone();
+        assert_ne!(site("u_ff_l"), site("u_ff"));
+        assert_ne!(site("u_ff_l"), site("u_ff_n"));
         assert_ne!(site("u_ff_n"), site("u_ff"));
         assert_ne!(site("u_ff_n"), site("u_ff_p"));
         assert_eq!(site("u_ff_p"), site("u_ff"));

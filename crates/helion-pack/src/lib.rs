@@ -162,6 +162,9 @@ impl PackingSummary {
 }
 
 pub fn pack(design: &Design, _dev: &Device) -> Result<Packed, String> {
+    if let Some(c) = design.cells.iter().find(|c| matches!(c.kind, CellKind::Hff) && c.attrs.flag("LATCH")) {
+        return Err(format!("pack: {} is a latch: this fabric's logic cell has no latch mode", resolve(c.name)));
+    }
     // Multi-backend cell kinds never reach the HL10T packer: reject loudly
     // instead of silently dropping them (which would miscompile).
     for c in &design.cells {

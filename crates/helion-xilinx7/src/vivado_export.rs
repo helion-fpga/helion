@@ -380,14 +380,21 @@ pub fn export(
             (true, false, true) => ("FDSE", "S"),
             _ => ("FDRE", "R"),
         };
+        // A latch: the clock pin is the gate, and its only reset is asynchronous.
+        let latch = packed.latch_ffs.contains(&f.name);
+        let (prim, rpin) = match (latch, f.srval) {
+            (true, false) => ("LDCE", "CLR"),
+            (true, true) => ("LDPE", "PRE"),
+            _ => (prim, rpin),
+        };
         let c = o.cell(&f.name);
         let mut params = vec![p("INIT", format!("1'b{}", f.init as u8))];
         if packed.negedge_ffs.contains(&f.name) {
-            params.push(p("IS_C_INVERTED", "1'b1"));
+            params.push(p(if latch { "IS_G_INVERTED" } else { "IS_C_INVERTED" }, "1'b1"));
         }
         let conn = vec![
-            p("C", o.net(Some(&f.clk_net))),
-            p("CE", f.ce_net.as_deref().map_or("1'b1".into(), |n| o.net(Some(n)))),
+            p(if latch { "G" } else { "C" }, o.net(Some(&f.clk_net))),
+            p(if latch { "GE" } else { "CE" }, f.ce_net.as_deref().map_or("1'b1".into(), |n| o.net(Some(n)))),
             p(rpin, o.net(f.sr_net.as_deref())),
             p("D", o.net(Some(&f.d_net))),
             p("Q", o.wire(&f.q_net)),

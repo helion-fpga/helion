@@ -348,8 +348,9 @@ pub struct Hard {
     pub outs: Vec<(String, u32, u32)>,
 }
 
-/// A level-sensitive latch: `sig` follows `d` while `gate` is 1. Only a
-/// latch used as a clock gate is implemented (see [`clock_shape`]).
+/// A level-sensitive latch: `sig` follows `d` while `gate` is 1. One used
+/// only as a clock gate folds into clock enables (see [`clock_shape`]);
+/// any other is a storage cell with the attribute `LATCH`.
 pub struct Latch {
     pub sig: u32,
     pub d: N,
@@ -614,11 +615,13 @@ impl<'a> Blaster<'a> {
                 self.undriven.push(bit_name(&s.name, s.w, bit));
                 FALSE
             }
+            // A latch read as data is a storage element like a flop; one
+            // read only as a clock gate never gets here (`clock_shape`).
             Drv::Latch(_) => {
-                return Err(format!(
-                    "'{}' is a latch; a latch is only supported as a clock gate (enabled while the clock is low and ANDed with that clock)",
-                    bit_name(&s.name, s.w, bit)
-                ))
+                let l = self.aig.input();
+                self.pi_name.push((l, sig, bit));
+                self.live_regs.push((sig, bit));
+                if s.init[bit as usize] { l ^ 1 } else { l }
             }
             Drv::Comb(n, b) => {
                 if !self.visiting.insert((sig, bit)) {
@@ -2646,7 +2649,7 @@ pub fn lower(flat: &Flat) -> Result<(Design, Stats, Vec<String>), String> {
     for (si, sg) in flat.sigs.iter().enumerate() {
         if sg.debug {
             for b in 0..sg.w {
-                if !matches!(sg.drv[b as usize], Drv::None | Drv::Latch(_)) {
+                if !matches!(sg.drv[b as usize], Drv::None) {
                     let l = bl.read_bit(si as u32, b)?;
                     debug_bits.push((si as u32, b, l));
                 }
@@ -2665,6 +2668,8 @@ pub fn lower(flat: &Flat) -> Result<(Design, Stats, Vec<String>), String> {
         /// Synchronous reset (Xilinx flow): the SR pin, which wins over CE,
         /// and the stored value it loads (SRVAL).
         sr: Option<(Lit, bool)>,
+        /// Level-sensitive: `clk` is the gate (cell attribute `LATCH`).
+        latch: bool,
     }
     let mut reg_bits: Vec<RegBit> = Vec::new();
     // A control shared by fewer than this many flops folds back into D.
@@ -2731,7 +2736,17 @@ pub fn lower(flat: &Flat) -> Result<(Design, Stats, Vec<String>), String> {
     while done < bl.live_regs.len() {
         let (sig, bit) = bl.live_regs[done];
         done += 1;
-        let Drv::Reg(ri) = flat.sigs[sig as usize].drv[bit as usize] else { unreachable!() };
+        let ri = match flat.sigs[sig as usize].drv[bit as usize] {
+            Drv::Reg(ri) => ri,
+            Drv::Latch(k) => {
+                let l = &flat.latches[k as usize];
+                let d = bl.bit(l.d, bit)? ^ (flat.sigs[sig as usize].init[bit as usize] as u32);
+                let clk = bl.bit(l.gate, 0)?;
+                reg_bits.push(RegBit { sig, bit, d, clk, negedge: false, arst: None, ce: None, sr: None, latch: true });
+                continue;
+            }
+            _ => unreachable!(),
+        };
         let r = &flat.regs[ri as usize];
         let ((cn, cb), enables) = clock_shape(flat, r.clk);
         // Xilinx flow: holds in the next value's select tree and clock
@@ -2791,7 +2806,7 @@ pub fn lower(flat: &Flat) -> Result<(Design, Stats, Vec<String>), String> {
             }
             _ => None,
         };
-        reg_bits.push(RegBit { sig, bit, d, clk, negedge: r.negedge, arst, ce, sr });
+        reg_bits.push(RegBit { sig, bit, d, clk, negedge: r.negedge, arst, ce, sr, latch: false });
     }
     // Each enable or reset is a slice control set: one shared by only a few
     // flops costs slice space for nothing, so those keep the mux in front
@@ -2991,7 +3006,7 @@ pub fn lower(flat: &Flat) -> Result<(Design, Stats, Vec<String>), String> {
         if inout_sigs.contains(&sig) {
             n.push_str("_ibuf");
         }
-        if matches!(s.drv[bit as usize], Drv::Reg(_)) && s.init[bit as usize] {
+        if matches!(s.drv[bit as usize], Drv::Reg(_) | Drv::Latch(_)) && s.init[bit as usize] {
             // This flop stores the complement; do not call that net by the signal's name.
             n.push_str("_n");
         }
@@ -3015,7 +3030,7 @@ pub fn lower(flat: &Flat) -> Result<(Design, Stats, Vec<String>), String> {
         if s.debug {
             continue;
         }
-        let key = (rb.d, rb.clk, rb.negedge, rb.arst, rb.ce, rb.sr, s.init[rb.bit as usize]);
+        let key = (rb.d, rb.clk, rb.negedge, rb.arst, rb.ce, rb.sr, s.init[rb.bit as usize], rb.latch);
         match first.entry(key) {
             std::collections::hash_map::Entry::Vacant(e) => {
                 e.insert(i);
@@ -3314,6 +3329,11 @@ pub fn lower(flat: &Flat) -> Result<(Design, Stats, Vec<String>), String> {
         if rb.negedge {
             if let Some(c) = d.cells.last_mut() {
                 c.attrs.set("CLK_INV", "1");
+            }
+        }
+        if rb.latch {
+            if let Some(c) = d.cells.last_mut() {
+                c.attrs.set("LATCH", "1");
             }
         }
         d.connect(&dnet, &cell, "D");

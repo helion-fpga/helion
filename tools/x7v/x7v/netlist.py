@@ -445,9 +445,9 @@ def model_slice(x: Extractor, s: Site, nl: Netlist):
     F = s.features
     n = lambda pin: sig(s.name, pin)
     L = nl.lines
-    unsupported = lutram.check_features(F) + (["LATCH"] if "LATCH" in F else [])
+    unsupported = lutram.check_features(F)
     if unsupported:
-        x.errors.append(f"{s.name}: latch mode or LUT RAM features without a RAM LUT: {unsupported}")
+        x.errors.append(f"{s.name}: LUT RAM features without a RAM LUT: {unsupported}")
     L.append(f"// {s.name} ({s.stype}) @ {s.tile}")
     ram = [c for c in LETTERS if f"{c}LUT.RAM" in F]
     if ram:
@@ -526,6 +526,13 @@ def model_slice(x: Extractor, s: Site, nl: Netlist):
         sr = x.inp(s, "SR", "set/reset") if "SRUSEDMUX" in F else "1'b0"
         edge = "negedge" if "CLKINV" in F else "posedge"
         sync = "FFSYNC" in F
+        # Latch mode is slice-wide: the four FFs are latches, open while CLK
+        # is LOW, or HIGH with CLKINV (Vivado 2017.3 oracle: an LDCE with
+        # IS_G_INVERTED=0 programs LATCH and CLKINV, G190). The 5FFs have no
+        # latch mode and Vivado leaves them unused in such a slice.
+        latch = "LATCH" in F
+        if latch and (sync or ff5):
+            x.errors.append(f"{s.name}: latch mode with FFSYNC or a 5FF in use")
         L.append(f"wire {n('CE_')} = {ce}; wire {n('SR_')} = {sr};")
         for c in ffs:
             sel = [f.split(".", 1)[1] for f in F if f.startswith(f"{c}FFMUX.")]
@@ -537,8 +544,14 @@ def model_slice(x: Extractor, s: Site, nl: Netlist):
             if d is None:
                 x.errors.append(f"{s.name}.{c}FF: no data mux selection ({sel})")
                 d = "1'bx"
-            _ff(nl, n(c + "Q"), d, clk, edge, n("CE_"), n("SR_"), sync,
-                init=0 if f"{c}FF.ZINI" in F else 1, srval=0 if f"{c}FF.ZRST" in F else 1, name=f"{s.name}.{c}FF")
+            init, srval = 0 if f"{c}FF.ZINI" in F else 1, 0 if f"{c}FF.ZRST" in F else 1
+            if latch:
+                q, g = n(c + "Q"), clk if "CLKINV" in F else f"~{clk}"
+                L.append(f"reg {q} = 1'b{init};")
+                L.append(f"always @* if ({n('SR_')}) {q} = 1'b{srval}; else if (({g}) && {n('CE_')}) {q} = {d};")
+                nl.regs.append((q, f"{s.name}.{c}FF"))
+                continue
+            _ff(nl, n(c + "Q"), d, clk, edge, n("CE_"), n("SR_"), sync, init=init, srval=srval, name=f"{s.name}.{c}FF")
         for c in ff5:
             sel = [f.split(".", 1)[1] for f in F if f.startswith(f"{c}5FFMUX.")]
             d = {"IN_A": n(c + "_O5"), "IN_B": X(c)}.get(sel[0]) if sel else None

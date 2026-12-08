@@ -158,6 +158,9 @@ fn synth_v2(paths: &[&str], ips: &[crate::ip::Ip], top: Option<&str>, log: &mut 
             helion_zb_front::register_vhdl_module(&ip.module, &ip.outputs);
         }
         let (sv, r) = helion_zb_front::vhdl_to_sv(&src, top).map_err(|e| locate(&e, &starts))?;
+        for w in helion_zb_front::vhdl_warnings() {
+            say!(log, "zedbit: warning: {}", locate(&w, &starts));
+        }
         renames = r;
         // The translated design is one module; with IP modules beside it,
         // it has to be named as the top.
@@ -331,6 +334,48 @@ fn glob(pat: &str, s: &str) -> bool {
 /// XDC period, a PS7 fabric clock its own (`fclk`, net -> ps). A clock made by a flop is timed at twice its source's
 /// period, the fastest it can run; a clock whose source has no known period
 /// is refused.
+/// The shortest period `net` can change at, when known clocks decide it: a
+/// pad or a known clock runs at its own period, a flop's output at its
+/// clock's, a LUT's or carry chain's output at its fastest input's. `None`:
+/// no known clock decides it, or one of its flops' clocks is not known yet.
+/// A flop on `dom` itself is skipped (a latch read back in its own gate).
+fn changes_at(packed: &crate::pack::Packed7, pads: &std::collections::HashSet<&str>, periods: &HashMap<String, u32>, fclk: &HashMap<String, u32>, pin_period: u32, dom: &str, net: &str) -> Option<u32> {
+    let mut drivers: HashMap<&str, Vec<&str>> = HashMap::new();
+    for l in &packed.luts {
+        drivers.insert(&l.output_net, l.input_nets.iter().flatten().map(String::as_str).collect());
+    }
+    for c in &packed.carries {
+        let ins: Vec<&str> = c.s_nets.iter().chain(&c.di_nets).flatten().map(String::as_str).chain([c.ci_net.as_str()]).collect();
+        for o in c.o_nets.iter().flatten().chain(&c.co_net) {
+            drivers.insert(o, ins.clone());
+        }
+    }
+    let flop_clk: HashMap<&str, &str> = packed.ffs.iter().map(|f| (f.q_net.as_str(), f.clk_net.as_str())).collect();
+    let (mut seen, mut stack, mut best) = (std::collections::HashSet::new(), vec![net], None::<u32>);
+    while let Some(n) = stack.pop() {
+        if !seen.insert(n) {
+            continue;
+        }
+        let p = if pads.contains(n) {
+            Some(pin_period)
+        } else if let Some(&p) = periods.get(n).or_else(|| fclk.get(n)) {
+            Some(p)
+        } else if let Some(&c) = flop_clk.get(n) {
+            if c == dom {
+                continue;
+            }
+            Some(*periods.get(c)?)
+        } else {
+            None
+        };
+        match p {
+            Some(p) => best = Some(best.map_or(p, |b| b.min(p))),
+            None => stack.extend(drivers.get(n).into_iter().flatten()),
+        }
+    }
+    best
+}
+
 fn clock_periods(packed: &crate::pack::Packed7, pin_period: u32, fclk: &HashMap<String, u32>) -> Result<HashMap<String, u32>, String> {
     let mut periods: HashMap<String, u32> = HashMap::new();
     let doms: Vec<String> = crate::timing::clock_domains(packed)?.into_iter().map(str::to_string).collect();
@@ -373,32 +418,16 @@ fn clock_periods(packed: &crate::pack::Packed7, pin_period: u32, fclk: &HashMap<
             // known (pads, FCLKs and CMT outputs are resolved first, and
             // the loop retries). A LUT whose inputs carry no known clock is
             // not timed rather than timed against an invented period.
-            if let Some(l) = packed.luts.iter().find(|l| l.output_net == b.in_net) {
-                // The LUT's inputs are the nets as packed, which for a pad
-                // clock is the pad net (`clk`), not the buffered domain name
-                // (`clk_bufg`) `periods` is keyed by. A pad input therefore
-                // carries the XDC period; any other input is looked up by
-                // its own domain, and an enable/free input carries no clock
-                // and is skipped.
-                let src = l
-                    .input_nets
-                    .iter()
-                    .flatten()
-                    .filter_map(|n| {
-                        if pads.contains(n.as_str()) {
-                            Some(pin_period)
-                        } else {
-                            periods.get(n.as_str()).copied().or_else(|| fclk.get(n.as_str()).copied())
-                        }
-                    })
-                    .min();
-                match src {
+            // G190: a latch gate is decoded from flop outputs, through LUTs
+            // and comparators; it changes when they do (`changes_at`).
+            if !packed.ffs.iter().any(|f| f.q_net == b.in_net) {
+                return match changes_at(packed, &pads, &periods, fclk, pin_period, dom, &b.in_net) {
                     Some(p) => {
                         periods.insert(dom.clone(), p);
-                        return false;
+                        false
                     }
-                    None => return true,
-                }
+                    None => true,
+                };
             }
             let Some(f) = packed.ffs.iter().find(|f| f.q_net == b.in_net) else { return true };
             let Some(&src) = periods.get(&f.clk_net) else { return true };
@@ -1122,6 +1151,21 @@ mod tests {
         });
         let periods = clock_periods(&p, 10_000, &HashMap::new()).expect("a clock made by a flop must be timed");
         assert_eq!(periods.get("slow_bufg").copied(), Some(20_000), "{periods:?}");
+        // G190: a latch gate decoded from flops, through a comparator's
+        // carry chain and a LUT, changes when they do: at the fastest of
+        // their clocks. The latch read back in its own gate decides nothing.
+        p.carries.push(crate::pack::PackedCarry { name: "cmp".into(), ci_net: "qc".into(), co_net: Some("lt".into()), ..Default::default() });
+        p.luts.push(PackedLut { name: "open".into(), init: 0x8, input_nets: [Some("lt".into()), Some("ql".into()), None, None, None, None], output_net: "open".into() });
+        p.bufgs.push(PackedBufg { name: "bufg_open".into(), in_net: "open".into(), out_net: "open_bufg".into(), ..Default::default() });
+        p.ffs.push(crate::pack::PackedFf {
+            name: "l".into(), d_net: "d".into(), q_net: "ql".into(), clk_net: "open_bufg".into(),
+            ce_net: None, sr_net: None, init: false, srval: false, sr_async: false,
+        });
+        let periods = clock_periods(&p, 10_000, &HashMap::new()).expect("a latch gate decoded from flops must be timed");
+        assert_eq!(periods.get("open_bufg").copied(), Some(20_000), "{periods:?}");
+        p.luts[1].input_nets[2] = Some("qa".into());
+        let periods = clock_periods(&p, 10_000, &HashMap::new()).unwrap();
+        assert_eq!(periods.get("open_bufg").copied(), Some(10_000), "{periods:?}");
         // Out of context (`--ooc`) the pads are gone and the ports are the
         // block boundary: the clock port is still the constrained clock.
         p.ooc_ports = p.iobs.drain(..).flat_map(|i| [i.net, i.port]).collect();

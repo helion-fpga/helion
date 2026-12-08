@@ -16,6 +16,15 @@ pub use dag::{set_carry_arith, set_native_mul};
 
 /// Translate VHDL source to flat SystemVerilog. `top` picks the top-level
 /// entity; by default the last entity that no other entity instantiates.
+thread_local! {
+    static WARNINGS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The warnings ("line N: ...") of the last translation on this thread.
+pub fn take_warnings() -> Vec<String> {
+    WARNINGS.with(|w| std::mem::take(&mut *w.borrow_mut()))
+}
+
 pub fn translate(src: &str, top: Option<&str>) -> Result<String, String> {
     Ok(translate_full(src, top)?.0)
 }
@@ -40,7 +49,10 @@ pub fn translate_full(
             e.emit_sv()
         });
         match r {
-            Ok(sv) => return Ok((sv, e.renames)),
+            Ok(sv) => {
+                WARNINGS.with(|w| *w.borrow_mut() = std::mem::take(&mut e.warnings));
+                return Ok((sv, e.renames));
+            }
             Err(m) => match m.split('\u{1}').nth(1) {
                 Some(name) if deny.insert(name.to_string()) => {}
                 _ => return Err(m.replace('\u{1}', "`")),

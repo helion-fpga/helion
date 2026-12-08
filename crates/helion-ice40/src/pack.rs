@@ -698,6 +698,9 @@ pub fn pack(netlist: &Design) -> Result<PackedIce, String> {
             }
             CellKind::Hff => {
                 let name = resolve(cell.name);
+                if cell.attrs.flag("LATCH") {
+                    return Err(format!("pack: {name} is a latch: an iCE40 logic cell has no latch mode"));
+                }
                 let net = |pin: &str| pins.net_on(name, pin).map(|s| resolve(s).to_string());
                 let need = |pin: &str| net(pin).ok_or_else(|| format!("pack: FF {name} has no {pin} net"));
                 let attr = |k: &str| cell.attrs.get(k);

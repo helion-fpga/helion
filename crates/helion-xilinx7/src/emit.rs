@@ -294,8 +294,21 @@ pub fn emit_fasm(routed: &Routed7, device: &dyn EmitDevice) -> Result<Bitstream7
             }
         }
     }
+    // Slices in latch mode (the placer keeps latches and flops apart).
+    let mut latch_slices: HashSet<(String, String)> = HashSet::new();
+    for ff in &placed.ffs {
+        if packed.latch_ffs.contains(&ff.name) {
+            if let Some(site_rel) = device.site_rel(&ff.tile, &ff.site) {
+                latch_slices.insert((ff.tile.clone(), site_rel));
+            }
+        }
+    }
     for (tile, slice) in &used_slices {
-        if negedge_slices.contains(&(tile.clone(), slice.clone())) {
+        let key = (tile.clone(), slice.clone());
+        // A slice latch is open while its clock pin is LOW, so a latch open
+        // on a high gate takes the inverter (Vivado 2017.3 oracle: LDCE with
+        // IS_G_INVERTED=0 programs CLKINV, with 1 it does not; G190).
+        if negedge_slices.contains(&key) != latch_slices.contains(&key) {
             lines.push(format!("{tile}.{slice}.CLKINV"));
         } else {
             lines.push(format!("{tile}.{slice}.NOCLKINV"));
@@ -322,7 +335,11 @@ pub fn emit_fasm(routed: &Routed7, device: &dyn EmitDevice) -> Result<Bitstream7
     // Serving INT tile per FF slice, with the CLK letters it needs.
     let mut int_arrival: std::collections::BTreeMap<String, (bool, bool)> = std::collections::BTreeMap::new();
     for (tile, slice) in &ff_slices {
-        if !async_slices.contains(&(tile.clone(), slice.clone())) {
+        // A latch has no synchronous mode: the oracle's latch slices carry
+        // LATCH and never FFSYNC.
+        if latch_slices.contains(&(tile.clone(), slice.clone())) {
+            lines.push(format!("{tile}.{slice}.LATCH"));
+        } else if !async_slices.contains(&(tile.clone(), slice.clone())) {
             lines.push(format!("{tile}.{slice}.FFSYNC"));
         }
         let mut parts = tile.split('_');
@@ -1523,6 +1540,23 @@ mod tests {
         let text = bs.fasm.join("\n");
         assert!(text.contains("CLBLL_L_X0Y0.SLICEL_X0.CLKINV"), "got:\n{text}");
         assert!(!text.contains("CLBLL_L_X0Y0.SLICEL_X0.NOCLKINV"), "got:\n{text}");
+    }
+
+    /// G190: the slice bits Vivado 2017.3 writes for an LDCE open on a high
+    /// gate (`LATCH`, `CLKINV`, `AFF.ZINI`, `AFF.ZRST`, and no `FFSYNC`).
+    #[test]
+    fn emit_latch_slice_matches_vivado() {
+        let mut r = routed_blinky();
+        let ff = r.placed.packed.ffs[0].name.clone();
+        r.placed.packed.latch_ffs.insert(ff);
+        let bs = emit_fasm(&r, &FakeEmit).unwrap();
+        let text = bs.fasm.join("\n");
+        for f in ["LATCH", "CLKINV", "AFF.ZINI", "AFF.ZRST"] {
+            assert!(bs.fasm.iter().any(|l| l == &format!("CLBLL_L_X0Y0.SLICEL_X0.{f}")), "no {f} in:\n{text}");
+        }
+        for f in ["FFSYNC", "NOCLKINV"] {
+            assert!(!text.contains(&format!("CLBLL_L_X0Y0.SLICEL_X0.{f}")), "{f} in:\n{text}");
+        }
     }
 
     #[test]

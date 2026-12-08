@@ -111,6 +111,11 @@ pub fn vhdl_to_sv(source: &str, top: Option<&str>) -> Result<(String, Vec<(Strin
     zb_vhdl::v2::translate_full(source, top)
 }
 
+/// The warnings ("line N: ...") of the last [`vhdl_to_sv`] on this thread.
+pub fn vhdl_warnings() -> Vec<String> {
+    zb_vhdl::v2::take_warnings()
+}
+
 /// Let VHDL instantiate a module generated outside the VHDL sources (IP).
 pub fn register_vhdl_module(name: &str, outputs: &[String]) {
     zb_vhdl::v2::elab::register_module(name, outputs)

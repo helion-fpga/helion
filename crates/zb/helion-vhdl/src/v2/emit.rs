@@ -973,6 +973,8 @@ impl Elab {
                 opnd(&self.dag, g.d)
             };
             match &g.arst {
+                // helion-sv builds a latch from exactly this form.
+                None if g.latch => writeln!(v, "  always_latch if ({clk}) hv_r{ri} = {d};").unwrap(),
                 None => writeln!(v, "  always_ff @(posedge {clk}) hv_r{ri} <= {d};").unwrap(),
                 Some(a) => {
                     let rst = opnd(&self.dag, a.sig);

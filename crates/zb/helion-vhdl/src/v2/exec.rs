@@ -476,6 +476,7 @@ impl Elab {
                         d,
                         init,
                         arst: ar,
+                        latch: false,
                     });
                     let id = (self.regs.len() - 1) as u32;
                     self.add_driver(net, lo, len, DrvSrc::Reg(id), line);
@@ -521,6 +522,7 @@ impl Elab {
                 d,
                 init,
                 arst: ar,
+                latch: false,
             });
             let id = (self.regs.len() - 1) as u32;
             self.add_driver(vnet, 0, w, DrvSrc::Reg(id), line);
@@ -561,6 +563,46 @@ impl Elab {
                             ),
                         );
                     }
+                    // A bit left alone on some paths is a latch, open on the
+                    // paths that assign it (Vivado builds one and warns, and
+                    // so does Helion: G190).
+                    let d = self.dag.subst(p, &mut |g, n| matches!(*g.op(n), Op::Hold(s) if s == net).then(|| g.zero(g.w(n))), &mut HashMap::new());
+                    let dirty = self.dag.tainted_bits(d, &|op| matches!(op, Op::Hold(_)), &mut HashMap::new());
+                    let whole = if mask.iter().all(|m| *m) { self.assigned(p, net, &mut HashMap::new(), &mut HashMap::new()) } else { None };
+                    let mut gates: Vec<Option<N>> = vec![None; mask.len()];
+                    for &i in &bad {
+                        gates[i] = whole.or_else(|| {
+                            let pb = self.dag.slice(p, i as u32, 1);
+                            self.assigned(pb, net, &mut HashMap::new(), &mut HashMap::new())
+                        });
+                    }
+                    if bad.iter().all(|&i| gates[i].is_some() && !dirty[i]) {
+                        self.warnings.push(format!("line {line}: `{name}` is not assigned on every path through this combinational process: it is a latch"));
+                        // One latch per run of bits with one gate.
+                        let mut i = 0;
+                        while i < mask.len() {
+                            let Some(g) = gates[i] else {
+                                i += 1;
+                                continue;
+                            };
+                            let lo = i;
+                            while i < mask.len() && gates[i] == Some(g) {
+                                i += 1;
+                            }
+                            let w = (i - lo) as u32;
+                            let d = self.dag.slice(d, lo as u32, w);
+                            let init = self.nets[net as usize].init[lo..i].to_vec();
+                            self.regs.push(Reg { name: format!("{name}[{}:{lo}]", i - 1), w, clk: g, neg: false, d, init, arst: None, latch: true });
+                            let id = (self.regs.len() - 1) as u32;
+                            self.add_driver(net, lo as u32, w, DrvSrc::Reg(id), line);
+                        }
+                        let rest: Vec<bool> = (0..mask.len()).map(|i| mask[i] && gates[i].is_none()).collect();
+                        for (lo, len) in runs(&rest) {
+                            let s = self.dag.slice(p, lo, len);
+                            self.add_driver(net, lo, len, DrvSrc::Comb(s), line);
+                        }
+                        continue;
+                    }
                     let what = if bad.len() == mask.len() {
                         String::new()
                     } else {
@@ -582,6 +624,26 @@ impl Elab {
         })();
         self.scopes.pop();
         self.px.pop();
+        r
+    }
+
+    /// One-bit node: 1 on the paths of a combinational process that assigned
+    /// net `net`, whose value is `n`. `None` when the other paths are not a
+    /// plain choice between whole values (the old value inside an expression).
+    fn assigned(&mut self, n: N, net: u32, memo: &mut HashMap<N, Option<N>>, taint: &mut HashMap<N, Vec<bool>>) -> Option<N> {
+        if let Some(&r) = memo.get(&n) {
+            return r;
+        }
+        let r = match self.dag.op(n).clone() {
+            Op::Hold(s) if s == net => Some(self.dag.bit(false)),
+            Op::Slice(x, _) if matches!(*self.dag.op(x), Op::Hold(s) if s == net) => Some(self.dag.bit(false)),
+            Op::Mux(c, a, b) => match (self.assigned(a, net, memo, taint), self.assigned(b, net, memo, taint)) {
+                (Some(a), Some(b)) => Some(self.dag.mux(c, a, b)),
+                _ => None,
+            },
+            _ => (!self.dag.tainted_bits(n, &|op| matches!(op, Op::Hold(_) | Op::VHold(_)), taint).iter().any(|t| *t)).then(|| self.dag.bit(true)),
+        };
+        memo.insert(n, r);
         r
     }
 

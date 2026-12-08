@@ -683,6 +683,10 @@ pub struct Packed7 {
     /// Flops clocked on the falling edge (IR attribute `CLK_INV`). The clock
     /// inverter is per slice, so it is part of the control set.
     pub negedge_ffs: std::collections::HashSet<String>,
+    /// Flops that are latches (IR attribute `LATCH`): `clk_net` is the gate
+    /// and the stored value follows D while it is 1. Latch mode is per slice,
+    /// so it is part of the control set.
+    pub latch_ffs: std::collections::HashSet<String>,
     /// LUTs used with both outputs: INIT bits 63..32 are O6 and bits 31..0
     /// are O5, both over inputs I0..I4, with I5 unconnected (reads 1)
     /// for Carry4 DI absorption; general LUT6_2 pairs
@@ -854,6 +858,12 @@ pub fn pack(netlist: &Design) -> Result<Packed7, String> {
                 }
                 if cell.attrs.flag("CLK_INV") {
                     out.negedge_ffs.insert(cell_name.to_string());
+                }
+                // shortcut: each distinct latch gate takes a global buffer
+                // (`insert_clock_spine`), where Vivado routes it in the
+                // fabric; route gates as data when a design runs out of BUFGs.
+                if cell.attrs.flag("LATCH") {
+                    out.latch_ffs.insert(cell_name.to_string());
                 }
                 out.ffs.push(PackedFf {
                     name: cell_name.to_string(),
@@ -5311,9 +5321,12 @@ mod tests {
     fn pack_records_falling_edge_flops() {
         let mut d = arst_design("1");
         d.set_cell_attr("r1_reg", "CLK_INV", "1").unwrap();
+        d.set_cell_attr("r0_reg", "LATCH", "1").unwrap();
         let packed = pack(&d).unwrap();
         assert!(packed.negedge_ffs.contains("r1_reg"));
         assert!(!packed.negedge_ffs.contains("r0_reg"));
+        // G190: a latch is recorded the same way.
+        assert_eq!(packed.latch_ffs.iter().collect::<Vec<_>>(), ["r0_reg"]);
     }
 
     /// Moving a LUT's inputs to its top pins keeps O6 (and O5 when A6 must

@@ -12,6 +12,8 @@ use std::collections::HashMap;
 struct Sim {
     luts: Vec<(u64, [Option<String>; 6], String)>,
     ffs: Vec<(String, String)>,
+    /// (gate, D, Q) of each latch: Q follows D while the gate is 1.
+    latches: Vec<(String, String, String)>,
     outs: Vec<(String, u32, String)>,
     val: HashMap<String, bool>,
 }
@@ -20,13 +22,16 @@ impl Sim {
     fn new(d: &Design) -> Self {
         let pins = d.pin_index();
         let net = |cell: &str, pin: &str| pins.net_on(cell, pin).map(|n| resolve(n).to_string());
-        let mut s = Sim { luts: vec![], ffs: vec![], outs: vec![], val: HashMap::new() };
+        let mut s = Sim { luts: vec![], ffs: vec![], latches: vec![], outs: vec![], val: HashMap::new() };
         for c in &d.cells {
             let name = resolve(c.name);
             match c.kind {
                 CellKind::Lut6 { init } => {
                     let ins: [Option<String>; 6] = std::array::from_fn(|i| net(name, &format!("I{i}")));
                     s.luts.push((init, ins, net(name, "O").expect("LUT output")));
+                }
+                CellKind::Hff if c.attrs.get("LATCH").is_some() => {
+                    s.latches.push((net(name, "CLK").expect("gate"), net(name, "D").expect("D"), net(name, "Q").expect("Q")))
                 }
                 CellKind::Hff => s.ffs.push((net(name, "D").expect("D"), net(name, "Q").expect("Q"))),
                 CellKind::IobOut => {
@@ -57,6 +62,16 @@ impl Sim {
                 }
                 let v = (init >> a) & 1 == 1;
                 if self.val.insert(o.clone(), v) != Some(v) {
+                    changed = true;
+                }
+            }
+            if changed {
+                continue;
+            }
+            // The LUTs are stable: only now does an open latch pass its input.
+            for (g, d, q) in &self.latches {
+                let v = self.val.get(d).copied().unwrap_or(false);
+                if self.val.get(g).copied().unwrap_or(false) && self.val.insert(q.clone(), v) != Some(v) {
                     changed = true;
                 }
             }
@@ -464,7 +479,8 @@ fn memory_with_variable_index_and_blocking_temporaries() {
 #[test]
 fn what_cannot_be_built_is_an_error_with_a_line() {
     let cases = [
-        ("module t(input a, input en, output reg q);\n always_comb begin\n  if (en) q = a;\n end\nendmodule", "latch"),
+        // A latch is built with a warning (G190); the old value inside an expression is not one.
+        ("module t(input a, input en, output reg [1:0] q);\n always_comb begin\n  if (en) q = {a, a};\n  q = q + 2'd1;\n end\nendmodule", "latch"),
         ("module t(input a, output y);\n assign y = a;\n assign y = ~a;\nendmodule", "more than one driver"),
         ("module t(input a, output y);\n wire w;\n assign w = ~w | a;\n assign y = w;\nendmodule", "combinational loop"),
         ("module t(input [3:0] a, output y);\n assign y = a[undefined_name];\nendmodule", "not declared"),
@@ -550,4 +566,71 @@ fn blocking_and_nonblocking_on_one_register() {
         let e = helion_sv::synth_sv_v2(&src, "t.sv", None).err().unwrap_or_else(|| panic!("'{body}' must be refused"));
         assert!(e.contains("both '=' and '<='"), "{e}");
     }
+}
+
+/// G190: a combinational block that leaves a signal unassigned on some path
+/// is a latch (Vivado builds one and warns); 400 steps against a model.
+#[test]
+fn an_unassigned_path_in_a_combinational_block_is_a_latch() {
+    let (d, warnings) = synth(
+        "module m (input clk, en, input [1:0] sel, input [3:0] a, b, output [3:0] q, w, output reg [3:0] r, p, output reg [1:0] y);
+           reg [3:0] l, k;
+           // Part of a signal held, and each bit with its own gate.
+           always @(*) begin p[3:2] = a[3:2]; if (en) p[1:0] = b[1:0]; end
+           always @(*) case (sel) 2'd0: y[0] = a[0]; 2'd1: y[1] = b[0]; default: ; endcase
+           always @(*) begin
+             if (en) case (sel)
+               2'd0: l = a;
+               2'd1: l = b;
+               2'd2: l = a ^ b;
+             endcase
+           end
+           always_latch begin
+             if (sel[0]) k = a; else if (sel[1]) k = b;
+           end
+           assign q = l; assign w = k;
+           always @(posedge clk) r <= l + 4'd1;
+         endmodule",
+    );
+    assert!(warnings.iter().any(|w| w.contains("'l'") && w.contains("it is a latch")), "{warnings:?}");
+    assert!(!warnings.iter().any(|w| w.contains("'k'")), "always_latch asks for one: {warnings:?}");
+    assert_eq!(d.cells.iter().filter(|c| c.attrs.get("LATCH").is_some()).count(), 12);
+    let mut sim = Sim::new(&d);
+    let (mut l, mut k, mut r, mut p, mut y) = (0u64, 0u64, 0u64, 0u64, 0u64);
+    let mut x = 0x9e37_79b9_7f4a_7c15u64;
+    for step in 0..400 {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        let (en, sel, a, b) = ((x >> 3) & 1, (x >> 7) & 3, (x >> 11) & 15, (x >> 17) & 15);
+        sim.set("en", 1, en);
+        sim.set("sel", 2, sel);
+        sim.set("a", 4, a);
+        sim.set("b", 4, b);
+        sim.settle();
+        if en == 1 && sel != 3 {
+            l = [a, b, a ^ b][sel as usize];
+        }
+        match sel {
+            1 | 3 => k = a,
+            2 => k = b,
+            _ => {}
+        }
+        p = (a & 12) | if en == 1 { b & 3 } else { p & 3 };
+        match sel {
+            0 => y = (y & 2) | (a & 1),
+            1 => y = (y & 1) | ((b & 1) << 1),
+            _ => {}
+        }
+        assert_eq!((sim.get("q"), sim.get("w"), sim.get("r"), sim.get("p"), sim.get("y")), (l, k, r, p, y), "step {step}");
+        sim.clock();
+        r = (l + 1) & 15;
+    }
+    // The old value inside an expression is refused, not guessed.
+    let src = "module m (input en, input [3:0] a, output reg [3:0] l); always @(*) begin if (en) l = a; l = l + 4'd1; end endmodule";
+    let e = helion_sv::synth_sv_v2(src, "t.sv", None).err().expect("must be refused");
+    assert!(e.contains("that would be a latch"), "{e}");
+    // A latched variable read later in its block is the latch's output (the reader is not a latch).
+    let (d, _) = synth("module m (input en, input [3:0] a, output reg [3:0] t, u); always @(*) begin if (en) t = a; u = ~t; end endmodule");
+    assert_eq!(d.cells.iter().filter(|c| c.attrs.get("LATCH").is_some()).count(), 4);
 }

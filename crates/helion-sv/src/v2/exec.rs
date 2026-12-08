@@ -1390,6 +1390,26 @@ impl Elab {
         }
     }
 
+    /// One-bit node: 1 on the paths of a combinational block that assigned
+    /// signal `id`, whose value is `n`. `None` when the unassigned paths are
+    /// not a plain choice between values (the old value inside an expression).
+    fn assigned(&mut self, n: N, id: u32, memo: &mut HashMap<N, Option<N>>, taint: &mut HashMap<N, Vec<bool>>) -> Option<N> {
+        if let Some(&r) = memo.get(&n) {
+            return r;
+        }
+        let r = match self.dag.op(n).clone() {
+            Op::Hold(s) if s == id => Some(self.dag.bit(false)),
+            Op::Slice(x, _) if matches!(*self.dag.op(x), Op::Hold(s) if s == id) => Some(self.dag.bit(false)),
+            Op::Mux(c, a, b) => match (self.assigned(a, id, memo, taint), self.assigned(b, id, memo, taint)) {
+                (Some(a), Some(b)) => Some(self.dag.mux(c, a, b)),
+                _ => None,
+            },
+            _ => (!self.dag.tainted_bits(n, &|op| matches!(op, Op::Hold(_)), taint).iter().any(|t| *t)).then(|| self.dag.bit(true)),
+        };
+        memo.insert(n, r);
+        r
+    }
+
     fn base_of(&mut self, id: u32, mode: Mode) -> N {
         let w = self.sigs[id as usize].ty.w();
         if mode == Mode::Comb { self.dag.hold(id, w) } else { self.dag.read(id, w) }
@@ -1944,33 +1964,34 @@ impl Elab {
                     break;
                 }
             }
-            let Stmt::If { cond, then, els: None, .. } = first else {
-                return self.err("only latches of the form 'if (enable) q = d;' are supported");
-            };
-            let cv = self.eval_self(cond, sc, &mut Env::default())?;
-            let gate = self.truth(cv.n);
-            self.ps = ProcState::default();
-            self.next_proc(None);
-            let mut env = Env { mode: Mode::Comb, ..Default::default() };
-            self.exec(then, sc, &mut env)?;
-            self.line = line;
-            let mut ids: Vec<u32> = env.sig.keys().chain(env.nba.keys()).copied().collect();
-            ids.sort_unstable();
-            ids.dedup();
-            for id in ids {
-                let d = env.sig.get(&id).or(env.nba.get(&id)).copied().unwrap();
-                let mask = self.ps.blk.get(&id).or(self.ps.nba.get(&id)).cloned().unwrap();
-                let taint = self.dag.tainted_bits(d, &|op| matches!(op, Op::Hold(_)), &mut HashMap::new());
-                if taint.iter().any(|t| *t) || !mask.iter().all(|m| *m) {
-                    return self.err("a latch must assign the whole signal");
+            // Any other shape is read as a combinational block, where an
+            // unassigned path is a latch.
+            if let Stmt::If { cond, then, els: None, .. } = first {
+                let cv = self.eval_self(cond, sc, &mut Env::default())?;
+                let gate = self.truth(cv.n);
+                self.ps = ProcState::default();
+                self.next_proc(None);
+                let mut env = Env { mode: Mode::Comb, ..Default::default() };
+                self.exec(then, sc, &mut env)?;
+                self.line = line;
+                let mut ids: Vec<u32> = env.sig.keys().chain(env.nba.keys()).copied().collect();
+                ids.sort_unstable();
+                ids.dedup();
+                for id in ids {
+                    let d = env.sig.get(&id).or(env.nba.get(&id)).copied().unwrap();
+                    let mask = self.ps.blk.get(&id).or(self.ps.nba.get(&id)).cloned().unwrap();
+                    let taint = self.dag.tainted_bits(d, &|op| matches!(op, Op::Hold(_)), &mut HashMap::new());
+                    if taint.iter().any(|t| *t) || !mask.iter().all(|m| *m) {
+                        return self.err("a latch must assign the whole signal");
+                    }
+                    let k = self.latches.len() as u32;
+                    for b in 0..mask.len() {
+                        self.drive(id, b as u32, Drv::Latch(k))?;
+                    }
+                    self.latches.push(Latch { sig: id, d, gate });
                 }
-                let k = self.latches.len() as u32;
-                for b in 0..mask.len() {
-                    self.drive(id, b as u32, Drv::Latch(k))?;
-                }
-                self.latches.push(Latch { sig: id, d, gate });
+                return Ok(());
             }
-            return Ok(());
         }
         if kind == AlwaysKind::Ff && edges.is_empty() {
             return self.err("always_ff needs a clock edge");
@@ -2033,10 +2054,46 @@ impl Elab {
                 let raw = env.sig.get(&id).or(env.nba.get(&id)).copied().unwrap();
                 let v = self.dag.subst(raw, &mut fix, &mut memo);
                 let mask = &masks[&id];
+                // Another variable of this block read before its assignment
+                // is its settled value, as the block runs again when it changes.
+                let mut other = |g: &mut super::dag::Dag, n: N| -> Option<N> { matches!(*g.op(n), Op::Hold(s) if s != id).then(|| g.read(match *g.op(n) { Op::Hold(s) => s, _ => unreachable!() }, g.w(n))) };
+                let v = self.dag.subst(v, &mut other, &mut HashMap::new());
                 let taint = self.dag.tainted_bits(v, &|op| matches!(op, Op::Hold(_)), &mut HashMap::new());
-                if let Some(b) = (0..mask.len()).find(|&b| mask[b] && taint[b]) {
-                    let name = super::lower::bit_name(&self.sigs[id as usize].name, mask.len() as u32, b as u32);
-                    return self.err(format!("'{name}' is not assigned on every path through this combinational block (that would be a latch)"));
+                if (0..mask.len()).any(|b| mask[b] && taint[b]) {
+                    // Vivado infers a latch, and so does Helion: a bit left
+                    // alone on some path is open on the paths that assign
+                    // it and holds on the others (G190).
+                    let mut zero = |g: &mut super::dag::Dag, n: N| -> Option<N> { matches!(*g.op(n), Op::Hold(_)).then(|| g.zero(g.w(n))) };
+                    let d = self.dag.subst(v, &mut zero, &mut HashMap::new());
+                    let whole = if mask.iter().all(|m| *m) { self.assigned(v, id, &mut HashMap::new(), &mut HashMap::new()) } else { None };
+                    let mut by_gate: HashMap<N, u32> = HashMap::new();
+                    for b in 0..mask.len() {
+                        if !mask[b] {
+                            continue;
+                        }
+                        if !taint[b] {
+                            self.drive(id, b as u32, Drv::Comb(v, b as u32))?;
+                            continue;
+                        }
+                        let gate = whole.or_else(|| {
+                            let vb = self.dag.slice(v, b as u32, 1);
+                            self.assigned(vb, id, &mut HashMap::new(), &mut HashMap::new())
+                        });
+                        let Some(gate) = gate else {
+                            let name = super::lower::bit_name(&self.sigs[id as usize].name, mask.len() as u32, b as u32);
+                            return self.err(format!("'{name}' is not assigned on every path through this combinational block (that would be a latch)"));
+                        };
+                        let k = *by_gate.entry(gate).or_insert(self.latches.len() as u32);
+                        if k as usize == self.latches.len() {
+                            self.latches.push(Latch { sig: id, d, gate });
+                        }
+                        self.drive(id, b as u32, Drv::Latch(k))?;
+                    }
+                    if kind != AlwaysKind::Latch {
+                        let name = self.sigs[id as usize].name.clone();
+                        self.warnings.push(format!("line {line}: '{name}' is not assigned on every path through this combinational block: it is a latch"));
+                    }
+                    continue;
                 }
                 for (b, m) in mask.iter().enumerate() {
                     if *m {

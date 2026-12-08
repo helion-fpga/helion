@@ -363,3 +363,26 @@ fn a_reset_tied_off_at_the_instance_is_no_reset() {
     let (sv, _) = vhdl_to_sv(src, Some("t")).unwrap();
     assert!(sv.contains("always_ff @(posedge clk)") && !sv.contains(" or posedge"), "{sv}");
 }
+
+/// G190: a signal a combinational process leaves alone on some path is a
+/// latch, with a warning that names it; so is one bit of it.
+#[test]
+fn an_unassigned_path_in_a_combinational_process_is_a_latch() {
+    let head = "library ieee; use ieee.std_logic_1164.all; use ieee.numeric_std.all;
+        entity t is port (en : in std_logic; sel : in std_logic; a, b : in unsigned(3 downto 0); q : out unsigned(3 downto 0)); end;
+        architecture x of t is signal l : unsigned(3 downto 0); begin q <= l;";
+    let src = format!("{head}
+          process (en, sel, a, b) begin
+            if en = '1' then
+              if sel = '1' then l <= a; else l <= b; end if;
+            end if;
+          end process;
+        end;");
+    let (sv, _) = vhdl_to_sv(&src, Some("t")).unwrap();
+    assert!(sv.contains("always_latch if ("), "{sv}");
+    let w = helion_zb_front::vhdl_warnings();
+    assert!(w.len() == 1 && w[0].contains("`l`") && w[0].contains("it is a latch"), "{w:?}");
+    let src = format!("{head} process (en, a) begin l(3 downto 1) <= a(3 downto 1); if en = '1' then l(0) <= a(0); end if; end process; end;");
+    let (sv, _) = vhdl_to_sv(&src, Some("t")).unwrap();
+    assert!(sv.matches("always_latch if (en)").count() == 1 && sv.contains("// l[0:0]"), "{sv}");
+}

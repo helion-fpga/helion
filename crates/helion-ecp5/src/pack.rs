@@ -479,6 +479,9 @@ pub fn pack(netlist: &NetlistIr) -> Result<PackedEcp5, String> {
                         ));
                     }
                 }
+                if cell.attrs.flag("LATCH") {
+                    return Err(format!("ecp5 pack: {ff} is a latch: the ECP5 flow does not program the slice's latch mode yet"));
+                }
                 if cell.attrs.get("CLK_INV") == Some("1") {
                     return Err(format!(
                         "ecp5 pack: FF {ff} is clocked on the falling edge (CLK_INV): the ECP5 flow does not program the slice's CLKMUX inversion yet, so the bitstream would clock it on the rising edge"

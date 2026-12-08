@@ -120,6 +120,7 @@ pub fn infer(d: &mut Design, st: &mut Stats) {
             CellKind::Hff => {
                 let plain = cell_pins.get(&c.name).is_some_and(|ps| ps.iter().all(|p| [p_d, p_q, p_clk, p_ce].contains(p)))
                     && c.attrs.get("CLK_INV").map_or(true, |v| v != "1")
+                    && c.attrs.get("LATCH").is_none()
                     && c.attrs.get("INIT").map_or(true, |v| v == "0" || v == "1'b0")
                     && c.attrs.get("DONT_TOUCH").is_none();
                 let (Some(&dn), Some(&q), Some(&clk)) = (ctx.pin.get(&(c.name, p_d)), ctx.pin.get(&(c.name, p_q)), ctx.pin.get(&(c.name, p_clk))) else { continue };
