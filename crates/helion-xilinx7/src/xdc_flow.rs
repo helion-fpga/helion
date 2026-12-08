@@ -734,7 +734,9 @@ pub fn run_with_io(
                 // Pull resistor: `PULLUP true` / `PULLDOWN true` / `KEEPER true`, or `PULLTYPE <kind>`.
                 let on = |p: &str| lookup(&key, p).is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "yes"));
                 let pull = lookup(&key, "PULLTYPE").map(|v| v.to_ascii_uppercase()).filter(|v| matches!(v.as_str(), "PULLUP" | "PULLDOWN" | "KEEPER"))
-                    .or_else(|| ["PULLUP", "PULLDOWN", "KEEPER"].into_iter().find(|p| on(p)).map(str::to_string));
+                    .or_else(|| ["PULLUP", "PULLDOWN", "KEEPER"].into_iter().find(|p| on(p)).map(str::to_string))
+                    // A PULLUP/PULLDOWN/KEEPER primitive in the source.
+                    .or_else(|| design.ports.iter().find(|p| resolve(p.name) == iob.port).and_then(|p| p.attrs.get("PULLTYPE")).map(str::to_string));
                 if let Some(pull) = pull {
                     packed.iob_pull.insert(iob.name.clone(), pull);
                 }

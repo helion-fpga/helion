@@ -439,6 +439,8 @@ pub struct Flat {
     /// driver: an error once something reads the bit (Vivado drops them
     /// unread), unless the two are registers that load the same value.
     pub multi: HashMap<(u32, u32), (u32, Drv)>,
+    /// Signals with a pull resistor primitive on them, and its kind.
+    pub pulls: Vec<(u32, &'static str)>,
 }
 
 pub fn bit_name(sig: &str, w: u32, bit: u32) -> String {
@@ -3172,6 +3174,9 @@ pub fn lower(flat: &Flat) -> Result<(Design, Stats, Vec<String>), String> {
     let mut d = Design::new(&flat.top);
     for p in &flat.ports {
         d.add_port(&p.name, p.dir);
+        if let (Some(q), Some(port)) = (flat.pulls.iter().find(|q| Some(q.0) == p.sig), d.ports.last_mut()) {
+            port.attrs.set("PULLTYPE", q.1);
+        }
     }
     // Net name of every literal that exists as a net.
     let mut net_of: HashMap<Lit, String> = HashMap::new();
@@ -3698,6 +3703,7 @@ mod tests {
             instances: vec![],
             hard: vec![],
             multi: HashMap::new(),
+            pulls: Vec::new(),
         };
         let (d, st, _) = lower(&flat).unwrap();
         assert!(st.luts <= 3, "3-bit add is 3 LUTs of at most 6 inputs, got {}", st.luts);

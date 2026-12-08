@@ -1504,6 +1504,7 @@ impl Elab {
                     Expr::Real(s) => format!("-{s}"),
                     _ => unreachable!(),
                 },
+                _ if self.is_real(e, sc) => format!("{:?}", self.const_real(e, sc)?),
                 _ => {
                     let v = self.eval_self(e, sc, env)?;
                     let Some(bits) = self.dag.as_const(v.n).map(|b| b.to_vec()) else { return self.err(format!("parameter '{p}' is not constant")) };

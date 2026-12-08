@@ -163,6 +163,71 @@ impl Elab {
         self.dag.as_const(n).map(|b| num_i64(b, signed))
     }
 
+    /// Whether `e` is a real number: a real literal or parameter, or
+    /// arithmetic on one.
+    // shortcut: a real inside a comparison or deep in an integer expression is rounded where it stands, not carried as a real; upgrade if a design computes with reals outside parameter values.
+    pub fn is_real(&mut self, e: &Expr, sc: usize) -> bool {
+        match e {
+            Expr::Real(_) => true,
+            Expr::Id(p) => matches!(self.lookup_path(sc, p), Ok(Sym::Real(_))),
+            Expr::Unary("-" | "+", x) => self.is_real(x, sc),
+            Expr::Binary("+" | "-" | "*" | "/" | "**", a, b) => self.is_real(a, sc) || self.is_real(b, sc),
+            Expr::Cond(_, a, b) => self.is_real(a, sc) || self.is_real(b, sc),
+            Expr::SysCall(f, _) => matches!(f.as_str(), "itor" | "floor" | "ceil" | "sqrt" | "ln" | "log10" | "exp" | "pow"),
+            _ => false,
+        }
+    }
+
+    /// The value of a constant real expression. A part with no real in it is
+    /// integer arithmetic (`7 / 2` is 3), as the language has it.
+    pub fn const_real(&mut self, e: &Expr, sc: usize) -> R<f64> {
+        if !self.is_real(e, sc) {
+            return Ok(self.const_int(e, sc)? as f64);
+        }
+        Ok(match e {
+            Expr::Real(s) => match s.replace('_', "").parse::<f64>() {
+                Ok(v) => v,
+                Err(_) => return self.err(format!("'{s}' is not a number")),
+            },
+            Expr::Id(p) => match self.lookup_path(sc, p)? {
+                Sym::Real(v) => v,
+                _ => unreachable!(),
+            },
+            Expr::Unary(op, x) => {
+                let v = self.const_real(x, sc)?;
+                if *op == "-" { -v } else { v }
+            }
+            Expr::Binary(op, a, b) => {
+                let (a, b) = (self.const_real(a, sc)?, self.const_real(b, sc)?);
+                match *op {
+                    "+" => a + b,
+                    "-" => a - b,
+                    "*" => a * b,
+                    "/" => a / b,
+                    _ => a.powf(b),
+                }
+            }
+            Expr::Cond(c, a, b) => match self.const_real(c, sc)? != 0.0 {
+                true => self.const_real(a, sc)?,
+                false => self.const_real(b, sc)?,
+            },
+            Expr::SysCall(f, args) => {
+                let x = self.const_real(&args[0], sc)?;
+                match f.as_str() {
+                    "floor" => x.floor(),
+                    "ceil" => x.ceil(),
+                    "sqrt" => x.sqrt(),
+                    "ln" => x.ln(),
+                    "log10" => x.log10(),
+                    "exp" => x.exp(),
+                    "pow" => x.powf(self.const_real(&args[1], sc)?),
+                    _ => x,
+                }
+            }
+            _ => unreachable!(),
+        })
+    }
+
     pub fn const_int(&mut self, e: &Expr, sc: usize) -> R<i64> {
         let v = self.eval_self(e, sc, &mut Env::default())?;
         match self.const_of(v.n, v.ty.signed()) {
@@ -218,6 +283,7 @@ impl Elab {
                 Sym::Sig(s) => Some(self.sigs[s as usize].ty.clone()),
                 Sym::Var(v) => Some(self.vars[v as usize].ty.clone()),
                 Sym::Const { ty, .. } => Some(ty),
+                Sym::Real(_) => Some(Ty::bits(32, true)),
                 Sym::Func(..) => None,
                 Sym::Inst(_) => return self.err(format!("'{}' is an instance, not a value", path.join("::"))),
                 Sym::Type(_) => return self.err(format!("'{}' is a type, not a value", path.join("::"))),
@@ -318,7 +384,7 @@ impl Elab {
         Ok(match e {
             Expr::Num(n) => (if n.fill { 1 } else { n.bits.len() as u32 }, n.signed),
             Expr::Str(s) => ((s.len() as u32 * 8).max(8), false),
-            Expr::Real(_) => return self.err("real number literals are not synthesizable"),
+            Expr::Real(_) => (32, true),
             Expr::Id(_) | Expr::Member(..) | Expr::Index(..) | Expr::Range(..) | Expr::PlusRange(..) => match self.ref_ty(e, sc)? {
                 Some(t) => {
                     let whole = matches!(e, Expr::Id(_) | Expr::Member(..)) || matches!(e, Expr::Index(b, _) if matches!(self.ref_ty(b, sc)?.as_deref(), Some(Ty::Array { .. })));
@@ -378,6 +444,7 @@ impl Elab {
                 "unsigned" => (self.size(&args[0], sc)?.0, false),
                 "onehot" | "onehot0" | "isunknown" => (1, false),
                 "clog2" | "bits" | "size" | "high" | "low" | "left" | "right" | "countones" | "countbits" => (32, true),
+                "rtoi" | "itor" | "floor" | "ceil" | "random" | "urandom" => (32, name != "urandom"),
                 _ => return self.err(format!("system function '${name}' is not synthesizable")),
             },
             Expr::Cast(to, v) => match &**to {
@@ -435,6 +502,7 @@ impl Elab {
                     V { n, ty }
                 }
                 Sym::Const { n, ty } => V { n, ty },
+                Sym::Real(v) => V { n: self.kint(v.round() as i64, 32), ty: Ty::bits(32, true) },
                 Sym::Func(..) => return Ok(None),
                 Sym::Inst(_) => return self.err(format!("'{}' is an instance, not a value", path.join("::"))),
                 Sym::Type(_) => return self.err(format!("'{}' is a type, not a value", path.join("::"))),
@@ -680,7 +748,11 @@ impl Elab {
         let one_bit = |s: &mut Self, b: N| s.dag.zext(b, w);
         Ok(match e {
             Expr::Num(n) => self.num_node(n, w, signed),
-            Expr::Real(_) => return self.err("real number literals are not synthesizable"),
+            Expr::Real(_) => {
+                let v = self.const_real(e, sc)?.round() as i64;
+                let k = self.kint(v, 32);
+                self.dag.ext(k, w, signed)
+            }
             Expr::Str(st) => {
                 let mut bits = Vec::new();
                 for ch in st.bytes().rev() {
@@ -956,6 +1028,22 @@ impl Elab {
                         return Ok(one_bit(self, r));
                     }
                     "isunknown" => return Ok(self.dag.zero(w)),
+                    // Real to integer: `$rtoi` cuts the fraction off, the others round.
+                    "rtoi" | "itor" | "floor" | "ceil" => {
+                        let v = self.const_real(&args[0], sc)?;
+                        let v = match name.as_str() {
+                            "rtoi" => v.trunc(),
+                            "floor" => v.floor(),
+                            "ceil" => v.ceil(),
+                            _ => v.round(),
+                        };
+                        self.kint(v as i64, 32)
+                    }
+                    "random" | "urandom" => {
+                        let line = self.line;
+                        self.warnings.push(format!("line {line}: system function '${name}' is not synthesizable: it reads 0, as in Vivado"));
+                        self.dag.zero(32)
+                    }
                     _ => return self.err(format!("system function '${name}' is not synthesizable")),
                 };
                 let cut = if self.dag.w(r) > w { self.dag.slice(r, 0, w) } else { r };
@@ -1740,6 +1828,25 @@ impl Elab {
                                 all_const = false;
                                 break 'arms;
                             };
+                            // A casez/casex label with x/z digits covers every
+                            // value that agrees with its other bits (see `matches`).
+                            if let (true, Expr::Num(n)) = (wild, e) {
+                                if n.xz.iter().any(|x| *x) && !n.fill && own_w <= 12 {
+                                    let top_dc = *n.xz.last().unwrap();
+                                    let care = |i: usize| !n.xz.get(i).copied().unwrap_or(top_dc);
+                                    let one = |i: usize| care(i) && n.bits.get(i).copied().unwrap_or(false);
+                                    let (mut mask, mut val) = (0u128, 0u128);
+                                    for i in 0..own_w as usize {
+                                        mask |= (care(i) as u128) << i;
+                                        val |= (one(i) as u128) << i;
+                                    }
+                                    // A 1 above the selector's width never matches.
+                                    if !(own_w as usize..n.bits.len()).any(one) {
+                                        seen.extend((0..1u128 << own_w).filter(|v| v & mask == val));
+                                    }
+                                    continue;
+                                }
+                            }
                             let v = self.eval(e, w, sg, sc, env)?;
                             match self.dag.const_u128(v) {
                                 Some(k) if !matches!(e, Expr::Num(n) if n.xz.iter().any(|x| *x)) => {
@@ -1949,6 +2056,9 @@ impl Elab {
 
     pub fn always(&mut self, kind: AlwaysKind, sens: &Sens, body: &Stmt, sc: usize) -> R<()> {
         let line = self.line;
+        if matches!(sens, Sens::None) {
+            self.warnings.push(format!("line {line}: this 'always' has no event control: it is built as combinational logic, as Vivado does"));
+        }
         let edges: &[(bool, Expr)] = match sens {
             Sens::Edges(e) => e,
             _ => &[],

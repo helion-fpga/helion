@@ -774,3 +774,123 @@ fn a_constant_second_driver_wins_as_in_vivado() {
         }
     }
 }
+
+/// `foreach` runs over each named index of an array, and of a vector below it.
+#[test]
+fn foreach_loops_over_each_index() {
+    comb(
+        "module t(input [7:0] a, output [3:0] ones, output [7:0] sw);
+           logic [1:0] m [1:4];
+           logic [3:0] n;
+           always_comb begin
+             foreach (m[i]) m[i] = a[2*(i-1) +: 2];
+             n = 0;
+             foreach (m[i, j]) n += m[i][j];
+           end
+           assign ones = n;
+           assign sw = {m[1], m[2], m[3], m[4]};
+         endmodule",
+        |v| {
+            let a = v["a"];
+            vec![("ones", a.count_ones() as u64), ("sw", ((a & 3) << 6) | ((a >> 2 & 3) << 4) | ((a >> 4 & 3) << 2) | (a >> 6 & 3))]
+        },
+    );
+}
+
+/// What Vivado builds and Helion refused: real parameters (kept as numbers,
+/// rounded where an integer is read), an `always` with no event control
+/// (combinational, with a warning), and `$random` (reads 0, with a warning).
+#[test]
+fn real_parameters_always_without_event_control_and_random() {
+    let src = "module s #(parameter P = 1) (output [7:0] y);
+                 assign y = $rtoi(P * 2.0);
+               endmodule
+               module t(input [1:0] m, input a, input b, output reg v, output [31:0] n, output [7:0] k, h, r7, y, output [31:0] r);
+                 always begin
+                   casez (m) 2'b00: v = a; 2'b01: v = b; 2'b1?: v = m[0]; endcase
+                 end
+                 localparam CLOCK_PERIOD = 10;
+                 localparam CYC = $rtoi($floor(1000000000/CLOCK_PERIOD));
+                 localparam real F = 1200.0 / 50.0;
+                 localparam G = F / 4.0 + 0.5;
+                 localparam integer R = G;
+                 assign n = CYC;
+                 assign k = F;
+                 assign h = $rtoi(G * 3.0);
+                 assign r7 = R + 7 / 2;
+                 assign r = {$random} % 32'hFFFFFFFF;
+                 s #(.P(2.25)) u (.y(y));
+               endmodule";
+    comb(src, |v| {
+        let (m, a, b) = (v["m"], v["a"], v["b"]);
+        let want = match m {
+            0 => a,
+            1 => b,
+            _ => m & 1,
+        };
+        // G is 6.5: cut to 19 by $rtoi(19.5), rounded to 7 as an integer; 7 / 2 stays integer division.
+        vec![("v", want), ("n", 100_000_000), ("k", 24), ("h", 19), ("r7", 10), ("y", 4), ("r", 0)]
+    });
+    let s = helion_sv::synth_sv_v2(src, "t.sv", Some("t")).expect("synth");
+    assert!(s.warnings.iter().any(|w| w.contains("no event control")), "{:?}", s.warnings);
+    assert!(s.warnings.iter().any(|w| w.contains("'$random'")), "{:?}", s.warnings);
+    let e = helion_sv::synth_sv_v2("module t(output y); real x; assign y = 1'b0; endmodule", "t.sv", None).err().expect("a real signal");
+    assert!(e.contains("a real number can only be a parameter"), "{e}");
+}
+
+/// The unisim I/O buffers take Vivado's electrical parameters.
+#[test]
+fn io_buffers_take_vivados_parameters() {
+    comb(
+        "module t(input a, input t, output y);
+           wire o;
+           IBUF #(.IBUF_LOW_PWR(\"TRUE\"), .IOSTANDARD(\"DEFAULT\")) u (.O(o), .I(a));
+           OBUF #(.DRIVE(8), .IOSTANDARD(\"DEFAULT\"), .SLEW(\"FAST\")) v (.O(y), .I(o ^ t));
+         endmodule",
+        |v| vec![("y", v["a"] ^ v["t"])],
+    );
+}
+
+/// A PULLUP, PULLDOWN or KEEPER primitive puts its pull on the port it
+/// hangs on (the pad gets it); on a net inside the design it does nothing.
+#[test]
+fn pull_resistor_primitives_mark_their_port() {
+    let (d, warnings) = synth(
+        "module t(input a, input b, input c, output y);
+           wire n = a & b;
+           PULLUP p (.O(a));
+           PULLDOWN q (b);
+           KEEPER k (.O(n));
+           assign y = n ^ c;
+         endmodule",
+    );
+    let pull = |n: &str| d.ports.iter().find(|p| resolve(p.name) == n).and_then(|p| p.attrs.get("PULLTYPE"));
+    assert_eq!((pull("a"), pull("b"), pull("c"), pull("y")), (Some("PULLUP"), Some("PULLDOWN"), None, None));
+    assert!(warnings.iter().any(|w| w.contains("KEEPER on 'n' has no effect")), "{warnings:?}");
+}
+
+/// A `casez` whose labels cover every value with their don't-care digits
+/// assigns on every path: plain logic, no latch (Vivado builds one LUT).
+/// One that leaves a value out is still a latch.
+#[test]
+fn a_casez_that_covers_every_value_is_not_a_latch() {
+    let src = "module t(input [1:0] m, input a, input b, output reg v);
+                 always @(*) casez (m) 2'b00: v = a; 2'b01: v = b; 2'b1?: v = m[0]; endcase
+               endmodule";
+    let (d, warnings) = synth(src);
+    assert!(!warnings.iter().any(|w| w.contains("latch")), "{warnings:?}");
+    assert!(!d.cells.iter().any(|c| matches!(c.kind, CellKind::Hff)));
+    comb(src, |v| {
+        vec![("v", match v["m"] {
+            0 => v["a"],
+            1 => v["b"],
+            m => m & 1,
+        })]
+    });
+    let (_, warnings) = synth(
+        "module t(input [1:0] m, input a, input b, output reg v);
+           always @(*) casez (m) 2'b00: v = a; 2'b1?: v = b; endcase
+         endmodule",
+    );
+    assert!(warnings.iter().any(|w| w.contains("'v'") && w.contains("it is a latch")), "{warnings:?}");
+}

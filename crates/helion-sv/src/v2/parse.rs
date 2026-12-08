@@ -336,7 +336,11 @@ impl P {
                 self.bump();
                 Ok(DataType::Str)
             }
-            "real" | "shortreal" | "realtime" | "event" => self.err(format!("type '{k}' is not synthesizable")),
+            "real" | "shortreal" | "realtime" => {
+                self.bump();
+                Ok(DataType::Real)
+            }
+            "event" => self.err(format!("type '{k}' is not synthesizable")),
             _ => {
                 let mut path = vec![self.ident()?];
                 while self.eat_op("::") {
@@ -787,6 +791,42 @@ impl P {
             self.expect_op(")")?;
             let body = Box::new(self.stmt()?);
             return Ok(Stmt::For { init, decls, cond, step, body, line });
+        }
+        if self.eat_kw("foreach") {
+            // `foreach (a[i, j]) body` is one loop per index, outermost first:
+            // `for (int i = $low(a); i <= $high(a); i++)`, then the same over `a[i]`.
+            // shortcut: runs low to high, not left to right; only a body whose result depends on the order can tell.
+            self.expect_op("(")?;
+            let mut arr = Expr::Id(vec![self.ident()?]);
+            while self.eat_op(".") {
+                arr = Expr::Member(Box::new(arr), self.ident()?);
+            }
+            self.expect_op("[")?;
+            let mut loops = Vec::new();
+            loop {
+                let v = self.ident()?;
+                loops.push((v.clone(), arr.clone()));
+                arr = Expr::Index(Box::new(arr), Box::new(Expr::Id(vec![v])));
+                if !self.eat_op(",") {
+                    break;
+                }
+            }
+            self.expect_op("]")?;
+            self.expect_op(")")?;
+            let mut body = self.stmt()?;
+            for (v, of) in loops.into_iter().rev() {
+                let i = || Expr::Id(vec![v.clone()]);
+                let bound = |f: &str| Expr::SysCall(f.into(), vec![of.clone()]);
+                body = Stmt::For {
+                    init: vec![],
+                    decls: vec![Item::Decl { ty: DataType::Int { width: 32, signed: true }, names: vec![Declarator { name: v.clone(), unpacked: vec![], init: Some(bound("low")) }], line }],
+                    cond: Expr::Binary("<=", Box::new(i()), Box::new(bound("high"))),
+                    step: vec![Stmt::Assign { lhs: i(), rhs: Expr::Binary("+", Box::new(i()), Box::new(int_num(1))), nonblocking: false, line }],
+                    body: Box::new(body),
+                    line,
+                };
+            }
+            return Ok(body);
         }
         if self.eat_kw("while") {
             self.expect_op("(")?;
@@ -1307,10 +1347,11 @@ impl P {
                     "always_latch" => AlwaysKind::Latch,
                     _ => AlwaysKind::Plain,
                 };
-                let sens = if self.is_op("@") { self.sens()? } else { Sens::Star };
-                if kind == AlwaysKind::Plain && !self.op_at(0, "@") && matches!(sens, Sens::Star) && self.t[self.i - 1].t == T::Id("always".into()) {
-                    return self.err("'always' without a sensitivity list is not synthesizable");
-                }
+                let sens = match self.is_op("@") {
+                    true => self.sens()?,
+                    false if kind == AlwaysKind::Plain => Sens::None,
+                    false => Sens::Star,
+                };
                 let body = self.stmt()?;
                 out.push(Item::Always { kind, sens, body, line });
             }
@@ -1770,7 +1811,7 @@ endmodule
     #[test]
     fn errors_name_the_line() {
         // A module that does not parse is kept as broken, with its reason.
-        let s = parse("module m;\n  real x;\nendmodule").unwrap();
+        let s = parse("module m;\n  assign = 1;\nendmodule").unwrap();
         assert!(s.broken[0].0 == "m" && s.broken[0].1.starts_with("line 2:"), "{:?}", s.broken);
         let e = parse("module m;\n  wire x\n").unwrap_err();
         assert!(e.starts_with("line 3:"), "{e}");

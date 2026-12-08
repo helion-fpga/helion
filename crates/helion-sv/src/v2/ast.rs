@@ -72,6 +72,8 @@ pub enum DataType {
     Struct { fields: Vec<(DataType, String)>, dims: Vec<Dim>, signed: bool, union: bool },
     /// `string`: only as the type of a constant.
     Str,
+    /// `real`, `shortreal`, `realtime`: only as the type of a parameter.
+    Real,
 }
 
 #[derive(Clone, Debug)]
@@ -113,6 +115,8 @@ pub struct ParamDecl {
 #[derive(Clone, Debug)]
 pub enum Sens {
     Star,
+    /// A plain `always` with no event control.
+    None,
     /// (posedge, signal)
     Edges(Vec<(bool, Expr)>),
     Levels,

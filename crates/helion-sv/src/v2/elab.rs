@@ -78,6 +78,8 @@ pub enum Sym {
     Var(u32),
     /// An instance or a labelled generate block: its scope.
     Inst(usize),
+    /// A real parameter. Read where an integer is expected, it is rounded.
+    Real(f64),
 }
 
 pub struct Scope {
@@ -159,6 +161,8 @@ pub struct Elab {
     /// For the module body about to be elaborated: inout port -> the
     /// parent's inout port signal it is connected to. The two are one wire.
     inout_alias: HashMap<String, u32>,
+    /// Signals a PULLUP, PULLDOWN or KEEPER primitive hangs on.
+    pulls: Vec<(u32, &'static str)>,
     /// Signals already driven by a process that used them as a loop variable.
     loop_drv: HashSet<u32>,
     /// Second drivers of a bit, judged once the design is whole: (signal, bit, driver, line).
@@ -171,12 +175,13 @@ pub struct Elab {
 /// unisim library gives them to Vivado. A module of the same name in the
 /// design wins. Cells with their own device site (BUFG, RAMB, DSP, MMCM)
 /// are hard cells instead: see `mem::prim_ports`.
+// shortcut: the I/O buffers take Vivado's electrical parameters (DRIVE, IOSTANDARD, SLEW) and ignore them; the pin's standard comes from the XDC. Carry them to the pad when a board needs a drive strength set in the RTL.
 const UNISIM: &str = "
-module IBUF (output O, input I); assign O = I; endmodule
-module IBUFG (output O, input I); assign O = I; endmodule
-module OBUF (output O, input I); assign O = I; endmodule
+module IBUF #(parameter DRIVE = 12, parameter IOSTANDARD = \"DEFAULT\", parameter SLEW = \"SLOW\", parameter IBUF_LOW_PWR = \"TRUE\", parameter CAPACITANCE = \"DONT_CARE\", parameter IBUF_DELAY_VALUE = \"0\", parameter IFD_DELAY_VALUE = \"AUTO\") (output O, input I); assign O = I; endmodule
+module IBUFG #(parameter DRIVE = 12, parameter IOSTANDARD = \"DEFAULT\", parameter SLEW = \"SLOW\", parameter IBUF_LOW_PWR = \"TRUE\", parameter CAPACITANCE = \"DONT_CARE\", parameter IBUF_DELAY_VALUE = \"0\", parameter IFD_DELAY_VALUE = \"AUTO\") (output O, input I); assign O = I; endmodule
+module OBUF #(parameter DRIVE = 12, parameter IOSTANDARD = \"DEFAULT\", parameter SLEW = \"SLOW\", parameter IBUF_LOW_PWR = \"TRUE\", parameter CAPACITANCE = \"DONT_CARE\", parameter IBUF_DELAY_VALUE = \"0\", parameter IFD_DELAY_VALUE = \"AUTO\") (output O, input I); assign O = I; endmodule
 module BUFH (output O, input I); assign O = I; endmodule
-module IOBUF (output O, inout IO, input I, input T); assign IO = T ? 1'bz : I; assign O = IO; endmodule
+module IOBUF #(parameter DRIVE = 12, parameter IOSTANDARD = \"DEFAULT\", parameter SLEW = \"SLOW\", parameter IBUF_LOW_PWR = \"TRUE\", parameter CAPACITANCE = \"DONT_CARE\", parameter IBUF_DELAY_VALUE = \"0\", parameter IFD_DELAY_VALUE = \"AUTO\") (output O, inout IO, input I, input T); assign IO = T ? 1'bz : I; assign O = IO; endmodule
 module GND (output G); assign G = 1'b0; endmodule
 module VCC (output P); assign P = 1'b1; endmodule
 module INV (output O, input I); assign O = ~I; endmodule
@@ -228,6 +233,7 @@ impl Elab {
             inout_ports: HashSet::new(),
             inout_drv: HashMap::new(),
             inout_alias: HashMap::new(),
+            pulls: Vec::new(),
             loop_drv: HashSet::new(),
             multi: Vec::new(),
             multi_live: HashMap::new(),
@@ -368,6 +374,7 @@ impl Elab {
             }
             DataType::Int { width, signed } => Ok(Ty::bits(*width, *signed)),
             DataType::Str => self.err("'string' can only be the type of a parameter"),
+            DataType::Real => self.err("a real number can only be a parameter: a real signal or variable is not synthesizable"),
             DataType::Named { path, dims } => {
                 let base = match self.lookup_path(sc, path)? {
                     Sym::Type(t) => t,
@@ -463,6 +470,19 @@ impl Elab {
             };
             self.scopes[sc].syms.insert(p.name.clone(), Sym::Type(ty));
             return Ok(());
+        }
+        // A real parameter, declared so or made so by its value, keeps its
+        // value as a number.
+        let value = match over {
+            Some(ParamArg::Expr(e)) => Some(e),
+            _ => p.value.as_ref(),
+        };
+        if let Some(e) = value {
+            if matches!(p.ty, Some(DataType::Real)) || (p.ty.is_none() && p.unpacked.is_empty() && self.is_real(e, sc)) {
+                let v = self.const_real(e, sc)?;
+                self.scopes[sc].syms.insert(p.name.clone(), Sym::Real(v));
+                return Ok(());
+            }
         }
         let declared = match &p.ty {
             // A string parameter is as wide as its value.
@@ -943,6 +963,17 @@ impl Elab {
             }
         }
         let Some(m) = self.modules.get(&d.module).cloned() else {
+            // A pull resistor primitive: the pad of the port it hangs on gets the pull.
+            if let Some(kind) = ["PULLUP", "PULLDOWN", "KEEPER"].into_iter().find(|k| *k == d.module) {
+                // shortcut: a whole signal only; a bit select needs a pull per bit.
+                if let Some(Expr::Id(p)) = d.conns.first().and_then(|c| c.expr.as_ref()) {
+                    if let (1, Some(Sym::Sig(id))) = (p.len(), self.lookup(sc, &p[0])) {
+                        self.pulls.push((id, kind));
+                        return Ok(());
+                    }
+                }
+                return self.err(format!("'{}' (instance '{}') must be connected to a whole signal", d.module, d.name));
+            }
             if let Some(ports) = super::mem::prim_ports(&d.module).filter(|_| self.mem.on) {
                 let name = format!("{}{}", self.prefix(sc), d.name);
                 return self.prim_instance(d, ports, sc, name);
@@ -998,6 +1029,12 @@ impl Elab {
             let fixed = match arg {
                 ParamArg::Type(t) => ParamArg::Type(t.clone()),
                 ParamArg::Expr(Expr::Id(p)) if matches!(self.lookup_path(sc, p), Ok(Sym::Type(_))) => ParamArg::Expr(Expr::Id(p.clone())),
+                ParamArg::Expr(e) if self.is_real(e, sc) => {
+                    let v = self.const_real(e, sc)?;
+                    let tmp = format!("$p{}", self.scopes[child].syms.len());
+                    self.scopes[child].syms.insert(tmp.clone(), Sym::Real(v));
+                    ParamArg::Expr(Expr::Id(vec![tmp]))
+                }
                 ParamArg::Expr(e) => {
                     let v = self.eval_self(e, sc, &mut super::exec::Env::default())?;
                     if self.dag.as_const(v.n).is_none() {
@@ -1337,6 +1374,11 @@ impl Elab {
                 }
             }
         }
+        for &(sig, kind) in &self.pulls {
+            if !fp.iter().any(|p| p.sig == Some(sig)) {
+                self.warnings.push(format!("{kind} on '{}' has no effect: it is not a port of the top module", self.sigs[sig as usize].name));
+            }
+        }
         let keep = fp.iter().filter(|p| p.dir == PortDir::Out).filter_map(|p| p.sig).collect();
         self.build_mems(&keep)?;
         let sigs = self
@@ -1351,6 +1393,6 @@ impl Elab {
                 SigInfo { name: s.name, hier: s.hier, index, w: s.drv.len() as u32, drv: s.drv, init: s.init, debug: s.debug }
             })
             .collect();
-        Ok((Flat { top: m.name.clone(), dag: self.dag, sigs, ports: fp, regs: self.regs, latches: self.latches, instances: self.instances, hard: self.hard, multi: self.multi_live }, self.warnings))
+        Ok((Flat { top: m.name.clone(), dag: self.dag, sigs, ports: fp, regs: self.regs, latches: self.latches, instances: self.instances, hard: self.hard, multi: self.multi_live, pulls: self.pulls }, self.warnings))
     }
 }
