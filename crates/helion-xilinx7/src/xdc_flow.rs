@@ -857,9 +857,17 @@ pub fn run_with_io(
     if !groups.is_empty() {
         say!(log, "zedbit timing: asynchronous clock groups {groups:?}: flop-to-flop crossings between them allowed (timed against the capturing clock)");
     }
-    let mut ta = crate::timing::analyze_clocks_async(&routed, &|c| periods.get(c).copied(), &|a, b| {
+    let mut ta = match crate::timing::analyze_clocks_async(&routed, &|c| periods.get(c).copied(), &|a, b| {
         matches!((group_of(a), group_of(b)), (Some(x), Some(y)) if x != y)
-    })?;
+    }) {
+        // Vivado writes a bitstream whatever its timing says; Helion does
+        // only when told to, and then says what it could not check (G198).
+        Err(e) if ignore_timing && e.contains("paths between clock domains") => {
+            say!(log, "zedbit: warning: {e}. --ignore-timing: the build goes on and PATHS BETWEEN CLOCK DOMAINS ARE NOT CHECKED");
+            crate::timing::analyze_clocks_unchecked(&routed, &|c| periods.get(c).copied())?
+        }
+        r => r?,
+    };
     if ta.endpoints == 0 {
         // A purely combinational design (no flop, RAM or DSP input on any
         // clock) has no path to check: report the intended clock, not zero.

@@ -861,6 +861,23 @@ pub fn analyze_clocks_async(
     period_of: &dyn Fn(&str) -> Option<u32>,
     is_async: &dyn Fn(&str, &str) -> bool,
 ) -> Result<Analysis, String> {
+    analyze_impl(routed, period_of, is_async, true)
+}
+
+/// Like [`analyze_clocks`] with no refusal of paths between clock domains:
+/// each is timed against its capturing clock as if launched by it, which is
+/// NOT a check of that path. Only for a build whose timing the user has
+/// waived (`--ignore-timing`), after telling them which paths these are.
+pub fn analyze_clocks_unchecked(routed: &Routed7, period_of: &dyn Fn(&str) -> Option<u32>) -> Result<Analysis, String> {
+    analyze_impl(routed, period_of, &|_, _| true, false)
+}
+
+fn analyze_impl(
+    routed: &Routed7,
+    period_of: &dyn Fn(&str) -> Option<u32>,
+    is_async: &dyn Fn(&str, &str) -> bool,
+    refuse_crossings: bool,
+) -> Result<Analysis, String> {
     let split;
     let routed = if crate::pack::paired_o5(&routed.placed.packed).next().is_some() {
         split = with_o5_luts(routed);
@@ -875,7 +892,9 @@ pub fn analyze_clocks_async(
     // an error, because no phase relation with it can be assumed.
     let from_cmt = crate::xdc_flow::cmt_clock_launches(&routed.placed.packed);
     let both_cmt = |a: &str, b: &str| from_cmt.iter().any(|c| c == a) && from_cmt.iter().any(|c| c == b);
-    check_no_crossings(&routed.placed.packed, &|launch: &str, capture: &str| is_async(launch, capture) || both_cmt(launch, capture))?;
+    if refuse_crossings {
+        check_no_crossings(&routed.placed.packed, &|launch: &str, capture: &str| is_async(launch, capture) || both_cmt(launch, capture))?;
+    }
     let mut worst: Option<Analysis> = None;
     let (mut endpoints, mut failing) = (0usize, 0usize);
     let mut clocks = Vec::new();
@@ -2496,6 +2515,8 @@ mod tests {
         into_ff.placed.packed.ffs.push(ff("f", "r0", "q"));
         let e = analyze_clocks(&into_ff, &|_| Some(10_000)).unwrap_err();
         assert!(e.contains("from clock `clk_a` into flop f on clock `clk_b`"), "{e}");
+        // G198: with timing waived the same design is analysed, not refused.
+        analyze_clocks_unchecked(&into_ff, &|_| Some(10_000)).expect("a waived build must still be analysed");
         let mut into_ps7 = routed;
         into_ps7.placed.packed.luts[0].input_nets[0] = Some("q".into());
         into_ps7.placed.packed.ffs.push(ff("f", "d", "q"));
