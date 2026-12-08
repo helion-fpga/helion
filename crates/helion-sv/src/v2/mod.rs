@@ -146,9 +146,18 @@ fn run(sources: &[(String, String)], top: Option<&str>, defines: &[(String, Stri
             eprintln!("flops {k:7} {h}");
         }
     }
+    // HELION_NET_TRACE=<net>: who is on that net after each netlist pass.
+    let trace = |stage: &str, d: &Design| {
+        if let Ok(n) = std::env::var("HELION_NET_TRACE") {
+            let ends: Vec<String> = d.nets.iter().filter(|x| helion_ir::resolve(x.name) == n).flat_map(|x| x.endpoints.iter().map(|e| format!("{}.{}", helion_ir::resolve(e.cell), helion_ir::resolve(e.pin)))).collect();
+            eprintln!("net {n} after {stage}: {ends:?}");
+        }
+    };
+    trace("lower", &design);
     if hard() && srl::on() {
         srl::infer(&mut design, &mut st);
     }
+    trace("srl", &design);
     // Resynthesis (QoR-size lane): the 4-cut rewrite, then the SAT
     // sweep on small networks. Runs after SRL inference so it sees the
     // final LUT network the packer consumes. `st.luts` is recomputed
@@ -157,6 +166,7 @@ fn run(sources: &[(String, String)], top: Option<&str>, defines: &[(String, Stri
     // AIG/mapper depth including carry chains, not the emitted LUT
     // depth, which the resynthesis stats record separately).
     let resynth = resynth::apply(&mut design);
+    trace("resynth", &design);
     st.luts = resynth.luts_after;
     // MUXF packing (QoR-size lane): pack 2:1 and 4:1 LUT mux trees into
     // dedicated MUXF7/MUXF8 slice muxes. Runs after resynthesis so it
@@ -165,6 +175,7 @@ fn run(sources: &[(String, String)], top: Option<&str>, defines: &[(String, Stri
     // cells stay Lut6-kind in the IR (PRIM attr marks them), so `st.luts`
     // is recomputed to count only the cells that still pack as LUTs.
     let muxf = helion_ir::pack_muxf7_muxf8_trees(&mut design);
+    trace("muxf", &design);
     st.luts = design
         .cells
         .iter()

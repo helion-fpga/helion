@@ -1004,7 +1004,7 @@ pub fn pack(netlist: &Design) -> Result<Packed7, String> {
     crate::lutram::co_pack_shared_write_ports(&mut out.lutrams);
     validate_iodelay_groups(&out)?;
     split_shared_carry_s_luts(&mut out);
-    fracture_adder_luts(&mut out)?;
+    fracture_adder_luts(netlist, &mut out)?;
     prepare_prim_carries(&mut out);
     insert_clock_spine(netlist, &mut out)?;
     insert_input_buffers(netlist, &mut out)?;
@@ -3452,7 +3452,7 @@ fn split_shared_carry_s_luts(packed: &mut Packed7) {
 /// upper INIT half (O6) and the generate function in the lower half (O5).
 /// A generate driven by a small LUT is absorbed; any other generate net
 /// becomes one more LUT input.
-fn fracture_adder_luts(packed: &mut Packed7) -> Result<(), String> {
+fn fracture_adder_luts(netlist: &Design, packed: &mut Packed7) -> Result<(), String> {
     use std::collections::{HashMap, HashSet};
     if packed.adder_carries.is_empty() {
         return Ok(());
@@ -3619,6 +3619,13 @@ fn fracture_adder_luts(packed: &mut Packed7) -> Result<(), String> {
         if !packed.adder_carries.contains(&c.name) {
             read.extend(c.di_nets.iter().flatten().map(|s| s.as_str()));
         }
+    }
+    // Whatever else is on the net reads it too: a DSP or block RAM pin, a
+    // flop's clock or reset, a pad's tristate. Only LUTs and carries are
+    // judged above, by what they read once packed.
+    if !absorbed.is_empty() {
+        let logic: HashSet<helion_ir::Spur> = netlist.cells.iter().filter(|c| matches!(c.kind, CellKind::Lut6 { .. } | CellKind::Carry4)).map(|c| c.name).collect();
+        read.extend(netlist.nets.iter().filter(|n| n.endpoints.iter().any(|e| !logic.contains(&e.cell))).map(|n| resolve(n.name)));
     }
     let dead: HashSet<usize> = absorbed.into_iter().filter(|&li| !read.contains(packed.luts[li].output_net.as_str())).collect();
     if !dead.is_empty() {
@@ -4998,6 +5005,36 @@ mod tests {
     /// of erroring, and the DI LUT is swept as dead.
     #[test]
     fn pack_fractures_complement_generate() {
+        let packed = compl_gen(|_| {});
+        // The S0 LUT became dual with O5 = !a_pos (on whichever pin
+        // `assign_lut_pins` gave it), and the DI LUT is gone.
+        let s0 = packed.luts.iter().find(|l| l.name == "u_s0").unwrap();
+        assert!(packed.dual_luts.contains("u_s0"));
+        let pin = s0.input_nets.iter().position(|n| n.as_deref() == Some("a_pos")).expect("a_pos is an input");
+        for a in 0..32u64 {
+            assert_eq!((s0.init >> a) & 1, 1 - ((a >> pin) & 1), "O5 = !a_pos, addr {a}");
+        }
+        assert!(packed.luts.iter().all(|l| l.name != "u_di0"));
+        assert_eq!(packed.luts.len(), 5, "u_s0, u_apos, u_s1..u_s3");
+    }
+
+    /// Web corpus (zybo-servo-encoder-oled): the absorbed DI LUT also feeds
+    /// a hard block, here a block RAM enable. It stays, or that pin's net
+    /// has no driver (`route: net angle_1 has 0 drivers ... DSP48 B1`).
+    #[test]
+    fn pack_keeps_an_absorbed_generate_lut_a_hard_block_reads() {
+        let packed = compl_gen(|d| {
+            d.add_port("clk", PortDir::In);
+            d.add_cell("u_ram", CellKind::BlackBox { module: intern("RAMB18E1") });
+            d.connect("clk", "u_ram", "CLKARDCLK");
+            d.connect("di0", "u_ram", "ENARDEN");
+            d.connect("q0", "u_ram", "DOADO[0]");
+        });
+        assert!(packed.dual_luts.contains("u_s0"));
+        assert!(packed.luts.iter().any(|l| l.name == "u_di0" && l.output_net == "di0"));
+    }
+
+    fn compl_gen(extra: impl Fn(&mut Design)) -> Packed7 {
         let mut d = Design::new("compl_gen");
         for n in ["p", "q", "r", "b0", "c0", "d0", "e0", "f1", "f2", "f3"] {
             d.add_port(n, PortDir::In);
@@ -5040,17 +5077,8 @@ mod tests {
         for j in 1..4 {
             d.connect("zero", "u_c0", &format!("DI{j}"));
         }
-        let packed = pack(&d).unwrap();
-        // The S0 LUT became dual with O5 = !a_pos (on whichever pin
-        // `assign_lut_pins` gave it), and the DI LUT is gone.
-        let s0 = packed.luts.iter().find(|l| l.name == "u_s0").unwrap();
-        assert!(packed.dual_luts.contains("u_s0"));
-        let pin = s0.input_nets.iter().position(|n| n.as_deref() == Some("a_pos")).expect("a_pos is an input");
-        for a in 0..32u64 {
-            assert_eq!((s0.init >> a) & 1, 1 - ((a >> pin) & 1), "O5 = !a_pos, addr {a}");
-        }
-        assert!(packed.luts.iter().all(|l| l.name != "u_di0"));
-        assert_eq!(packed.luts.len(), 5, "u_s0, u_apos, u_s1..u_s3");
+        extra(&mut d);
+        pack(&d).unwrap()
     }
 
     /// G72: two LUTs that fit one LUT6_2 site pair into one physical
