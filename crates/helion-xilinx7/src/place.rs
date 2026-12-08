@@ -827,6 +827,20 @@ fn place_hinted(
         }
     }
 
+    // First fit starts in the columns nearest the anchor, where the logic
+    // starts too. From the first sites of the part (its left edge) the
+    // blocks of zedboard_rom_mac sat 40 columns from the adders at the pads
+    // that feed them, and re-siting met them half way: 2.2 ns of wire into
+    // a block RAM's data pins. The sort is stable: a column keeps its order.
+    // Not the DSP pool: the same order cost zedboard_dsp_fill 4 ns of slack
+    // on two seeds of four (192 of 220 DSPs, so the order only moves chains).
+    let mut bram_pools = bram_pools;
+    if let Some((ax, _)) = anchor {
+        for pool in [&mut bram_pools.0, &mut bram_pools.1] {
+            pool.sort_by_key(|(t, _)| device.tile_xy(t).map_or(i32::MAX, |(x, _)| (x - ax).abs()));
+        }
+    }
+
     // 2b. Block RAMs (RAMB18E1 and RAMB36E1) with column-aligned cascade placement.
     place_brams(&packed.brams, &bram_pools, &mut used_sites, &mut out.brams, hint)?;
 
@@ -1851,6 +1865,8 @@ fn find_column_window(
         return Some(Vec::new());
     }
     let mut by_col: HashMap<i32, Vec<(i32, String, String)>> = HashMap::new();
+    // Columns in the pool's order: the caller puts the ones it wants first.
+    let mut cols: Vec<i32> = Vec::new();
     // Sites whose name has no (X, Y): usable only by a length-1 request, and
     // only after every addressable site, so they never displace real columns.
     let mut unplaced: Vec<(String, String)> = Vec::new();
@@ -1859,12 +1875,15 @@ fn find_column_window(
             continue;
         }
         match parse_site_xy(site) {
-            Some((x, y)) => by_col.entry(x).or_default().push((y, tile.clone(), site.clone())),
+            Some((x, y)) => {
+                if !by_col.contains_key(&x) {
+                    cols.push(x);
+                }
+                by_col.entry(x).or_default().push((y, tile.clone(), site.clone()))
+            }
             None => unplaced.push((tile.clone(), site.clone())),
         }
     }
-    let mut cols: Vec<i32> = by_col.keys().copied().collect();
-    cols.sort();
     for col in cols {
         let Some(entries) = by_col.get_mut(&col) else { continue };
         entries.sort_by_key(|(y, _, _)| *y);
