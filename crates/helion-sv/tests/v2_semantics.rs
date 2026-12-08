@@ -499,3 +499,55 @@ fn macros_conditionals_and_predefined_synthesis() {
         |v| vec![("y", ((v["a"] ^ v["b"]) + 6) & 15)],
     );
 }
+
+/// One register assigned with `=` on some paths and `<=` on others in a
+/// clocked block (Analog Devices' axi_dacfifo resets with `<=` and shifts
+/// with `=`; Vivado builds it). A `<=` lands after every `=` of the time
+/// step, so a path takes its `<=` value if one ran, else its last `=`.
+#[test]
+fn blocking_and_nonblocking_on_one_register() {
+    let (d, _) = synth(
+        "module m (input clk, rst, en, input [3:0] d, output [3:0] q, s, p);
+           reg [3:0] sh, cnt, part;
+           always @(posedge clk) begin
+             if (rst) begin sh <= 4'd0; cnt <= 4'd9; part <= 4'd0; end
+             else begin
+               sh = {sh[2:0], d[0]};
+               if (en) begin cnt = cnt + 4'd1; cnt = cnt + d; end
+               part = d; part[0] <= en;
+             end
+           end
+           assign q = sh; assign s = cnt; assign p = part;
+         endmodule",
+    );
+    let mut sim = Sim::new(&d);
+    let (mut sh, mut cnt, mut part) = (0u64, 0u64, 0u64);
+    let mut x = 0x2545_f491_4f6c_dd1du64;
+    for cycle in 0..400 {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        let (rst, en, dv) = (((x >> 5) & 7 == 0) as u64, (x >> 9) & 1, (x >> 12) & 15);
+        sim.set("rst", 1, rst);
+        sim.set("en", 1, en);
+        sim.set("d", 4, dv);
+        sim.settle();
+        assert_eq!((sim.get("q"), sim.get("s"), sim.get("p")), (sh, cnt, part), "cycle {cycle}");
+        sim.clock();
+        if rst == 1 {
+            (sh, cnt, part) = (0, 9, 0);
+        } else {
+            sh = ((sh << 1) | (dv & 1)) & 15;
+            if en == 1 {
+                cnt = (cnt + 1 + dv) & 15;
+            }
+            part = (dv & 14) | en;
+        }
+    }
+    // Orders where the old value could reach a `<=` across an `=` are refused, not guessed.
+    for body in ["q <= q + 4'd1; q = 4'd5;", "t = q; q = 4'd5; q <= t;"] {
+        let src = format!("module m (input clk, output reg [3:0] q); reg [3:0] t; always @(posedge clk) begin {body} end endmodule");
+        let e = helion_sv::synth_sv_v2(&src, "t.sv", None).err().unwrap_or_else(|| panic!("'{body}' must be refused"));
+        assert!(e.contains("both '=' and '<='"), "{e}");
+    }
+}

@@ -1281,6 +1281,13 @@ impl Elab {
                     return self.err(format!("'{name}' is assigned outside a process"));
                 }
                 let total = self.sigs[id as usize].ty.w();
+                // `=` and `<=` on one register in a clocked block: built
+                // (see `after_blocking`) unless the old value could be read
+                // into a `<=` across an `=`, which that cannot tell apart.
+                if env.mode == Mode::Seq && if nonblocking { env.sig.contains_key(&id) && self.ends_in_reg(v, id) } else { env.nba.contains_key(&id) } {
+                    let name = self.sigs[id as usize].name.clone();
+                    return self.err(format!("'{name}' is assigned with both '=' and '<=' in one block, in an order Helion cannot build"));
+                }
                 let base = if env.mode == Mode::Comb { self.dag.hold(id, total) } else { self.dag.read(id, total) };
                 let map = if nonblocking { &mut env.nba } else { &mut env.sig };
                 let cur = map.get(&id).copied().unwrap_or(base);
@@ -1348,6 +1355,40 @@ impl Elab {
     }
 
     // ---------------------------------------------------------- statements
+
+    /// The `<=` value `n` of register `id`, with the `=` value `blk` on
+    /// every path where no `<=` ran: a `<=` lands after all the `=` of its
+    /// time step. Those paths are where the mux tree of `n` ends in the
+    /// register itself, whole or by the bits a part-select left alone.
+    fn after_blocking(&mut self, n: N, id: u32, blk: N) -> N {
+        match self.dag.op(n).clone() {
+            Op::Read(s) if s == id && self.dag.w(n) == self.dag.w(blk) => blk,
+            Op::Mux(c, x, y) => {
+                let (x, y) = (self.after_blocking(x, id, blk), self.after_blocking(y, id, blk));
+                self.dag.mux(c, x, y)
+            }
+            Op::Concat(parts) => {
+                let parts = parts.into_iter().map(|p| self.after_blocking(p, id, blk)).collect();
+                self.dag.concat(parts)
+            }
+            Op::Slice(x, lo) => {
+                let x = self.after_blocking(x, id, blk);
+                self.dag.slice(x, lo, self.dag.w(n))
+            }
+            _ => n,
+        }
+    }
+
+    /// True if `after_blocking` would replace something in `n`.
+    fn ends_in_reg(&self, n: N, id: u32) -> bool {
+        match self.dag.op(n) {
+            Op::Read(s) => *s == id,
+            Op::Mux(_, x, y) => self.ends_in_reg(*x, id) || self.ends_in_reg(*y, id),
+            Op::Concat(parts) => parts.iter().any(|p| self.ends_in_reg(*p, id)),
+            Op::Slice(x, _) => self.ends_in_reg(*x, id),
+            _ => false,
+        }
+    }
 
     fn base_of(&mut self, id: u32, mode: Mode) -> N {
         let w = self.sigs[id as usize].ty.w();
@@ -2060,11 +2101,10 @@ impl Elab {
         ids.dedup();
         let mut any_sync_reset = false;
         for id in ids {
-            if env.sig.contains_key(&id) && env.nba.contains_key(&id) {
-                let name = self.sigs[id as usize].name.clone();
-                return self.err(format!("'{name}' is assigned with both '=' and '<=' in one block"));
-            }
-            let d = env.sig.get(&id).or(env.nba.get(&id)).copied().unwrap();
+            let d = match (env.sig.get(&id).copied(), env.nba.get(&id).copied()) {
+                (Some(blk), Some(nba)) => self.after_blocking(nba, id, blk),
+                (blk, nba) => blk.or(nba).unwrap(),
+            };
             if self.is_hidden(id) {
                 self.hidden_comb(id, d)?;
                 continue;
@@ -2072,7 +2112,10 @@ impl Elab {
             if self.second_loop_driver(id) {
                 continue;
             }
-            let mask = self.ps.blk.get(&id).or(self.ps.nba.get(&id)).cloned().unwrap();
+            let mut mask = self.ps.blk.get(&id).or(self.ps.nba.get(&id)).cloned().unwrap();
+            if let Some(m) = self.ps.nba.get(&id) {
+                mask.iter_mut().zip(m).for_each(|(a, b)| *a |= b);
+            }
             let reg = self.regs.len() as u32;
             for (b, m) in mask.iter().enumerate() {
                 if *m {
