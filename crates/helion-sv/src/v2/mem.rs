@@ -520,7 +520,7 @@ impl Elab {
                 return Ok(t);
             }
         }
-        self.err(format!("$readmem: cannot read '{file}' (looked in the working directory and next to the sources)"))
+        self.err(format!("$readmem: cannot read '{file}' (looked in the working directory, next to the sources and in HELION_INCDIRS)"))
     }
 
     /// After a clocked process: the hidden write-port signals it assigned
@@ -639,7 +639,8 @@ impl Elab {
         }
         let (ew, depth) = (mem.ew, mem.depth);
         let partial = mem.partial;
-        if depth * ew < MIN_BITS {
+        // Two write ports exist only in block RAM, however small the array.
+        if depth * ew < MIN_BITS && mem.w.len() < 2 {
             return self.build_lutram(m, users, "it is too small for block RAM");
         }
         let nw = mem.w.len();
@@ -674,7 +675,29 @@ impl Elab {
                     }
                     let pipe = self.pipe_of(ri, q, ew, clk, &rst);
                     let one = self.dag.as_const(en) == Some(&[true]);
-                    let shared = ports.iter().position(|p| p.write.is_some() && p.read.is_none() && one && p.clk == clk && p.addr == addr);
+                    let mut shared = ports.iter().position(|p| p.write.is_some() && p.read.is_none() && p.clk == clk && p.addr == addr);
+                    // The enable pin gates the port's writes as well, so a
+                    // read with an enable shares the port only when nothing
+                    // is written while it is off: the write enables, seen
+                    // through wires, are 0 once the read enable is 0 (the
+                    // HLS RAM: `if ce then q <= mem(a); if we then ...`).
+                    if let (false, Some(k)) = (one, shared) {
+                        let we = self.mem.mems[m].w[ports[k].write.unwrap()].we;
+                        let (wv, e) = (self.dag.read(we, ew.div_ceil(8)), self.through_wires(en));
+                        let wv = self.through_wires(wv);
+                        // Every way the enable can be 0 (`zero_cases`) must
+                        // leave the write enables 0.
+                        let quiet = self.zero_cases(e).is_some_and(|cases| {
+                            cases.iter().all(|case| {
+                                let mut off = |g: &mut super::dag::Dag, n: N| -> Option<N> { (n == en || case.contains(&n)).then(|| g.zero(g.w(n))) };
+                                let q = self.dag.subst(wv, &mut off, &mut HashMap::new());
+                                self.dag.as_const(q).is_some_and(|b| b.iter().all(|x| !x))
+                            })
+                        });
+                        if !quiet {
+                            shared = None;
+                        }
+                    }
                     let out = Out::Reg { q, en, rst, pipe };
                     match shared {
                         Some(k) => ports[k].read = Some(out),
@@ -1273,6 +1296,20 @@ impl Elab {
 
     /// `n` with every read of a wire that is wholly one node's value
     /// replaced by that node.
+    /// The ways a one-bit node can be 0, each as the nodes that are then 0:
+    /// an OR needs all its terms off, an AND any one. `None` past 64 ways.
+    fn zero_cases(&self, n: N) -> Option<Vec<Vec<N>>> {
+        let cases = match *self.dag.op(n) {
+            Op::Or(a, b) if self.dag.w(n) == 1 => {
+                let (za, zb) = (self.zero_cases(a)?, self.zero_cases(b)?);
+                za.iter().flat_map(|x| zb.iter().map(move |y| [x.as_slice(), y.as_slice()].concat())).collect()
+            }
+            Op::And(a, b) if self.dag.w(n) == 1 => [self.zero_cases(a)?, self.zero_cases(b)?].concat(),
+            _ => vec![vec![n]],
+        };
+        (cases.len() <= 64).then_some(cases)
+    }
+
     fn through_wires(&mut self, n: N) -> N {
         let mut n = n;
         for _ in 0..64 {

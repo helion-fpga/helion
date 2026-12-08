@@ -156,7 +156,45 @@ pub struct Elab {
     /// node). The pad is driven with `data` while `oe` is 1; a port with
     /// no entry is never driven and stays tristated.
     inout_drv: HashMap<u32, (N, N)>,
+    /// For the module body about to be elaborated: inout port -> the
+    /// parent's inout port signal it is connected to. The two are one wire.
+    inout_alias: HashMap<String, u32>,
+    /// Signals already driven by a process that used them as a loop variable.
+    loop_drv: HashSet<u32>,
 }
+
+/// Vendor cells a design may instantiate without defining them, as the
+/// unisim library gives them to Vivado. A module of the same name in the
+/// design wins. Cells with their own device site (BUFG, RAMB, DSP, MMCM)
+/// are hard cells instead: see `mem::prim_ports`.
+const UNISIM: &str = "
+module IBUF (output O, input I); assign O = I; endmodule
+module IBUFG (output O, input I); assign O = I; endmodule
+module OBUF (output O, input I); assign O = I; endmodule
+module BUFH (output O, input I); assign O = I; endmodule
+module IOBUF (output O, inout IO, input I, input T); assign IO = T ? 1'bz : I; assign O = IO; endmodule
+module GND (output G); assign G = 1'b0; endmodule
+module VCC (output P); assign P = 1'b1; endmodule
+module INV (output O, input I); assign O = ~I; endmodule
+module MUXF7 (output O, input I0, input I1, input S); assign O = S ? I1 : I0; endmodule
+module MUXF8 (output O, input I0, input I1, input S); assign O = S ? I1 : I0; endmodule
+module MUXCY (output O, input CI, input DI, input S); assign O = S ? CI : DI; endmodule
+module XORCY (output O, input CI, input LI); assign O = CI ^ LI; endmodule
+module FDRE #(parameter [0:0] INIT = 1'b0) (output reg Q, input C, input CE, input D, input R);
+  initial Q = INIT; always @(posedge C) if (R) Q <= 1'b0; else if (CE) Q <= D; endmodule
+module FDSE #(parameter [0:0] INIT = 1'b1) (output reg Q, input C, input CE, input D, input S);
+  initial Q = INIT; always @(posedge C) if (S) Q <= 1'b1; else if (CE) Q <= D; endmodule
+module FDCE #(parameter [0:0] INIT = 1'b0) (output reg Q, input C, input CE, input CLR, input D);
+  initial Q = INIT; always @(posedge C or posedge CLR) if (CLR) Q <= 1'b0; else if (CE) Q <= D; endmodule
+module FDPE #(parameter [0:0] INIT = 1'b1) (output reg Q, input C, input CE, input D, input PRE);
+  initial Q = INIT; always @(posedge C or posedge PRE) if (PRE) Q <= 1'b1; else if (CE) Q <= D; endmodule
+module LUT1 #(parameter [1:0] INIT = 0) (output O, input I0); assign O = INIT[{I0}]; endmodule
+module LUT2 #(parameter [3:0] INIT = 0) (output O, input I0, I1); assign O = INIT[{I1, I0}]; endmodule
+module LUT3 #(parameter [7:0] INIT = 0) (output O, input I0, I1, I2); assign O = INIT[{I2, I1, I0}]; endmodule
+module LUT4 #(parameter [15:0] INIT = 0) (output O, input I0, I1, I2, I3); assign O = INIT[{I3, I2, I1, I0}]; endmodule
+module LUT5 #(parameter [31:0] INIT = 0) (output O, input I0, I1, I2, I3, I4); assign O = INIT[{I4, I3, I2, I1, I0}]; endmodule
+module LUT6 #(parameter [63:0] INIT = 0) (output O, input I0, I1, I2, I3, I4, I5); assign O = INIT[{I5, I4, I3, I2, I1, I0}]; endmodule
+";
 
 impl Elab {
     pub fn new(src: Source) -> R<Self> {
@@ -185,10 +223,16 @@ impl Elab {
             src_dirs: Vec::new(),
             inout_ports: HashSet::new(),
             inout_drv: HashMap::new(),
+            inout_alias: HashMap::new(),
+            loop_drv: HashSet::new(),
         };
         for m in src.modules {
             e.order.push(m.name.clone());
             e.modules.insert(m.name.clone(), Rc::new(m));
+        }
+        // Not in `order`: a built-in cell is never the top module.
+        for m in super::parse::parse(UNISIM).expect("the built-in cells parse").modules {
+            e.modules.entry(m.name.clone()).or_insert_with(|| Rc::new(m));
         }
         let mut pkg_order = Vec::new();
         for p in src.packages {
@@ -474,8 +518,11 @@ impl Elab {
                 self.scopes[sc].syms.insert(f.name.clone(), Sym::Func(f.clone(), sc));
             }
         }
+        // A parameter may be used above its declaration (Vivado takes it):
+        // those that evaluate on their own go first, the rest in their place.
+        let early: Vec<bool> = flat.iter().map(|it| matches!(it, Item::Param(_)) && self.item(it, sc).is_ok()).collect();
         for phase in 0..3 {
-            for it in &flat {
+            for (it, _) in flat.iter().zip(&early).filter(|(_, e)| !**e) {
                 let p = match it {
                     Item::Decl { .. } | Item::Param(_) | Item::Typedef { .. } | Item::Func(_) | Item::Import { .. } | Item::Genvar(_) | Item::PortDir(_) | Item::Debug(_) => 0,
                     Item::Inst(_) | Item::GenFor { .. } | Item::GenIf { .. } | Item::GenCase { .. } | Item::Block(_) => 1,
@@ -565,6 +612,7 @@ impl Elab {
             }
             Item::Assign { lhs, rhs, line } => {
                 self.line = *line;
+                self.implicit_net(lhs, sc, *line);
                 self.cont_assign(lhs, rhs, sc)
             }
             Item::Always { kind, sens, body, line } => {
@@ -684,6 +732,13 @@ impl Elab {
 
     // ------------------------------------------------------------- drivers
 
+    /// One `integer i` shared by the `for` loops of several processes is a
+    /// loop variable in each of them, not a net with several drivers: only
+    /// the first process drives it, as Vivado accepts.
+    pub fn second_loop_driver(&mut self, sig: u32) -> bool {
+        self.ps.loops.contains(&sig) && !self.loop_drv.insert(sig)
+    }
+
     pub fn drive(&mut self, sig: u32, bit: u32, d: Drv) -> R<()> {
         let s = &mut self.sigs[sig as usize];
         match s.drv[bit as usize] {
@@ -786,7 +841,23 @@ impl Elab {
 
     // ------------------------------------------------------------ hierarchy
 
+    /// Verilog: a name first met in a port connection or on the left of a
+    /// continuous assignment is a 1-bit wire.
+    fn implicit_net(&mut self, e: &Expr, sc: usize, line: u32) {
+        if let Expr::Id(path) = e {
+            if path.len() == 1 && self.lookup(sc, &path[0]).is_none() {
+                self.warnings.push(format!("line {line}: '{}' is not declared: it is a 1-bit wire, as Verilog has it", path[0]));
+                self.new_sig(sc, &path[0], Ty::bits(1, false));
+            }
+        }
+    }
+
     fn instance(&mut self, d: &InstDecl, sc: usize) -> R<()> {
+        for c in &d.conns {
+            if let Some(e) = &c.expr {
+                self.implicit_net(e, sc, d.line);
+            }
+        }
         let Some(m) = self.modules.get(&d.module).cloned() else {
             if let Some(ports) = super::mem::prim_ports(&d.module).filter(|_| self.mem.on) {
                 let name = format!("{}{}", self.prefix(sc), d.name);
@@ -874,6 +945,17 @@ impl Elab {
             }
             over.insert(pname, fixed);
         }
+        // An inout port wired to an inout port of this module is that wire.
+        for c in &d.conns {
+            if let (Some(p), Some(Expr::Id(path))) = (&c.port, &c.expr) {
+                if let (1, Some(Sym::Sig(id))) = (path.len(), self.lookup(sc, &path[0])) {
+                    if self.inout_ports.contains(&id) {
+                        self.inout_alias.insert(p.clone(), id);
+                    }
+                }
+            }
+        }
+        let aliased: HashSet<String> = self.inout_alias.keys().cloned().collect();
         let ports = self.module_body(&m, child, &over, false)?;
         // Connections.
         let mut by_name: HashMap<&str, &Conn> = HashMap::new();
@@ -939,7 +1021,9 @@ impl Elab {
                         }
                     }
                 }
-                Dir::Inout => return self.err(format!("inout port '{pname}' is not supported")),
+                // Already one wire with the parent's port (see `inout_alias`).
+                Dir::Inout if aliased.contains(pname) => {}
+                Dir::Inout => return self.err(format!("inout port '{pname}' must be connected to an inout port of the module above it")),
             }
         }
         if let Some(extra) = by_name.keys().next() {
@@ -953,6 +1037,7 @@ impl Elab {
     /// Declare parameters and ports of `m` in `sc` and elaborate its body.
     /// Returns the ports in declaration order.
     fn module_body(&mut self, m: &Rc<Module>, sc: usize, over: &HashMap<String, ParamArg>, top: bool) -> R<Vec<(String, Dir, u32)>> {
+        let alias = std::mem::take(&mut self.inout_alias);
         for it in &m.items {
             if let Item::Import { .. } = it {
                 self.item(it, sc)?;
@@ -1008,6 +1093,14 @@ impl Elab {
                 }
             }
             let ty = self.with_unpacked(base, &pd.decl.unpacked, sc)?;
+            if let Some(&up) = alias.get(&pd.decl.name).filter(|_| pd.dir == Dir::Inout) {
+                if self.sigs[up as usize].ty.w() != ty.w() {
+                    return self.err(format!("inout port '{}' and the port it is connected to differ in width", pd.decl.name));
+                }
+                self.scopes[sc].syms.insert(pd.decl.name.clone(), Sym::Sig(up));
+                ports.push((pd.decl.name.clone(), pd.dir, up));
+                continue;
+            }
             let id = self.new_sig(sc, &pd.decl.name, ty.clone());
             if let Some(init) = &pd.decl.init {
                 let n = self.eval_to_type(init, &ty, sc, &mut super::exec::Env::default())?;

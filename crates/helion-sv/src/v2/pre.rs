@@ -381,7 +381,7 @@ impl Pre {
                         let Some(path) = self.find_include(fname, &dir) else {
                             return Err(format!("{name}:{lineno}: cannot find include file \"{fname}\""));
                         };
-                        let inc = std::fs::read_to_string(&path).map_err(|e| format!("{name}:{lineno}: {}: {e}", path.display()))?;
+                        let inc = crate::read_source(&path).map_err(|e| format!("{name}:{lineno}: {}: {e}", path.display()))?;
                         self.run(&inc, &path.display().to_string(), out)?;
                         // Back in this file, at the next line.
                         out.push_str(&format!("`line {} {file_ix}\n", lineno + 1));

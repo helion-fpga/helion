@@ -103,12 +103,58 @@ fn inout_bus_builds_one_iobuf_per_bit() {
     assert!(t_nets.iter().all(|t| t == &t_nets[0]), "T nets: {t_nets:?}");
 }
 
+/// Web corpus: the tristate sits in a submodule (an I2C master two levels
+/// down), or the design instantiates the vendor `IOBUF` itself. Either
+/// way the pad gets the one IOBUF the flat form gets, with the same pins.
 #[test]
-fn submodule_inout_port_still_errors() {
-    let err = build(
-        "module sub(inout sda); assign sda = 1'bz; endmodule \
-         module t(inout sda); sub u(.sda(sda)); endmodule",
+fn inout_port_runs_through_the_hierarchy() {
+    let leaf = "module leaf(input oe, input din, inout sda, output rd); \
+                assign sda = oe ? din : 1'bz; assign rd = sda; endmodule";
+    let cell = "module leaf(input oe, input din, inout sda, output rd); \
+                IOBUF u (.IO(sda), .I(din), .T(~oe), .O(rd)); endmodule";
+    for leaf in [leaf, cell] {
+        let d = build(&format!(
+            "{leaf} module mid(input oe, input din, inout sda, output rd); \
+             leaf l (.oe(oe), .din(din), .sda(sda), .rd(rd)); endmodule \
+             module t(input oe, input din, inout sda, output sda_in); \
+             mid m (.oe(oe), .din(din), .sda(sda), .rd(sda_in)); endmodule"
+        ))
+        .unwrap();
+        let cells = iobufs(&d);
+        assert_eq!(cells.len(), 1, "{leaf}");
+        let c = resolve(cells[0].name).to_string();
+        assert_eq!(pin(&d, &c, "I").as_deref(), Some("din"), "{leaf}");
+        assert_eq!(pin(&d, &c, "IO").as_deref(), Some("sda"), "{leaf}");
+        let ob = d.cells.iter().find(|c| matches!(c.kind, CellKind::IobOut)).unwrap();
+        assert_eq!(pin(&d, resolve(ob.name), "I").as_deref(), pin(&d, &c, "O").as_deref(), "{leaf}");
+    }
+    // An inout port on a wire inside the design has no pad to be.
+    let e = build(
+        "module leaf(inout x); assign x = 1'bz; endmodule \
+         module t(output y); wire w; leaf l (.x(w)); assign y = w; endmodule",
     )
-    .unwrap_err();
-    assert!(err.contains("inout"), "submodule inout must still refuse, got: {err}");
+    .err()
+    .expect("an inout port on an internal wire is refused");
+    assert!(e.contains("inout port 'x'"), "{e}");
+}
+
+/// Web corpus: designs instantiate the plain vendor cells (IBUF, OBUF,
+/// LUT2, FDRE) without defining them; Vivado takes them from unisim.
+#[test]
+fn plain_vendor_cells_are_built_in() {
+    let d = build(
+        "module t(input clk, input a, input b, output q); \
+         wire ai, y, r; \
+         IBUF i0 (.I(a), .O(ai)); \
+         LUT2 #(.INIT(4'h6)) l0 (.I0(ai), .I1(b), .O(y)); \
+         FDRE #(.INIT(1'b1)) f0 (.C(clk), .CE(1'b1), .R(1'b0), .D(y), .Q(r)); \
+         OBUF o0 (.I(r), .O(q)); endmodule",
+    )
+    .unwrap();
+    assert_eq!(d.cells.iter().filter(|c| matches!(c.kind, CellKind::Hff { .. })).count(), 1);
+    // a ^ b, whichever pins the mapper gives the two inputs.
+    assert!(d.cells.iter().any(|c| matches!(c.kind, CellKind::Lut6 { init } if init & 0xf == 0x6)), "{:?}", d.cells.iter().map(|c| &c.kind).collect::<Vec<_>>());
+    // A module of the design with a vendor cell's name wins.
+    let d = build("module IBUF(input I, output O); assign O = ~I; endmodule module t(input a, output q); IBUF i (.I(a), .O(q)); endmodule").unwrap();
+    assert!(d.cells.iter().any(|c| matches!(c.kind, CellKind::Lut6 { init } if init & 0x3 == 0x1)), "the design's own IBUF inverts");
 }

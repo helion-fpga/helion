@@ -47,6 +47,8 @@ pub struct Env {
 pub struct ProcState {
     pub blk: HashMap<u32, Vec<bool>>,
     pub nba: HashMap<u32, Vec<bool>>,
+    /// Signals this process sets in a `for` initialisation.
+    pub loops: std::collections::HashSet<u32>,
 }
 
 /// A value with its type.
@@ -1752,8 +1754,14 @@ impl Elab {
                 self.line = *line;
                 let ls = self.new_scope(sc, String::new());
                 self.declare_locals(decls, ls, env)?;
+                let before = std::mem::take(&mut self.ps.blk);
                 for st in init {
                     self.exec(st, ls, env)?;
+                }
+                for (id, m) in std::mem::replace(&mut self.ps.blk, before) {
+                    self.ps.loops.insert(id);
+                    let all = self.ps.blk.entry(id).or_insert_with(|| vec![false; m.len()]);
+                    all.iter_mut().zip(m).for_each(|(a, b)| *a |= b);
                 }
                 self.run_loop(Some(cond), step, body, None, ls, env, *line)
             }
@@ -1978,6 +1986,9 @@ impl Elab {
                     let name = self.sigs[id as usize].name.clone();
                     return self.err(format!("'{name}' is assigned with both '=' and '<=' in one block"));
                 }
+                if self.second_loop_driver(id) {
+                    continue;
+                }
                 let raw = env.sig.get(&id).or(env.nba.get(&id)).copied().unwrap();
                 let v = self.dag.subst(raw, &mut fix, &mut memo);
                 let mask = &masks[&id];
@@ -2056,6 +2067,9 @@ impl Elab {
             let d = env.sig.get(&id).or(env.nba.get(&id)).copied().unwrap();
             if self.is_hidden(id) {
                 self.hidden_comb(id, d)?;
+                continue;
+            }
+            if self.second_loop_driver(id) {
                 continue;
             }
             let mask = self.ps.blk.get(&id).or(self.ps.nba.get(&id)).cloned().unwrap();

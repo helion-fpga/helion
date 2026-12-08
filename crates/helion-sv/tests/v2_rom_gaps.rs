@@ -169,3 +169,156 @@ fn g11_tie_between_ramb18_and_ramb36_takes_ramb18() {
     .unwrap();
     assert_eq!(boxes(&d), vec!["RAMB18E1".to_string(), "RAMB18E1".to_string()]);
 }
+
+/// Web corpus (G188): sources Vivado reads without complaint. A comment in
+/// Latin-1 or GBK is not UTF-8; a header and a `$readmemh` file live in a
+/// directory the project lists (`HELION_INCDIRS`, Vivado's `include_dirs`).
+#[test]
+fn corpus_sources_read_as_vivado_reads_them() {
+    let dir = tmp("corpus");
+    let inc = dir.join("headers");
+    std::fs::create_dir_all(&inc).unwrap();
+    std::fs::write(inc.join("w.vh"), "`define W 8\n").unwrap();
+    std::fs::write(inc.join("there.mem"), (0..16).map(|i| format!("{:02x}\n", i * 3 + 1)).collect::<String>()).unwrap();
+    let top = dir.join("t.v");
+    let mut src = b"// caf\xe9 \xd6\xd0\xce\xc4\n".to_vec();
+    src.extend_from_slice(
+        b"`include \"w.vh\"\nmodule t(input clk, input [3:0] a, output reg [`W-1:0] q);\n  reg [`W-1:0] rom [0:15];\n  initial $readmemh(\"there.mem\", rom);\n  always @(posedge clk) q <= rom[a];\nendmodule\n",
+    );
+    std::fs::write(&top, src).unwrap();
+    helion_sv::v2::set_hard(true);
+    let text = helion_sv::read_source(&top).unwrap();
+    let s = helion_sv::v2::synth(&[(top.display().to_string(), text)], Some("t"), &[], vec![inc.clone()]).unwrap();
+    assert!(s.design.cells.iter().any(|c| matches!(c.kind, CellKind::Lut6 { .. })), "the ROM holds the file's contents, not zeros");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Web corpus: one `integer i` drives the `for` loops of a clocked and a
+/// combinational block (9 of 303 designs). Vivado builds that; a signal
+/// two blocks really assign is still refused.
+#[test]
+fn a_loop_integer_shared_by_two_blocks_is_not_two_drivers() {
+    let src = |extra: &str| {
+        format!(
+            "module m (input clk, input [7:0] d, output reg [7:0] q, output reg [3:0] n);
+               integer i;
+               always @(posedge clk) for (i = 0; i < 8; i = i + 1) q[i] <= d[7 - i];
+               always @* begin
+                 n = 0;
+                 for (i = 0; i < 8; i = i + 1) n = n + d[i];
+                 {extra}
+               end
+             endmodule"
+        )
+    };
+    synth(&src("")).expect("a shared loop integer must build");
+    let e = synth(&src("q = 0;")).err().expect("two blocks assigning q must be refused");
+    assert!(e.contains("more than one driver"), "{e}");
+}
+
+/// Web corpus: a name that appears only in port connections is an implicit
+/// 1-bit wire in Verilog (Vivado warns and builds). Here it carries bit 0
+/// from one instance to the next.
+#[test]
+fn a_name_first_met_in_a_port_connection_is_a_one_bit_wire() {
+    let (d, w) = synth(
+        "module src (input [3:0] a, output [3:0] y); assign y = a; endmodule
+         module dst (input [3:0] a, output [3:0] y); assign y = a; endmodule
+         module m (input [3:0] a, output [3:0] y);
+           src s (.a(a), .y(link));
+           dst t (.a(link), .y(y));
+         endmodule",
+    )
+    .expect("an implicit net must build");
+    assert!(w.iter().any(|x| x.contains("'link' is not declared")), "{w:?}");
+    // y[0] follows a[0]; y[3:1] read the 1-bit wire zero-extended.
+    assert!(d.ports.iter().any(|p| resolve(p.name) == "y_0" || resolve(p.name) == "y"), "{:?}", d.ports.iter().map(|p| resolve(p.name)).collect::<Vec<_>>());
+}
+
+/// Web corpus: `assign x = ...` with `x` never declared is a 1-bit wire too,
+/// and a parameter may be used above the line that declares it.
+#[test]
+fn an_assign_target_is_an_implicit_wire_and_a_parameter_may_come_late() {
+    let (_, w) = synth(
+        "module m (input clk, a, b, output reg [1:0] y);
+           reg [1:0] state = IDLE;
+           parameter IDLE = 2'b10;
+           assign both = a & b;
+           always @(posedge clk) begin state <= both ? IDLE : state + 2'd1; y <= state; end
+         endmodule",
+    )
+    .expect("an implicit assign target and a late parameter must build");
+    assert!(w.iter().any(|x| x.contains("'both' is not declared")), "{w:?}");
+    // A name that is declared nowhere is still an error.
+    assert!(synth("module m (output [1:0] y); reg [1:0] s = NOPE; assign y = s; endmodule").is_err());
+}
+
+/// Web corpus (HLS AXI-lite adapters, through the VHDL translator): an
+/// 8 x 32 RAM with byte enables written from two processes. It is far
+/// under the block RAM size rule, but two write ports exist nowhere else,
+/// and as flops the two processes would be two drivers. Vivado builds a
+/// true dual-port block RAM.
+#[test]
+fn a_small_ram_with_two_write_ports_is_block_ram() {
+    let lanes = |we: &str, a: &str, d: &str| (0..4).map(|i| format!("if ({we}[{i}]) mem[{a}][{} +: 8] <= {d}[{} +: 8];", i * 8, i * 8)).collect::<String>();
+    let (d, _) = synth(&format!(
+        "module m (input clk, input [3:0] we0, we1, input [2:0] a0, a1, input [31:0] d0, d1, output reg [31:0] q0, q1);
+           reg [31:0] mem [0:7];
+           always_ff @(posedge clk) begin {} end
+           always_ff @(posedge clk) begin {} end
+           always_ff @(posedge clk) q0 <= mem[a0];
+           always_ff @(posedge clk) q1 <= mem[a1];
+         endmodule",
+        lanes("we0", "a0", "d0"),
+        lanes("we1", "a1", "d1")
+    ))
+    .expect("a two-write-port RAM must build");
+    assert!(!boxes(&d).is_empty(), "no block RAM cell: {:?}", d.cells.iter().map(|c| &c.kind).collect::<Vec<_>>());
+    // The HLS form: each port has a chip enable that gates its read and,
+    // through a wire, its writes. The read still shares the write's port.
+    let port = |k: u8| {
+        let w: String = (0..4).map(|i| format!("if (w{k}[{i}]) mem[a{k}][{} +: 8] <= d{k}[{} +: 8];", i * 8, i * 8)).collect();
+        format!("wire [3:0] w{k} = {{4{{ce{k}}}}} & we{k}; always_ff @(posedge clk) begin {w} end always_ff @(posedge clk) q{k} <= ce{k} ? mem[a{k}] : q{k};")
+    };
+    let (d, _) = synth(&format!(
+        "module m (input clk, ce0, ce1, input [3:0] we0, we1, input [2:0] a0, a1, input [31:0] d0, d1, output reg [31:0] q0, q1);
+           reg [31:0] mem [0:7]; {} {}
+         endmodule",
+        port(0),
+        port(1)
+    ))
+    .expect("the HLS two-port RAM must build");
+    assert!(!boxes(&d).is_empty(), "no block RAM cell for the HLS form");
+    // The enable is an OR with an AND term and the write needs both halves
+    // of that term (the HLS AXI-lite adapter): the write still implies it.
+    let (d, _) = synth(
+        "module m (input clk, rd, wr, v, r, input [3:0] s, input [2:0] ra, wa, input [31:0] d0, output reg [31:0] q);
+           reg [31:0] mem [0:7];
+           wire [2:0] a = rd ? ra : wa;
+           wire ce = rd | (wr & v);
+           wire [3:0] be = (wr & (v & r)) ? s : 4'd0;
+           always_ff @(posedge clk) begin
+             if (be[0]) mem[a][0 +: 8] <= d0[0 +: 8];
+             if (be[1]) mem[a][8 +: 8] <= d0[8 +: 8];
+             if (be[2]) mem[a][16 +: 8] <= d0[16 +: 8];
+             if (be[3]) mem[a][24 +: 8] <= d0[24 +: 8];
+           end
+           always_ff @(posedge clk) q <= ce ? mem[a] : q;
+           reg [31:0] p; always_ff @(posedge clk) begin if (s[0] & r) mem[ra ^ wa] <= d0; p <= mem[ra ^ wa]; end
+         endmodule",
+    )
+    .expect("a write that needs both halves of an enable term must share the port");
+    assert!(!boxes(&d).is_empty(), "no block RAM cell when the enable has an AND term");
+    // A write that can happen while the read is off cannot share its port:
+    // three ports, no block RAM, and two processes driving flops is refused.
+    let e = synth(
+        "module m (input clk, ce, input [3:0] we0, we1, input [2:0] a0, a1, input [31:0] d0, d1, output reg [31:0] q0, q1);
+           reg [31:0] mem [0:7];
+           always_ff @(posedge clk) if (we0[0]) mem[a0] <= d0;
+           always_ff @(posedge clk) if (we1[0]) mem[a1] <= d1;
+           always_ff @(posedge clk) q0 <= ce ? mem[a0] : q0;
+           always_ff @(posedge clk) q1 <= ce ? mem[a1] : q1;
+         endmodule",
+    );
+    assert!(e.is_err(), "an ungated write must not ride a gated read's port");
+}

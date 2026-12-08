@@ -25774,20 +25774,38 @@ fn v2_defines() -> Vec<(String, String)> {
     d
 }
 
+/// Extra directories searched for `` `include `` and `$readmem` files, as
+/// Vivado's `include_dirs` and project data files: `HELION_INCDIRS=a:b`.
+fn v2_incdirs() -> Vec<std::path::PathBuf> {
+    std::env::var("HELION_INCDIRS").map(|v| v.split(':').filter(|s| !s.is_empty()).map(Into::into).collect()).unwrap_or_default()
+}
+
 /// Synthesize with the second-generation front end (see [`v2`]): exact
 /// SystemVerilog width and sign rules, full hierarchy, no silent caps. An
 /// unsupported construct is an error naming it, its file and its line.
 pub fn synth_sv_v2(source: &str, origin: &str, top: Option<&str>) -> Result<v2::Synth, String> {
-    v2::synth(&[(origin.to_string(), source.to_string())], top, &v2_defines(), Vec::new()).map_err(|e| format!("{origin}: {e}"))
+    v2::synth(&[(origin.to_string(), source.to_string())], top, &v2_defines(), v2_incdirs()).map_err(|e| format!("{origin}: {e}"))
+}
+
+/// A source file's text. Bytes that are not UTF-8 (Latin-1 or GBK comments,
+/// which Vivado reads without complaint) become U+FFFD instead of an error.
+pub fn read_source(path: &Path) -> std::io::Result<String> {
+    Ok(String::from_utf8_lossy(&std::fs::read(path)?).into_owned())
 }
 
 /// [`synth_sv_v2`] on files: all of them form one design.
 pub fn synth_sv_v2_files(paths: &[&Path], top: Option<&str>) -> Result<v2::Synth, String> {
     let mut sources = Vec::new();
     for p in paths {
-        sources.push((p.display().to_string(), std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()))?));
+        sources.push((p.display().to_string(), read_source(p).map_err(|e| format!("{}: {e}", p.display()))?));
     }
-    v2::synth(&sources, top, &v2_defines(), Vec::new())
+    synth_sv_v2_sources(&sources, top)
+}
+
+/// [`synth_sv_v2_files`] on (name, text) pairs: files already read, or
+/// sources Helion generated (an IP module).
+pub fn synth_sv_v2_sources(sources: &[(String, String)], top: Option<&str>) -> Result<v2::Synth, String> {
+    v2::synth(sources, top, &v2_defines(), v2_incdirs())
 }
 
 /// [`synth_sv_v2`] on a file.

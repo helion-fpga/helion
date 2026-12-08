@@ -59,7 +59,7 @@ pub struct Synth {
 }
 
 fn run(sources: &[(String, String)], top: Option<&str>, defines: &[(String, String)], dirs: Vec<std::path::PathBuf>) -> Result<Synth, String> {
-    let mut pre = pre::Pre::new(dirs, defines);
+    let mut pre = pre::Pre::new(dirs.clone(), defines);
     let mut text = String::new();
     for (name, src) in sources {
         if !text.is_empty() {
@@ -73,7 +73,7 @@ fn run(sources: &[(String, String)], top: Option<&str>, defines: &[(String, Stri
     let files = pre.files.clone();
     let fix = |e: String| pre::decode_lines(&e, &files);
     let src = parse::parse(&text).map_err(fix)?;
-    let dirs: Vec<std::path::PathBuf> = sources.iter().filter_map(|(n, _)| std::path::Path::new(n).parent().map(|p| p.to_path_buf())).collect();
+    let dirs: Vec<std::path::PathBuf> = sources.iter().filter_map(|(n, _)| std::path::Path::new(n).parent().map(|p| p.to_path_buf())).chain(dirs).collect();
     // G144: the RTL schematic must show one RTL_ADD per source `+`, but
     // `Dag::add` lowers every add wider than 4 bits to prefix gates when
     // the carry flag is off, before `rtl_design` ever sees it (OLED: 1
