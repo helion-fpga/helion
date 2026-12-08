@@ -214,6 +214,11 @@ fn muxf_flow() {
     // 5012 to 4580 (effective 4759 to 4327, MUXF 142 to 200; LUT levels
     // without carry arrival 17 to 18, the arrival-aware depth the mapper
     // caps is unchanged).
+    // Stuck flops (Dec 8, 2026): a flop that never leaves its power-up
+    // value is a constant (f354bf83), and the logic it fed folds away:
+    // pico 1262 to 1239 (effective 1232 to 1208), ibex 4580 to 4366
+    // (effective 4327 to 4114, MUXF 200 to 201). Both still equal their
+    // RTL in svcheck --regs.
     let cases: &[(&str, &str, &str, (usize, usize, usize, usize))] = &[
         ("rot_mm", "ip/h_rot_mm/h_rot_mm.v", "h_rot_mm", (197, 197, 3, 0)),
         ("carry", "tools/x7v/tests/micro_vhdl/carry_add_sub_cmp.vhd", "top", (42, 42, 1, 0)),
@@ -226,8 +231,8 @@ fn muxf_flow() {
         ("serv", "examples/serv/serv_aligner.v", "serv_aligner", (65, 34, 1, 0)),
         ("dsp_comb", "tools/svcheck/tests_hard/dsp_comb.sv", "dsp_comb", (82, 70, 2, 0)),
         ("mask_gen", "ip/h_mask_gen/h_mask_gen.v", "h_mask_gen", (117, 117, 4, 0)),
-        ("pico", "examples/zedboard_pico_soc.sv,third_party/picorv32/picorv32.v", "zedboard_pico_soc", (1262, 1232, 6, 0)),
-        ("ibex", "examples/ysyx_ibex.sv,examples/ibex_obs_wrap.sv", "ibex_obs_wrap", (4580, 4327, 18, 200)),
+        ("pico", "examples/zedboard_pico_soc.sv,third_party/picorv32/picorv32.v", "zedboard_pico_soc", (1239, 1208, 6, 0)),
+        ("ibex", "examples/ysyx_ibex.sv,examples/ibex_obs_wrap.sv", "ibex_obs_wrap", (4366, 4114, 18, 201)),
     ];
     let mut bad = Vec::new();
     for (name, paths, top, expect) in cases {

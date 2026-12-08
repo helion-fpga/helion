@@ -3625,7 +3625,9 @@ fn fracture_adder_luts(netlist: &Design, packed: &mut Packed7) -> Result<(), Str
     // judged above, by what they read once packed.
     if !absorbed.is_empty() {
         let logic: HashSet<helion_ir::Spur> = netlist.cells.iter().filter(|c| matches!(c.kind, CellKind::Lut6 { .. } | CellKind::Carry4)).map(|c| c.name).collect();
-        read.extend(netlist.nets.iter().filter(|n| n.endpoints.iter().any(|e| !logic.contains(&e.cell))).map(|n| resolve(n.name)));
+        // (A constant net is tied off at the pin itself and needs no driver.)
+        let is_const = |n: &str| matches!(n, "0" | "1" | "const0" | "const1" | "GND" | "VCC" | "gnd" | "vcc" | "$false" | "$true");
+        read.extend(netlist.nets.iter().filter(|n| n.endpoints.iter().any(|e| !logic.contains(&e.cell))).map(|n| resolve(n.name)).filter(|n| !is_const(n)));
     }
     let dead: HashSet<usize> = absorbed.into_iter().filter(|&li| !read.contains(packed.luts[li].output_net.as_str())).collect();
     if !dead.is_empty() {
