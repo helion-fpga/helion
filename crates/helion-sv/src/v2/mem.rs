@@ -475,7 +475,15 @@ impl Elab {
             None => None,
         };
         let step: i64 = if stop.map(|s| s < addr).unwrap_or(false) { -1 } else { 1 };
-        let text = self.read_file(file)?;
+        // Vivado warns and builds with the memory empty; so does Helion
+        // (user decision 2026-12-08, G194). Bad contents stay errors.
+        let Some(text) = self.read_file(file) else {
+            let (line, name) = (self.line, self.sigs[sig as usize].name.clone());
+            self.warnings.push(format!(
+                "line {line}: $readmem: cannot read '{file}' (looked in the working directory, next to the sources and in HELION_INCDIRS): memory '{name}' IS LEFT ALL ZERO"
+            ));
+            return Ok(());
+        };
         let mut words: Vec<&str> = Vec::new();
         for line in text.lines() {
             let line = line.split("//").next().unwrap_or("");
@@ -510,17 +518,12 @@ impl Elab {
         Ok(())
     }
 
-    fn read_file(&self, file: &str) -> R<String> {
+    fn read_file(&self, file: &str) -> Option<String> {
         let mut tried = vec![std::path::PathBuf::from(file)];
         for d in &self.src_dirs {
             tried.push(d.join(file));
         }
-        for p in &tried {
-            if let Ok(t) = std::fs::read_to_string(p) {
-                return Ok(t);
-            }
-        }
-        self.err(format!("$readmem: cannot read '{file}' (looked in the working directory, next to the sources and in HELION_INCDIRS)"))
+        tried.iter().find_map(|p| std::fs::read_to_string(p).ok())
     }
 
     /// After a clocked process: the hidden write-port signals it assigned

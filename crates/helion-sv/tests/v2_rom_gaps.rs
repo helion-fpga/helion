@@ -48,20 +48,28 @@ fn g95_readmemh_takes_a_string_parameter() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// G95: a `$readmem` that cannot load is an error, not a warning with an
-/// all-zero memory.
+/// G95/G194: a `$readmem` file that is missing builds, as in Vivado, with a
+/// warning that names the file and the memory left empty (it must never be
+/// silent); a file with bad contents is still an error.
 #[test]
-fn g95_failed_readmem_is_an_error() {
-    let e = synth(
-        "module r (input clk, input [10:0] a, output logic [7:0] q);
-           logic [7:0] rom [0:2047];
-           initial $readmemh(\"/nonexistent/helion_no_such.mem\", rom);
-           always_ff @(posedge clk) q <= rom[a];
-         endmodule",
-    )
-    .err()
-    .expect("a missing $readmemh file must stop the build");
+fn g95_missing_readmem_file_warns_and_bad_contents_stop() {
+    let rom = |file: &str| {
+        format!(
+            "module r (input clk, input [10:0] a, output logic [7:0] q);
+               logic [7:0] rom [0:2047];
+               initial $readmemh(\"{file}\", rom);
+               always_ff @(posedge clk) q <= rom[a];
+             endmodule"
+        )
+    };
+    let (_, w) = synth(&rom("/nonexistent/helion_no_such.mem")).expect("a missing $readmemh file must build");
+    assert!(w.iter().any(|x| x.contains("helion_no_such.mem") && x.contains("'rom'") && x.contains("ALL ZERO")), "{w:?}");
+    let dir = tmp("badmem");
+    let f = dir.join("bad.mem");
+    std::fs::write(&f, "00 0g 01\n").unwrap();
+    let e = synth(&rom(&f.display().to_string())).err().expect("bad $readmemh contents must stop the build");
     assert!(e.contains("$readmem"), "{e}");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// G98: a 10 x 32 ROM (too small for block RAM) keeps its `$readmemh`
