@@ -125,6 +125,27 @@ fn run(sources: &[(String, String)], top: Option<&str>, defines: &[(String, Stri
         rtl::rtl_design(&flat_rtl)
     };
     let (mut design, mut st, undriven) = lower::lower(&flat).map_err(&fix)?;
+    if std::env::var_os("HELION_FLOP_HIST").is_some() {
+        // Where the flops are: count per register name, largest first.
+        let mut n: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        for c in design.cells.iter().filter(|c| matches!(c.kind, helion_ir::CellKind::Hff)) {
+            // Names are flat (`u_a_mem_12_3_reg`): numbers become `#` so the bits of one array count together.
+            let mut key = String::new();
+            for ch in helion_ir::resolve(c.name).chars() {
+                match ch.is_ascii_digit() {
+                    true if key.ends_with('#') => {}
+                    true => key.push('#'),
+                    false => key.push(ch),
+                }
+            }
+            *n.entry(key).or_default() += 1;
+        }
+        let mut v: Vec<_> = n.into_iter().collect();
+        v.sort_by_key(|x| std::cmp::Reverse(x.1));
+        for (h, k) in v.iter().take(40) {
+            eprintln!("flops {k:7} {h}");
+        }
+    }
     if hard() && srl::on() {
         srl::infer(&mut design, &mut st);
     }

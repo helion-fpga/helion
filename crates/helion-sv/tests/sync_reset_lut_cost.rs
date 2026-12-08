@@ -94,7 +94,8 @@ fn sync_and_async_reset_differ_by_one_lut_per_flop() {
 fn set_and_enable_with_reset_use_the_flop_pins() {
     let (lut, ff) = shapes("always_ff @(posedge clk) if (rst) w <= 26'h3ffffff; else w <= w + 26'd1;");
     assert_eq!((lut, ff), (26, 26), "a reset to all ones should cost no LUTs either");
-    let (lut, ff) = shapes("always_ff @(posedge clk) if (rst) w <= 0; else if (led[0]) w <= w + 26'd1;");
+    // The enable is live at power-up: a counter enabled by a bit that starts 0 never counts, and is removed.
+    let (lut, ff) = shapes("always_ff @(posedge clk) if (rst) w <= 0; else if (!led[7]) w <= w + 26'd1;");
     assert_eq!(ff, 26);
     assert!(lut <= 27, "reset plus enable cost {lut} LUTs: the reset or the enable went in front of D");
 }

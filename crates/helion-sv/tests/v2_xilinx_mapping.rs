@@ -1762,3 +1762,43 @@ fn nested_same_value_sync_resets_share_one_sr_pin() {
     sim.step_posedge(10);
     assert_eq!(sample_q(&sim), 0, "reset beats en");
 }
+
+/// A flop that only ever loads the value it powers up with is that constant
+/// (Vivado: Synth 8-3333), and what reads it folds: here `k` stays 0, so the
+/// accumulator adds 0 and never moves, and `one` stays 1.
+#[test]
+fn a_flop_that_never_leaves_its_power_up_value_is_a_constant() {
+    let ffs = |d: &Design| count(d, |k| matches!(k, CellKind::Hff));
+    let d = synth(
+        "module t(input clk, input rst, input [7:0] a, output [7:0] y, output z, output reg w);
+           reg [7:0] k = 8'h00, acc = 8'h00;
+           reg one = 1'b1;
+           always @(posedge clk) begin
+             k <= k & a;
+             acc <= acc + k;
+             one <= one | a[0];
+           end
+           always @(posedge clk or posedge rst) if (rst) w <= 1'b0; else w <= w & a[1];
+           assign y = a ^ acc;
+           assign z = one;
+         endmodule",
+        "t",
+    );
+    assert_eq!((ffs(&d), carries(&d)), (0, 0), "nothing here ever changes");
+    // Every one of these can leave its power-up value, so all stay.
+    let d = synth(
+        "module t(input clk, input set, input en, input [7:0] a,
+                  output reg [7:0] c = 0, output reg [3:0] r = 0, output reg q = 0, output reg [7:0] acc = 0);
+           reg [7:0] k = 0;
+           always @(posedge clk) begin
+             c <= c + 8'd1;
+             if (set) r <= 4'hf;
+             if (en) q <= a[0];
+             k <= a;
+             acc <= acc + k;
+           end
+         endmodule",
+        "t",
+    );
+    assert_eq!(ffs(&d), 29, "a counter, a set on the SR pin, an enabled load and a live accumulator");
+}

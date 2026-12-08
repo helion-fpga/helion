@@ -105,7 +105,7 @@ impl Aig {
     /// old node -> new literal for every node built. An input listed in
     /// `before` (a carry chain sum) is built after the nodes it is computed
     /// from and arrives one level after them.
-    fn balance(&self, roots: &[Lit], before: &HashMap<u32, Vec<u32>>) -> (Aig, HashMap<u32, Lit>) {
+    fn balance(&self, roots: &[Lit], before: &HashMap<u32, Vec<u32>>, consts: &[(u32, Lit)]) -> (Aig, HashMap<u32, Lit>) {
         let mut refs = vec![0u32; self.nodes.len()];
         for &(a, b) in &self.nodes {
             if a != u32::MAX {
@@ -118,6 +118,8 @@ impl Aig {
         }
         let mut st = Bal { new: Aig::new(), lvl: vec![0], memo: HashMap::new() };
         st.memo.insert(0, FALSE);
+        // Inputs known to be constant (see `stuck_flops`).
+        st.memo.extend(consts.iter().copied());
         for &r in roots {
             self.bal(r / 2, &refs, before, &mut st);
         }
@@ -2576,6 +2578,129 @@ impl Mapper {
     }
 }
 
+/// Three-valued simulation from power-up: which flops never leave the 0 they
+/// power up with. Every flop starts at 0 and every other input is unknown;
+/// a flop whose next value is not surely 0 becomes unknown, and so does all
+/// that reads it, until nothing changes. `flops` holds each candidate's Q
+/// node, D, clock enable and synchronous reset (an asynchronous reset loads
+/// the power-up value, so it changes nothing). Returns which flops are stuck
+/// and the value of every node (2 is unknown).
+fn stuck_flops(aig: &Aig, flops: &[(u32, Lit, Option<Lit>, Option<(Lit, bool)>)], chains: &[Chain]) -> (Vec<bool>, Vec<u8>) {
+    let lv = |v: &[u8], l: Lit| match v[(l / 2) as usize] {
+        2 => 2,
+        b => b ^ (l & 1) as u8,
+    };
+    let and = |v: &[u8], node: usize| match (lv(v, aig.nodes[node].0), lv(v, aig.nodes[node].1)) {
+        (0, _) | (_, 0) => 0,
+        (1, 1) => 1,
+        _ => 2,
+    };
+    // The sums of a plain adder chain, known as far up as its operands are.
+    let sums = |v: &[u8], ch: &Chain| -> Vec<u8> {
+        let mut c = ch.cin as u8;
+        (ch.lo..ch.sums.len())
+            .map(|k| {
+                let (x, y) = (lv(v, ch.xs[k]), lv(v, ch.ys[k]));
+                let s = if x == 2 || y == 2 || c == 2 { 2 } else { x ^ y ^ c };
+                c = if x == y || x == c { x } else if y == c { y } else { 2 };
+                s
+            })
+            .collect()
+    };
+    let next = |v: &[u8], i: usize| {
+        let (_, d, ce, sr) = flops[i];
+        let mut nx = lv(v, d);
+        if let Some(c) = ce {
+            nx = match lv(v, c) {
+                0 => 0,
+                1 => nx,
+                _ => if nx == 0 { 0 } else { 2 },
+            };
+        }
+        if let Some((l, to)) = sr {
+            nx = match lv(v, l) {
+                0 => nx,
+                1 => to as u8,
+                _ => if nx == to as u8 { nx } else { 2 },
+            };
+        }
+        nx
+    };
+    let n = aig.nodes.len();
+    let plain: Vec<usize> = (0..chains.len()).filter(|&j| chains[j].sel.is_none() && chains[j].b_outer.is_none() && chains[j].lo < chains[j].sums.len()).collect();
+    let first: HashMap<u32, usize> = plain.iter().map(|&j| (chains[j].sums[chains[j].lo] / 2, j)).collect();
+    let mut v = vec![2u8; n];
+    v[0] = 0;
+    for f in flops {
+        v[f.0 as usize] = 0;
+    }
+    // Who reads each node: an AND (its index), then a flop, then a chain.
+    let (nn, nf) = (n as u32, flops.len() as u32);
+    let mut users: Vec<Vec<u32>> = vec![Vec::new(); n];
+    // Nodes are in build order, so operands come first; a chain's sums are
+    // inputs made after all its operands.
+    for node in 1..n {
+        if aig.is_and(node as u32) {
+            let (a, b) = aig.nodes[node];
+            users[(a / 2) as usize].push(node as u32);
+            users[(b / 2) as usize].push(node as u32);
+            v[node] = and(&v, node);
+        } else if let Some(&j) = first.get(&(node as u32)) {
+            for (k, s) in sums(&v, &chains[j]).into_iter().enumerate() {
+                v[(chains[j].sums[chains[j].lo + k] / 2) as usize] = s;
+            }
+        }
+    }
+    for (i, f) in flops.iter().enumerate() {
+        for l in [Some(f.1), f.2, f.3.map(|s| s.0)].into_iter().flatten() {
+            users[(l / 2) as usize].push(nn + i as u32);
+        }
+    }
+    for &j in &plain {
+        for k in chains[j].lo..chains[j].sums.len() {
+            users[(chains[j].xs[k] / 2) as usize].push(nn + nf + j as u32);
+            users[(chains[j].ys[k] / 2) as usize].push(nn + nf + j as u32);
+        }
+    }
+    let mut stuck = vec![true; flops.len()];
+    let mut queue: Vec<u32> = Vec::new();
+    for i in 0..flops.len() {
+        if next(&v, i) != 0 {
+            stuck[i] = false;
+            v[flops[i].0 as usize] = 2;
+            queue.push(flops[i].0);
+        }
+    }
+    // Values only ever go from known to unknown, so each node is queued once.
+    while let Some(node) = queue.pop() {
+        for &u in &users[node as usize] {
+            if u < nn {
+                if v[u as usize] != 2 && and(&v, u as usize) == 2 {
+                    v[u as usize] = 2;
+                    queue.push(u);
+                }
+            } else if u < nn + nf {
+                let i = (u - nn) as usize;
+                if stuck[i] && next(&v, i) != 0 {
+                    stuck[i] = false;
+                    v[flops[i].0 as usize] = 2;
+                    queue.push(flops[i].0);
+                }
+            } else {
+                let ch = &chains[(u - nn - nf) as usize];
+                for (k, s) in sums(&v, ch).into_iter().enumerate() {
+                    let m = ch.sums[ch.lo + k] / 2;
+                    if v[m as usize] != s {
+                        v[m as usize] = s;
+                        queue.push(m);
+                    }
+                }
+            }
+        }
+    }
+    (stuck, v)
+}
+
 /// One flop of the netlist and the source register bit it holds.
 pub struct RegMap {
     /// Net on the flop's Q pin.
@@ -2866,6 +2991,32 @@ pub fn lower(flat: &Flat) -> Result<(Design, Stats, Vec<String>), String> {
     let (aig, pi_name, hints) = if !super::dag::carry_arith() {
         (aig, pi_name, hints)
     } else {
+        // A flop that never leaves its power-up value is that constant, as
+        // in Vivado (Synth 8-3333), and so is an adder of constants. A
+        // latch or a signal marked for debugging is kept.
+        let cand: Vec<usize> = (0..reg_bits.len()).filter(|&i| !reg_bits[i].latch && !flat.sigs[reg_bits[i].sig as usize].debug).collect();
+        let fl: Vec<_> = cand.iter().map(|&i| (sig_bit[&(reg_bits[i].sig, reg_bits[i].bit)] / 2, reg_bits[i].d, reg_bits[i].ce, reg_bits[i].sr)).collect();
+        let (stuck, val) = stuck_flops(&aig, &fl, &chains);
+        let mut consts: Vec<(u32, Lit)> = Vec::new();
+        let mut gone = vec![false; reg_bits.len()];
+        for (k, &i) in cand.iter().enumerate() {
+            if stuck[k] {
+                gone[i] = true;
+                consts.push((fl[k].0, FALSE));
+            }
+        }
+        let mut i = 0;
+        reg_bits.retain(|_| {
+            i += 1;
+            !gone[i - 1]
+        });
+        chains.retain(|ch| {
+            let known = ch.sel.is_none() && ch.b_outer.is_none() && ch.sums[ch.lo..].iter().all(|s| val[(s / 2) as usize] != 2);
+            if known {
+                consts.extend(ch.sums[ch.lo..].iter().map(|s| (s / 2, val[(s / 2) as usize] as Lit)));
+            }
+            !known
+        });
         let mut roots: Vec<Lit> = out_bits.iter().map(|o| o.2).chain(debug_bits.iter().map(|o| o.2)).chain(inout_bits.iter().flat_map(|o| [o.2, o.3])).collect();
         for rb in &reg_bits {
             roots.extend([rb.d, rb.clk]);
@@ -2891,7 +3042,7 @@ pub fn lower(flat: &Flat) -> Result<(Design, Stats, Vec<String>), String> {
                 before.insert(ch.sums[k] / 2, ch.xs[ch.lo..=k].iter().chain(&ch.ys[ch.lo..=k]).map(|l| l / 2).collect());
             }
         }
-        let (new, memo) = aig.balance(&roots, &before);
+        let (new, memo) = aig.balance(&roots, &before, &consts);
         let m = |l: Lit| memo.get(&(l / 2)).map(|&n| n ^ (l & 1));
         for o in &mut out_bits {
             o.2 = m(o.2).unwrap();
@@ -2939,7 +3090,7 @@ pub fn lower(flat: &Flat) -> Result<(Design, Stats, Vec<String>), String> {
         // Hard-cell outputs are found by signal bit; an unread one is dropped
         // here and stays open below, as before.
         sig_bit = sig_bit.into_iter().filter_map(|(k, l)| m(l).map(|n| (k, n))).collect();
-        let pi: Vec<(Lit, u32, u32)> = pi_name.into_iter().filter_map(|(l, s, b)| m(l).map(|n| (n, s, b))).collect();
+        let pi: Vec<(Lit, u32, u32)> = pi_name.into_iter().filter_map(|(l, s, b)| m(l).filter(|&n| n > TRUE).map(|n| (n, s, b))).collect();
         let hints: Vec<(Lit, u32, u32)> = hints.into_iter().filter_map(|(l, s, b)| m(l).map(|n| (n, s, b))).collect();
         (new, pi, hints)
     };
