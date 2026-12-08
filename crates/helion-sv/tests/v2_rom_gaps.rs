@@ -358,3 +358,47 @@ fn a_registered_read_through_wires_is_block_ram() {
     assert!(!boxes(&d).is_empty(), "no block RAM cell: {:?}", d.cells.iter().map(|c| &c.kind).collect::<Vec<_>>());
     assert!(d.cells.iter().filter(|c| matches!(c.kind, CellKind::Hff)).count() <= 10, "only the address register is flops");
 }
+
+/// A memory written in one module and read in another through array ports
+/// is one array, so it is a RAM (Vivado builds it so); in flops it was
+/// 4,096 of them.
+#[test]
+fn a_memory_passed_through_array_ports_is_a_ram() {
+    let (d, _) = synth(
+        "module wr (input clk, we, input [7:0] a, input [15:0] d, output reg [15:0] data_out [0:255]);
+           always @(posedge clk) if (we) data_out[a] <= d;
+         endmodule
+         module rd (input clk, input [7:0] a, input wire [15:0] data_in [0:255], output reg [15:0] q);
+           always @(posedge clk) q <= data_in[a];
+         endmodule
+         module m (input clk, we, input [7:0] wa, ra, input [15:0] din, output [15:0] dout);
+           wire [15:0] mem [0:255];
+           wr w (.clk(clk), .we(we), .a(wa), .d(din), .data_out(mem));
+           rd r (.clk(clk), .a(ra), .data_in(mem), .q(dout));
+         endmodule",
+    )
+    .expect("builds");
+    assert!(!boxes(&d).is_empty(), "no block RAM cell");
+    assert!(d.cells.iter().filter(|c| matches!(c.kind, CellKind::Hff)).count() <= 16, "the memory is not in flops");
+}
+
+/// An array written in one module and read at every index at once in its
+/// parent is a set of registers (Vivado keeps flops): as a LUT RAM it is
+/// one copy of the RAM per element read.
+#[test]
+fn an_array_read_at_every_index_at_once_stays_in_registers() {
+    let (d, _) = synth(
+        "module wr (input clk, we, input [6:0] a, input [7:0] d, output reg [7:0] data_out [0:127]);
+           always @(posedge clk) if (we) data_out[a] <= d;
+         endmodule
+         module m (input clk, we, input [6:0] wa, input [7:0] din, output [1023:0] flat);
+           wire [7:0] mem [0:127];
+           wr w (.clk(clk), .we(we), .a(wa), .d(din), .data_out(mem));
+           genvar g;
+           generate for (g = 0; g < 128; g = g + 1) begin : f assign flat[8*g +: 8] = mem[g]; end endgenerate
+         endmodule",
+    )
+    .expect("builds");
+    assert!(boxes(&d).is_empty(), "built as RAM cells: {:?}", boxes(&d).len());
+    assert_eq!(d.cells.iter().filter(|c| matches!(c.kind, CellKind::Hff)).count(), 1024);
+}

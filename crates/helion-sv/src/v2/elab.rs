@@ -1030,16 +1030,19 @@ impl Elab {
             over.insert(pname, fixed);
         }
         // An inout port wired to an inout port of this module is that wire.
+        // So is a port wired whole to an unpacked array: the array is then
+        // one signal through the hierarchy, and a memory written in one
+        // module and read in another can be a RAM, as in Vivado.
         for c in &d.conns {
             if let (Some(p), Some(Expr::Id(path))) = (&c.port, &c.expr) {
                 if let (1, Some(Sym::Sig(id))) = (path.len(), self.lookup(sc, &path[0])) {
-                    if self.inout_ports.contains(&id) {
+                    if self.inout_ports.contains(&id) || matches!(&*self.sigs[id as usize].ty, Ty::Array { packed: false, .. }) {
                         self.inout_alias.insert(p.clone(), id);
                     }
                 }
             }
         }
-        let aliased: HashSet<String> = self.inout_alias.keys().cloned().collect();
+        let aliased = self.inout_alias.clone();
         let ports = self.module_body(&m, child, &over, false)?;
         // Connections.
         let mut by_name: HashMap<&str, &Conn> = HashMap::new();
@@ -1066,6 +1069,10 @@ impl Elab {
             } else {
                 None
             };
+            // An array port that is the parent's array itself: nothing to wire.
+            if *dir != Dir::Inout && aliased.get(pname) == Some(sig) {
+                continue;
+            }
             let ty = self.sigs[*sig as usize].ty.clone();
             let w = ty.w();
             match dir {
@@ -1106,7 +1113,7 @@ impl Elab {
                     }
                 }
                 // Already one wire with the parent's port (see `inout_alias`).
-                Dir::Inout if aliased.contains(pname) => {}
+                Dir::Inout if aliased.contains_key(pname) => {}
                 Dir::Inout => return self.err(format!("inout port '{pname}' must be connected to an inout port of the module above it")),
             }
         }
@@ -1181,6 +1188,12 @@ impl Elab {
                 if self.sigs[up as usize].ty.w() != ty.w() {
                     return self.err(format!("inout port '{}' and the port it is connected to differ in width", pd.decl.name));
                 }
+                self.scopes[sc].syms.insert(pd.decl.name.clone(), Sym::Sig(up));
+                ports.push((pd.decl.name.clone(), pd.dir, up));
+                continue;
+            }
+            // An array port wired whole to an array of the same type above.
+            if let Some(&up) = alias.get(&pd.decl.name).filter(|&&up| pd.dir != Dir::Inout && pd.decl.init.is_none() && matches!(&*ty, Ty::Array { packed: false, .. }) && self.sigs[up as usize].ty == ty) {
                 self.scopes[sc].syms.insert(pd.decl.name.clone(), Sym::Sig(up));
                 ports.push((pd.decl.name.clone(), pd.dir, up));
                 continue;

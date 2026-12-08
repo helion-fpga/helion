@@ -114,6 +114,12 @@ impl Elab {
         if addrs.is_empty() {
             return Ok(());
         }
+        // Every read address is one more copy of the RAM. Once the copies
+        // hold as many LUTs as the array has bits, registers are smaller
+        // (an array read at each index at once is a set of registers).
+        if addrs.len() as u32 * depth.div_ceil(64) >= depth {
+            return self.retry(m, &format!("{why}; it is read at {} addresses at once, which is smaller in registers", addrs.len()));
+        }
         // The write port as Dag nodes: (clock, address, write data, byte
         // enables, falling edge). No write port is a ROM, whose write
         // enable is tied off and whose clock and address are constant.
