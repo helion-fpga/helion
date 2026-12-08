@@ -754,7 +754,13 @@ pub fn run_with_io(
             // imaginary pad at the design's middle, which is where the placer
             // anchors logic when there is no IOB to anchor it, and the router
             // stops at the boundary instead of floating the net.
-            let ports: std::collections::HashSet<String> = packed.iobs.iter().flat_map(|i| [i.net.clone(), i.port.clone()]).collect();
+            let ports: std::collections::HashSet<String> = packed
+                .iobs
+                .iter()
+                .flat_map(|i| [i.net.clone(), i.port.clone()])
+                // What the fabric reads back from a tristate pad comes from the boundary too.
+                .chain(std::mem::take(&mut packed.iob_tri).into_values().filter_map(|(_, o)| o))
+                .collect();
             if !packed.iobs.is_empty() {
                 say!(log, "zedbit: out-of-context: {} port bits are the block boundary; no IOBs placed", packed.iobs.len());
             }
