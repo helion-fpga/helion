@@ -1122,13 +1122,19 @@ impl Elab {
             }
             ports.push((pd.decl.name.clone(), pd.dir, id));
         }
-        // The body; a non-ANSI redeclaration of a port is not a new signal.
-        let port_set: std::collections::HashSet<&str> = if m.port_names.is_empty() { Default::default() } else { m.port_names.iter().map(|s| s.as_str()).collect() };
+        // The body; a redeclaration of a port is not a new signal. Non-ANSI
+        // style needs one; after an ANSI header (`output reg q` and then
+        // `reg q;`) Vivado warns and reads it as the port, and so does Helion.
+        let port_set: std::collections::HashSet<&str> = ports.iter().map(|p| p.0.as_str()).collect();
         let mut extra: Vec<Item> = Vec::new();
         let mut keep: Vec<&Item> = Vec::new();
         for it in &body {
             if let Item::Decl { ty, names, line } = it {
                 if names.iter().any(|n| port_set.contains(n.name.as_str())) {
+                    if m.port_names.is_empty() {
+                        let name = &names.iter().find(|n| port_set.contains(n.name.as_str())).unwrap().name;
+                        self.warnings.push(format!("line {line}: port '{name}' is declared again in the module body; it is the same signal"));
+                    }
                     let rest: Vec<Declarator> = names.iter().filter(|n| !port_set.contains(n.name.as_str())).cloned().collect();
                     if !rest.is_empty() {
                         extra.push(Item::Decl { ty: ty.clone(), names: rest, line: *line });

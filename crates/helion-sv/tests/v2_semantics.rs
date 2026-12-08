@@ -634,3 +634,25 @@ fn an_unassigned_path_in_a_combinational_block_is_a_latch() {
     let (d, _) = synth("module m (input en, input [3:0] a, output reg [3:0] t, u); always @(*) begin if (en) t = a; u = ~t; end endmodule");
     assert_eq!(d.cells.iter().filter(|c| c.attrs.get("LATCH").is_some()).count(), 4);
 }
+
+/// `output reg q` and then `reg q;` in the body: Vivado warns and reads one
+/// signal (corpus: a clock divider whose output otherwise read 0).
+#[test]
+fn a_port_declared_again_in_the_body_is_the_same_signal() {
+    let (d, warnings) = synth(
+        "module m (input clk, input d, output reg q, output wire w);
+           reg q; wire w;
+           always @(posedge clk) q <= d;
+           assign w = ~q;
+         endmodule",
+    );
+    assert!(warnings.iter().any(|w| w.contains("'q' is declared again")), "{warnings:?}");
+    let mut sim = Sim::new(&d);
+    for v in [1, 0, 1, 1, 0] {
+        sim.set("d", 1, v);
+        sim.settle();
+        sim.clock();
+        sim.settle();
+        assert_eq!((sim.get("q"), sim.get("w")), (v, 1 - v));
+    }
+}
