@@ -538,7 +538,7 @@ impl<'a> XDevice<'a> {
         let byp_closed = self.byp_closed.borrow();
         let allowed = |id: u32| -> bool {
             let f = flags[id as usize];
-            if !allow_power && f & 1 != 0 {
+            if !allow_power && !opts.allow_gfan && f & 1 != 0 {
                 return false;
             }
             if !allow_power && !clock && !opts.allow_gclk && f & 16 != 0 {

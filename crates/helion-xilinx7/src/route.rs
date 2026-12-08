@@ -33,6 +33,10 @@ pub struct RouteOpts {
     /// A fabric signal on its way into a global buffer input: `GCLK_*`
     /// wires are legal (power wires and pips without bits still are not).
     pub allow_gclk: bool,
+    /// A clock read as data: `GFAN` wires are legal, the only way from a
+    /// clock leaf (`GCLK_B*`) to a LUT input. (`GND_WIRE` and `VCC_WIRE`
+    /// share the flag, but no pip leads into them.)
+    pub allow_gfan: bool,
     /// Congestion negotiation: wires held by other nets are legal at a
     /// cost; the caller rips up the nets the path displaces.
     pub negotiate: bool,
@@ -1751,7 +1755,19 @@ fn route_net(
         let mut all: Vec<RoutedPip> = Vec::new();
         for load in &external {
             let sinks = device.wire_for_site_pin(&load.site, &load.pin);
-            match device.route_fast((&src_tile, &src_wire), &tree, &sinks, opts, net, claimed) {
+            let mut found = device.route_fast((&src_tile, &src_wire), &tree, &sinks, opts, net, claimed);
+            // A clock that is also read as data leaves the clock network
+            // into the interconnect, as Vivado routes it.
+            // shortcut: LUT inputs only (A1..D6); a clock on a flop's D or a block's data pin still stops here.
+            if matches!(found, Some(None)) && matches!(load.pin.as_bytes(), [b'A'..=b'D', b'1'..=b'6']) {
+                for negotiate in [false, true] {
+                    found = device.route_fast((&src_tile, &src_wire), &tree, &sinks, RouteOpts { allow_gclk: true, allow_gfan: true, negotiate, ..Default::default() }, net, claimed);
+                    if !matches!(found, Some(None)) {
+                        break;
+                    }
+                }
+            }
+            match found {
                 // No graph router (unit-test fakes): the fixed spine recipe.
                 None => return Ok(RouteKind::ClockSpine),
                 // G151: the graph was asked and has no path, so the load would
