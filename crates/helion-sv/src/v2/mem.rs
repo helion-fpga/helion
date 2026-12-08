@@ -578,21 +578,43 @@ impl Elab {
                 alias.insert(t as u32, r);
             }
         }
-        let mut reads: Vec<Vec<u32>> = Vec::with_capacity(self.dag.nodes.len());
-        for n in 0..self.dag.nodes.len() as N {
-            let mut v: Vec<u32> = match self.dag.op(n) {
-                Op::Read(s) if rsigs.contains(s) => vec![*s],
-                Op::Read(s) => alias.get(s).map(|r| vec![*r]).unwrap_or_default(),
-                _ => Vec::new(),
-            };
-            for k in self.dag.kids(n) {
-                for &s in &reads[k as usize] {
-                    if !v.contains(&s) {
-                        v.push(s);
+        // A wire is read through: what loads `wire t = en ? mem[a] : q`
+        // into a register reads the memory (the VHDL front end names every
+        // shared subexpression). A wire may be declared after its readers,
+        // so the pass repeats until nothing changes.
+        let wire: HashMap<u32, N> = self
+            .sigs
+            .iter()
+            .enumerate()
+            .filter_map(|(t, sg)| {
+                let Some(&Drv::Comb(v, 0)) = sg.drv.first() else { return None };
+                (!sg.debug && !keep.contains(&(t as u32)) && self.dag.w(v) as usize == sg.drv.len() && sg.drv.iter().enumerate().all(|(i, d)| *d == Drv::Comb(v, i as u32))).then_some((t as u32, v))
+            })
+            .collect();
+        let mut reads: Vec<Vec<u32>> = vec![Vec::new(); self.dag.nodes.len()];
+        for _ in 0..64 {
+            let mut changed = false;
+            for n in 0..self.dag.nodes.len() as N {
+                let mut v: Vec<u32> = match self.dag.op(n) {
+                    Op::Read(s) if rsigs.contains(s) => vec![*s],
+                    Op::Read(s) => wire.get(s).map(|w| reads[*w as usize].clone()).unwrap_or_default(),
+                    _ => Vec::new(),
+                };
+                for k in self.dag.kids(n) {
+                    for &s in &reads[k as usize] {
+                        if !v.contains(&s) {
+                            v.push(s);
+                        }
                     }
                 }
+                if v != reads[n as usize] {
+                    reads[n as usize] = v;
+                    changed = true;
+                }
             }
-            reads.push(v);
+            if !changed {
+                break;
+            }
         }
         let mut users: HashMap<u32, Vec<Option<usize>>> = HashMap::new();
         let note = |n: N, who: Option<usize>, users: &mut HashMap<u32, Vec<Option<usize>>>| {
@@ -606,7 +628,7 @@ impl Elab {
         }
         let mut seen = HashSet::new();
         for (t, s) in self.sigs.iter().enumerate() {
-            if alias.contains_key(&(t as u32)) {
+            if wire.contains_key(&(t as u32)) {
                 continue;
             }
             for d in &s.drv {
@@ -1174,6 +1196,7 @@ impl Elab {
             return None;
         }
         let d = reg.d;
+        let d = self.through_wires(d);
         // (load enable, reset) of a node: it loads `r` when the enable is
         // true and the reset is inactive, holds `q` otherwise, and takes
         // the reset value while the reset node is true.

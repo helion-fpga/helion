@@ -328,6 +328,33 @@ fn a_small_ram_with_two_write_ports_is_block_ram() {
            always_ff @(posedge clk) q0 <= ce ? mem[a0] : q0;
            always_ff @(posedge clk) q1 <= ce ? mem[a1] : q1;
          endmodule",
-    );
-    assert!(e.is_err(), "an ungated write must not ride a gated read's port");
+    )
+    .expect("two write ports in flops");
+    assert!(boxes(&d).is_empty(), "an ungated write must not ride a gated read's port");
+}
+
+/// Web corpus (an HLS FIFO through the VHDL translator, 50,000 flops in
+/// one design): the read register loads the memory through named wires,
+/// `wire t = mem[a]; wire u = en ? t : q; q <= reset ? 0 : u`. That is the
+/// block RAM's output register with its enable and reset, as when written
+/// in one statement.
+#[test]
+fn a_registered_read_through_wires_is_block_ram() {
+    let (d, _) = synth(
+        "module m (input clk, reset, we, rden, input [9:0] waddr, raddr, input [31:0] din, output [31:0] dout);
+           reg [31:0] mem [0:1022];
+           reg [31:0] q = 0;
+           reg [9:0] ar = 0;
+           wire [31:0] u;
+           wire [31:0] t = mem[ar];
+           assign u = rden ? t : q;
+           assign dout = q;
+           always_ff @(posedge clk) q <= reset ? 32'h0 : u;
+           always_ff @(posedge clk) ar <= raddr;
+           always_ff @(posedge clk) if (we) mem[waddr] <= din;
+         endmodule",
+    )
+    .expect("the FIFO memory must build");
+    assert!(!boxes(&d).is_empty(), "no block RAM cell: {:?}", d.cells.iter().map(|c| &c.kind).collect::<Vec<_>>());
+    assert!(d.cells.iter().filter(|c| matches!(c.kind, CellKind::Hff)).count() <= 10, "only the address register is flops");
 }
