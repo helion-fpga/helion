@@ -53,7 +53,7 @@ fn join_sources<'a>(paths: &[&'a str]) -> Result<(String, Vec<(&'a str, usize)>)
     let mut starts = Vec::new();
     for p in paths {
         starts.push((*p, src.lines().count() + 1));
-        src.push_str(&std::fs::read_to_string(p).map_err(|e| format!("{p}: {e}"))?);
+        src.push_str(&helion_sv::read_source(Path::new(p)).map_err(|e| format!("{p}: {e}"))?);
         if !src.ends_with('\n') {
             src.push('\n');
         }
@@ -136,7 +136,7 @@ fn undriven_reads(d: &Design) -> Vec<String> {
 /// The current front end. VHDL goes through the VHDL-to-SystemVerilog
 /// translator first; the second value lists the VHDL port names it had to
 /// rename (SystemVerilog keywords), as `(VHDL name, netlist name)`.
-fn synth_v2(paths: &[&str], top: Option<&str>, log: &mut dyn FnMut(&str)) -> Result<(Design, Vec<(String, String)>, Option<Design>), String> {
+fn synth_v2(paths: &[&str], ips: &[crate::ip::Ip], top: Option<&str>, log: &mut dyn FnMut(&str)) -> Result<(Design, Vec<(String, String)>, Option<Design>), String> {
     helion_sv::v2::set_hard(true);
     // The router does not build SRL16E/SRLC32E pins yet (HELION_GAPS G53):
     // shift registers stay flops unless HELION_V2_SRL=1.
@@ -154,12 +154,23 @@ fn synth_v2(paths: &[&str], top: Option<&str>, log: &mut dyn FnMut(&str)) -> Res
         helion_zb_front::set_carry_arith(std::env::var("HELION_NO_CARRY").is_err());
         helion_zb_front::set_native_mul(true);
         let (src, starts) = join_sources(paths)?;
+        for ip in ips {
+            helion_zb_front::register_vhdl_module(&ip.module, &ip.outputs);
+        }
         let (sv, r) = helion_zb_front::vhdl_to_sv(&src, top).map_err(|e| locate(&e, &starts))?;
         renames = r;
-        helion_sv::synth_sv_v2(&sv, "vhdl.sv", None)?
+        // The translated design is one module; with IP modules beside it,
+        // it has to be named as the top.
+        let flat = sv.split_once("module ").map(|(_, r)| r.split(|c: char| !(c.is_alphanumeric() || c == '_')).next().unwrap_or("").to_string());
+        let ip_sv: String = ips.iter().map(|ip| format!("{}{}", ip.sv, ip.upper_case_wrapper())).collect();
+        helion_sv::synth_sv_v2(&format!("{sv}\n{ip_sv}"), "vhdl.sv", flat.as_deref().filter(|_| !ips.is_empty()))?
     } else {
-        let files: Vec<&Path> = paths.iter().map(|p| Path::new(*p)).collect();
-        helion_sv::synth_sv_v2_files(&files, top)?
+        // IP first: with no top named, a tie goes to the last module read.
+        let mut sources: Vec<(String, String)> = ips.iter().map(|ip| (format!("{}.xci", ip.module), ip.sv.clone())).collect();
+        for p in paths {
+            sources.push((p.to_string(), helion_sv::read_source(Path::new(p)).map_err(|e| format!("{p}: {e}"))?));
+        }
+        helion_sv::synth_sv_v2_sources(&sources, top)?
     };
     for w in &s.warnings {
         say!(log, "zedbit: warning: {w}");
@@ -195,14 +206,41 @@ static LUT_LEVELS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsi
 
 /// The third value is the elaborated (RTL) netlist; the zb front end has none.
 pub fn synth(design_arg: &str, top: Option<&str>, front: &str, log: &mut dyn FnMut(&str)) -> Result<(Design, Vec<(String, String)>, Option<Design>), String> {
-    let paths: Vec<&str> = design_arg.split(',').filter(|p| !p.is_empty()).collect();
+    // Vivado IP (`.xci`) is built here and joins the design as a module.
+    let (xci, paths): (Vec<&str>, Vec<&str>) = design_arg.split(',').filter(|p| !p.is_empty()).partition(|p| p.ends_with(".xci"));
     if paths.is_empty() {
         return Err("no design file".into());
     }
+    // An IP Helion cannot build stops the design only if the design uses it,
+    // as a project may carry IP it never instantiates.
+    let (mut ips, mut unbuilt) = (Vec::new(), Vec::new());
+    for x in xci {
+        match crate::ip::from_xci(&helion_sv::read_source(Path::new(x)).map_err(|e| format!("{x}: {e}"))?, x) {
+            Ok(ip) => {
+                match ip.note.is_empty() {
+                    true => say!(log, "zedbit: IP {} built from {x}", ip.module),
+                    false => say!(log, "zedbit: warning: {}", ip.note),
+                }
+                ips.push(ip);
+            }
+            Err(why) => unbuilt.push((Path::new(x).file_stem().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default(), why)),
+        }
+    }
+    let ips = &ips;
+    let because = |e: String| -> String {
+        let low = e.to_lowercase();
+        match unbuilt.iter().find(|(m, _)| low.contains(&format!("module '{m}' is not defined")) || low.contains(&format!("no entity `{m}`"))) {
+            Some((_, why)) => why.clone(),
+            None => e,
+        }
+    };
+    if let Some(other) = paths.iter().find(|p| is_vhdl(p) != is_vhdl(paths[0])) {
+        return Err(format!("a design in both VHDL and Verilog is not supported yet (HELION_GAPS G189): {} and {other}", paths[0]));
+    }
     match front {
         "zb" => synth_zb(&paths, top).map(|d| (d, Vec::new(), None)),
-        "v2" => synth_v2(&paths, top, log),
-        "auto" => match synth_v2(&paths, top, &mut *log) {
+        "v2" => synth_v2(&paths, ips, top, log).map_err(because),
+        "auto" => match synth_v2(&paths, ips, top, &mut *log).map_err(because) {
             Ok(d) => Ok(d),
             Err(e) => {
                 say!(log, "zedbit: v2 front end: {e}");
@@ -290,10 +328,9 @@ fn glob(pat: &str, s: &str) -> bool {
 }
 
 /// Period of every clock domain after packing (`timing::clock_domains`). A clock from a pad has the
-/// XDC period, a PS7 fabric clock its own (`fclk`, net -> ps). A clock made by a flop has twice its source's period when
-/// that flop is a plain toggle (its input is its own output inverted, with
-/// no enable or reset); any other derived clock is refused, because its
-/// period cannot be known.
+/// XDC period, a PS7 fabric clock its own (`fclk`, net -> ps). A clock made by a flop is timed at twice its source's
+/// period, the fastest it can run; a clock whose source has no known period
+/// is refused.
 fn clock_periods(packed: &crate::pack::Packed7, pin_period: u32, fclk: &HashMap<String, u32>) -> Result<HashMap<String, u32>, String> {
     let mut periods: HashMap<String, u32> = HashMap::new();
     let doms: Vec<String> = crate::timing::clock_domains(packed)?.into_iter().map(str::to_string).collect();
@@ -303,6 +340,8 @@ fn clock_periods(packed: &crate::pack::Packed7, pin_period: u32, fclk: &HashMap<
         .iter()
         .filter(|i| i.dir == crate::pack::IobDir::In)
         .map(|i| i.net.as_str())
+        // Out of context a clock port has no pad, and is constrained like one.
+        .chain(packed.ooc_ports.iter().map(String::as_str))
         .collect();
     let mut pending = doms.clone();
     for _ in 0..8 {
@@ -363,21 +402,13 @@ fn clock_periods(packed: &crate::pack::Packed7, pin_period: u32, fclk: &HashMap<
             }
             let Some(f) = packed.ffs.iter().find(|f| f.q_net == b.in_net) else { return true };
             let Some(&src) = periods.get(&f.clk_net) else { return true };
-            let toggles = f.ce_net.is_none()
-                && f.sr_net.is_none()
-                && !packed.negedge_ffs.contains(&f.name)
-                && packed.luts.iter().find(|l| l.output_net == f.d_net).is_some_and(|l| {
-                    let pins: Vec<usize> = (0..6).filter(|&k| l.input_nets[k].as_deref() == Some(f.q_net.as_str())).collect();
-                    let only_q = l.input_nets.iter().flatten().all(|n| *n == f.q_net);
-                    let at = |v: u64| -> u64 { pins.iter().fold(0u64, |a, &k| a | (v << k)) };
-                    only_q && !pins.is_empty() && (l.init >> at(0)) & 1 == 1 && (l.init >> at(1)) & 1 == 0
-                });
-            if toggles {
-                periods.insert(dom.clone(), src * 2);
-                false
-            } else {
-                true
-            }
+            // A flop changes at most once per period of its own clock, so
+            // the clock it makes has at least twice that period: exact for a
+            // plain toggle, a safe bound (never too slow a clock) for a
+            // counter bit or an enabled divider. Vivado leaves such a clock
+            // untimed without a create_generated_clock.
+            periods.insert(dom.clone(), src * 2);
+            false
         });
     }
     for c in &packed.cmts {
@@ -391,7 +422,7 @@ fn clock_periods(packed: &crate::pack::Packed7, pin_period: u32, fclk: &HashMap<
     }
     if !pending.is_empty() {
         return Err(format!(
-            "clock {} is not a pad clock, a PS7 FCLK, an MMCM/PLL output or a divide-by-two of one; its period is unknown, so timing cannot be checked",
+            "clock {} is not a pad clock, a PS7 FCLK, an MMCM/PLL output or made from one of those by a flop or a LUT; its period is unknown, so timing cannot be checked",
             pending.join(", ")
         ));
     }
@@ -482,9 +513,8 @@ pub fn cmt_clock_launches(packed: &crate::pack::Packed7) -> Vec<String> {
 }
 
 /// Pad clock period (ps) from the first `create_clock -period <ns>` on
-/// `get_ports` (one on a PS7 pin is that clock's own, `ps7::fclk_periods`);
-/// 10 ns default.
-fn xdc_period_ps(text: &str) -> u32 {
+/// `get_ports` (one on a PS7 pin is that clock's own, `ps7::fclk_periods`).
+fn xdc_period_ps(text: &str) -> Option<u32> {
     for line in text.lines() {
         let l = line.split('#').next().unwrap_or("");
         if !l.trim_start().starts_with("create_clock") || !l.contains("get_ports") {
@@ -493,11 +523,11 @@ fn xdc_period_ps(text: &str) -> u32 {
         let toks: Vec<&str> = l.split_whitespace().collect();
         if let Some(i) = toks.iter().position(|t| *t == "-period") {
             if let Some(ns) = toks.get(i + 1).and_then(|v| v.parse::<f64>().ok()) {
-                return (ns * 1000.0).round() as u32;
+                return Some((ns * 1000.0).round() as u32);
             }
         }
     }
-    10_000
+    None
 }
 
 /// How the flow treats top-level ports the XDC leaves unbound.
@@ -585,7 +615,7 @@ pub fn run_with_io(
             return Err(format!("synthesis flagged {k}: part of the design was not lowered"));
         }
     }
-    let xdc = std::fs::read_to_string(xdc_path).map_err(|e| format!("{xdc_path}: {e}"))?;
+    let xdc = helion_sv::read_source(Path::new(xdc_path)).map_err(|e| format!("{xdc_path}: {e}"))?;
     let props = parse_xdc(&xdc);
     let lookup = |key: &str, prop: &str| -> Option<String> {
         // The XDC uses the VHDL name of a port the translator renamed.
@@ -803,7 +833,11 @@ pub fn run_with_io(
         let _ = std::fs::write(dst, lines);
     }
     say!(log, "zedbit: routed in {:.1}s", (t_route - t_place).as_secs_f64());
-    let mut period = xdc_period_ps(&xdc);
+    // With no create_clock on a port, an MMCM/PLL fed from a pad states its
+    // input period itself (CLKIN1_PERIOD), as a clocking wizard's own
+    // constraints do in Vivado; without one either, 10 ns.
+    let cmt_in = packed.cmts.iter().find(|c| c.clkin1_net.as_ref().is_some_and(|n| packed.iobs.iter().any(|i| &i.net == n)));
+    let mut period = xdc_period_ps(&xdc).or(cmt_in.map(|c| (c.clkin1_period_ns * 1000.0).round() as u32)).unwrap_or(10_000);
     let mut fclk = crate::ps7::fclk_periods(&xdc, &packed.ps7s)?;
     // Flops on both clock edges: a path from one edge to the other has half
     // a period. The analysis has one period for every path, so it is run
@@ -1067,6 +1101,24 @@ mod tests {
             assert_eq!(periods.get("gate_bufg").copied(), Some(10_000), "reading {input}: {periods:?}");
             assert_eq!(periods.get("clk_bufg").copied(), Some(10_000), "reading {input}: {periods:?}");
         }
+        // Web corpus (an SPI clock from a counter with an enable): a clock
+        // made by any flop is timed at twice its source's period.
+        p.ffs.push(crate::pack::PackedFf {
+            name: "div".into(), d_net: "d".into(), q_net: "slow".into(), clk_net: "clk_bufg".into(),
+            ce_net: Some("en_ibuf".into()), sr_net: None, init: false, srval: false, sr_async: false,
+        });
+        p.bufgs.push(PackedBufg { name: "bufg_slow".into(), in_net: "slow".into(), out_net: "slow_bufg".into(), ..Default::default() });
+        p.ffs.push(crate::pack::PackedFf {
+            name: "ff_c".into(), d_net: "d".into(), q_net: "qc".into(), clk_net: "slow_bufg".into(),
+            ce_net: None, sr_net: None, init: false, srval: false, sr_async: false,
+        });
+        let periods = clock_periods(&p, 10_000, &HashMap::new()).expect("a clock made by a flop must be timed");
+        assert_eq!(periods.get("slow_bufg").copied(), Some(20_000), "{periods:?}");
+        // Out of context (`--ooc`) the pads are gone and the ports are the
+        // block boundary: the clock port is still the constrained clock.
+        p.ooc_ports = p.iobs.drain(..).flat_map(|i| [i.net, i.port]).collect();
+        let periods = clock_periods(&p, 10_000, &HashMap::new()).expect("an out-of-context clock port must be timed");
+        assert_eq!(periods.get("clk_bufg").copied(), Some(10_000), "{periods:?}");
     }
 
     #[test]
@@ -1092,9 +1144,9 @@ mod tests {
 
     #[test]
     fn pad_period_ignores_a_ps7_clock_in_either_order() {
-        assert_eq!(xdc_period_ps(&format!("{FCLK}\n{PAD}\n")), 3_000);
-        assert_eq!(xdc_period_ps(&format!("{PAD}\n{FCLK}\n")), 3_000);
-        assert_eq!(xdc_period_ps(&format!("{FCLK}\n")), 10_000, "no pad clock: the default");
+        assert_eq!(xdc_period_ps(&format!("{FCLK}\n{PAD}\n")), Some(3_000));
+        assert_eq!(xdc_period_ps(&format!("{PAD}\n{FCLK}\n")), Some(3_000));
+        assert_eq!(xdc_period_ps(&format!("{FCLK}\n")), None, "no pad clock: the MMCM's own period, else 10 ns");
     }
 
     #[test]
