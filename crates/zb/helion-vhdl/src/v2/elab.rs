@@ -464,12 +464,13 @@ pub struct Elab {
     pub shared: std::collections::HashSet<u32>,
 }
 
-/// One write port of a memory net: on `clk`'s rising edge, when `en`,
-/// element `idx` takes `data`.
+/// One write port of a memory net: on `clk`'s edge (falling when `neg`),
+/// when `en`, element `idx` takes `data`.
 #[derive(Clone, Debug)]
 pub struct MemPort {
     pub net: u32,
     pub clk: N,
+    pub neg: bool,
     pub idx: N,
     pub data: N,
     pub en: N,

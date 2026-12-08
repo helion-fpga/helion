@@ -967,10 +967,11 @@ impl Elab {
             } else {
                 opnd(&self.dag, g.d)
             };
+            let ck = if g.neg { "negedge" } else { "posedge" };
             match &g.arst {
                 // helion-sv builds a latch from exactly this form.
                 None if g.latch => writeln!(v, "  always_latch if ({clk}) hv_r{ri} = {d};").unwrap(),
-                None => writeln!(v, "  always_ff @(posedge {clk}) hv_r{ri} <= {d};").unwrap(),
+                None => writeln!(v, "  always_ff @({ck} {clk}) hv_r{ri} <= {d};").unwrap(),
                 Some(a) => {
                     let rst = opnd(&self.dag, a.sig);
                     let rv = opnd(&self.dag, a.val);
@@ -979,7 +980,7 @@ impl Elab {
                     } else {
                         ("negedge", format!("!{rst}"))
                     };
-                    writeln!(v, "  always_ff @(posedge {clk} or {edge} {rst}) if ({test}) hv_r{ri} <= {rv}; else hv_r{ri} <= {d};").unwrap();
+                    writeln!(v, "  always_ff @({ck} {clk} or {edge} {rst}) if ({test}) hv_r{ri} <= {rv}; else hv_r{ri} <= {d};").unwrap();
                 }
             }
         }
@@ -989,16 +990,17 @@ impl Elab {
         let ports: Vec<&MemPort> = self.mem_ports.iter().filter(|p| nets_r.contains(&p.net)).collect();
         let o = |n: N| opnd(&self.dag, n);
         let lane = |p: &MemPort| self.dag.w(p.data) < self.mem_shape[&p.net].0;
+        let ck = |p: &MemPort| if p.neg { "negedge" } else { "posedge" };
         let mut i = 0;
         while i < ports.len() {
             let p = ports[i];
             if !lane(p) {
-                writeln!(v, "  always_ff @(posedge {}) if ({}) {}[{}] <= {};", o(p.clk), o(p.en), net_name[&p.net], o(p.idx), o(p.data)).unwrap();
+                writeln!(v, "  always_ff @({} {}) if ({}) {}[{}] <= {};", ck(p), o(p.clk), o(p.en), net_name[&p.net], o(p.idx), o(p.data)).unwrap();
                 i += 1;
                 continue;
             }
-            write!(v, "  always_ff @(posedge {}) begin", o(p.clk)).unwrap();
-            while i < ports.len() && lane(ports[i]) && (ports[i].net, ports[i].clk, ports[i].idx) == (p.net, p.clk, p.idx) {
+            write!(v, "  always_ff @({} {}) begin", ck(p), o(p.clk)).unwrap();
+            while i < ports.len() && lane(ports[i]) && (ports[i].net, ports[i].clk, ports[i].neg, ports[i].idx) == (p.net, p.clk, p.neg, p.idx) {
                 let q = ports[i];
                 write!(v, " if ({}) {}[{}][{} +: {}] <= {};", o(q.en), net_name[&q.net], o(q.idx), q.lo, self.dag.w(q.data), o(q.data)).unwrap();
                 i += 1;

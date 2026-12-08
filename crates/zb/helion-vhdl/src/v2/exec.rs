@@ -355,12 +355,9 @@ impl Elab {
         body: &[Seq],
         line: Line,
     ) -> R<()> {
-        if !rising {
-            return err(line, "falling-edge registers are not supported yet");
-        }
         self.push_px(PxKind::Clocked, line, format!("{}{label}", self.prefix));
         self.scopes.push(HashMap::new());
-        let r = self.run_clocked_inner(decls, clk, async_arm, body, line);
+        let r = self.run_clocked_inner(decls, clk, !rising, async_arm, body, line);
         self.scopes.pop();
         self.px.pop();
         r
@@ -370,6 +367,7 @@ impl Elab {
         &mut self,
         decls: &[Decl],
         clk: &Name,
+        neg: bool,
         async_arm: Option<&(Expr, Vec<Seq>)>,
         body: &[Seq],
         line: Line,
@@ -407,7 +405,7 @@ impl Elab {
                 let idle = if high { self.dag.not(sig) } else { sig };
                 en = self.dag.and(en, idle);
             }
-            self.mem_ports.push(MemPort { net, clk: cn, idx, data, en, lo });
+            self.mem_ports.push(MemPort { net, clk: cn, neg, idx, data, en, lo });
         }
         let px = self.px.last_mut().unwrap();
         let s_c = px.st.clone();
@@ -472,7 +470,7 @@ impl Elab {
                         name,
                         w: len,
                         clk: cn,
-                        neg: false,
+                        neg,
                         d,
                         init,
                         arst: ar,
@@ -518,7 +516,7 @@ impl Elab {
                 name,
                 w,
                 clk: cn,
-                neg: false,
+                neg,
                 d,
                 init,
                 arst: ar,

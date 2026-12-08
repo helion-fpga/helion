@@ -1131,6 +1131,24 @@ mod tests {
         assert!(e.contains("has more than one driver"), "{e}");
     }
 
+    /// Web corpus: VHDL registers and memory writes on `falling_edge(clk)`
+    /// keep their edge (Vivado builds them with the clock inverted at the flop).
+    #[test]
+    fn vhdl_falling_edge_registers_keep_their_edge() {
+        let src = "library ieee; use ieee.std_logic_1164.all; use ieee.numeric_std.all;
+            entity t is port (clk, we, d : in std_logic; a : in std_logic_vector(5 downto 0); q, m : out std_logic); end;
+            architecture x of t is
+              type ram_t is array (0 to 63) of std_logic;
+              signal ram : ram_t; signal r, p : std_logic;
+            begin q <= r xor p; m <= ram(to_integer(unsigned(a)));
+              process (clk) begin if falling_edge(clk) then r <= d; if we = '1' then ram(to_integer(unsigned(a))) <= d; end if; end if; end process;
+              process (clk) begin if rising_edge(clk) then p <= d; end if; end process;
+            end;";
+        let (sv, _) = helion_zb_front::vhdl_to_sv(src, Some("t")).unwrap();
+        assert_eq!((sv.matches("@(negedge ").count(), sv.matches("@(posedge ").count()), (2, 1), "{sv}");
+        helion_sv::synth_sv_v2(&sv, "vhdl.sv", None).expect("builds");
+    }
+
     #[test]
     fn errors_about_generated_systemverilog_name_the_vhdl_signal() {
         let sv = "  wire [3:0] hv_n6; // other\n  wire [3:0] hv_n62; // u.slv_reg1\n  reg [7:0] hv_n7 [0:2]; // u.mem\n";
