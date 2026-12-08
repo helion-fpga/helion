@@ -3484,7 +3484,14 @@ fn fracture_adder_luts(packed: &mut Packed7) -> Result<(), String> {
         for j in 0..4 {
             let (Some(s), Some(di)) = (&c.s_nets[j], &c.di_nets[j]) else { continue };
             let Some(&si) = lut_by_out.get(s) else {
-                return Err(format!("pack: carry {} S{j} net `{s}` is not driven by a LUT", c.name));
+                let what = if packed.muxfs.iter().any(|m| &m.o_net == s) {
+                    "a MUXF7/MUXF8"
+                } else if packed.ffs.iter().any(|f| &f.q_net == s) {
+                    "a flop"
+                } else {
+                    "no LUT"
+                };
+                return Err(format!("pack: carry {} S{j} net `{s}` is not driven by a LUT (it is driven by {what}); a carry bit takes its propagate from the LUT beside it", c.name));
             };
             let slut = &packed.luts[si];
             let mut vars: Vec<String> = Vec::new();

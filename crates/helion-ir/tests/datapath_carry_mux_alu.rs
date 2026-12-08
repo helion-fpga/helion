@@ -232,14 +232,15 @@ fn pack_muxf7_muxf8_trees_promotes_2to1_cascade_and_4to1_lut6() {
     d.add_port("y_cascade", PortDir::Out);
     d.add_port("y_mux4", PortDir::Out);
 
-    // 4 leaf LUT6 cones:
+    // 4 leaf LUT6 cones, twice: a LUT can feed only the MUXF of its own
+    // slice, so each tree has its own leaves (leaf0..3 and leaf4..7).
     let inits = [
         0x6666_6666_6666_6666u64, // x0 ^ x1
         0x8888_8888_8888_8888u64, // x0 & x1
         0xEEEE_EEEE_EEEE_EEEEu64, // x0 | x1
         0x9999_9999_9999_9999u64, // ~(x0 ^ x1)
     ];
-    for (k, &init) in inits.iter().enumerate() {
+    for (k, &init) in inits.iter().chain(&inits).enumerate() {
         let cname = format!("leaf{k}");
         d.add_cell(&cname, CellKind::Lut6 { init });
         d.connect("x0", &cname, "I0");
@@ -249,14 +250,14 @@ fn pack_muxf7_muxf8_trees_promotes_2to1_cascade_and_4to1_lut6() {
 
     // Tree 1: two 2:1 LUT6 muxes feeding a root 2:1 LUT6 mux -> should become 2 MUXF7 + 1 MUXF8!
     d.add_cell("m_lo", CellKind::Lut6 { init: MUX2_INIT });
-    d.connect("n_leaf0", "m_lo", "I0");
-    d.connect("n_leaf1", "m_lo", "I1");
+    d.connect("n_leaf4", "m_lo", "I0");
+    d.connect("n_leaf5", "m_lo", "I1");
     d.connect("s0", "m_lo", "I2");
     d.connect("n_m_lo", "m_lo", "O");
 
     d.add_cell("m_hi", CellKind::Lut6 { init: MUX2_INIT });
-    d.connect("n_leaf2", "m_hi", "I0");
-    d.connect("n_leaf3", "m_hi", "I1");
+    d.connect("n_leaf6", "m_hi", "I0");
+    d.connect("n_leaf7", "m_hi", "I1");
     d.connect("s0", "m_hi", "I2");
     d.connect("n_m_hi", "m_hi", "O");
 
@@ -309,6 +310,88 @@ fn pack_muxf7_muxf8_trees_promotes_2to1_cascade_and_4to1_lut6() {
         let res = eval_datapath(&d, &env);
         assert_eq!((res[&intern("y_cascade")], res[&intern("y_mux4")]), expected);
     }
+}
+
+/// A LUT that already feeds a MUXF7 from the 4:1 pass must not feed a
+/// second one from the 2:1 pass: a MUXF selects only from the LUTs of its
+/// own slice, so the placer could not build it (web corpus, G196).
+#[test]
+fn a_lut_feeds_at_most_one_muxf() {
+    let mut d = Design::new("shared");
+    for p in ["x0", "x1", "s0", "s1"] {
+        d.add_port(p, PortDir::In);
+    }
+    d.add_port("y4", PortDir::Out);
+    d.add_port("y2", PortDir::Out);
+    let inits = [0x6666_6666_6666_6666u64, 0x8888_8888_8888_8888, 0xEEEE_EEEE_EEEE_EEEE, 0x9999_9999_9999_9999, 0x1111_1111_1111_1111];
+    for (k, &init) in inits.iter().enumerate() {
+        let cname = format!("leaf{k}");
+        d.add_cell(&cname, CellKind::Lut6 { init });
+        d.connect("x0", &cname, "I0");
+        d.connect("x1", &cname, "I1");
+        d.connect(&format!("n_leaf{k}"), &cname, "O");
+    }
+    let mut mux4_init = 0u64;
+    for addr in 0..64u64 {
+        mux4_init |= ((addr >> ((addr >> 4) & 3)) & 1) << addr;
+    }
+    d.add_cell("u_mux4", CellKind::Lut6 { init: mux4_init });
+    for k in 0..4 {
+        d.connect(&format!("n_leaf{k}"), "u_mux4", &format!("I{k}"));
+    }
+    d.connect("s0", "u_mux4", "I4");
+    d.connect("s1", "u_mux4", "I5");
+    d.connect("y4", "u_mux4", "O");
+    // The 2:1 mux shares leaf3 with the 4:1 mux.
+    d.add_cell("m2", CellKind::Lut6 { init: MUX2_INIT });
+    d.connect("n_leaf3", "m2", "I0");
+    d.connect("n_leaf4", "m2", "I1");
+    d.connect("s0", "m2", "I2");
+    d.connect("y2", "m2", "O");
+    let eval = |d: &Design| -> Vec<(bool, bool)> {
+        (0..16usize)
+            .map(|mask| {
+                let env: HashMap<_, _> = ["x0", "x1", "s0", "s1"].iter().enumerate().map(|(i, n)| (intern(n), (mask >> i) & 1 != 0)).collect();
+                let res = eval_datapath(d, &env);
+                (res[&intern("y4")], res[&intern("y2")])
+            })
+            .collect()
+    };
+    let before = eval(&d);
+    let st = pack_muxf7_muxf8_trees(&mut d);
+    assert_eq!((st.muxf7_packed, st.muxf8_packed), (2, 1), "the 4:1 mux only");
+    assert_eq!(d.cell("m2").unwrap().attrs.get("PRIM"), None);
+    assert_eq!(eval(&d), before);
+}
+
+/// A 2:1 mux LUT that is a carry bit's propagate stays a LUT: the carry
+/// takes S from the LUT beside it, never from a MUXF (web corpus, G196).
+#[test]
+fn a_carry_propagate_lut_is_not_promoted_to_a_muxf() {
+    let mut d = Design::new("prop");
+    for p in ["x0", "x1", "s0"] {
+        d.add_port(p, PortDir::In);
+    }
+    d.add_port("y", PortDir::Out);
+    for (k, init) in [0x6666_6666_6666_6666u64, 0x8888_8888_8888_8888].into_iter().enumerate() {
+        let cname = format!("leaf{k}");
+        d.add_cell(&cname, CellKind::Lut6 { init });
+        d.connect("x0", &cname, "I0");
+        d.connect("x1", &cname, "I1");
+        d.connect(&format!("n_leaf{k}"), &cname, "O");
+    }
+    d.add_cell("prop", CellKind::Lut6 { init: MUX2_INIT });
+    d.connect("n_leaf0", "prop", "I0");
+    d.connect("n_leaf1", "prop", "I1");
+    d.connect("s0", "prop", "I2");
+    d.connect("n_prop", "prop", "O");
+    d.add_cell("c4", CellKind::Carry4);
+    d.connect("n_prop", "c4", "S0");
+    d.connect("x0", "c4", "DI0");
+    d.connect("y", "c4", "O0");
+    let st = pack_muxf7_muxf8_trees(&mut d);
+    assert_eq!((st.muxf7_packed, st.muxf8_packed), (0, 0));
+    assert_eq!(d.cell("prop").unwrap().attrs.get("PRIM"), None);
 }
 
 #[test]

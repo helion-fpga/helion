@@ -605,6 +605,21 @@ impl Design {
             }
         }
 
+        // A carry bit takes its propagate (S) from the LUT beside it in the
+        // slice, never from a MUXF: a LUT that drives one stays a LUT (web
+        // corpus, G196: `carry ... S0 net ... is not driven by a LUT`).
+        let s_pins = [intern("S0"), intern("S1"), intern("S2"), intern("S3")];
+        let carry_s: HashSet<Spur> = self
+            .nets
+            .iter()
+            .filter(|net| {
+                net.endpoints.iter().any(|ep| {
+                    s_pins.contains(&ep.pin) && self.cell_ix.get(&ep.cell).is_some_and(|&ci| matches!(self.cells[ci].kind, CellKind::Carry4))
+                })
+            })
+            .map(|net| net.name)
+            .collect();
+
         let mut mux4_replacements: Vec<(usize, Spur, [Spur; 4], Spur, Spur)> = Vec::new();
         for (ci, c) in self.cells.iter().enumerate() {
             if c.attrs.flag("DONT_TOUCH") || c.attrs.get("PRIM").is_some() {
@@ -616,6 +631,9 @@ impl Design {
             let Some(out_net) = lut_out[ci] else {
                 continue;
             };
+            if carry_s.contains(&out_net) {
+                continue;
+            }
             let (compact_init, active_nets) = compact_lut_active(init, &lut_ins[ci]);
             if let Some((d_nets, sel0, sel1)) = classify_mux4_lut(compact_init, &active_nets) {
                 if d_nets.iter().all(|dn| net_lut_drv.contains_key(dn)) {
@@ -774,7 +792,7 @@ impl Design {
                 // input must stay a LUT, or that mux would end up reading
                 // a MUXF output (pass 1 trees, or level 0 trees at
                 // level 1).
-                if cur_out[ci].is_some_and(|o| muxf_fed.contains(&o)) {
+                if cur_out[ci].is_some_and(|o| muxf_fed.contains(&o) || carry_s.contains(&o)) {
                     continue;
                 }
                 let p0 = self.cells[c0].attrs.get("PRIM");
@@ -799,9 +817,14 @@ impl Design {
                 *use_count.entry(*in0).or_default() += 1;
                 *use_count.entry(*in1).or_default() += 1;
             }
+            // The same holds for a driver that already feeds a MUXF from
+            // pass 1 or level 0 (web corpus: `a LUT can only drive the MUXF
+            // in its own slice` at place).
             promotions.retain(|(_, in0, in1, _, _, _)| {
                 use_count.get(in0).copied().unwrap_or(0) == 1
                     && use_count.get(in1).copied().unwrap_or(0) == 1
+                    && !muxf_fed.contains(in0)
+                    && !muxf_fed.contains(in1)
             });
             promotions.sort_by_key(|p| p.0);
 
