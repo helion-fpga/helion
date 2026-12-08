@@ -26,11 +26,25 @@ pub fn translate_full(
     src: &str,
     top: Option<&str>,
 ) -> Result<(String, Vec<(String, String)>), String> {
-    let units = parse::parse(src)?;
-    let mut e = elab::Elab::new();
-    e.load(units)?;
-    let t = e.pick_top(top)?;
-    e.elab_top(&t)?;
-    let sv = e.emit_sv()?;
-    Ok((sv, e.renames))
+    // An array is tried as a memory first. When it is used in a way a memory
+    // cannot be (read whole, reset, written in part), the elaborator names it
+    // and the translation runs again with that array kept as registers.
+    let mut deny = std::collections::HashSet::new();
+    loop {
+        let mut e = elab::Elab::new();
+        e.mem_deny = deny.clone();
+        let r = parse::parse(src).and_then(|units| {
+            e.load(units)?;
+            let t = e.pick_top(top)?;
+            e.elab_top(&t)?;
+            e.emit_sv()
+        });
+        match r {
+            Ok(sv) => return Ok((sv, e.renames)),
+            Err(m) => match m.split('\u{1}').nth(1) {
+                Some(name) if deny.insert(name.to_string()) => {}
+                _ => return Err(m.replace('\u{1}', "`")),
+            },
+        }
+    }
 }

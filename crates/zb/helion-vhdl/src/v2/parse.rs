@@ -622,7 +622,19 @@ impl P {
             self.expect_sym(":")?;
             let ty = self.subind()?;
             let val = if self.eat_sym(":=") {
-                Some(self.expr()?)
+                let mut v = self.expr()?;
+                if self.kw("when") {
+                    let mut arms = Vec::new();
+                    while self.eat_kw("when") {
+                        let c = self.expr()?;
+                        self.expect_kw("else")?;
+                        arms.push((v, Some(c)));
+                        v = self.expr()?;
+                    }
+                    arms.push((v, None));
+                    v = Expr::When(arms);
+                }
+                Some(v)
             } else {
                 None
             };

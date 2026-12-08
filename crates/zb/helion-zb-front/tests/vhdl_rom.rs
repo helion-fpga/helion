@@ -131,7 +131,7 @@ library ieee;
 use ieee.std_logic_1164.all;
 use ieee.numeric_std.all;
 entity h is
-  port (clk : in std_logic; we : in std_logic; wa, ra : in unsigned(5 downto 0);
+  port (clk : in std_logic; we, clr : in std_logic; wa, ra : in unsigned(5 downto 0);
         d : in signed(15 downto 0); q : out signed(15 downto 0));
 end entity;
 architecture rtl of h is
@@ -141,6 +141,8 @@ begin
   process (clk) begin
     if rising_edge(clk) then
       if we = '1' then hidden(to_integer(wa)) <= d; end if;
+      -- Cleared whole, so it is registers, not a memory (see vhdl_ram.rs).
+      if clr = '1' then hidden <= (others => (others => '0')); end if;
       q <= hidden(to_integer(ra));
     end if;
   end process;

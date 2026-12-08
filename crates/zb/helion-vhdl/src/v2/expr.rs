@@ -13,6 +13,8 @@ use super::elab::*;
 pub enum LBase {
     Net(u32),
     Var(u32),
+    /// One element of a memory net, picked by a runtime index from 0.
+    Mem(u32, N),
 }
 
 #[derive(Clone, Debug)]
@@ -113,6 +115,17 @@ impl Elab {
                 let v = self.eval(x, Some(&ty), line)?;
                 let ty2 = self.constrain_from(&ty, &v, line)?;
                 self.convert(v, &ty2, line)
+            }
+            Expr::When(arms) => {
+                for (v, c) in arms {
+                    let Some(c) = c else { return self.eval(v, want, line) };
+                    let cv = self.eval(c, Some(&Ty::Bool), line)?;
+                    let b = self.val_to_int(&cv).ok_or_else(|| format!("line {line}: the condition of a constant's value is not static"))?;
+                    if b != 0 {
+                        return self.eval(v, want, line);
+                    }
+                }
+                err(line, "a conditional value needs a final `else`")
             }
             Expr::Open => err(line, "`open` used as a value"),
             Expr::Null => err(line, "`null` used as a value"),
@@ -407,42 +420,28 @@ impl Elab {
                         n,
                     });
                 }
-                // Named association.
-                let r = match a.idx {
-                    Some(r) => r,
-                    None => {
-                        let mut lo = i64::MAX;
-                        let mut hi = i64::MIN;
-                        for e in elems {
-                            for ch in &e.choices {
-                                match ch {
-                                    Choice::Others => {
-                                        return err(
-                                            line,
-                                            "`others` in an aggregate whose bounds are unknown",
-                                        );
-                                    }
-                                    Choice::Expr(x) => {
-                                        let v = self.eval_static(x, Some(&a.idx_ty), line)?;
-                                        let i = self.val_to_int(&v).ok_or_else(|| {
-                                            format!("line {line}: aggregate choice is not static")
-                                        })?;
-                                        lo = lo.min(i);
-                                        hi = hi.max(i);
-                                    }
-                                    Choice::Range(rg) => {
-                                        let (ir, _) = self.eval_range(rg, line)?;
-                                        lo = lo.min(ir.lo());
-                                        hi = hi.max(ir.hi());
-                                    }
-                                }
-                            }
-                        }
-                        IdxRange {
-                            left: lo,
-                            right: hi,
-                            down: false,
-                        }
+                // Named association. Without `others` the choices give the
+                // bounds, not the context: `a & (1 downto 0 => '0')` is two
+                // bits whatever the target is (every HLS AXI adapter).
+                let mut span: Option<(i64, i64)> = Some((i64::MAX, i64::MIN));
+                for ch in elems.iter().flat_map(|e| &e.choices) {
+                    let one = match ch {
+                        Choice::Others => None,
+                        Choice::Expr(x) => self.eval_static(x, Some(&a.idx_ty), line).ok().and_then(|v| self.val_to_int(&v)).map(|i| (i, i)),
+                        Choice::Range(rg) => self.eval_range(rg, line).ok().map(|(ir, _)| (ir.lo(), ir.hi())),
+                    };
+                    span = span.zip(one).map(|((lo, hi), (a, b))| (lo.min(a), hi.max(b)));
+                }
+                let r = match (a.idx, span) {
+                    (Some(r), Some((lo, hi))) if (lo, hi) != (r.lo(), r.hi()) => IdxRange {
+                        left: if r.down { hi } else { lo },
+                        right: if r.down { lo } else { hi },
+                        down: r.down,
+                    },
+                    (Some(r), _) => r,
+                    (None, Some((lo, hi))) => IdxRange { left: lo, right: hi, down: false },
+                    (None, None) => {
+                        return err(line, "an aggregate with `others` or a choice that is not static needs known bounds");
                     }
                 };
                 let n_el = r.len() as usize;
@@ -663,7 +662,11 @@ impl Elab {
                 .ok_or_else(|| format!("line {line}: procedure used as a function")),
             Some(Sym::Unsupported(w)) => err(line, format!("{w} is not supported")),
             None | Some(Sym::Pkg) => {
-                let f = fname.ok_or_else(|| format!("line {line}: bad call"))?;
+                // `a(i)(j)`: the prefix is itself an indexed name or a call.
+                let Some(f) = fname else {
+                    let v = self.eval_name(p, None, line)?;
+                    return self.index_val(v, args, line);
+                };
                 match self.builtin(&f, args, want, line)? {
                     Some(v) => Ok(v),
                     None => err(line, format!("unknown function `{f}`")),
@@ -714,7 +717,24 @@ impl Elab {
         // anything else a balanced mux tree (G97, G99).
         if let (Ty::Int { lo, .. }, Val::B { n: ix, .. }) = (iv.ty(), &iv) {
             if lo >= 0 && r.lo() == 0 {
-                let x = self.dag.index(n, *ix, ew, !r.down);
+                let mut x = self.dag.index(n, *ix, ew, !r.down);
+                // A shared variable is read after its writes in the same
+                // process run: forward them (write-first when the read follows).
+                if let Op::Read(net) = *self.dag.op(n) {
+                    if self.shared.contains(&net) {
+                        for (wn, wi, wd, we, lo) in self.px.last().map(|p| p.st.memw.clone()).unwrap_or_default() {
+                            if wn == net {
+                                let aw = self.dag.w(*ix).max(self.dag.w(wi));
+                                let (p, q) = (self.dag.zext(*ix, aw), self.dag.zext(wi, aw));
+                                let same = self.dag.eq(p, q);
+                                let hit = self.dag.and(we, same);
+                                let ww = self.dag.w(wd);
+                                let new = self.insert(x, &Off::Static(lo), wd, ww);
+                                x = self.dag.mux(hit, new, x);
+                            }
+                        }
+                    }
+                }
                 return Ok(Val::B { ty: a.elem.clone(), n: x });
             }
         }
@@ -1743,7 +1763,9 @@ impl Elab {
             return self.int_arith(op, a, b, line);
         }
         // Vector arithmetic.
-        let vec_side = if matches!(ta, Ty::Arr(_)) { &a } else { &b };
+        // The numeric one of two vectors: `cnt + ("" & carry)` is unsigned
+        // arithmetic, the literal's vector taking the type of `cnt`.
+        let vec_side = if matches!(ta, Ty::Arr(_)) && (self.num_of(&a).is_some() || !matches!(tb, Ty::Arr(_))) { &a } else { &b };
         let (_, signed) = self.num_of(vec_side).ok_or_else(|| {
             format!("line {line}: arithmetic on {} (use numeric_std unsigned/signed, or std_logic_unsigned)", vec_side.ty().name())
         })?;
@@ -1767,10 +1789,8 @@ impl Elab {
                     ty: Ty::Logic | Ty::Bit,
                     n,
                 } => Ok((*n, false, false)),
-                Val::B { ty: Ty::Arr(_), .. } => {
-                    let (n, s) = el
-                        .num_of(v)
-                        .ok_or_else(|| format!("line {line}: arithmetic on {}", v.ty().name()))?;
+                Val::B { ty: Ty::Arr(_), n } => {
+                    let (n, s) = el.num_of(v).unwrap_or((*n, signed));
                     Ok((n, s, false))
                 }
                 _ => err(line, format!("arithmetic on {}", v.ty().name())),
@@ -1913,6 +1933,10 @@ impl Elab {
                 None => err(line, "integer overflow in constant expression"),
             };
         }
+        // A constant's range is its value, whatever its type says: `n * WIDTH`
+        // with `WIDTH : integer` stays non-negative when `n` is.
+        let (al, ah) = self.val_to_int(&a).map_or((al, ah), |v| (v, v));
+        let (bl, bh) = self.val_to_int(&b).map_or((bl, bh), |v| (v, v));
         let lim = 1i128 << 62;
         let (rlo, rhi): (i128, i128) = match op {
             BinOp::Add => (al as i128 + bl as i128, ah as i128 + bh as i128),
@@ -2699,6 +2723,16 @@ impl Elab {
                         off: add_off(b.off, p * ew),
                         ty: a.elem.clone(),
                     });
+                }
+                // A whole element of a signal array written by a runtime index
+                // in a clocked process is a memory write port (G188).
+                if let (LBase::Net(net), Off::Static(0), Ty::Int { lo, .. }, Val::B { n: ix, .. }) = (&b.base, &b.off, iv.ty(), &iv) {
+                    let whole = b.ty.width()? == self.nets[*net as usize].w;
+                    let clocked = self.px.last().is_some_and(|p| matches!(p.kind, PxKind::Clocked));
+                    if lo >= 0 && r.lo() == 0 && whole && clocked && !self.mem_deny.contains(&self.nets[*net as usize].name) {
+                        self.mem_shape.insert(*net, (ew, !r.down));
+                        return Ok(LVal { base: LBase::Mem(*net, *ix), off: Off::Static(0), ty: a.elem.clone() });
+                    }
                 }
                 let cands = self.index_candidates(&iv, &r);
                 let mut alts: Vec<(N, u32)> = Vec::new();

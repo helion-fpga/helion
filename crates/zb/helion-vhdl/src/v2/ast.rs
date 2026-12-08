@@ -16,6 +16,9 @@ pub enum Expr {
     Bin(BinOp, Box<Expr>, Box<Expr>),
     Un(UnOp, Box<Expr>),
     Qual(Box<Name>, Box<Expr>),
+    /// `a when c else b` as a constant's value (VHDL-2019; HLS output uses
+    /// it): values with their conditions, the last without one.
+    When(Vec<(Expr, Option<Expr>)>),
     Open,
     Null,
 }

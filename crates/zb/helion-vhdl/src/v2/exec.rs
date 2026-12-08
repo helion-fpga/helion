@@ -399,6 +399,16 @@ impl Elab {
             drv_a = std::mem::take(&mut px.driven);
         }
         self.exec_seqs(body)?;
+        if let Some(&(net, ..)) = s_a.as_ref().and_then(|s| s.memw.first()) {
+            return Err(self.not_a_memory(net)); // written by the asynchronous reset
+        }
+        for (net, idx, data, mut en, lo) in self.px.last().unwrap().st.memw.clone() {
+            if let Some((sig, high)) = arst {
+                let idle = if high { self.dag.not(sig) } else { sig };
+                en = self.dag.and(en, idle);
+            }
+            self.mem_ports.push(MemPort { net, clk: cn, idx, data, en, lo });
+        }
         let px = self.px.last_mut().unwrap();
         let s_c = px.st.clone();
         let drv_c = std::mem::take(&mut px.driven);
@@ -679,7 +689,12 @@ impl Elab {
             }
             let lv = self.lval(target, line)?;
             match (&lv.base, sig) {
-                (LBase::Net(_), false) => return err(line, "`:=` assigns a signal (use `<=`)"),
+                (LBase::Net(n), false) if self.shared.contains(n) => {
+                    return err(line, format!("shared variable `{}` is supported only as a memory: one element written by a runtime index in a clocked process", self.nets[*n as usize].name));
+                }
+                (LBase::Net(n) | LBase::Mem(n, _), s) if s == self.shared.contains(n) => {
+                    return err(line, if s { "`<=` assigns a variable (use `:=`)" } else { "`:=` assigns a signal (use `<=`)" });
+                }
                 (LBase::Var(_), true) => return err(line, "`<=` assigns a variable (use `:=`)"),
                 _ => {}
             }
@@ -761,7 +776,7 @@ impl Elab {
         }
     }
 
-    fn insert(&mut self, old: N, off: &Off, v: N, w: u32) -> N {
+    pub(super) fn insert(&mut self, old: N, off: &Off, v: N, w: u32) -> N {
         let total = self.dag.w(old);
         match off {
             Off::Static(o) => {
@@ -838,6 +853,17 @@ impl Elab {
                 let new = self.dag.mux(dead, old, new);
                 self.px.last_mut().unwrap().st.vars[slot as usize] = new;
             }
+            LBase::Mem(net, idx) => {
+                // A whole element, or a static part of one (a byte lane).
+                let (Off::Static(lo), Some(ew)) = (&lv.off, self.mem_shape.get(&net).map(|s| s.0)) else {
+                    return Err(self.not_a_memory(net));
+                };
+                if lo + w > ew {
+                    return Err(self.not_a_memory(net));
+                }
+                let en = self.dag.not(dead);
+                self.px.last_mut().unwrap().st.memw.push((net, idx, v, en, *lo));
+            }
             LBase::Net(net) => {
                 let old = match self.px.last().unwrap().st.pend.get(&net) {
                     Some(&x) => x,
@@ -901,10 +927,30 @@ impl Elab {
             (Some(x), None) => Some(x),
             (None, y) => y,
         };
+        // Memory writes: those before the branch are shared, the rest
+        // happen only on their own side.
+        let k = a.memw.iter().zip(&b.memw).take_while(|(x, y)| x == y).count();
+        let mut memw = a.memw[..k].to_vec();
+        let nc = self.dag.not(c);
+        let (ra, rb) = (&a.memw[k..], &b.memw[k..]);
+        if ra.len() == rb.len() && ra.iter().zip(rb).all(|(x, y)| (x.0, x.1, x.4, self.dag.w(x.2)) == (y.0, y.1, y.4, self.dag.w(y.2))) {
+            // Both sides write the same elements: one write port with a data
+            // mux, so the write enable does not wait for the condition.
+            for (x, y) in ra.iter().zip(rb) {
+                memw.push((x.0, x.1, self.dag.mux(c, x.2, y.2), self.dag.mux(c, x.3, y.3), x.4));
+            }
+        } else {
+            for (side, on) in [(ra, c), (rb, nc)] {
+                for &(n, i, d, e, lo) in side {
+                    memw.push((n, i, d, self.dag.and(e, on), lo));
+                }
+            }
+        }
         Ok(St {
             fresh: Fresh::default(),
             vars,
             pend,
+            memw,
             ret,
             retv,
             brk,
@@ -1214,6 +1260,23 @@ impl Elab {
                     format!("line {line}: return with a value outside a function")
                 })?;
             let v = self.eval(e, Some(&rt), line)?;
+            if let Val::S(s) = &v {
+                // A string result (HLS: a memory style picked from a generic) is
+                // not hardware: the return that runs must be known now.
+                match self.dag.as_const(g).map(|c| c[0]) {
+                    Some(true) => {
+                        let slot = self.ret_strs.last_mut().unwrap();
+                        if slot.is_none() {
+                            *slot = Some(s.clone());
+                        }
+                        let t = self.dag.bit(true);
+                        self.px.last_mut().unwrap().st.ret = t;
+                    }
+                    Some(false) => {}
+                    None => return err(line, "a function that returns a string must not choose it from a signal"),
+                }
+                return Ok(());
+            }
             let rt2 = self.constrain_from(&rt, &v, line)?;
             let v = self.convert(v, &rt2, line)?;
             let n = bits_n(&v, line)?;
@@ -1521,6 +1584,7 @@ impl Elab {
         self.call_depth += 1;
         self.ret_tys.push(rty.clone().unwrap_or(Ty::Bool));
         self.ret_vtys.push(None);
+        self.ret_strs.push(None);
         let mut copy_out: Vec<(LVal, u32)> = Vec::new();
         let res = (|| -> R<Option<Val>> {
             for (k, pa) in pas.into_iter().enumerate() {
@@ -1546,6 +1610,9 @@ impl Elab {
             }
             self.elab_decls(&sub.sp.decls)?;
             self.exec_seqs(&body)?;
+            if let Some(s) = self.ret_strs.last_mut().unwrap().take() {
+                return Ok(Some(Val::S(s)));
+            }
             if is_func {
                 let retv = self.px.last().unwrap().st.retv.ok_or_else(|| {
                     format!("line {line}: function `{name}` ends without returning a value")
@@ -1568,6 +1635,7 @@ impl Elab {
         self.call_depth -= 1;
         self.ret_tys.pop();
         self.ret_vtys.pop();
+        self.ret_strs.pop();
         let px = self.px.last_mut().unwrap();
         px.st.ret = saved.0;
         px.st.retv = saved.1;

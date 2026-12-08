@@ -675,6 +675,14 @@ impl Dag {
     /// Signed less-than via MSB flip.
     pub fn slt(&mut self, a: N, b: N) -> N {
         let w = self.w(a);
+        // `x < 0` is the sign bit and `-1 < x` its inverse: no compare chain.
+        if self.as_const(b).is_some_and(|c| c.iter().all(|&v| !v)) {
+            return self.slice(a, w - 1, 1);
+        }
+        if self.as_const(a).is_some_and(|c| c.iter().all(|&v| v)) {
+            let s = self.slice(b, w - 1, 1);
+            return self.not(s);
+        }
         let m = {
             let mut bits = vec![false; w as usize];
             bits[w as usize - 1] = true;
@@ -912,7 +920,7 @@ impl Dag {
 
     /// Rebuild `n` with every `Index` that is not a ROM, or reads a ROM in
     /// `many`, turned into its mux tree (memoized).
-    pub fn lower_index(&mut self, n: N, many: &HashSet<N>, memo: &mut HashMap<N, N>) -> N {
+    pub fn lower_index(&mut self, n: N, many: &HashSet<N>, mems: &HashSet<u32>, memo: &mut HashMap<N, N>) -> N {
         let mut stack: Vec<(N, bool)> = vec![(n, false)];
         while let Some((x, done)) = stack.pop() {
             if memo.contains_key(&x) {
@@ -927,7 +935,8 @@ impl Dag {
             let nk: Vec<N> = kids.iter().map(|k| memo[k]).collect();
             let mut r = if nk == kids { x } else { self.rebuild(x, &nk) };
             if let Op::Index(b, i, rev) = *self.op(r) {
-                if self.as_const(b).is_none() || self.w(b) / self.w(r) <= ROM_MIN_ELEMS || many.contains(&b) {
+                let ram = matches!(self.op(b), Op::Read(net) if mems.contains(net));
+                if !ram && (self.as_const(b).is_none() || self.w(b) / self.w(r) <= ROM_MIN_ELEMS || many.contains(&b)) {
                     let w = self.w(r);
                     r = self.index_mux(b, i, w, rev);
                 }

@@ -395,6 +395,8 @@ pub struct St {
     pub fresh: Fresh,
     pub vars: Vec<N>,
     pub pend: BTreeMap<u32, N>,
+    /// Memory writes of this run, in order: (net, index, data, enable).
+    pub memw: Vec<(u32, N, N, N, u32)>,
     pub ret: N,
     pub retv: Option<N>,
     pub brk: N,
@@ -433,6 +435,8 @@ pub struct Elab {
     pub ret_tys: Vec<Ty>,
     /// Constrained type of the first value returned by each active call.
     pub ret_vtys: Vec<Option<Ty>>,
+    /// The string a function being run has returned, if it returns one.
+    pub ret_strs: Vec<Option<String>>,
     /// (VHDL name, SV name) for top-level names that are SV keywords.
     pub renames: Vec<(String, String)>,
     /// Top-level inout ports (G172), by pad net: the nets that collect the
@@ -446,6 +450,27 @@ pub struct Elab {
     /// (file name, its lines, next line) and the text left in each `line`.
     pub tio_files: Vec<(String, Vec<String>, usize)>,
     pub tio_lines: Vec<String>,
+    /// Signal arrays that must stay registers (see `translate_full`).
+    pub mem_deny: std::collections::HashSet<String>,
+    /// Element width and index direction of each net written as a memory.
+    pub mem_shape: HashMap<u32, (u32, bool)>,
+    pub mem_ports: Vec<MemPort>,
+    /// Nets declared as `shared variable`.
+    pub shared: std::collections::HashSet<u32>,
+}
+
+/// One write port of a memory net: on `clk`'s rising edge, when `en`,
+/// element `idx` takes `data`.
+#[derive(Clone, Debug)]
+pub struct MemPort {
+    pub net: u32,
+    pub clk: N,
+    pub idx: N,
+    pub data: N,
+    pub en: N,
+    /// First bit of the element `data` goes to: a byte lane when `data`
+    /// is narrower than the element.
+    pub lo: u32,
 }
 
 /// A device primitive instance (ODDR, PLLE2_BASE, ...): emitted as an SV
@@ -474,10 +499,26 @@ fn prim_outputs(module: &str) -> Option<&'static [&'static str]> {
         "ODDR" => &["Q"],
         "IDDR" => &["Q1", "Q2"],
         "BUFG" | "BUFGCE" => &["O"],
+        // Plain cells helion_sv models itself (its `UNISIM` list).
+        "IBUF" | "IBUFG" | "OBUF" | "BUFH" | "INV" | "MUXF7" | "MUXF8" | "MUXCY" | "XORCY" | "LUT1" | "LUT2" | "LUT3" | "LUT4" | "LUT5" | "LUT6" => &["O"],
+        "FDRE" | "FDSE" | "FDCE" | "FDPE" => &["Q"],
+        "GND" => &["G"],
+        "VCC" => &["P"],
         "PLLE2_BASE" | "PLLE2_ADV" => PLL,
         "MMCME2_BASE" | "MMCME2_ADV" => MMCM,
-        _ => return None,
+        _ => return GENERATED.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(m, _)| *m == module).map(|(_, o)| *o),
     })
+}
+
+/// Modules generated outside the VHDL sources (IP built from an `.xci`):
+/// (module name, its output ports), in upper case as instances are written.
+static GENERATED: std::sync::Mutex<Vec<(&'static str, &'static [&'static str])>> = std::sync::Mutex::new(Vec::new());
+
+/// Announce a generated module so VHDL can instantiate it. The names live
+/// for the process: one build announces a handful.
+pub fn register_module(name: &str, outputs: &[String]) {
+    let outs: Vec<&'static str> = outputs.iter().map(|o| &*o.to_ascii_uppercase().leak()).collect();
+    GENERATED.lock().unwrap_or_else(|e| e.into_inner()).push((name.to_ascii_uppercase().leak(), outs.leak()));
 }
 
 pub fn err<X>(line: Line, msg: impl AsRef<str>) -> R<X> {
@@ -485,6 +526,11 @@ pub fn err<X>(line: Line, msg: impl AsRef<str>) -> R<X> {
 }
 
 impl Elab {
+    /// The error that makes `translate_full` retry with `net` kept as registers.
+    pub fn not_a_memory(&self, net: u32) -> String {
+        format!("\u{1}{}\u{1}", self.nets[net as usize].name)
+    }
+
     pub fn new() -> Self {
         let mut e = Elab {
             dag: Dag::default(),
@@ -503,11 +549,16 @@ impl Elab {
             prefix: String::new(),
             ret_tys: Vec::new(),
             ret_vtys: Vec::new(),
+            ret_strs: Vec::new(),
             renames: Vec::new(),
             inout: HashMap::new(),
             prims: Vec::new(),
             tio_files: Vec::new(),
             tio_lines: Vec::new(),
+            mem_deny: Default::default(),
+            mem_shape: HashMap::new(),
+            mem_ports: Vec::new(),
+            shared: Default::default(),
         };
         e.std_env();
         e
@@ -765,6 +816,7 @@ impl Elab {
                 fresh: Fresh::default(),
                 vars: Vec::new(),
                 pend: BTreeMap::new(),
+                memw: Vec::new(),
                 ret: z,
                 retv: None,
                 brk: z,
@@ -1164,8 +1216,13 @@ impl Elab {
                 line,
             } => {
                 if *shared {
+                    // A shared variable is a net that `:=` writes; it is
+                    // accepted only as a memory (what HLS RAM templates are).
+                    self.elab_decl(&Decl::Signal { names: names.clone(), ty: ty.clone(), init: init.clone(), line: line.clone() })?;
                     for (n, _) in names {
-                        self.declare(n, Sym::Unsupported(format!("shared variable {n}")));
+                        if let Some(Sym::Sig(s)) = self.lookup(n).cloned() {
+                            self.shared.insert(s.net);
+                        }
                     }
                     return Ok(());
                 }
@@ -1822,6 +1879,8 @@ impl Elab {
         // Pre-evaluate input actuals and output lvalues in the parent scope.
         enum Act {
             In(Option<Name>, Val),
+            /// `(others => '0')`: its width is the port's, known in the entity.
+            Fill(Expr),
             Out(Option<Name>, super::expr::LVal),
             /// The pad net of a top-level inout port, passed down whole.
             InOut(u32),
@@ -1839,6 +1898,12 @@ impl Elab {
                     }
                     match p.mode {
                         Mode::In => {
+                            if let Expr::Agg(el) = e {
+                                if matches!(&el[..], [x] if matches!(x.choices[..], [Choice::Others]) && matches!(x.val, Expr::Char(_))) {
+                                    v.push(Act::Fill(e.clone()));
+                                    continue;
+                                }
+                            }
                             let val = self
                                 .eval_static(e, None, line)
                                 .map_err(|er| format!("{er} (port `{orig}` of `{label}`)"))?;
@@ -1990,6 +2055,13 @@ impl Elab {
                                 }
                             } else {
                                 for a in list {
+                                    if let Act::Fill(e) = a {
+                                        let v = self.eval_static(&e, Some(&t), line)?;
+                                        if let Val::B { n: vn, .. } = self.convert(v, &t, line)? {
+                                            self.add_driver(net, 0, w, DrvSrc::Comb(vn), line);
+                                        }
+                                        continue;
+                                    }
                                     let Act::In(sub, v) = a else { continue };
                                     match sub {
                                         None => {

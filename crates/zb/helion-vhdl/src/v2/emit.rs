@@ -353,6 +353,9 @@ impl Elab {
             if self.is_top_input(i) {
                 continue;
             }
+            if self.mem_shape.contains_key(&i) && self.mem_ports.iter().any(|p| p.net == i) {
+                continue; // a memory: its contents are not a constant
+            }
             if net.drivers.is_empty() {
                 rep.insert(i, u32::MAX); // constant: filled below
                 continue;
@@ -444,9 +447,18 @@ impl Elab {
                 }),
                 None => None,
             };
+            // A reset tied off where the entity is instanced (`reset => '0'`) is no reset.
+            let arst = arst.filter(|a| self.dag.as_const(a.sig).is_none_or(|b| b[0] == a.active_high));
             self.regs[ri].d = d;
             self.regs[ri].clk = clk;
             self.regs[ri].arst = arst;
+        }
+        for pi in 0..self.mem_ports.len() {
+            let p = self.mem_ports[pi].clone();
+            self.mem_ports[pi].clk = self.dag.subst(p.clk, &mut f, &mut memo);
+            self.mem_ports[pi].idx = self.dag.subst(p.idx, &mut f, &mut memo);
+            self.mem_ports[pi].data = self.dag.subst(p.data, &mut f, &mut memo);
+            self.mem_ports[pi].en = self.dag.subst(p.en, &mut f, &mut memo);
         }
         Ok(())
     }
@@ -464,22 +476,34 @@ impl Elab {
             }
         }
         let many: HashSet<N> = addrs.into_iter().filter(|(_, a)| a.len() > 2).map(|(b, _)| b).collect();
+        let mems: HashSet<u32> = self.mem_ports.iter().map(|p| p.net).collect();
         let mut memo = HashMap::new();
         for ni in 0..self.nets.len() {
             for di in 0..self.nets[ni].drivers.len() {
                 if let DrvSrc::Comb(n) = self.nets[ni].drivers[di].src {
-                    let m = self.dag.lower_index(n, &many, &mut memo);
+                    let m = self.dag.lower_index(n, &many, &mems, &mut memo);
                     self.nets[ni].drivers[di].src = DrvSrc::Comb(m);
                 }
             }
         }
         for ri in 0..self.regs.len() {
-            let d = self.dag.lower_index(self.regs[ri].d, &many, &mut memo);
+            let d = self.dag.lower_index(self.regs[ri].d, &many, &mems, &mut memo);
             self.regs[ri].d = d;
+        }
+        for pi in 0..self.mem_ports.len() {
+            let p = self.mem_ports[pi].clone();
+            self.mem_ports[pi].idx = self.dag.lower_index(p.idx, &many, &mems, &mut memo);
+            self.mem_ports[pi].data = self.dag.lower_index(p.data, &many, &mems, &mut memo);
+            self.mem_ports[pi].en = self.dag.lower_index(p.en, &many, &mems, &mut memo);
         }
     }
 
     pub fn emit_sv(&mut self) -> R<String> {
+        // A memory net has write ports and nothing else driving it.
+        let mems: HashSet<u32> = self.mem_ports.iter().map(|p| p.net).collect();
+        if let Some(&net) = mems.iter().find(|n| !self.nets[**n as usize].drivers.is_empty()) {
+            return Err(self.not_a_memory(net));
+        }
         self.check_drivers()?;
         self.forward_aliases()?;
         self.lower_index();
@@ -532,6 +556,9 @@ impl Elab {
                 if !nets_r.insert(net) {
                     continue;
                 }
+                for p in self.mem_ports.iter().filter(|p| p.net == net) {
+                    node_stack.extend([p.clk, p.idx, p.data, p.en]);
+                }
                 for d in &self.nets[net as usize].drivers {
                     match d.src {
                         DrvSrc::Comb(n) => node_stack.push(n),
@@ -551,6 +578,27 @@ impl Elab {
                 continue;
             }
             break;
+        }
+
+        // A memory is only ever read one element at a time.
+        let mem_read = |dag: &Dag, n: N| match dag.op(n) {
+            Op::Read(net) if mems.contains(net) => Some(*net),
+            _ => None,
+        };
+        let mut whole: Vec<N> = Vec::new();
+        for &x in &nodes_r {
+            let index = matches!(self.dag.op(x), Op::Index(..));
+            whole.extend(self.dag.kids(x).into_iter().enumerate().filter(|&(i, _)| !(index && i == 0)).map(|(_, k)| k));
+        }
+        for &ni in &nets_r {
+            whole.extend(self.nets[ni as usize].drivers.iter().filter_map(|d| match d.src {
+                DrvSrc::Comb(n) => Some(n),
+                DrvSrc::Reg(r) => Some(self.regs[r as usize].d),
+            }));
+        }
+        whole.extend(self.mem_ports.iter().flat_map(|p| [p.idx, p.data, p.en]));
+        if let Some(net) = whole.iter().find_map(|&n| mem_read(&self.dag, n)) {
+            return Err(self.not_a_memory(net));
         }
 
         // SV names.
@@ -605,10 +653,21 @@ impl Elab {
             net_name.insert(ni, format!("hv_n{ni}"));
         }
 
+        // A port driven entirely by one register is read as that register:
+        // `q <= en ? mem[a] : q` must hold the register, not the port wire,
+        // for helion-sv to see the RAM's read register (and a clock enable).
+        let mut read_name = net_name.clone();
+        for &ni in &nets_r {
+            if let [Drv { lo: 0, w, src: DrvSrc::Reg(r), .. }] = self.nets[ni as usize].drivers.as_slice() {
+                if *w == self.nets[ni as usize].w {
+                    read_name.insert(ni, format!("hv_r{r}"));
+                }
+            }
+        }
         let opnd = |dag: &Dag, n: N| -> String {
             match dag.op(n) {
                 Op::Const(b) => lit(b),
-                Op::Read(net) => net_name[net].clone(),
+                Op::Read(net) => read_name[net].clone(),
                 _ => format!("hv_t{n}"),
             }
         };
@@ -638,6 +697,24 @@ impl Elab {
             }
             let w = self.nets[ni as usize].w;
             if w == 0 {
+                continue;
+            }
+            if mems.contains(&ni) {
+                let (ew, rev) = self.mem_shape[&ni];
+                let depth = w / ew;
+                let bits = &self.nets[ni as usize].init;
+                let init = if bits.iter().any(|&b| b) {
+                    let el: Vec<String> = (0..depth)
+                        .map(|k| {
+                            let p = (if rev { depth - 1 - k } else { k } * ew) as usize;
+                            lit(&bits[p..p + ew as usize])
+                        })
+                        .collect();
+                    format!(" = '{{{}}}", el.join(", "))
+                } else {
+                    String::new()
+                };
+                writeln!(v, "  reg {}{name} [0:{}]{init}; // {}", range(ew), depth - 1, self.nets[ni as usize].name).unwrap();
                 continue;
             }
             writeln!(
@@ -697,7 +774,7 @@ impl Elab {
         let mut roms: Vec<N> = Vec::new();
         for &n in &order {
             if let Op::Index(b, _, rev) = *self.dag.op(n) {
-                if roms.contains(&b) {
+                if roms.contains(&b) || mem_read(&self.dag, b).is_some() {
                     continue;
                 }
                 roms.push(b);
@@ -792,12 +869,11 @@ impl Elab {
                 Op::RedAnd(a) => format!("&{}", o(*a)),
                 Op::RedOr(a) => format!("|{}", o(*a)),
                 Op::RedXor(a) => format!("^{}", o(*a)),
-                Op::Index(b, i, _) => {
-                    if !matches!(dag.op(*b), Op::Const(_)) {
-                        return Err("internal: memory read of an array that is not constant".into());
-                    }
-                    format!("hv_m{b}[{}]", o(*i))
-                }
+                Op::Index(b, i, _) => match dag.op(*b) {
+                    Op::Const(_) => format!("hv_m{b}[{}]", o(*i)),
+                    Op::Read(net) if mems.contains(net) => format!("{}[{}]", o(*b), o(*i)),
+                    _ => return Err("internal: memory read of an array that is not constant".into()),
+                },
             })
         };
         for n in order {
@@ -830,7 +906,7 @@ impl Elab {
 
         // Net values.
         for &ni in &nets_sorted {
-            if reg_is_net.contains(&ni) || self.is_top_input(ni) {
+            if reg_is_net.contains(&ni) || self.is_top_input(ni) || mems.contains(&ni) {
                 continue;
             }
             let net = &self.nets[ni as usize];
@@ -909,6 +985,28 @@ impl Elab {
                     writeln!(v, "  always_ff @(posedge {clk} or {edge} {rst}) if ({test}) hv_r{ri} <= {rv}; else hv_r{ri} <= {d};").unwrap();
                 }
             }
+        }
+        // Memory write ports.
+        // The lanes one process writes into one element (byte enables)
+        // share an always block: helion_sv reads that as one write port.
+        let ports: Vec<&MemPort> = self.mem_ports.iter().filter(|p| nets_r.contains(&p.net)).collect();
+        let o = |n: N| opnd(&self.dag, n);
+        let lane = |p: &MemPort| self.dag.w(p.data) < self.mem_shape[&p.net].0;
+        let mut i = 0;
+        while i < ports.len() {
+            let p = ports[i];
+            if !lane(p) {
+                writeln!(v, "  always_ff @(posedge {}) if ({}) {}[{}] <= {};", o(p.clk), o(p.en), net_name[&p.net], o(p.idx), o(p.data)).unwrap();
+                i += 1;
+                continue;
+            }
+            write!(v, "  always_ff @(posedge {}) begin", o(p.clk)).unwrap();
+            while i < ports.len() && lane(ports[i]) && (ports[i].net, ports[i].clk, ports[i].idx) == (p.net, p.clk, p.idx) {
+                let q = ports[i];
+                write!(v, " if ({}) {}[{}][{} +: {}] <= {};", o(q.en), net_name[&q.net], o(q.idx), q.lo, self.dag.w(q.data), o(q.data)).unwrap();
+                i += 1;
+            }
+            writeln!(v, " end").unwrap();
         }
         writeln!(v, "endmodule").unwrap();
         Ok(v)

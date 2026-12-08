@@ -191,6 +191,13 @@ fn expand_bitstr(base: char, body: &str, line: u32) -> Result<String, String> {
     Ok(out)
 }
 
+/// Is this `--` comment the directive `synthesis|pragma|synopsys <word>`?
+fn is_translate(comment: &[char], word: &str) -> bool {
+    let t: String = comment[2..].iter().collect::<String>().to_ascii_lowercase();
+    let mut w = t.split_whitespace();
+    matches!(w.next(), Some("synthesis" | "pragma" | "synopsys")) && w.next() == Some(word)
+}
+
 pub fn lex(src: &str) -> Result<Vec<Tok>, String> {
     let cs: Vec<char> = src.chars().collect();
     let mut toks: Vec<Tok> = Vec::new();
@@ -209,8 +216,27 @@ pub fn lex(src: &str) -> Result<Vec<Tok>, String> {
             continue;
         }
         if c == '-' && i + 1 < n && cs[i + 1] == '-' {
+            let s = i;
             while i < n && cs[i] != '\n' {
                 i += 1;
+            }
+            // Vivado drops the source between `-- synthesis translate_off` and `translate_on`.
+            if is_translate(&cs[s..i], "translate_off") {
+                while i < n {
+                    if cs[i] == '\n' {
+                        line += 1;
+                    } else if cs[i] == '-' && i + 1 < n && cs[i + 1] == '-' {
+                        let s = i;
+                        while i < n && cs[i] != '\n' {
+                            i += 1;
+                        }
+                        if is_translate(&cs[s..i], "translate_on") {
+                            break;
+                        }
+                        continue;
+                    }
+                    i += 1;
+                }
             }
             continue;
         }
@@ -317,11 +343,10 @@ pub fn lex(src: &str) -> Result<Vec<Tok>, String> {
                 j += 1;
             }
             let int_part: String = cs[i..j].iter().filter(|&&c| c != '_').collect();
-            if j < n && (cs[j] == '#' || cs[j] == ':') {
+            // `:` stands for `#` only before a digit: `range 0 to 99:= 0` is not a literal.
+            if j < n && (cs[j] == '#' || (cs[j] == ':' && cs.get(j + 1).is_some_and(|c| c.is_ascii_hexdigit()))) {
                 let delim = cs[j];
-                let base: u32 = int_part
-                    .parse()
-                    .map_err(|_| format!("line {line}: bad base"))?;
+                let base = int_part.parse().ok().filter(|b| (2..=16).contains(b)).ok_or(format!("line {line}: bad base"))?;
                 let mut k = j + 1;
                 let mut v: i128 = 0;
                 while k < n && cs[k] != delim {
