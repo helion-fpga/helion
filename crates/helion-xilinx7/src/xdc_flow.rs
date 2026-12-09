@@ -1158,6 +1158,24 @@ mod tests {
         helion_sv::synth_sv_v2(&sv, "vhdl.sv", None).expect("builds");
     }
 
+    /// Web corpus (FFT_FPGA `fft_out_ram`): a shared-variable RAM addressed
+    /// by `integer` ports is a memory, addressed by the low bits. It was
+    /// refused: "shared variable `ram` is supported only as a memory".
+    #[test]
+    fn vhdl_ram_with_integer_addresses_is_a_memory() {
+        let src = "library ieee; use ieee.std_logic_1164.all;
+            entity t is port (clk, we : in std_logic; wa, ra : in integer := 0; di : in std_logic_vector(7 downto 0); do : out std_logic_vector(7 downto 0)); end;
+            architecture x of t is
+              type ram_t is array (1023 downto 0) of std_logic_vector(7 downto 0);
+              shared variable ram : ram_t := (others => (others => '0'));
+            begin
+              process (clk) begin if rising_edge(clk) then if we = '1' then ram(wa) := di; end if; end if; end process;
+              process (clk) begin if rising_edge(clk) then do <= ram(ra); end if; end process;
+            end;";
+        let (sv, _) = helion_zb_front::vhdl_to_sv(src, Some("t")).unwrap();
+        assert!(sv.contains("[0:1023]; // ram") && sv.contains("= wa[9:0];") && sv.contains("= ra[9:0];"), "{sv}");
+    }
+
     #[test]
     fn errors_about_generated_systemverilog_name_the_vhdl_signal() {
         let sv = "  wire [3:0] hv_n6; // other\n  wire [3:0] hv_n62; // u.slv_reg1\n  reg [7:0] hv_n7 [0:2]; // u.mem\n";

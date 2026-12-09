@@ -287,10 +287,15 @@ impl Elab {
                     }));
                     return Ok(Val::B { ty, n });
                 }
-                return err(
-                    line,
-                    "cannot determine the type of this aggregate (qualify it, e.g. `t'(...)`)",
-                );
+                // One range choice without context is a std_logic_vector of
+                // that range: `(31 downto 1 => '0') & bit`.
+                let [AggElem { choices, .. }] = elems else {
+                    return err(line, "cannot determine the type of this aggregate (qualify it, e.g. `t'(...)`)");
+                };
+                let [Choice::Range(rg)] = choices.as_slice() else {
+                    return err(line, "cannot determine the type of this aggregate (qualify it, e.g. `t'(...)`)");
+                };
+                slv_ty(0, ArrKind::Slv, Ty::Logic).with_idx(self.eval_range(rg, line)?.0)
             }
         };
         match &want {
@@ -716,7 +721,8 @@ impl Elab {
         // emitter makes a large constant array a ROM (block RAM behind) and
         // anything else a balanced mux tree (G97, G99).
         if let (Ty::Int { lo, .. }, Val::B { n: ix, .. }) = (iv.ty(), &iv) {
-            if lo >= 0 && r.lo() == 0 {
+            if r.lo() == 0 {
+                let ix = &self.addr_bits(*ix, lo, r.len());
                 let mut x = self.dag.index(n, *ix, ew, !r.down);
                 // A shared variable is read after its writes in the same
                 // process run: forward them (write-first when the read follows).
@@ -2010,6 +2016,17 @@ impl Elab {
         Ok(Val::B { ty: rty, n: r })
     }
 
+    /// The index of an array from 0. One of a type that can be negative
+    /// (`addr : in integer`) addresses by its low bits, as Vivado builds it;
+    /// a negative index is an error in simulation.
+    fn addr_bits(&mut self, ix: N, lo: i64, len: u32) -> N {
+        if lo >= 0 {
+            return ix;
+        }
+        let aw = (32 - len.saturating_sub(1).leading_zeros()).clamp(1, self.dag.w(ix));
+        self.dag.slice(ix, 0, aw)
+    }
+
     fn pow(&mut self, a: Val, b: Val, line: Line) -> R<Val> {
         if let (Val::R(x), _) = (&a, &b) {
             let y = match &b {
@@ -2055,7 +2072,16 @@ impl Elab {
                     n: r,
                 })
             }
-            _ => err(line, "`**` needs static operands (or 2**n)"),
+            // x**n with a small static n is n-1 multipliers (`(h - x0)**2`).
+            // shortcut: n up to 8, a larger power is rare and very wide
+            (None, Some(y @ 1..=8)) => {
+                let mut r = a.clone();
+                for _ in 1..y {
+                    r = self.arith(BinOp::Mul, r, a.clone(), line)?;
+                }
+                Ok(r)
+            }
+            _ => err(line, "`**` needs a static exponent up to 8 (or 2**n)"),
         }
     }
 
@@ -2729,9 +2755,10 @@ impl Elab {
                 if let (LBase::Net(net), Off::Static(0), Ty::Int { lo, .. }, Val::B { n: ix, .. }) = (&b.base, &b.off, iv.ty(), &iv) {
                     let whole = b.ty.width()? == self.nets[*net as usize].w;
                     let clocked = self.px.last().is_some_and(|p| matches!(p.kind, PxKind::Clocked));
-                    if lo >= 0 && r.lo() == 0 && whole && clocked && !self.mem_deny.contains(&self.nets[*net as usize].name) {
+                    if r.lo() == 0 && whole && clocked && !self.mem_deny.contains(&self.nets[*net as usize].name) {
                         self.mem_shape.insert(*net, (ew, !r.down));
-                        return Ok(LVal { base: LBase::Mem(*net, *ix), off: Off::Static(0), ty: a.elem.clone() });
+                        let ix = self.addr_bits(*ix, lo, r.len());
+                        return Ok(LVal { base: LBase::Mem(*net, ix), off: Off::Static(0), ty: a.elem.clone() });
                     }
                 }
                 let cands = self.index_candidates(&iv, &r);
