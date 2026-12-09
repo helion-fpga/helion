@@ -42,6 +42,16 @@ unknown parts. The package pin tables of xc7s75/xc7s100 list 188 (FGGA484) and
 `required_features.fasm`. `tools/x7v/tests/parts.sh` builds and verifies a
 counter and PicoRV32 for parts without a board.
 
+With the `xc7s15` fabric added (tilegrid.json derived by
+`utils/tilegrid_derive.py` from a Vivado 2025.2 grid dump, tileconn.json the
+family's, `parts.yaml` and `devices.yaml` entries for xc7s6 and xc7s15, both
+mapped to it) xc7s6 and xc7s15 resolve and load: 4,823 tiles on a 91 x 53
+grid, 2,000 slices, 10 RAMB36, 20 DSP48, 16 BUFGCTRL, 1,324 frames, 100 user
+I/Os per package. xc7s6 is the same die with its own IDCODE: Vivado reports
+the identical tile grid for both, though the xc7s6 datasheet has 3,750 LUTs,
+5 RAMB36 and 10 DSP48, so the model lets a design be placed on xc7s6 that the
+part cannot hold.
+
 ## Layout under `~/workspace/xilinx-dbsrc/`
 
 - `artix7/xc7a50t/tilegrid.json` (6.6 MB, 18055 tiles) and `tileconn.json`
