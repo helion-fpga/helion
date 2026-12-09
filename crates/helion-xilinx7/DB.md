@@ -30,6 +30,18 @@ passes all of them decoding with 0c3504f. Neither database ships
 `required_features.fasm` for xc7z020clg484-1; the loader takes the same die's
 xc7z020clg400-1 file (G79). openXC7's spartan7 has none for any part.
 
+## openXC7/prjxray-db 837a963 (checked 2026-12-09, Spartan-7)
+
+`openXC7/prjxray-db@837a9631e18f0ee28bd90036653787da19308bfb` (2026-12-08) is
+the database `tests/parts_spartan7.rs` is checked against. Spartan-7 state in
+it: fabrics for xc7s25, xc7s50 and xc7s100 (xc7s75 maps onto xc7s100). xc7s6
+and xc7s15 have part directories (IDCODE, 1,324 frames, package pins) but no
+fabric and are not in `parts.yaml`, so `parts::resolve` reports them as
+unknown parts. The package pin tables of xc7s75/xc7s100 list 188 (FGGA484) and
+250 (FGGA676) user I/Os against the datasheet's 338 and 400. No part has a
+`required_features.fasm`. `tools/x7v/tests/parts.sh` builds and verifies a
+counter and PicoRV32 for parts without a board.
+
 ## Layout under `~/workspace/xilinx-dbsrc/`
 
 - `artix7/xc7a50t/tilegrid.json` (6.6 MB, 18055 tiles) and `tileconn.json`
