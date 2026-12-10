@@ -154,9 +154,8 @@ fn undriven_reads(d: &Design) -> Vec<String> {
 /// rename (SystemVerilog keywords), as `(VHDL name, netlist name)`.
 fn synth_v2(paths: &[&str], ips: &[crate::ip::Ip], top: Option<&str>, log: &mut dyn FnMut(&str)) -> Result<(Design, Vec<(String, String)>, Option<Design>), String> {
     helion_sv::v2::set_hard(true);
-    // The router does not build SRL16E/SRLC32E pins yet (HELION_GAPS G53):
-    // shift registers stay flops unless HELION_V2_SRL=1.
-    helion_sv::v2::srl::set_off(true);
+    // Shift registers become SRL16E/SRLC32E (G53 closed the back end for
+    // them); HELION_V2_SRL=0 keeps them in flops.
     let mut renames = Vec::new();
     helion_sv::v2::dag::set_carry_arith(std::env::var("HELION_NO_CARRY").is_err());
     // The VHDL translator has its own carry flag (zb dag.rs CARRY_ARITH,
