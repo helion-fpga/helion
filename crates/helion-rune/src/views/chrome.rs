@@ -133,10 +133,17 @@ pub(crate) fn run_blocked(s: &AppState) -> Option<&'static str> {
     }
 }
 
+/// The example at `examples/<rel>`: in the app bundle
+/// (`Contents/Resources/examples`), else in the source checkout this was built from.
+pub(crate) fn example(rel: &str) -> Option<std::path::PathBuf> {
+    let bundled = std::env::current_exe().ok().and_then(|e| Some(e.parent()?.parent()?.join("Resources/examples").join(rel)));
+    let checkout = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples").join(rel);
+    bundled.into_iter().chain([checkout]).find(|p| p.is_file()).map(|p| p.canonicalize().unwrap_or(p))
+}
+
 /// The bundled example project (`examples/counter.prj`), when present.
 pub(crate) fn example_project() -> Option<std::path::PathBuf> {
-    let p = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/counter.prj");
-    p.is_file().then(|| p.canonicalize().unwrap_or(p))
+    example("counter.prj")
 }
 
 /// Dropdown contents per menu.

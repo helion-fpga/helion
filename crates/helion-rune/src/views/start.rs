@@ -120,6 +120,14 @@ fn start_card(t: &VivadoTheme) -> El {
                 None => r,
             }
         });
+    // Shown only in a build that ships the classifier under examples/mnist.
+    let body = match crate::views::chrome::example("mnist/mnist.prj") {
+        Some(path) => body.child(
+            action_row("start-open-mnist", "Open MNIST Example", "mnist.prj — digit classifier for the ZedBoard, 100 MHz", t, true)
+                .on_press(move |s: &mut AppState| crate::pickers::open_path(s, &path)),
+        ),
+        None => body,
+    };
     card("start-quick", "START", body, t)
 }
 
@@ -312,9 +320,9 @@ pub fn start_pane(s: &AppState, t: &VivadoTheme) -> El {
                         .gap(16.0)
                         .items_start()
                         .flex_wrap()
-                        .child(start_card(t))
-                        .child(recent_card(s, t))
-                        .child(tasks_card(t)),
+                        // One column, so a tall recent list never leaves a hole under Start.
+                        .child(col().gap(16.0).child(start_card(t)).child(tasks_card(t)))
+                        .child(recent_card(s, t)),
                 ),
         )
 }
