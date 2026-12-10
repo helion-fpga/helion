@@ -357,7 +357,10 @@ pub fn fix_hold(routed: &mut Routed7, device: &dyn RouteQuery) -> usize {
     let mut fixed = 0;
     // Connections no longer route was found for: not tried again.
     let mut stuck: HashSet<(String, String, String)> = HashSet::new();
-    for _ in 0..4 {
+    // Each round lengthens the shortest input of a failing endpoint, so a
+    // LUT with six short inputs takes six: at four rounds the full fill kept
+    // 13 failing endpoints, all six-input LUTs fed across a clock region.
+    for _ in 0..8 {
         // Hold does not depend on the period; crossings are not this pass's business.
         let Ok(a) = crate::timing::analyze_clocks_async(routed, &|_| Some(1_000_000), &|_, _| true) else { break };
         let n = lengthen(routed, device, &a.hold.short, &mut stuck);
@@ -436,6 +439,8 @@ fn lengthen(routed: &mut Routed7, device: &dyn RouteQuery, short: &[(String, Str
         }
         arrive
     };
+    // HELION_HOLD_DEBUG=1: say why a short connection was left as it is.
+    let debug = std::env::var("HELION_HOLD_DEBUG").is_ok();
     let mut done = 0;
     for ((net, site, pin), fast_ps) in want {
         let Some(&ni) = index.get(net) else { continue };
@@ -456,6 +461,9 @@ fn lengthen(routed: &mut Routed7, device: &dyn RouteQuery, short: &[(String, Str
             }
         }
         if !out.iter().any(|&i| pips[i].tile.starts_with("INT_")) {
+            if debug {
+                eprintln!("hold fix: {net} -> {site}.{pin}: the part of the net that serves only this pin has no INT pip ({})", out.iter().map(|&i| format!("{}.{}->{}", pips[i].tile, pips[i].src_wire, pips[i].dst_wire)).collect::<Vec<_>>().join(" "));
+            }
             continue;
         }
         // Arrival at every wire the net keeps, from the driver.
@@ -504,6 +512,9 @@ fn lengthen(routed: &mut Routed7, device: &dyn RouteQuery, short: &[(String, Str
         }
         device.set_owner(&behind, Some(net));
         let Some((path, ps)) = found else {
+            if debug {
+                eprintln!("hold fix: {net} -> {site}.{pin}: no route of {need} ps or more found (now {old_ps} ps)");
+            }
             device.set_owner(&own, Some(net));
             stuck.insert((net.to_string(), site.to_string(), pin.to_string()));
             continue;
