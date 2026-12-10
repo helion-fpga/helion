@@ -1068,30 +1068,25 @@ impl Elab {
             }
             TypeDef::Real(_) => Ok(Ty::Real),
             TypeDef::Array { idx, elem } => {
-                if idx.len() != 1 {
-                    return err(
-                        line,
-                        format!("multi-dimensional array type {name} is not supported"),
-                    );
+                // Two or more index ranges make an array of arrays, built
+                // from the last dimension out: `x(i, j)` is `x(i)(j)` and a
+                // nested aggregate fills it.
+                let mut ty = self.resolve_subind(elem)?;
+                for (k, ix) in idx.iter().enumerate().rev() {
+                    let (ir, it) = match ix {
+                        IdxDef::Unbounded(m) => {
+                            let t = self.resolve_mark(m, line)?;
+                            (None, t)
+                        }
+                        IdxDef::Cons(d) => {
+                            let (r, t) = self.eval_disc_range(d, line)?;
+                            (Some(r), t)
+                        }
+                    };
+                    let kind = ArrKind::User(if k == 0 { name.to_string() } else { format!("{name}'{k}") });
+                    ty = Ty::Arr(Rc::new(ArrTy { kind, elem: ty, idx: ir, idx_ty: it }));
                 }
-                let et = self.resolve_subind(elem)?;
-                let (ir, it) = match &idx[0] {
-                    IdxDef::Unbounded(m) => {
-                        let t = self.resolve_mark(m, line)?;
-                        (None, t)
-                    }
-                    IdxDef::Cons(d) => {
-                        let (r, t) = self.eval_disc_range(d, line)?;
-                        (Some(r), t)
-                    }
-                };
-                let kind = ArrKind::User(name.to_string());
-                Ok(Ty::Arr(Rc::new(ArrTy {
-                    kind,
-                    elem: et,
-                    idx: ir,
-                    idx_ty: it,
-                })))
+                Ok(ty)
             }
             TypeDef::Record(fields) => {
                 let mut fs = Vec::new();
@@ -1337,8 +1332,8 @@ impl Elab {
                 let Val::S(file) = self.eval_static(path, Some(&Ty::Str), *line)? else {
                     return err(*line, "file name is not a string");
                 };
-                let text = std::fs::read_to_string(&file).map_err(|e| {
-                    format!("line {line}: cannot open `{file}` for reading ({e}; looked in the working directory)")
+                let text = super::read_text_file(&file).map_err(|e| {
+                    format!("line {line}: cannot open `{file}` for reading ({e}; looked in the working directory and next to the sources)")
                 })?;
                 let lines = text.lines().map(str::to_string).collect();
                 self.tio_files.push((file, lines, 0));

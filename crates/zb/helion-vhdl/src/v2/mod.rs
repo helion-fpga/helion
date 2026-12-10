@@ -18,6 +18,22 @@ pub use dag::{set_carry_arith, set_native_mul};
 /// entity; by default the last entity that no other entity instantiates.
 thread_local! {
     static WARNINGS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    static FILE_DIRS: std::cell::RefCell<Vec<std::path::PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Where a `file ... open read_mode is "name"` with a relative name is
+/// looked for after the working directory: the folders of the sources, as
+/// the SystemVerilog front end does for `$readmem`.
+pub fn set_file_dirs(dirs: Vec<std::path::PathBuf>) {
+    FILE_DIRS.with(|d| *d.borrow_mut() = dirs);
+}
+
+pub(crate) fn read_text_file(file: &str) -> std::io::Result<String> {
+    let first = std::fs::read_to_string(file);
+    if first.is_ok() || std::path::Path::new(file).is_absolute() {
+        return first;
+    }
+    FILE_DIRS.with(|d| d.borrow().iter().find_map(|dir| std::fs::read_to_string(dir.join(file)).ok())).map_or(first, Ok)
 }
 
 /// The warnings ("line N: ...") of the last translation on this thread.

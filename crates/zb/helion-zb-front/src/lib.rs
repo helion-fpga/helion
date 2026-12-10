@@ -88,6 +88,12 @@ pub fn set_native_mul(on: bool) {
     zb_vhdl::v2::set_native_mul(on);
 }
 
+/// Folders searched for a VHDL `file` with a relative name, after the
+/// working directory.
+pub fn set_vhdl_file_dirs(dirs: Vec<std::path::PathBuf>) {
+    zb_vhdl::v2::set_file_dirs(dirs);
+}
+
 /// SystemVerilog source to a netlist.
 pub fn synth_sv(source: &str, origin: &str) -> Result<Design, String> {
     zb_sv::synth_sv(source, origin).map(|d| to_current(&d))

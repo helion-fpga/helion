@@ -99,6 +99,22 @@ fn hread_rom_of_50176_bytes_is_a_memory_with_the_file_contents() {
     let _ = std::fs::remove_file(&f);
 }
 
+/// G207: a relative file name is found next to the sources, not only in
+/// the working directory (an IDE started from Finder runs in `/`).
+#[test]
+fn relative_rom_file_is_found_next_to_the_sources() {
+    let vals: Vec<u64> = (0..1024u64).map(|i| (i * 3 + 1) & 255).collect();
+    let f = write("rel", &vals.iter().map(|v| format!("{v:02x}\n")).collect::<String>());
+    let name = f.file_name().unwrap().to_str().unwrap().to_string();
+    let src = top(&name, 1024, 8, 10);
+    assert!(vhdl_to_sv(&src, Some("t")).unwrap_err().contains("next to the sources"), "not found without a source folder");
+    helion_zb_front::set_vhdl_file_dirs(vec![f.parent().unwrap().to_path_buf()]);
+    let sv = vhdl_to_sv(&src, Some("t")).map(|r| r.0);
+    helion_zb_front::set_vhdl_file_dirs(Vec::new());
+    assert_eq!(rom_entries(&sv.unwrap()), vals);
+    let _ = std::fs::remove_file(&f);
+}
+
 /// G96 + G97: 200,704 x 1 by `read` into a bit_vector (the 256 images),
 /// more iterations than the old loop limit of 65,536.
 #[test]

@@ -187,6 +187,23 @@ fn seq_has_edge(s: &Seq) -> bool {
     }
 }
 
+/// The statements of an `if`'s first branch.
+fn inner_of(arms: &[(Expr, Vec<Seq>)]) -> &[Seq] {
+    arms.first().map(|a| a.1.as_slice()).unwrap_or(&[])
+}
+
+/// Does `s` assign the whole signal named `key` (a `name_key`)?
+fn seq_assigns(s: &Seq, key: &str) -> bool {
+    let any = |b: &[Seq]| b.iter().any(|s| seq_assigns(s, key));
+    match s {
+        Seq::If { arms, els, .. } => arms.iter().any(|(_, b)| any(b)) || els.as_ref().is_some_and(|b| any(b)),
+        Seq::Case { arms, .. } => arms.iter().any(|(_, b)| any(b)),
+        Seq::For { body, .. } | Seq::While { body, .. } => any(body),
+        Seq::SigAsg { target: Expr::Name(n), .. } => name_key(n) == key,
+        _ => false,
+    }
+}
+
 fn count_waits(b: &[Seq]) -> usize {
     b.iter()
         .map(|s| match s {
@@ -336,6 +353,20 @@ impl Elab {
             let (clk, rising) = clock.unwrap();
             return self.run_clocked(label, decls, &clk, rising, None, &clk_body, line);
         }
+        // Assignments before the clock edge, to signals the clocked branch
+        // assigns too, are that branch's defaults: Vivado 2017.3 builds
+        // `f <= '0'; if rising_edge(clk) then ... f <= '1'; ...` as one
+        // register loading 0 where the branch does not say 1 (probe2 p_pre).
+        if let Some((Seq::If { arms, els: None, .. }, pre)) = body.split_last() {
+            if let ([(cond, inner)], false) = (arms.as_slice(), pre.is_empty() || pre.iter().chain(inner_of(arms)).any(seq_has_edge)) {
+                if let Some((clk, rising, None)) = edge_of(cond) {
+                    if pre.iter().all(|s| matches!(s, Seq::SigAsg { target: Expr::Name(n), .. } if inner.iter().any(|b| seq_assigns(b, &name_key(n))))) {
+                        let clk_body: Vec<Seq> = pre.iter().chain(inner).cloned().collect();
+                        return self.run_clocked(label, decls, &clk, rising, None, &clk_body, line);
+                    }
+                }
+            }
+        }
         if body.iter().any(seq_has_edge) {
             return err(
                 line,
@@ -445,13 +476,9 @@ impl Elab {
                             let pa = s_a.as_ref().unwrap().pend.get(&net).copied().unwrap_or(rd);
                             let rv = self.dag.slice(pa, lo, len);
                             if self.dag.as_const(rv).is_none() {
-                                return err(
-                                    line,
-                                    format!(
-                                        "asynchronous reset value of `{}` is not constant (asynchronous load is not supported)",
-                                        self.nets[net as usize].name
-                                    ),
-                                );
+                                let set = if high { sig } else { self.dag.not(sig) };
+                                self.async_load(net, lo, len, cn, neg, set, rv, d, line);
+                                continue;
                             }
                             ar = Some(Arst {
                                 sig,
@@ -740,6 +767,41 @@ impl Elab {
             ),
             Seq::Call { name, line } => self.exec_call(name, *line),
         }
+    }
+
+    /// An asynchronous load of a value that is not constant (`if set = '1'
+    /// then r <= v; elsif rising_edge(clk) ...`). A flop has one asynchronous
+    /// control with a fixed value, so each bit is built the way Vivado 2017.3
+    /// builds it (probe2 `p_aload`): a flop cleared while `set and not v`, a
+    /// flop preset while `set and v`, and a latch that remembers which of
+    /// the two was loaded last and selects it.
+    #[allow(clippy::too_many_arguments)]
+    fn async_load(&mut self, net: u32, lo: u32, len: u32, clk: N, neg: bool, set: N, v: N, d: N, line: Line) {
+        let name = format!("{}[{}:{}]", self.nets[net as usize].name, lo + len - 1, lo);
+        let init = self.nets[net as usize].init[lo as usize..(lo + len) as usize].to_vec();
+        let c = self.new_net(format!("{name}_C"), len, init.clone());
+        let p = self.new_net(format!("{name}_P"), len, init.clone());
+        let l = self.new_net(format!("{name}_LDC"), len, vec![false; len as usize]);
+        for i in 0..len {
+            let vi = self.dag.slice(v, i, 1);
+            let nv = self.dag.not(vi);
+            let (pre, clr) = (self.dag.and(set, vi), self.dag.and(set, nv));
+            let (di, gate) = (self.dag.slice(d, i, 1), self.dag.or(pre, clr));
+            let (zero, one) = (self.dag.bit(false), self.dag.bit(true));
+            for (n, arst, latch, clk, d, init) in [
+                (c, Some(Arst { sig: clr, active_high: true, val: zero }), false, clk, di, init[i as usize]),
+                (p, Some(Arst { sig: pre, active_high: true, val: one }), false, clk, di, init[i as usize]),
+                (l, None, true, gate, pre, false),
+            ] {
+                self.regs.push(Reg { name: format!("{}[{i}:{i}]", self.nets[n as usize].name), w: 1, clk, neg: neg && !latch, d, init: vec![init], arst, latch });
+                self.add_driver(n, i, 1, DrvSrc::Reg((self.regs.len() - 1) as u32), line);
+            }
+        }
+        let (rc, rp, rl) = (self.dag.read(c, len), self.dag.read(p, len), self.dag.read(l, len));
+        let nl = self.dag.not(rl);
+        let (a, b) = (self.dag.and(rl, rp), self.dag.and(nl, rc));
+        let q = self.dag.or(a, b);
+        self.add_driver(net, lo, len, DrvSrc::Comb(q), line);
     }
 
     fn exec_asg(&mut self, target: &Expr, rhs: &[CondVal], sig: bool, line: Line) -> R<()> {

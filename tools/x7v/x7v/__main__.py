@@ -151,7 +151,7 @@ def main(argv=None) -> int:
             if os.path.exists(bitf):
                 os.remove(bitf)
             t = time.time()
-            r = subprocess.run([zb, f, xdc, bitf, a.top, f"--part={part}"], capture_output=True, text=True, timeout=7200)
+            r = subprocess.run([zb, f, xdc, bitf, a.top, f"--part={part}", *os.environ.get("X7V_ZEDBIT_ARGS", "").split()], capture_output=True, text=True, timeout=7200)
             msg = [l for l in (r.stdout + r.stderr).splitlines() if l.startswith("zedbit")]
             if not os.path.exists(bitf):
                 print(f"{name}: FAIL build ({time.time() - t:.0f}s): {msg[-1] if msg else (r.stderr.strip().splitlines() or ['?'])[-1]}")

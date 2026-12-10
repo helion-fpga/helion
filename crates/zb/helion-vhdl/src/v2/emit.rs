@@ -323,6 +323,37 @@ impl Elab {
         Ok(())
     }
 
+    /// A register that only ever loads the signal it drives (`r <= r;` on
+    /// every path, no reset) drives nothing. Where the signal has another
+    /// driver, that one is the signal: Vivado 2017.3 builds `r <= d;` next
+    /// to such a process as a wire (AXI templates with a slave register
+    /// taken over by a port).
+    fn drop_hold_only_drivers(&mut self) {
+        for ni in 0..self.nets.len() {
+            if self.nets[ni].drivers.len() < 2 {
+                continue;
+            }
+            let q = self.dag.read(ni as u32, self.nets[ni].w);
+            let ds = self.nets[ni].drivers.clone();
+            let holds: Vec<bool> = ds
+                .iter()
+                .map(|d| match d.src {
+                    DrvSrc::Reg(r) => {
+                        let (rd, plain) = (self.regs[r as usize].d, self.regs[r as usize].arst.is_none() && !self.regs[r as usize].latch);
+                        plain && rd == self.dag.slice(q, d.lo, d.w)
+                    }
+                    DrvSrc::Comb(_) => false,
+                })
+                .collect();
+            let other = |i: usize| ds.iter().enumerate().any(|(j, o)| !holds[j] && o.lo < ds[i].lo + ds[i].w && ds[i].lo < o.lo + o.w);
+            let mut i = 0;
+            self.nets[ni].drivers.retain(|_| {
+                i += 1;
+                !(holds[i - 1] && other(i - 1))
+            });
+        }
+    }
+
     fn is_top_input(&self, net: u32) -> bool {
         self.top_ports
             .iter()
@@ -490,6 +521,7 @@ impl Elab {
             return Err(self.not_a_memory(net));
         }
         self.check_drivers()?;
+        self.drop_hold_only_drivers();
         self.forward_aliases()?;
         self.lower_index();
 

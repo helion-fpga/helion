@@ -170,10 +170,16 @@ fn synth_v2(paths: &[&str], ips: &[crate::ip::Ip], top: Option<&str>, log: &mut 
         helion_zb_front::set_carry_arith(std::env::var("HELION_NO_CARRY").is_err());
         helion_zb_front::set_native_mul(true);
         let (src, starts) = join_sources(paths)?;
+        // A ROM's data file is found next to the sources, wherever the tool was started.
+        helion_zb_front::set_vhdl_file_dirs(paths.iter().filter_map(|p| std::path::Path::new(p).parent().map(|d| d.to_path_buf())).collect());
         for ip in ips {
             helion_zb_front::register_vhdl_module(&ip.module, &ip.outputs);
         }
         let (sv, r) = helion_zb_front::vhdl_to_sv(&src, top).map_err(|e| locate(&e, &starts))?;
+        // The SystemVerilog a later error's `vhdl.sv: line N` refers to.
+        if let Ok(p) = std::env::var("HELION_KEEP_SV") {
+            let _ = std::fs::write(p, &sv);
+        }
         for w in helion_zb_front::vhdl_warnings() {
             say!(log, "zedbit: warning: {}", locate(&w, &starts));
         }
@@ -1158,6 +1164,57 @@ mod tests {
         helion_sv::synth_sv_v2(&sv, "vhdl.sv", None).expect("builds");
     }
 
+    /// Web corpus (billiards VGA): an AXI template's `slv_reg0 <= slv_reg0;`
+    /// in the clocked process, with `slv_reg0 <= port;` outside it. Vivado
+    /// 2017.3 builds the signal as the wire (probe2 `p_hold`: `assign q = d`);
+    /// it was "has more than one driver".
+    #[test]
+    fn vhdl_a_register_that_only_holds_itself_yields_to_the_other_driver() {
+        let src = |other: &str| {
+            format!(
+                "library ieee; use ieee.std_logic_1164.all;
+            entity t is port (clk, en : in std_logic; d, s : in std_logic_vector(3 downto 0); q, q2 : out std_logic_vector(3 downto 0)); end;
+            architecture x of t is signal r, r2 : std_logic_vector(3 downto 0); begin q <= r; q2 <= r2;
+              process (clk) begin if rising_edge(clk) then if en = '1' then r2 <= d; else r <= {other}; r2 <= r2; end if; end if; end process;
+              r <= s;
+            end;"
+            )
+        };
+        let (sv, _) = helion_zb_front::vhdl_to_sv(&src("r"), Some("t")).unwrap();
+        assert!(!sv.contains("// r[3:0]") && sv.contains("// r2[3:0]"), "r is a wire, r2 a register:\n{sv}");
+        assert_eq!(helion_sv::synth_sv_v2(&sv, "vhdl.sv", None).expect("builds").ffs, 4);
+        // A register that loads anything else is still a second driver.
+        let (sv, _) = helion_zb_front::vhdl_to_sv(&src("d"), Some("t")).unwrap();
+        let e = helion_sv::synth_sv_v2(&sv, "vhdl.sv", None).err().expect("two real drivers");
+        assert!(e.contains("has more than one driver"), "{e}");
+    }
+
+    /// Web corpus (Automatic-cooking-machine): `FINISHED <= 0;` before
+    /// `if rising_edge(clk)` whose branch also assigns it. Vivado 2017.3
+    /// builds one register that loads the default where the branch says
+    /// nothing else (probe2 `p_pre`: `FDRE fi_reg`, D = not a).
+    #[test]
+    fn vhdl_an_assignment_before_the_clock_edge_is_the_branch_default() {
+        let src = |pre: &str| {
+            format!(
+                "library ieee; use ieee.std_logic_1164.all;
+            entity t is port (clk, a : in std_logic; f, g, q : out std_logic); end;
+            architecture x of t is signal c : std_logic := '0'; begin q <= c;
+              process (clk, a) begin
+                {pre} <= '0';
+                if rising_edge(clk) then if a = '1' then c <= not c; else f <= '1'; end if; end if;
+              end process;
+            end;"
+            )
+        };
+        let (sv, _) = helion_zb_front::vhdl_to_sv(&src("f"), Some("t")).unwrap();
+        assert!(sv.contains("; // f["), "f is a register:\n{sv}");
+        assert_eq!(helion_sv::synth_sv_v2(&sv, "vhdl.sv", None).expect("builds").ffs, 2, "{sv}");
+        // A signal the clocked branch never assigns is not its default.
+        let e = helion_zb_front::vhdl_to_sv(&src("g"), Some("t")).err().expect("g is assigned only outside the edge");
+        assert!(e.contains("the clock edge must be the outermost"), "{e}");
+    }
+
     /// Web corpus (FFT_FPGA `fft_out_ram`): a shared-variable RAM addressed
     /// by `integer` ports is a memory, addressed by the low bits. It was
     /// refused: "shared variable `ram` is supported only as a memory".
@@ -1174,6 +1231,25 @@ mod tests {
             end;";
         let (sv, _) = helion_zb_front::vhdl_to_sv(src, Some("t")).unwrap();
         assert!(sv.contains("[0:1023]; // ram") && sv.contains("= wa[9:0];") && sv.contains("= ra[9:0];"), "{sv}");
+    }
+
+    /// G99: a small signal array written and read in one clocked process (the
+    /// MNIST `hidden` values) is a memory, not 1,024 flops and a read mux.
+    #[test]
+    fn vhdl_signal_array_written_and_read_on_the_clock_is_a_memory() {
+        let src = "library ieee; use ieee.std_logic_1164.all; use ieee.numeric_std.all;
+            entity t is port (clk, we : in std_logic; n, i : in unsigned(5 downto 0); d : in signed(15 downto 0); q : out signed(15 downto 0)); end;
+            architecture x of t is
+              type hidden_t is array (0 to 63) of signed(15 downto 0);
+              signal hidden : hidden_t := (others => (others => '0'));
+            begin
+              process (clk) begin if rising_edge(clk) then
+                q <= hidden(to_integer(i(5 downto 0)));
+                if we = '1' then hidden(to_integer(n)) <= d; end if;
+              end if; end process;
+            end;";
+        let (sv, _) = helion_zb_front::vhdl_to_sv(src, Some("t")).unwrap();
+        assert!(sv.contains("[0:63]; // hidden"), "{sv}");
     }
 
     #[test]

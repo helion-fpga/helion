@@ -685,6 +685,11 @@ impl Elab {
     }
 
     fn index_val(&mut self, v: Val, args: &[Assoc], line: Line) -> R<Val> {
+        // `x(i, j)` of a two-dimensional array (an array of arrays) is `x(i)(j)`.
+        if let (Some((last, first)), true) = (args.split_last(), args.len() > 1) {
+            let row = self.index_val(v, first, line)?;
+            return self.index_val(row, std::slice::from_ref(last), line);
+        }
         if args.len() == 1 {
             if let Some(r) = self.arg_is_range(&args[0]) {
                 return self.slice_val(v, &r, line);
@@ -847,6 +852,16 @@ impl Elab {
     }
 
     fn slice_val(&mut self, v: Val, r: &Range, line: Line) -> R<Val> {
+        // `x(i downto i)` with a runtime `i` is the element `x(i)` as a
+        // one-element array (how Vitis HLS writes every bit select).
+        // shortcut: equal bounds only, a runtime slice wider than one element is still refused
+        if let (Range::Dir(l, _, h), Val::B { ty: Ty::Arr(a), .. }) = (r, &v) {
+            if format!("{l:?}") == format!("{h:?}") && self.eval_range(r, line).is_err() {
+                let ty = Ty::Arr(a.clone()).with_idx(IdxRange::canonical(1));
+                let el = self.index_val(v, &[Assoc { formal: None, actual: (**l).clone() }], line)?;
+                return Ok(Val::B { ty, n: bits_n(&el, line)? });
+            }
+        }
         let Val::B { ty: Ty::Arr(a), n } = v else {
             return err(line, "slicing a non-array value");
         };
@@ -2721,6 +2736,11 @@ impl Elab {
                     off: add_off(b.off, off),
                     ty: ft,
                 })
+            }
+            // `x(i, j)` of a two-dimensional array (an array of arrays) is `x(i)(j)`.
+            Name::Call(p, args) if args.len() > 1 => {
+                let (last, first) = args.split_last().unwrap();
+                self.lval_name(&Name::Call(Box::new(Name::Call(p.clone(), first.to_vec())), vec![last.clone()]), line)
             }
             Name::Call(p, args) => {
                 let b = self.lval_name(p, line)?;
