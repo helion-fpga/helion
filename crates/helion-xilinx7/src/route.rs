@@ -270,6 +270,10 @@ thread_local! {
 /// The failure at which a PathFinder net searches the whole device (see [`pf_margin`]).
 const PF_OPEN: u32 = 12;
 
+/// Loads from which a PathFinder net keeps the part of its tree that shares
+/// nothing and reroutes only the loads cut off (see [`pathfinder`]).
+const PF_PARTIAL_LOADS: usize = 32;
+
 /// PathFinder search box margin for a net that has been on an overused node
 /// in `fails` iterations: the first pass's 8 grid tiles, doubled every second
 /// failure up to `cap` (16; `HELION_ROUTE_PF_CAP`), the whole device (0) from
@@ -1092,6 +1096,12 @@ pub fn route(placed: &Placed7, device: &dyn RouteQuery) -> Result<Routed7, Strin
     let t_start = std::time::Instant::now();
     let mut t_report = t_start;
     let mut routed_count = 0usize;
+    // The free searches estimate cost to go by PathFinder's lookahead table,
+    // which the device keeps with the PathFinder state; at price 0 that state
+    // changes nothing else (no net shares a wire before PathFinder). With the
+    // flat estimate they flooded their box: six corpus designs that route took
+    // 1.4-1.9x as long to route (design 138: 514 s, 275 s with the table; G196).
+    device.pf_present(Some(0));
     loop {
         if rips > pf_after && !FREE_ONLY.with(|f| f.get()) {
             FREE_ONLY.with(|f| f.set(true));
@@ -1354,6 +1364,7 @@ pub fn route(placed: &Placed7, device: &dyn RouteQuery) -> Result<Routed7, Strin
     }
 
     FREE_ONLY.with(|f| f.set(false));
+    device.pf_present(None);
     let left: Vec<String> = queue.into_iter().chain(deferred).collect();
     if !left.is_empty() {
         eprintln!("route: {} nets still queued after {rips} rip-ups; PathFinder", left.len());
@@ -1466,9 +1477,11 @@ fn pathfinder(
     for n in &todo {
         pf.entry(n.clone()).or_default();
     }
-    let names: Vec<String> = pf.keys().cloned().collect();
     claimed.retain(|_, o| !pf.contains_key(o));
-    device.release_claims(&names, claimed.len());
+    // Drop the occupancy index rather than release every net from it: that
+    // compares each claimed wire with every net name (45 s on corpus design
+    // 99, 45,000 nets). The first search rebuilds it from what is left.
+    device.release_claims(&[], usize::MAX);
     let mut present: u32 = 200;
     device.pf_present(Some(present));
     for p in pf.values() {
@@ -1493,18 +1506,43 @@ fn pathfinder(
         }
         let count = todo.len();
         for net in std::mem::take(&mut todo) {
-            device.pf_occupy(&wires_of(&pf[&net]), -1);
             let eps = &net_eps[&net];
             let drv = eps.iter().find(|e| e.is_driver).ok_or_else(|| format!("route: PathFinder: net `{net}` has no driver"))?;
-            let loads: Vec<&Endpoint> = eps.iter().filter(|e| !e.is_driver).collect();
+            let mut loads: Vec<&Endpoint> = eps.iter().filter(|e| !e.is_driver).collect();
+            // A net with many loads keeps the branches off overused wires and
+            // routes again only the loads they cut off: rerouted whole, each
+            // 1,600-load net of corpus design 99 cost 1,600 searches in every
+            // iteration it shared one wire (G196). Small nets are rerouted
+            // whole, as before.
+            let mut kept = Vec::new();
+            if loads.len() >= PF_PARTIAL_LOADS {
+                let old = &pf[&net];
+                let hot: HashSet<u64> = old
+                    .iter()
+                    .flat_map(|p| [(&p.tile, &p.src_wire), (&p.tile, &p.dst_wire)])
+                    .filter(|(t, w)| !is_power_wire(w) && device.pf_overused(&[(t.to_string(), w.to_string())]))
+                    .filter_map(|(t, w)| device.node_key(t, w))
+                    .collect();
+                if let Some((k, lost)) = cut_tree(device, drv, eps, old, &hot).filter(|(k, _)| !k.is_empty()) {
+                    loads.retain(|l| lost.contains(&(l.site.clone(), l.pin.clone())));
+                    kept = k;
+                }
+            }
+            device.pf_occupy(&wires_of(&pf[&net]), -1);
+            let seed = if kept.is_empty() { Vec::new() } else { tree_arrivals(device, drv, &kept)?.1 };
             let mut delays = Vec::new();
             PF_MARGIN.with(|m| m.set(Some(pf_margin(fails.get(&net).copied().unwrap_or(0), open, cap))));
-            let r = route_net(&net, drv, &loads, clock_spine_nets, device, claimed, &mut delays, &[]);
+            let r = if loads.is_empty() { Ok(RouteKind::Pips(Vec::new())) } else { route_net(&net, drv, &loads, clock_spine_nets, device, claimed, &mut delays, &seed) };
             PF_MARGIN.with(|m| m.set(None));
-            let p = match r? {
+            let mut p = match r? {
                 RouteKind::Pips(p) => p,
                 k => return Err(format!("route: PathFinder: net `{net}` routed as {k:?}, not pips")),
             };
+            if !kept.is_empty() {
+                p.extend(kept);
+                p.sort_by(|a, b| (&a.tile, &a.dst_wire, &a.src_wire).cmp(&(&b.tile, &b.dst_wire, &b.src_wire)));
+                p.dedup_by(|a, b| a.tile == b.tile && a.dst_wire == b.dst_wire && a.src_wire == b.src_wire && a.is_pseudo == b.is_pseudo);
+            }
             device.pf_occupy(&wires_of(&p), 1);
             if count <= 4 && std::env::var("HELION_ROUTE_DEBUG").is_ok() {
                 let hot = |t: &str, w: &str| device.pf_overused(&[(t.to_string(), w.to_string())]);
@@ -3264,6 +3302,133 @@ mod tests {
         assert!(!p.iter().flat_map(|q| [node(&q.tile, &q.src_wire), node(&q.tile, &q.dst_wire)]).flatten().any(|k| wall_nodes.contains(&k)), "took a clock wire");
         let far = p.iter().any(|q| (dev.tile(dev.tile_by_name(&q.tile).expect("tile")).expect("tile").grid_y - sy).abs() > 8);
         assert!(far, "stayed inside the first box");
+    }
+
+    /// G196: PathFinder starts at once on a large design. It used to release
+    /// every routed net from the occupancy index by name, comparing each
+    /// claimed wire with every net name: on 20,000 nets of 20 wires that is
+    /// 4e9 string compares before the first iteration.
+    #[test]
+    fn pathfinder_starts_at_once_with_many_claimed_nets() {
+        use crate::device::{default_db_root, Device};
+        use crate::xdevice::{build_node_map, XDevice};
+        let mut dev = Device::load_xc7z020(&default_db_root()).expect("load xc7z020");
+        let maps = build_node_map(&mut dev);
+        let x = XDevice::new(&dev, maps);
+        let mut claimed = HashMap::new();
+        let wires = (0..dev.tile_count())
+            .filter(|&i| dev.tile(i).is_some_and(|t| t.name.starts_with("INT_")))
+            .flat_map(|i| {
+                let t = &dev.tile(i).expect("tile").name;
+                dev.wires(i).unwrap_or(&[]).iter().filter(|w| !is_power_wire(w)).map(move |w| (t.clone(), w.clone()))
+            })
+            .take(400_000);
+        for (k, w) in wires.enumerate() {
+            claimed.insert(w, format!("net_{}", k / 20));
+        }
+        let mut nets: Vec<RoutedNet7> = (0..claimed.len().div_ceil(20)).map(|k| RoutedNet7 { net: format!("net_{k}"), kind: RouteKind::Pips(Vec::new()) }).collect();
+        assert!(nets.len() >= 19_000, "{} nets", nets.len());
+        x.sync_claims(&claimed);
+        let t = std::time::Instant::now();
+        let its = pathfinder(&HashMap::new(), &HashSet::new(), &x, &mut nets, &mut claimed, &mut HashMap::new(), Vec::new()).expect("nothing to route");
+        let secs = t.elapsed().as_secs_f64();
+        assert_eq!(its, 1);
+        assert!(secs < 10.0, "PathFinder took {secs:.1}s to start");
+    }
+
+    /// G196: the first pass searches with PathFinder's lookahead (the device
+    /// keeps it with the PathFinder state, here at price 0) and turns that
+    /// state off again for what follows it (the hold fix).
+    #[test]
+    fn first_pass_searches_estimate_by_the_lookahead() {
+        struct Spy(std::cell::Cell<Option<u32>>, std::cell::RefCell<Vec<Option<u32>>>);
+        impl RouteQuery for Spy {
+            fn pips_from(&self, t: &str, w: &str) -> Vec<(String, String, bool)> {
+                FakeRouter.pips_from(t, w)
+            }
+            fn node_wires(&self, t: &str, w: &str) -> Vec<(String, String)> {
+                FakeRouter.node_wires(t, w)
+            }
+            fn site_pin_wire(&self, s: &str, p: &str) -> Option<(String, String)> {
+                FakeRouter.site_pin_wire(s, p)
+            }
+            fn wire_for_site_pin(&self, s: &str, p: &str) -> Vec<(String, String)> {
+                FakeRouter.wire_for_site_pin(s, p)
+            }
+            fn is_clock_net(&self, n: &str) -> bool {
+                FakeRouter.is_clock_net(n)
+            }
+            fn bufg_tieoff_pips(&self, s: &str) -> Result<BufgTieoff, String> {
+                FakeRouter.bufg_tieoff_pips(s)
+            }
+            fn bufg_spine(&self, s: &str) -> Result<BufgSpine, String> {
+                FakeRouter.bufg_spine(s)
+            }
+            fn pf_present(&self, ps: Option<u32>) {
+                self.0.set(ps)
+            }
+            fn route_fast(&self, _: (&str, &str), _: &[(String, String, u32)], _: &[(String, String)], _: RouteOpts, _: &str, _: &HashMap<(String, String), String>) -> Option<Option<(Vec<RoutedPip>, Vec<(u32, u32)>)>> {
+                self.1.borrow_mut().push(self.0.get());
+                None
+            }
+        }
+        let spy = Spy(Default::default(), Default::default());
+        route(&placed_two_site(), &spy).expect("routes");
+        let seen = spy.1.borrow();
+        assert!(!seen.is_empty() && seen.iter().all(|&ps| ps == Some(0)), "PathFinder state during the first pass: {seen:?}");
+        assert_eq!(spy.0.get(), None, "left on after routing");
+    }
+
+    /// G196: a PathFinder net with many loads that shares one wire keeps the
+    /// rest of its tree and routes again only the loads that wire cut off. It
+    /// used to reroute every load: an iteration cost as much as routing the
+    /// net from scratch.
+    #[test]
+    fn pathfinder_reroutes_only_the_cut_loads_of_a_large_net() {
+        use crate::device::{default_db_root, Device};
+        use crate::xdevice::{build_node_map, XDevice};
+        let mut dev = Device::load_xc7z020(&default_db_root()).expect("load xc7z020");
+        let maps = build_node_map(&mut dev);
+        let x = XDevice::new(&dev, maps);
+        let ep = |site: String, pin: &str, is_driver: bool| Endpoint { site, pin: pin.into(), is_driver };
+        let mut eps = vec![ep("SLICE_X40Y40".into(), "AQ", true)];
+        for sx in 42..54 {
+            for sy in 42..54 {
+                for pin in ["A1", "B1"] {
+                    eps.push(ep(format!("SLICE_X{sx}Y{sy}"), pin, false));
+                }
+            }
+        }
+        let loads = eps.len() - 1;
+        let net_eps: HashMap<String, Vec<Endpoint>> = [("big".to_string(), eps.clone())].into_iter().collect();
+        let (mut nets, mut claimed, mut delays) = (Vec::new(), HashMap::new(), HashMap::new());
+        let t = std::time::Instant::now();
+        pathfinder(&net_eps, &HashSet::new(), &x, &mut nets, &mut claimed, &mut delays, vec!["big".into()]).expect("routes");
+        let first = t.elapsed().as_secs_f64();
+        let RouteKind::Pips(old) = nets[0].kind.clone() else { panic!("not pips") };
+        // A wire of the tree whose loss cuts off between one and four loads.
+        let drv = &eps[0];
+        let key = |t: &str, w: &str| x.node_key(t, w).expect("node");
+        let shared = old
+            .iter()
+            .filter(|p| p.tile.starts_with("INT_") && !is_power_wire(&p.dst_wire))
+            .find(|p| {
+                let cut = cut_tree(&x, drv, &eps, &old, &[key(&p.tile, &p.dst_wire)].into_iter().collect()).expect("cut");
+                (1..=4).contains(&cut.1.len())
+            })
+            .expect("a wire near the loads");
+        let w = (shared.tile.clone(), shared.dst_wire.clone());
+        // Another user holds that wire for good.
+        x.pf_present(Some(200));
+        x.pf_occupy(std::slice::from_ref(&w), 1);
+        let t = std::time::Instant::now();
+        let its = pathfinder(&net_eps, &HashSet::new(), &x, &mut nets, &mut claimed, &mut delays, Vec::new()).expect("routes around it");
+        let again = t.elapsed().as_secs_f64();
+        assert_eq!(its, 1);
+        let RouteKind::Pips(new) = &nets[0].kind else { panic!("not pips") };
+        assert!(!new.iter().any(|p| key(&p.tile, &p.src_wire) == key(&w.0, &w.1) || key(&p.tile, &p.dst_wire) == key(&w.0, &w.1)), "still on the shared wire");
+        assert_eq!(delays.len(), loads, "every load routed");
+        assert!(again < 0.3 * first, "rerouting took {again:.2}s, the first route {first:.2}s");
     }
 
     /// G77 benchmark: PathFinder alone on a dense patch of the xc7z020 (every
