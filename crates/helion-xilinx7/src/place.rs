@@ -1685,6 +1685,17 @@ fn place_brams(
         }
     }
     let (ramb18_pool, ramb36_pool) = pools;
+    // More block RAM than the part holds is a capacity stop, not a column
+    // fault (design 39: 559 RAMB18 on a part with 280).
+    let need = brams.iter().map(|b| if b.kind == BramKind::Ramb36e1 { 2 } else { 1 }).sum::<usize>();
+    let have = ramb18_pool.len().max(2 * ramb36_pool.len());
+    if need > have {
+        let n36 = brams.iter().filter(|b| b.kind == BramKind::Ramb36e1).count();
+        return Err(format!(
+            "place: the design needs {need} RAMB18 sites ({n36} RAMB36 + {} RAMB18) but the part has {have}",
+            brams.len() - n36
+        ));
+    }
 
     // Build cascade chains among BRAMs via CASCADEOUTA->CASCADEINA or CASCADEOUTB->CASCADEINB.
     let mut out_a_map: HashMap<&str, usize> = HashMap::new();
@@ -2892,6 +2903,21 @@ mod tests {
         let site = |n: &str| placed.ffs.iter().find(|f| f.name == n).unwrap().site.clone();
         assert_ne!(site("f_other"), "SLICE_X2Y0");
         assert_eq!(site("f_same"), "SLICE_X2Y0");
+    }
+
+    /// G196: more block RAM than the part holds says so (design 39 had
+    /// 559 RAMB18 for 280 sites and stopped on "no contiguous column").
+    #[test]
+    fn more_block_ram_than_the_part_is_a_capacity_error() {
+        let s = |n: &str| ("BRAM_L_X6Y0".to_string(), n.to_string());
+        let pools = (vec![s("RAMB18_X0Y0"), s("RAMB18_X0Y1")], vec![s("RAMB36_X0Y0")]);
+        let b = |n: &str, kind| PackedBram { name: n.into(), kind, ..Default::default() };
+        let mut out = Vec::new();
+        let three = [b("r0", BramKind::Ramb18e1), b("r1", BramKind::Ramb18e1), b("r2", BramKind::Ramb18e1)];
+        let err = place_brams(&three, &pools, &mut HashSet::new(), &mut out, &HashMap::new()).unwrap_err();
+        assert_eq!(err, "place: the design needs 3 RAMB18 sites (0 RAMB36 + 3 RAMB18) but the part has 2");
+        place_brams(&three[..2], &pools, &mut HashSet::new(), &mut out, &HashMap::new()).unwrap();
+        assert_eq!(out.len(), 2);
     }
 
     /// G196: with no slice left, a LUT that drives no flop shares a letter
