@@ -462,6 +462,9 @@ module xpm_memory_tdpram #(parameter integer MEMORY_SIZE = 2048, parameter MEMOR
   input clkb, input rstb, input enb, input regceb, input [WRITE_DATA_WIDTH_B/BYTE_WRITE_WIDTH_B-1:0] web, input [ADDR_WIDTH_B-1:0] addrb,
   input [WRITE_DATA_WIDTH_B-1:0] dinb, input injectsbiterrb, input injectdbiterrb, output [READ_DATA_WIDTH_B-1:0] doutb, output sbiterrb, output dbiterrb);
   localparam integer WD = WRITE_DATA_WIDTH_A;
+  localparam integer NOECC = ECC_MODE == "no_ecc" || ECC_MODE == "NO_ECC";
+  // shortcut: contents given as MEMORY_INIT_PARAM are refused; read them as $readmemh does MEMORY_INIT_FILE when a design needs it.
+  localparam integer NOPARAM = MEMORY_INIT_PARAM == "0" || MEMORY_INIT_PARAM == "";
   function [WD-1:0] hexval(input [8*32-1:0] s);
     integer k;
     begin
@@ -474,12 +477,12 @@ module xpm_memory_tdpram #(parameter integer MEMORY_SIZE = 2048, parameter MEMOR
   endfunction
   assign sbiterra = 1'b0; assign dbiterra = 1'b0; assign sbiterrb = 1'b0; assign dbiterrb = 1'b0;
   generate
-    if (READ_DATA_WIDTH_A != WD || WRITE_DATA_WIDTH_B != WD || READ_DATA_WIDTH_B != WD || ADDR_WIDTH_B != ADDR_WIDTH_A || ECC_MODE != "no_ecc")
-      xpm_memory_tdpram_with_mixed_widths_or_ecc_is_not_supported_HELION_GAPS_G193 u ();
+    if (READ_DATA_WIDTH_A != WD || WRITE_DATA_WIDTH_B != WD || READ_DATA_WIDTH_B != WD || ADDR_WIDTH_B != ADDR_WIDTH_A || !NOECC || !NOPARAM)
+      xpm_memory_tdpram_with_mixed_widths_ecc_or_MEMORY_INIT_PARAM_is_not_supported_HELION_GAPS_G193 u ();
     else
       vlib_xpm_mem #(.AW(ADDR_WIDTH_A), .W(WD), .BWA(BYTE_WRITE_WIDTH_A), .BWB(BYTE_WRITE_WIDTH_B), .LATA(READ_LATENCY_A), .LATB(READ_LATENCY_B),
         .MODEA(WRITE_MODE_A), .MODEB(WRITE_MODE_B), .RSTA(hexval(READ_RESET_VALUE_A)), .RSTB(hexval(READ_RESET_VALUE_B)), .INIT_FILE(MEMORY_INIT_FILE),
-        .COMMON(CLOCKING_MODE == "common_clock")) m (.clka(clka), .rsta(rsta), .ena(ena), .regcea(regcea), .wea(wea), .addra(addra), .dina(dina), .douta(douta),
+        .COMMON(CLOCKING_MODE == "common_clock" || CLOCKING_MODE == "COMMON_CLOCK")) m (.clka(clka), .rsta(rsta), .ena(ena), .regcea(regcea), .wea(wea), .addra(addra), .dina(dina), .douta(douta),
         .clkb_in(clkb), .rstb(rstb), .enb(enb), .regceb(regceb), .web(web), .addrb(addrb), .dinb(dinb), .doutb(doutb));
   endgenerate
 endmodule
@@ -496,6 +499,9 @@ module xpm_memory_sdpram #(parameter integer MEMORY_SIZE = 2048, parameter MEMOR
   input [WRITE_DATA_WIDTH_A-1:0] dina, input injectsbiterra, input injectdbiterra,
   input clkb, input rstb, input enb, input regceb, input [ADDR_WIDTH_B-1:0] addrb, output [READ_DATA_WIDTH_B-1:0] doutb, output sbiterrb, output dbiterrb);
   localparam integer WD = WRITE_DATA_WIDTH_A;
+  localparam integer NOECC = ECC_MODE == "no_ecc" || ECC_MODE == "NO_ECC";
+  // shortcut: contents given as MEMORY_INIT_PARAM are refused; read them as $readmemh does MEMORY_INIT_FILE when a design needs it.
+  localparam integer NOPARAM = MEMORY_INIT_PARAM == "0" || MEMORY_INIT_PARAM == "";
   function [WD-1:0] hexval(input [8*32-1:0] s);
     integer k;
     begin
@@ -508,12 +514,12 @@ module xpm_memory_sdpram #(parameter integer MEMORY_SIZE = 2048, parameter MEMOR
   endfunction
   assign sbiterrb = 1'b0; assign dbiterrb = 1'b0;
   generate
-    if (READ_DATA_WIDTH_B != WD || ADDR_WIDTH_B != ADDR_WIDTH_A || ECC_MODE != "no_ecc")
-      xpm_memory_sdpram_with_mixed_widths_or_ecc_is_not_supported_HELION_GAPS_G193 u ();
+    if (READ_DATA_WIDTH_B != WD || ADDR_WIDTH_B != ADDR_WIDTH_A || !NOECC || !NOPARAM)
+      xpm_memory_sdpram_with_mixed_widths_ecc_or_MEMORY_INIT_PARAM_is_not_supported_HELION_GAPS_G193 u ();
     else
       vlib_xpm_mem #(.AW(ADDR_WIDTH_A), .W(WD), .BWA(BYTE_WRITE_WIDTH_A), .BWB(WD), .LATA(1), .LATB(READ_LATENCY_B),
         .MODEA("read_first"), .MODEB("read_first"), .RSTB(hexval(READ_RESET_VALUE_B)), .INIT_FILE(MEMORY_INIT_FILE),
-        .COMMON(CLOCKING_MODE == "common_clock"), .HAS_RA(0), .HAS_WB(0)) m (.clka(clka), .rsta(1'b0), .ena(ena), .regcea(1'b0), .wea(wea), .addra(addra),
+        .COMMON(CLOCKING_MODE == "common_clock" || CLOCKING_MODE == "COMMON_CLOCK"), .HAS_RA(0), .HAS_WB(0)) m (.clka(clka), .rsta(1'b0), .ena(ena), .regcea(1'b0), .wea(wea), .addra(addra),
         .dina(dina), .douta(), .clkb_in(clkb), .rstb(rstb), .enb(enb), .regceb(regceb), .web(1'b0), .addrb(addrb), .dinb({WD{1'b0}}), .doutb(doutb));
   endgenerate
 endmodule
@@ -528,6 +534,9 @@ module xpm_memory_spram #(parameter integer MEMORY_SIZE = 2048, parameter MEMORY
  (input sleep, input clka, input rsta, input ena, input regcea, input [WRITE_DATA_WIDTH_A/BYTE_WRITE_WIDTH_A-1:0] wea, input [ADDR_WIDTH_A-1:0] addra,
   input [WRITE_DATA_WIDTH_A-1:0] dina, input injectsbiterra, input injectdbiterra, output [READ_DATA_WIDTH_A-1:0] douta, output sbiterra, output dbiterra);
   localparam integer WD = WRITE_DATA_WIDTH_A;
+  localparam integer NOECC = ECC_MODE == "no_ecc" || ECC_MODE == "NO_ECC";
+  // shortcut: contents given as MEMORY_INIT_PARAM are refused; read them as $readmemh does MEMORY_INIT_FILE when a design needs it.
+  localparam integer NOPARAM = MEMORY_INIT_PARAM == "0" || MEMORY_INIT_PARAM == "";
   function [WD-1:0] hexval(input [8*32-1:0] s);
     integer k;
     begin
@@ -540,8 +549,8 @@ module xpm_memory_spram #(parameter integer MEMORY_SIZE = 2048, parameter MEMORY
   endfunction
   assign sbiterra = 1'b0; assign dbiterra = 1'b0;
   generate
-    if (READ_DATA_WIDTH_A != WD || ECC_MODE != "no_ecc")
-      xpm_memory_spram_with_mixed_widths_or_ecc_is_not_supported_HELION_GAPS_G193 u ();
+    if (READ_DATA_WIDTH_A != WD || !NOECC || !NOPARAM)
+      xpm_memory_spram_with_mixed_widths_ecc_or_MEMORY_INIT_PARAM_is_not_supported_HELION_GAPS_G193 u ();
     else
       vlib_xpm_mem #(.AW(ADDR_WIDTH_A), .W(WD), .BWA(BYTE_WRITE_WIDTH_A), .BWB(WD), .LATA(READ_LATENCY_A), .MODEA(WRITE_MODE_A),
         .RSTA(hexval(READ_RESET_VALUE_A)), .INIT_FILE(MEMORY_INIT_FILE), .HAS_WB(0), .HAS_RB(0)) m (.clka(clka), .rsta(rsta), .ena(ena), .regcea(regcea),

@@ -272,6 +272,18 @@ fn xpm_memory_tdpram_is_block_ram() {
     .err()
     .expect("refused");
     assert!(e.contains("G193"), "{e}");
+    // So are contents given as MEMORY_INIT_PARAM (not read yet), rather than dropped.
+    let e = synth(
+        "module t(input c, input [3:0] a, output [7:0] q);
+           xpm_memory_tdpram #(.ADDR_WIDTH_A(4), .ADDR_WIDTH_B(4), .WRITE_DATA_WIDTH_A(8), .READ_DATA_WIDTH_A(8), .BYTE_WRITE_WIDTH_A(8), .WRITE_DATA_WIDTH_B(8),
+             .READ_DATA_WIDTH_B(8), .BYTE_WRITE_WIDTH_B(8), .MEMORY_SIZE(128), .MEMORY_INIT_PARAM(\"1,2,3\")) m (.clka(c), .clkb(c), .ena(1'b1), .enb(1'b1),
+             .addra(a), .addrb(a), .dina(8'b0), .wea(1'b0), .doutb(q));
+         endmodule",
+        true,
+    )
+    .err()
+    .expect("refused");
+    assert!(e.contains("MEMORY_INIT_PARAM") && e.contains("G193"), "{e}");
 }
 
 /// xpm_memory_spram, read latency 2: the RAM's read, then the output
