@@ -304,9 +304,10 @@ module vlib_fifo_async #(parameter integer AW = 10, parameter integer W = 18, pa
   output reg RDERR = 1'b0, output [AW-1:0] RDCOUNT);
   localparam integer DEPTH = 1 << AW;
   localparam integer P = AW + 1;
-  // The write pointer reaches the read side through SYNC + 1 (+ 1 in FWFT)
-  // flops: EMPTY then falls when Xilinx's FIFO18E1 model has it fall.
-  localparam integer RS = SYNC + 1 + FWFT;
+  // The write pointer reaches the read side through SYNC (+ 1 in FWFT) gray
+  // flops and one binary register: EMPTY then falls when Xilinx's FIFO18E1
+  // model has it fall, and the gray decode has a clock of its own.
+  localparam integer RS = SYNC + FWFT;
   reg [W-1:0] mem [0:DEPTH-1];
   reg [AW:0] wbin = 0, wgray = 0, rbin = 0, rgray = 0;
   (* ASYNC_REG = "TRUE" *) reg [P*SYNC-1:0] rgray_s = 0;
@@ -334,7 +335,7 @@ module vlib_fifo_async #(parameter integer AW = 10, parameter integer W = 18, pa
       FULL <= wused == DEPTH; ALMOSTFULL <= wused >= DEPTH - AF; WRERR <= WREN & FULL;
     end
   // read clock: in FWFT the word at the head is already in `dout`.
-  wire [AW:0] wbin_r = g2b(wgray_s[P*RS-1 -: P]);
+  reg [AW:0] wbin_r = 0;
   wire ram_some = rbin != wbin_r;
   wire load = FWFT ? ram_some & (EMPTY | RDEN) : RDEN & ~EMPTY;
   wire [AW:0] rbin_n = rbin + load;
@@ -343,9 +344,9 @@ module vlib_fifo_async #(parameter integer AW = 10, parameter integer W = 18, pa
   always @(posedge RDCLK) if (load) dout <= mem[rbin[AW-1:0]];
   always @(posedge RDCLK or posedge RST)
     if (RST) begin
-      rbin <= 0; rgray <= 0; EMPTY <= 1'b1; ALMOSTEMPTY <= 1'b1; RDERR <= 1'b0; rst_d <= 1'b1; wgray_s <= 0;
+      rbin <= 0; rgray <= 0; EMPTY <= 1'b1; ALMOSTEMPTY <= 1'b1; RDERR <= 1'b0; rst_d <= 1'b1; wgray_s <= 0; wbin_r <= 0;
     end else begin
-      rbin <= rbin_n; rgray <= rbin_n ^ (rbin_n >> 1); if (load) rst_d <= 1'b0; wgray_s <= {wgray_s, wgray};
+      rbin <= rbin_n; rgray <= rbin_n ^ (rbin_n >> 1); if (load) rst_d <= 1'b0; wgray_s <= {wgray_s, wgray}; wbin_r <= g2b(wgray_s[P*RS-1 -: P]);
       EMPTY <= FWFT ? ~held : rbin_n == wbin_r; ALMOSTEMPTY <= rused <= AE; RDERR <= RDEN & EMPTY;
     end
   assign DO = rst_d ? SRVAL : dout;
