@@ -205,6 +205,16 @@ module LUT5 #(parameter [31:0] INIT = 0) (output O, input I0, I1, I2, I3, I4); a
 module LUT6 #(parameter [63:0] INIT = 0) (output O, input I0, I1, I2, I3, I4, I5); assign O = INIT[{I5, I4, I3, I2, I1, I0}]; endmodule
 ";
 
+/// Vendor cells the back end cannot build yet, refused by name with their
+/// gap rather than reported as an undefined module.
+const REFUSED: &[(&str, &str)] = &[
+    (
+        "IBUFDS IBUFGDS IBUFDS_DIFF_OUT IBUFGDS_DIFF_OUT IBUFDS_IBUFDISABLE IBUFDS_INTERMDISABLE OBUFDS OBUFTDS IOBUFDS IOBUFDS_DIFF_OUT IOBUFDS_INTERMDISABLE",
+        "differential I/O needs a pin pair and a differential I/O standard the back end does not place yet (HELION_GAPS G193)",
+    ),
+    ("OSERDESE2 ISERDESE2", "serializer I/O logic is not passed to the back end yet (HELION_GAPS G20)"),
+];
+
 impl Elab {
     pub fn new(src: Source) -> R<Self> {
         let mut e = Elab {
@@ -243,8 +253,15 @@ impl Elab {
             e.modules.insert(m.name.clone(), Rc::new(m));
         }
         // Not in `order`: a built-in cell is never the top module.
-        for m in super::parse::parse(UNISIM).expect("the built-in cells parse").modules {
-            e.modules.entry(m.name.clone()).or_insert_with(|| Rc::new(m));
+        for lib in [UNISIM, include_str!("../vendor_cells.v")] {
+            let lib = super::parse::parse(lib).expect("the built-in cells parse");
+            for m in lib.modules {
+                // A design module of the same name wins, even one that failed to parse.
+                if !e.broken.iter().any(|b| b.0 == m.name) {
+                    e.modules.entry(m.name.clone()).or_insert_with(|| Rc::new(m));
+                }
+            }
+            e.broken.extend(lib.broken);
         }
         let mut pkg_order = Vec::new();
         for p in src.packages {
@@ -985,6 +1002,9 @@ impl Elab {
             if let Some(ports) = super::mem::prim_ports(&d.module).filter(|_| self.mem.on) {
                 let name = format!("{}{}", self.prefix(sc), d.name);
                 return self.prim_instance(d, ports, sc, name);
+            }
+            if let Some((_, why)) = REFUSED.iter().find(|r| r.0.split(' ').any(|n| n == d.module)) {
+                return self.err(format!("vendor cell '{}' (instance '{}') is not supported yet: {why}", d.module, d.name));
             }
             if let Some((_, why)) = self.broken.iter().find(|b| b.0 == d.module) {
                 return self.err(format!("module '{}' (instance '{}') cannot be synthesized: {why}", d.module, d.name));
