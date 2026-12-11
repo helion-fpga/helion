@@ -69,21 +69,23 @@ fn settle(l: &[(u64, Vec<String>, String, bool)], held: &[(&str, bool)]) -> Opti
 fn a_ring_oscillator_loop_is_built_with_each_stage_kept() {
     // The FIGARO / pynq-hsm shapes (web corpus 42, 164): inverters in a ring,
     // gated by an enable, sampled by a flop. Vivado 2017.3 builds both.
-    for src in [
-        "module m (input clk, input en, output reg q);
+    // With the ring stopped (en = 0) the sampled stage rests at 1 in the
+    // first (~(s2 & en) is 1) and at 0 in the second (en & ~s2 is 0).
+    for (src, rest) in [
+        ("module m (input clk, input en, output reg q);
            (* KEEP = \"true\", DONT_TOUCH = \"true\" *) wire [2:0] s;
            assign s[0] = ~(s[2] & en);
            assign s[1] = ~s[0];
            assign s[2] = ~s[1];
            always @(posedge clk) q <= s[2];
-         endmodule",
-        "module m (input clk, input en, output reg q);
+         endmodule", true),
+        ("module m (input clk, input en, output reg q);
            (* ALLOW_COMBINATORIAL_LOOPS = \"TRUE\", DONT_TOUCH = \"TRUE\" *) wire [2:0] s;
            (* DONT_TOUCH = \"TRUE\" *) LUT2 #(.INIT(4'b0100)) l0 (.I0(s[2]), .I1(en), .O(s[0]));
            (* DONT_TOUCH = \"TRUE\" *) LUT1 #(.INIT(2'b01)) l1 (.I0(s[0]), .O(s[1]));
            (* DONT_TOUCH = \"TRUE\" *) LUT1 #(.INIT(2'b01)) l2 (.I0(s[1]), .O(s[2]));
            always @(posedge clk) q <= s[2];
-         endmodule",
+         endmodule", false),
     ] {
         let s = helion_sv::synth_sv_v2(src, "t.sv", None).unwrap_or_else(|e| panic!("a ring oscillator builds: {e}"));
         let l = luts(&s.design);
@@ -93,9 +95,9 @@ fn a_ring_oscillator_loop_is_built_with_each_stage_kept() {
         let nets: Vec<&str> = ring.iter().map(|&i| l[i].2.as_str()).collect();
         let q_d = s.design.pin_index().net_on("q_reg", "D").map(|n| resolve(n).to_string()).expect("q_reg D");
         assert!(nets.contains(&q_d.as_str()), "the flop samples the ring: {q_d} not in {nets:?}");
-        // Disabled, the ring rests with the sampled stage at 1; enabled, it never settles.
+        // Disabled, the ring rests; enabled, it never settles.
         let v = settle(&l, &[("en", false)]).expect("a stopped ring settles");
-        assert!(v[&q_d], "{v:?}");
+        assert_eq!(v[&q_d], rest, "{v:?}");
         assert!(settle(&l, &[("en", true)]).is_none(), "an enabled ring oscillates");
         if src.contains("assign s[0]") {
             for b in ["s_0", "s_1", "s_2"] {
