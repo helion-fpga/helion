@@ -1124,6 +1124,20 @@ fn place_hinted(
     // the SR mode (FFSYNC is slice-wide), so an FF only joins a slice whose
     // FFs have the same set. LUT-only slices have none yet.
     let mut site_ctrl: HashMap<String, CtrlSet> = HashMap::new();
+    // An SRL's clock and write enable are the slice's CLK and CE pins, so a
+    // flop joins an SRL slice only with that clock and CE (and no SR). A
+    // flop with another CE there gave the CE pin two nets (design 14).
+    for p in &out.srls {
+        let Some(s) = packed.srls.iter().find(|s| s.name == p.name) else { continue };
+        site_ctrl.insert(p.site.clone(), CtrlSet {
+            clk: s.clk_net.clone(),
+            ce: s.ce_net.clone().filter(|n| crate::srl::const_value(n) != Some(true)),
+            sr: None,
+            sr_async: false,
+            clk_inv: s.is_clk_inverted,
+            latch: false,
+        });
+    }
     // `taken(site, letter)`: that letter's xMUX is in use and the cell
     // being placed needs it (a LUT6_2 whose O5 leaves the slice).
     let alloc = |used: &mut HashSet<String>,
@@ -2849,6 +2863,18 @@ mod tests {
         let placed = place(&packed, &SrlDevice).unwrap();
         assert_eq!(at(&placed, "p2"), ("SLICE_X2Y0".into(), "C6LUT".into()));
         assert_ne!(at(&placed, "h").0, "SLICE_X2Y0");
+
+        // An SRL's CE is the slice's CE pin: a flop with another CE stays
+        // out of its slice, a flop with the same clock and CE may join.
+        let ff = |name: &str, ce: &str| PackedFf {
+            name: name.into(), d_net: format!("{name}_d"), q_net: format!("{name}_q"), clk_net: "clk".into(),
+            ce_net: Some(ce.into()), sr_net: None, init: false, srval: false, sr_async: false,
+        };
+        let packed = Packed7 { srls: packed.srls.clone(), ffs: vec![ff("f_other", "ce2"), ff("f_same", "ce")], ..Default::default() };
+        let placed = place(&packed, &SrlDevice).unwrap();
+        let site = |n: &str| placed.ffs.iter().find(|f| f.name == n).unwrap().site.clone();
+        assert_ne!(site("f_other"), "SLICE_X2Y0");
+        assert_eq!(site("f_same"), "SLICE_X2Y0");
     }
 
     /// G72: a flop on a host's O5 net (and no flop on its O6) takes the
