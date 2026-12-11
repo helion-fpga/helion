@@ -3,7 +3,7 @@
 //! An `.xci` holds the IP's name and its solved model parameters (JSON since
 //! Vivado 2019, IP-XACT XML before). Helion reads those and writes the module
 //! Vivado would have generated: the clocking wizard, the block memory
-//! generator ([`bmg`]), the adder, multiplier and counter ([`arith`]), the
+//! generator ([`bmg`]), the FIFO generator ([`fifo`]), the floating-point operator ([`float`]), the adder, multiplier and counter ([`arith`]), the
 //! block-design constant, concatenation and slice; the logic analyser is
 //! left out and the virtual I/O core keeps its initial values.
 
@@ -13,6 +13,10 @@ use std::collections::HashMap;
 mod arith;
 #[path = "ip_bmg.rs"]
 mod bmg;
+#[path = "ip_fifo.rs"]
+mod fifo;
+#[path = "ip_float.rs"]
+mod float;
 
 /// A generated IP module.
 pub struct Ip {
@@ -95,6 +99,8 @@ pub fn from_xci(text: &str, file: &str) -> Result<Ip, String> {
         "clk_wiz" => clk_wiz(&name, &p).map_err(|e| format!("{file}: clocking wizard '{name}': {e}")),
         "ila" => ila(&name, &p).map_err(|e| format!("{file}: logic analyser '{name}': {e}")),
         "blk_mem_gen" => bmg::blk_mem_gen(&name, &p, &c, file).map_err(|e| format!("{file}: block memory '{name}': {e}")),
+        "fifo_generator" => fifo::fifo_generator(&name, &p).map_err(|e| format!("{file}: FIFO '{name}': {e}")),
+        "floating_point" => float::floating_point(&name, &p).map_err(|e| format!("{file}: floating-point operator '{name}': {e}")),
         "c_addsub" => arith::c_addsub(&name, &p).map_err(|e| format!("{file}: adder '{name}': {e}")),
         "mult_gen" => arith::mult_gen(&name, &p).map_err(|e| format!("{file}: multiplier '{name}': {e}")),
         "vio" => vio(&name, &p, &c).map_err(|e| format!("{file}: virtual I/O '{name}': {e}")),
@@ -102,6 +108,17 @@ pub fn from_xci(text: &str, file: &str) -> Result<Ip, String> {
         "xlconstant" | "xlconcat" | "xlslice" => glue(&kind, &name, &p).map_err(|e| format!("{file}: {kind} '{name}': {e}")),
         _ => Err(format!("{file}: IP '{kind}' ('{name}') is not built by Helion yet (HELION_GAPS G188)")),
     }
+}
+
+/// Whether a source file is output Vivado generated for the IP `module`
+/// (its wrapper `vio_0.v`, or anything in a folder of that name such as
+/// `ip/vio_0/synth/` or the core's own `misc/blk_mem_gen_v8_4.vhd`), which
+/// the IP built from the `.xci` replaces as Vivado's project flow does.
+pub fn generated_for(path: &str, module: &str) -> bool {
+    let m = module.to_ascii_lowercase();
+    let p = std::path::Path::new(path);
+    p.file_stem().is_some_and(|s| s.to_string_lossy().to_ascii_lowercase() == m)
+        || p.parent().is_some_and(|d| d.components().any(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase() == m))
 }
 
 /// The integrated logic analyser only watches the design, so the design
@@ -416,6 +433,11 @@ mod tests {
         }
         assert!(!rom.sv.contains("mem[2] ="), "{}", rom.sv);
         assert_eq!(hard_cells(&rom), ["RAMB18E1"], "{}", rom.sv);
+        // Design 87's true dual-port 8 x 8192, no-change on both ports: block RAM, not flops
+        // (four RAMB18E1 where Vivado packs two RAMB36E1: the same 64 Kb).
+        let tdp = bmg("2", &[("C_WRITE_DEPTH_A", "8192"), ("C_READ_DEPTH_A", "8192"), ("C_ADDRA_WIDTH", "13"), ("C_ADDRB_WIDTH", "13"), ("C_HAS_ENA", "1"), ("C_WRITE_MODE_A", "NO_CHANGE"), ("C_WRITE_MODE_B", "NO_CHANGE")]);
+        let tdp = from_xci(&json_xci("blk_mem_gen", "tdp", &tdp, &[]), "t.xci").unwrap();
+        assert_eq!(hard_cells(&tdp), ["RAMB18E1"; 4], "{}", tdp.sv);
         // A contents file that is not there stops the build by name.
         let e = from_xci(&json_xci("blk_mem_gen", "rom", &bmg("3", &[("C_LOAD_INIT_FILE", "1")]), &[("Coe_File", "gone.coe")]), xci.to_str().unwrap()).err().unwrap();
         assert!(e.contains("gone.coe"), "{e}");
@@ -475,6 +497,65 @@ mod tests {
             <spirit:configurableElementValue spirit:referenceId=\"PARAM_VALUE.C_PROBE_OUT0_WIDTH\">1</spirit:configurableElementValue>\
             <xilinx:configElementInfo xilinx:referenceId=\"PARAM_VALUE.C_NUM_PROBE_IN\" xilinx:valueSource=\"user\"/>\n  <xilinx:x>";
         assert_eq!(from_xci(xml, "v.xci").unwrap().sv, "module vio_0 (input clk, output [0:0] probe_out0);\n  assign probe_out0 = 1'h0;\nendmodule\n");
+    }
+
+    /// G188: design 114's `fifo_before_ram`, a common-clock 32 x 32 FIFO
+    /// with a synchronous reset, has Vivado's ports and is one RAMB18E1; a
+    /// FIFO with independent clocks is refused by name.
+    #[test]
+    fn fifo_generator_common_clock_is_built_as_block_ram() {
+        let mut p = vec![
+            ("C_INTERFACE_TYPE", "0"), ("C_IMPLEMENTATION_TYPE", "0"), ("C_DIN_WIDTH", "32"), ("C_DOUT_WIDTH", "32"), ("C_WR_DEPTH", "32"), ("C_RD_DEPTH", "32"),
+            ("C_HAS_SRST", "1"), ("C_HAS_RST", "0"), ("C_USE_DOUT_RST", "1"), ("C_DOUT_RST_VAL", "0"), ("C_FULL_FLAGS_RST_VAL", "0"), ("C_PRELOAD_REGS", "0"),
+            ("C_PROG_FULL_TYPE", "0"), ("C_PROG_EMPTY_TYPE", "0"), ("C_EN_SAFETY_CKT", "0"),
+        ];
+        let f = from_xci(&json_xci("fifo_generator", "fifo_before_ram", &p, &[]), "f.xci").unwrap();
+        assert!(f.sv.starts_with("module fifo_before_ram (input clk, input srst, input [31:0] din, input wr_en, input rd_en, output [31:0] dout, output full, output empty);"), "{}", f.sv);
+        assert_eq!(f.inputs, ["clk", "srst", "din", "wr_en", "rd_en"]);
+        assert_eq!(hard_cells(&f), ["RAMB18E1"], "{}", f.sv);
+        p[1].1 = "2";
+        let e = from_xci(&json_xci("fifo_generator", "f2", &p, &[]), "f.xci").err().unwrap();
+        assert!(e.contains("common-clock"), "{e}");
+    }
+
+    /// G188: the HLS single-precision adder and multiplier of design 2
+    /// (`chain_float_fadd_..._ip`, `..._fmul_..._ip`) are built with the
+    /// core's non-blocking ports and synthesize; the multiplier's product
+    /// goes to DSP48s. A divider is refused by name.
+    #[test]
+    fn floating_point_add_and_multiply_are_built() {
+        let p = |op: &'static str| {
+            vec![
+                (op, "1"), ("C_A_WIDTH", "32"), ("C_A_FRACTION_WIDTH", "24"), ("C_B_WIDTH", "32"), ("C_B_FRACTION_WIDTH", "24"), ("C_RESULT_WIDTH", "32"),
+                ("C_RESULT_FRACTION_WIDTH", "24"), ("C_LATENCY", "4"), ("C_THROTTLE_SCHEME", "3"), ("C_HAS_ACLKEN", "1"), ("C_HAS_ARESETN", "0"),
+            ]
+        };
+        let add = from_xci(&json_xci("floating_point", "fadd_ip", &p("C_HAS_ADD"), &[]), "a.xci").unwrap();
+        assert_eq!(add.inputs, ["aclk", "aclken", "s_axis_a_tvalid", "s_axis_a_tdata", "s_axis_b_tvalid", "s_axis_b_tdata"]);
+        assert_eq!(add.outputs, ["m_axis_result_tvalid", "m_axis_result_tdata"]);
+        assert!(add.sv.contains("q4 <= q3;"), "{}", add.sv);
+        hard_cells(&add);
+        let mul = from_xci(&json_xci("floating_point", "fmul_ip", &p("C_HAS_MULTIPLY"), &[]), "m.xci").unwrap();
+        assert!(hard_cells(&mul).iter().any(|c| c == "DSP48E1"), "{}", mul.sv);
+        let e = from_xci(&json_xci("floating_point", "fdiv_ip", &p("C_HAS_DIVIDE"), &[]), "d.xci").err().unwrap();
+        assert!(e.contains("C_HAS_DIVIDE"), "{e}");
+    }
+
+    /// The files Vivado generated for an IP are known by name and folder:
+    /// design 85's `ip/vio_0/synth/vio_0.v`, design 173's wrapper and core,
+    /// design 78's core beside its `.xci`; the design's own files are not.
+    #[test]
+    fn generated_ip_files_are_known() {
+        for (path, m) in [
+            ("r/CRC16.gen/sources_1/ip/vio_0/synth/vio_0.v", "vio_0"),
+            ("r/MNIST_FPGA.srcs/sources_1/imports/synth/b1_blk_rom.vhd", "b1_blk_rom"),
+            ("r/MNIST_FPGA.gen/sources_1/ip/b1_blk_rom/misc/blk_mem_gen_v8_4.vhd", "b1_blk_rom"),
+            ("r/src/OUTPUT_SRAM_MIX_226_64/misc/blk_mem_gen_v8_4.vhd", "output_sram_mix_226_64"),
+        ] {
+            assert!(generated_for(path, m), "{path}");
+        }
+        assert!(!generated_for("r/CRC16.srcs/sources_1/new/CRC_TOP.v", "vio_0"));
+        assert!(!generated_for("r/ip/blk_mem_gen_10/x.v", "blk_mem_gen_1"));
     }
 
     /// Writes Helion's module for each `.xci` in `HELION_IP_DUMP` (comma
