@@ -2204,6 +2204,7 @@ impl Mapper {
                 refs[(b / 2) as usize] += 1;
             }
         }
+        let mut left = refs.clone();
         let mut m = Mapper { cuts: vec![Vec::new(); n], dcuts: vec![Vec::new(); n], depth: vec![0; n], flow: vec![0.0; n], aflow: vec![0.0; n], best: vec![usize::MAX; n], arrive: arrive.clone() };
         for i in 0..n {
             let (a, b) = aig.nodes[i];
@@ -2305,6 +2306,18 @@ impl Mapper {
             m.best[i] = out.iter().position(|c| c.leaves == baseline_leaves).unwrap();
             m.cuts[i] = out;
             m.dcuts[i] = dout;
+            // A depth list only feeds the fanouts' candidates: once the last
+            // fanout is built, keep just the baseline cut (`recover` reads
+            // `dcuts[i][0]`). Holding every list to the end ran e203 (web
+            // corpus 3) out of memory here.
+            left[na] -= 1;
+            left[nb] -= 1;
+            for k in [na, nb, i] {
+                if left[k] == 0 && m.dcuts[k].len() > 1 {
+                    m.dcuts[k].truncate(1);
+                    m.dcuts[k].shrink_to_fit();
+                }
+            }
         }
         m
     }
