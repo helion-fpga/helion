@@ -1251,6 +1251,22 @@ mod tests {
         assert!(sv.contains("[0:63]; // hidden"), "{sv}");
     }
 
+    /// G206: a string literal given to a `string` generic (`C_DEFAULT_DATA
+    /// => "0"` in Vivado's blk_mem_gen) was read as a one-bit vector first:
+    /// "type mismatch: expected string, got std_logic_vector(0 to 0)".
+    #[test]
+    fn vhdl_a_string_literal_for_a_string_generic_stays_a_string() {
+        let src = "library ieee; use ieee.std_logic_1164.all;
+            entity c is generic (MODE : string := \"abc\"; INIT : std_logic_vector(3 downto 0) := \"0000\"; B : std_logic := '0');
+              port (q : out std_logic_vector(3 downto 0); r : out std_logic); end;
+            architecture a of c is begin q <= INIT; r <= B; end;
+            library ieee; use ieee.std_logic_1164.all;
+            entity t is port (q : out std_logic_vector(3 downto 0); r : out std_logic); end;
+            architecture a of t is begin u : entity work.c generic map (MODE => \"0\", INIT => \"1010\", B => '1') port map (q => q, r => r); end;";
+        let (sv, _) = helion_zb_front::vhdl_to_sv(src, Some("t")).unwrap();
+        assert!(sv.contains("4'b1010") && sv.contains("1'b1"), "{sv}");
+    }
+
     #[test]
     fn errors_about_generated_systemverilog_name_the_vhdl_signal() {
         let sv = "  wire [3:0] hv_n6; // other\n  wire [3:0] hv_n62; // u.slv_reg1\n  reg [7:0] hv_n7 [0:2]; // u.mem\n";

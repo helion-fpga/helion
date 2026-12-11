@@ -868,6 +868,18 @@ impl Elab {
         let ar = a
             .idx
             .ok_or_else(|| format!("line {line}: slicing an unconstrained array"))?;
+        if let Some((iv, len, cands)) = self.dyn_slice(r, &ar, line)? {
+            // A runtime slice of static length: a mux over where it can start.
+            let ew = a.elem.width()?;
+            let Some(&(_, last)) = cands.last() else { return err(line, "a runtime slice that never fits in the array") };
+            let mut acc = self.dag.slice(n, last * ew, len * ew);
+            for &(i, p) in cands.iter().rev().skip(1) {
+                let c = self.idx_eq(&iv, i, line)?;
+                let el = self.dag.slice(n, p * ew, len * ew);
+                acc = self.dag.mux(c, el, acc);
+            }
+            return Ok(Val::B { ty: Ty::Arr(a.clone()).with_idx(slice_range(len, ar.down)), n: acc });
+        }
         let (sr, _) = self.eval_range(r, line).map_err(|e| {
             if e.contains("not static") {
                 format!("line {line}: slice bounds must be static")
@@ -2824,6 +2836,32 @@ impl Elab {
         let ar = a
             .idx
             .ok_or_else(|| format!("line {line}: unconstrained target"))?;
+        if let Some((iv, len, cands)) = self.dyn_slice(r, &ar, line)? {
+            // A runtime slice of static length: one alternative per start.
+            let ew = a.elem.width()?;
+            let mut alts = Vec::new();
+            for (i, p) in cands {
+                let c = self.idx_eq(&iv, i, line)?;
+                alts.push((c, p * ew));
+            }
+            let off = match b.off {
+                Off::Static(o) => Off::Dyn(alts.into_iter().map(|(c, x)| (c, x + o)).collect()),
+                Off::Dyn(prev) => {
+                    let mut v = Vec::new();
+                    for (c1, o1) in &prev {
+                        for (c2, o2) in &alts {
+                            let c = self.dag.and(*c1, *c2);
+                            v.push((c, o1 + o2));
+                        }
+                    }
+                    if v.len() > MAX_DYN {
+                        return err(line, "dynamic target slice over too many elements");
+                    }
+                    Off::Dyn(v)
+                }
+            };
+            return Ok(LVal { base: b.base, off, ty: b.ty.with_idx(slice_range(len, ar.down)) });
+        }
         let (sr, _) = self.eval_range(r, line).map_err(|e| {
             if e.contains("not static") {
                 format!("line {line}: slice bounds must be static")
@@ -2853,6 +2891,72 @@ impl Elab {
             off: add_off(b.off, pl.min(pr) * ew),
             ty: b.ty.with_idx(sr),
         })
+    }
+}
+
+fn slice_range(len: u32, down: bool) -> IdxRange {
+    match down {
+        true => IdxRange::canonical(len),
+        false => IdxRange { left: 0, right: len as i64 - 1, down: false },
+    }
+}
+
+impl Elab {
+    /// `e` as a runtime term plus a static offset: `i + 7 - 1` is (`i`, 6).
+    fn split_offset<'e>(&mut self, e: &'e Expr, line: Line) -> (Option<&'e Expr>, i64) {
+        if let Some(k) = self.eval(e, None, line).ok().and_then(|v| self.val_to_int(&v)) {
+            return (None, k);
+        }
+        match e {
+            Expr::Bin(op @ (BinOp::Add | BinOp::Sub), x, y) => {
+                let (tx, kx) = self.split_offset(x, line);
+                let (ty, ky) = self.split_offset(y, line);
+                match (tx, ty, op) {
+                    (t, None, BinOp::Add) => (t, kx + ky),
+                    (t, None, _) => (t, kx - ky),
+                    (None, t, BinOp::Add) => (t, kx + ky),
+                    _ => (Some(e), 0),
+                }
+            }
+            _ => (Some(e), 0),
+        }
+    }
+
+    /// A slice `x(i + a downto i + b)` whose bounds are not static but
+    /// differ by a constant (Vitis HLS writes `x(sel + 7 downto sel)`):
+    /// the runtime `i`, the length, and each value of `i` that keeps the
+    /// slice inside the array with the position of its lowest element.
+    /// `None` when the bounds are static or not of that form.
+    pub fn dyn_slice(&mut self, r: &Range, ar: &IdxRange, line: Line) -> R<Option<(Val, u32, Vec<(i64, u32)>)>> {
+        let Range::Dir(l, down, h) = r else { return Ok(None) };
+        if self.eval_range(r, line).is_ok() {
+            return Ok(None);
+        }
+        let ((Some(tl), kl), (Some(th), kh)) = (self.split_offset(l, line), self.split_offset(h, line)) else { return Ok(None) };
+        if format!("{tl:?}") != format!("{th:?}") {
+            return Ok(None);
+        }
+        let len = if *down { kl - kh + 1 } else { kh - kl + 1 };
+        if len <= 0 || *down != ar.down {
+            return Ok(None);
+        }
+        let iv = self.eval(tl, None, line)?;
+        let lo = kl.min(kh);
+        let (tlo, thi) = match iv.ty() {
+            Ty::Int { lo, hi } => (lo, hi),
+            _ => return Ok(None),
+        };
+        let mut cands = Vec::new();
+        for i in tlo.max(ar.lo() - lo)..=thi.min(ar.hi() - lo - len + 1) {
+            let (p, q) = (ar.pos(i + lo), ar.pos(i + lo + len - 1));
+            if let (Some(p), Some(q)) = (p, q) {
+                cands.push((i, p.min(q)));
+            }
+            if cands.len() > MAX_DYN {
+                return err(line, "runtime slice over too many positions");
+            }
+        }
+        Ok(Some((iv, len as u32, cands)))
     }
 }
 

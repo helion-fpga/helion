@@ -1841,10 +1841,17 @@ impl Elab {
             }
         }
         let mut gstatic: HashMap<String, Val> = HashMap::new();
+        let mut glits: HashMap<String, Expr> = HashMap::new();
         for g in &ent.generics {
             for (n, _) in &g.names {
                 if let Some((e, _)) = gvals.get(n) {
                     if matches!(e, Expr::Open) {
+                        continue;
+                    }
+                    // A literal string or character takes the generic's type,
+                    // known in the child scope (`"0"` for a `string`).
+                    if matches!(e, Expr::Str(_) | Expr::Char(_)) {
+                        glits.insert(n.clone(), e.clone());
                         continue;
                     }
                     // Type of the generic is resolved in the child scope;
@@ -1972,7 +1979,7 @@ impl Elab {
                 for (n, _) in &g.names {
                     let v = match gstatic.get(n) {
                         Some(v) => v.clone(),
-                        None => match &g.default {
+                        None => match glits.get(n).or(g.default.as_ref()) {
                             Some(d) => self.eval_static(d, Some(&t), g.line)?,
                             None => {
                                 return err(
