@@ -277,7 +277,7 @@ pub fn sv_safe(name: &str) -> String {
     }
 }
 
-fn lit(bits: &[bool]) -> String {
+pub(super) fn lit(bits: &[bool]) -> String {
     let w = bits.len();
     if w == 0 {
         return "1'b0".into();
@@ -976,7 +976,22 @@ impl Elab {
         }
         for p in &self.prims {
             let g: Vec<String> = p.generics.iter().map(|(k, v)| format!(".{k}({v})")).collect();
-            let c: Vec<String> = p.ins.iter().chain(&p.outs).filter(|x| net_name.contains_key(&x.1)).map(|(k, n)| format!(".{k}({})", net_name[n])).collect();
+            let mut c: Vec<String> = p.ins.iter().chain(&p.outs).filter(|x| net_name.contains_key(&x.1)).map(|(k, n)| format!(".{k}({})", net_name[n])).collect();
+            for (k, net, off, w) in &p.pads {
+                let Some(tp) = self.top_ports.iter().find(|t| t.net == *net) else { continue };
+                // Bit 0 of a net is the rightmost element of the port.
+                let ix = |b: u32| match tp.range {
+                    Some((l, r)) if l >= r => r + b as i64,
+                    Some((_, r)) => r - b as i64,
+                    None => 0,
+                };
+                let sel = match (tp.range, *w == self.nets[*net as usize].w) {
+                    (None, _) | (_, true) => String::new(),
+                    _ if *w == 1 => format!("[{}]", ix(*off)),
+                    _ => format!("[{}:{}]", ix(off + w - 1), ix(*off)),
+                };
+                c.push(format!(".{k}({}{sel})", port_sv(&tp.name)));
+            }
             let params = if g.is_empty() { String::new() } else { format!(" #({})", g.join(", ")) };
             writeln!(v, "  {}{params} {} ({});", p.module, sv_safe(&p.label), c.join(", ")).unwrap();
         }

@@ -51,6 +51,16 @@ pub fn translate_full(
     src: &str,
     top: Option<&str>,
 ) -> Result<(String, Vec<(String, String)>), String> {
+    translate_with(src, top, &[])
+}
+
+/// Like [`translate_full`], with values for the top entity's generics (a
+/// Verilog instance's parameters, G189) in place of their defaults.
+pub fn translate_with(
+    src: &str,
+    top: Option<&str>,
+    generics: &[(String, elab::TopGeneric)],
+) -> Result<(String, Vec<(String, String)>), String> {
     // An array is tried as a memory first. When it is used in a way a memory
     // cannot be (read whole, reset, written in part), the elaborator names it
     // and the translation runs again with that array kept as registers.
@@ -58,6 +68,7 @@ pub fn translate_full(
     loop {
         let mut e = elab::Elab::new();
         e.mem_deny = deny.clone();
+        e.top_generics = generics.to_vec();
         let r = parse::parse(src).and_then(|units| {
             e.load(units)?;
             let t = e.pick_top(top)?;
@@ -75,4 +86,16 @@ pub fn translate_full(
             },
         }
     }
+}
+
+/// The entities of a VHDL source as spelled there, each with its generics
+/// in declaration order.
+pub fn entities(src: &str) -> Result<Vec<(String, Vec<String>)>, String> {
+    Ok(parse::parse(src)?
+        .into_iter()
+        .filter_map(|u| match u.unit {
+            ast::Unit::Entity(e) => Some((e.orig, e.generics.iter().flat_map(|g| g.names.iter().map(|n| n.1.clone())).collect())),
+            _ => None,
+        })
+        .collect())
 }
