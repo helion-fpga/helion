@@ -1876,9 +1876,29 @@ impl Elab {
                 }
                 let rest: Vec<(String, Mode)> = m.ports.iter().filter(|p| !ports.contains(p)).cloned().collect();
                 ports.extend(rest);
+                // A generic the instance leaves out takes the component's
+                // default, not the module's (Vivado 2017.3, probe job 27479).
+                let mut gmap = gmap.to_vec();
+                if let Some(c) = &comp {
+                    let given: Vec<String> = gmap.iter().enumerate().filter_map(|(k, a)| match &a.formal {
+                        Some(Name::Id(g, _)) => Some(g.to_ascii_lowercase()),
+                        _ => gorder.get(k).cloned(),
+                    }).collect();
+                    for g in &c.0 {
+                        for (n, _) in &g.names {
+                            // shortcut: a default the parent scope cannot evaluate (one naming another generic) is left to the module
+                            let has = m.params.iter().any(|p| p.eq_ignore_ascii_case(n));
+                            if let (Some(d), false, true) = (&g.default, given.contains(n), has) {
+                                if self.sv_generic_val(d, line).is_ok() {
+                                    gmap.push(Assoc { formal: Some(Name::Id(n.clone(), line)), actual: d.clone() });
+                                }
+                            }
+                        }
+                    }
+                }
                 let gorder = if comp.is_some() { gorder } else { m.params.clone() };
                 let pins = Pins { ports, listed: true, params: Some(m.params.clone()), gorder };
-                return self.prim_inst(label, &m.name, &pins, gmap, pmap, line);
+                return self.prim_inst(label, &m.name, &pins, &gmap, pmap, line);
             }
             if let Some(outs) = prim_outputs(&up) {
                 let pads: &[&str] = match up.as_str() {

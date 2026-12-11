@@ -256,7 +256,7 @@ fn mixed_sources(paths: &[&str], ips: &[crate::ip::Ip], top: Option<&str>, log: 
     for (file, text) in vsrc.iter_mut() {
         let mut edits = Vec::new();
         for site in verilog_instances(text, &|n: &str| !vnames.contains(n) && ents.iter().any(|e| e.0.eq_ignore_ascii_case(n))) {
-            let (ent, gens) = ents.iter().find(|e| e.0.eq_ignore_ascii_case(&site.module)).unwrap();
+            let (ent, gens, ports) = ents.iter().find(|e| e.0.eq_ignore_ascii_case(&site.module)).unwrap();
             let mut given = Vec::new();
             for (k, (name, val)) in site.params.iter().enumerate() {
                 let g = match name {
@@ -282,7 +282,14 @@ fn mixed_sources(paths: &[&str], ips: &[crate::ip::Ip], top: Option<&str>, log: 
             if name != site.module || site.end > site.at + site.module.len() {
                 edits.push((site.at, site.end, name));
             }
+            // `.CLK(x)` binds VHDL port `clk` (Vivado, probe job 27479).
+            for (at, f) in &site.ports {
+                if let Some(p) = ports.iter().find(|p| p.eq_ignore_ascii_case(f) && *p != f) {
+                    edits.push((*at, at + f.len(), p.clone()));
+                }
+            }
         }
+        edits.sort_by_key(|e| e.0);
         for (at, end, name) in edits.into_iter().rev() {
             text.replace_range(at..end, &name);
         }
@@ -372,13 +379,14 @@ fn verilog_modules(sources: &[(String, String)]) -> Vec<helion_zb_front::Verilog
 }
 
 /// A module instance in Verilog text: the byte span of the module name and
-/// its `#(...)`, the name's spelling, and the parameter overrides as
-/// written (name, value text).
+/// its `#(...)`, the name's spelling, the parameter overrides as written
+/// (name, value text), and the named port connections (offset, name).
 struct VerilogSite {
     at: usize,
     end: usize,
     module: String,
     params: Vec<(Option<String>, String)>,
+    ports: Vec<(usize, String)>,
 }
 
 /// The instances in Verilog text of modules `want` accepts. A light scan:
@@ -480,7 +488,20 @@ fn verilog_instances(text: &str, want: &dyn Fn(&str) -> bool) -> Vec<VerilogSite
             j = end;
         }
         if is_id(tok(j)) && matches!(tok(j + 1), "(" | "[") {
-            out.push(VerilogSite { at: toks[k].0, end: end_at, module: name.to_string(), params });
+            // `.name(` at the top level of the first instance's port list.
+            let mut ports = Vec::new();
+            let p0 = (j + 1..toks.len()).find(|&x| tok(x) == "(").unwrap_or(toks.len());
+            let (mut x, pend, mut depth) = (p0, close(p0), 0);
+            while x < pend {
+                match tok(x) {
+                    "(" | "{" | "[" => depth += 1,
+                    ")" | "}" | "]" => depth -= 1,
+                    "." if depth == 1 && is_id(tok(x + 1)) && tok(x + 2) == "(" => ports.push((toks[x + 1].0, tok(x + 1).to_string())),
+                    _ => {}
+                }
+                x += 1;
+            }
+            out.push(VerilogSite { at: toks[k].0, end: end_at, module: name.to_string(), params, ports });
         }
     }
     out

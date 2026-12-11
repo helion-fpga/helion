@@ -136,8 +136,8 @@ pub fn vhdl_to_sv_with(source: &str, top: Option<&str>, generics: &[(String, Top
     zb_vhdl::v2::translate_with(source, top, generics)
 }
 
-/// The entities of a VHDL source, each with its generics in order.
-pub fn vhdl_entities(source: &str) -> Result<Vec<(String, Vec<String>)>, String> {
+/// The entities of a VHDL source, each with its generics and ports in order.
+pub fn vhdl_entities(source: &str) -> Result<Vec<(String, Vec<String>, Vec<String>)>, String> {
     zb_vhdl::v2::entities(source)
 }
 

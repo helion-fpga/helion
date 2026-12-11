@@ -42,26 +42,32 @@ const VERILOG_CNT: &str = "module cnt #(parameter W = 4) (input clk, output reg 
 endmodule
 ";
 
+/// An instance with no generic map takes the component's default (W := 3,
+/// not the module's 4), as in Vivado 2017.3 (probe job 27479: a component
+/// default of 6 gives six flops).
 #[test]
 fn vhdl_top_instantiates_a_verilog_module() {
     let top = "library ieee; use ieee.std_logic_1164.all;
-entity top is port (clk : in std_logic; q : out std_logic_vector(5 downto 0); p : out std_logic_vector(3 downto 0)); end;
+entity top is port (clk : in std_logic; q : out std_logic_vector(5 downto 0); p : out std_logic_vector(2 downto 0)); end;
 architecture a of top is
-  component CNT generic (W : integer := 4); port (CLK : in std_logic; Q : out std_logic_vector(W - 1 downto 0)); end component;
+  component CNT generic (W : integer := 3); port (CLK : in std_logic; Q : out std_logic_vector(W - 1 downto 0)); end component;
 begin
   u : CNT generic map (w => 6) port map (clk => clk, q => q);
   v : cnt port map (clk, p);
 end;
 ";
     let d = build("vt", &[("top.vhd", top), ("cnt.v", VERILOG_CNT)], "top").expect("mixed design builds");
-    assert_eq!(flops(&d), 10, "a 6-bit and a 4-bit counter");
+    assert_eq!(flops(&d), 9, "a 6-bit and a 3-bit counter");
 }
 
+/// Names, parameters and ports bind in any case, as in Vivado 2017.3
+/// (probe job 27479: `Vcnt #(.w(5)) u1 (.CLK(clk), .Q(a))` of VHDL entity
+/// `vcnt` gives five flops).
 #[test]
 fn verilog_top_instantiates_a_vhdl_entity() {
     let top = "module top(input clk, output [4:0] a, output [2:0] b, output [3:0] c, output [4:0] e);
   // cnt u0 (.clk(clk), .q(c)); in a comment is not an instance
-  Cnt #(.w(5)) u1 (.clk(clk), .q(a));
+  Cnt #(.w(5)) u1 (.CLK(clk), .Q(a));
   cnt #(3) u2 (.clk(clk), .q(b));
   cnt u3 (.clk(clk), .q(c));
   cnt #(.W(32'd5)) u4 (.clk(clk), .q(e));

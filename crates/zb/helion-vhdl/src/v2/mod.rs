@@ -89,12 +89,13 @@ pub fn translate_with(
 }
 
 /// The entities of a VHDL source as spelled there, each with its generics
-/// in declaration order.
-pub fn entities(src: &str) -> Result<Vec<(String, Vec<String>)>, String> {
+/// and its ports in declaration order.
+pub fn entities(src: &str) -> Result<Vec<(String, Vec<String>, Vec<String>)>, String> {
+    let names = |l: &[ast::IfDecl]| -> Vec<String> { l.iter().flat_map(|g| g.names.iter().map(|n| n.1.clone())).collect() };
     Ok(parse::parse(src)?
         .into_iter()
         .filter_map(|u| match u.unit {
-            ast::Unit::Entity(e) => Some((e.orig, e.generics.iter().flat_map(|g| g.names.iter().map(|n| n.1.clone())).collect())),
+            ast::Unit::Entity(e) => Some((e.orig, names(&e.generics), names(&e.ports))),
             _ => None,
         })
         .collect())
