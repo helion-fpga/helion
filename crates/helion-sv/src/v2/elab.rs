@@ -215,6 +215,19 @@ const REFUSED: &[(&str, &str)] = &[
     ("OSERDESE2 ISERDESE2", "serializer I/O logic is not passed to the back end yet (HELION_GAPS G20)"),
 ];
 
+thread_local! {
+    /// The built-in cells, parsed once per thread (vendor_cells.v is ~900 lines).
+    static LIBRARY: Vec<Rc<Module>> = [UNISIM, include_str!("../vendor_cells.v")]
+        .into_iter()
+        .flat_map(|s| {
+            let lib = super::parse::parse(s).expect("the built-in cells parse");
+            assert!(lib.broken.is_empty(), "a built-in cell failed to parse: {:?}", lib.broken);
+            lib.modules
+        })
+        .map(Rc::new)
+        .collect();
+}
+
 impl Elab {
     pub fn new(src: Source) -> R<Self> {
         let mut e = Elab {
@@ -252,17 +265,13 @@ impl Elab {
             e.order.push(m.name.clone());
             e.modules.insert(m.name.clone(), Rc::new(m));
         }
-        // Not in `order`: a built-in cell is never the top module.
-        for lib in [UNISIM, include_str!("../vendor_cells.v")] {
-            let lib = super::parse::parse(lib).expect("the built-in cells parse");
-            for m in lib.modules {
-                // A design module of the same name wins, even one that failed to parse.
-                if !e.broken.iter().any(|b| b.0 == m.name) {
-                    e.modules.entry(m.name.clone()).or_insert_with(|| Rc::new(m));
-                }
+        // Not in `order`: a built-in cell is never the top module. A design
+        // module of the same name wins; one that failed to parse does not.
+        LIBRARY.with(|lib| {
+            for m in lib {
+                e.modules.entry(m.name.clone()).or_insert_with(|| m.clone());
             }
-            e.broken.extend(lib.broken);
-        }
+        });
         let mut pkg_order = Vec::new();
         for p in src.packages {
             pkg_order.push(p.name.clone());
@@ -1003,11 +1012,11 @@ impl Elab {
                 let name = format!("{}{}", self.prefix(sc), d.name);
                 return self.prim_instance(d, ports, sc, name);
             }
-            if let Some((_, why)) = REFUSED.iter().find(|r| r.0.split(' ').any(|n| n == d.module)) {
-                return self.err(format!("vendor cell '{}' (instance '{}') is not supported yet: {why}", d.module, d.name));
-            }
             if let Some((_, why)) = self.broken.iter().find(|b| b.0 == d.module) {
                 return self.err(format!("module '{}' (instance '{}') cannot be synthesized: {why}", d.module, d.name));
+            }
+            if let Some((_, why)) = REFUSED.iter().find(|r| r.0.split(' ').any(|n| n == d.module)) {
+                return self.err(format!("vendor cell '{}' (instance '{}') is not supported yet: {why}", d.module, d.name));
             }
             return self.err(format!("module '{}' is not defined (instance '{}')", d.module, d.name));
         };

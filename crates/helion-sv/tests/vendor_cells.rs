@@ -90,6 +90,11 @@ fn differential_io_and_serializers_are_refused_by_name() {
     assert!(e.contains("'OSERDESE2'") && e.contains("G20"), "{e}");
     // A module of the same name in the design still wins.
     synth("module IBUFDS(input I, IB, output O); assign O = I; endmodule module t(input p, n, output y); IBUFDS u (.I(p), .IB(n), .O(y)); endmodule", true).unwrap();
+    // One that does not parse reports its own error, not the gap.
+    let e = synth("module IBUFDS(input I, IB, output O); assign = I; endmodule module t(input p, n, output y); IBUFDS u (.I(p), .IB(n), .O(y)); endmodule", true)
+        .err()
+        .expect("refused");
+    assert!(e.contains("cannot be synthesized") && !e.contains("G193"), "{e}");
 }
 
 /// xpm_cdc_single: the source flop, then DEST_SYNC_FF flops of the
@@ -406,4 +411,35 @@ fn xpm_fifo_sync_keeps_order_and_capacity() {
         assert_eq!(tb.get("q", 8), k, "word {k}");
     }
     assert_eq!(tb.get("e", 1), 1, "drained");
+}
+
+/// READ_LATENCY 0 is a combinational read (legal in Vivado 2017.3 for
+/// distributed RAM). Helion has no such port yet: refused by name, never
+/// built one clock late.
+#[test]
+fn xpm_read_latency_0_is_refused_by_name() {
+    for (m, lat, ports) in [
+        ("xpm_memory_spram", ".READ_LATENCY_A(0)", ".clka(c), .ena(1'b1), .wea(1'b0), .addra(a), .dina(8'b0), .douta(q)"),
+        ("xpm_memory_sdpram", ".READ_LATENCY_B(0)", ".clka(c), .clkb(c), .ena(1'b1), .enb(1'b1), .wea(1'b0), .addra(a), .addrb(a), .dina(8'b0), .doutb(q)"),
+        ("xpm_memory_tdpram", ".READ_LATENCY_A(0)", ".clka(c), .clkb(c), .ena(1'b1), .enb(1'b1), .wea(1'b0), .web(1'b0), .addra(a), .addrb(a), .dina(8'b0), .dinb(8'b0), .douta(q)"),
+    ] {
+        let src = format!(
+            "module t(input c, input [3:0] a, output [7:0] q);
+               {m} #(.ADDR_WIDTH_A(4), .ADDR_WIDTH_B(4), .WRITE_DATA_WIDTH_A(8), .READ_DATA_WIDTH_A(8), .BYTE_WRITE_WIDTH_A(8), .WRITE_DATA_WIDTH_B(8),
+                 .READ_DATA_WIDTH_B(8), .BYTE_WRITE_WIDTH_B(8), .MEMORY_SIZE(128), .MEMORY_PRIMITIVE(\"distributed\"), {lat}) u ({ports});
+             endmodule"
+        );
+        let e = synth(&src, true).err().unwrap_or_else(|| panic!("{m}: latency 0 built"));
+        assert!(e.contains("READ_LATENCY_0") && e.contains("G193"), "{m}: {e}");
+    }
+    let e = synth(
+        "module t(input c, input re, output [7:0] q);
+           xpm_fifo_sync #(.FIFO_WRITE_DEPTH(16), .WRITE_DATA_WIDTH(8), .READ_DATA_WIDTH(8), .READ_MODE(\"std\"), .FIFO_READ_LATENCY(0))
+             u (.rst(1'b0), .wr_clk(c), .wr_en(1'b0), .din(8'b0), .rd_en(re), .dout(q));
+         endmodule",
+        true,
+    )
+    .err()
+    .expect("refused");
+    assert!(e.contains("FIFO_READ_LATENCY_0") && e.contains("G193"), "{e}");
 }

@@ -464,6 +464,7 @@ module xpm_memory_tdpram #(parameter integer MEMORY_SIZE = 2048, parameter MEMOR
   localparam integer WD = WRITE_DATA_WIDTH_A;
   localparam integer NOECC = ECC_MODE == "no_ecc" || ECC_MODE == "NO_ECC";
   // shortcut: contents given as MEMORY_INIT_PARAM are refused; read them as $readmemh does MEMORY_INIT_FILE when a design needs it.
+  // shortcut: READ_LATENCY 0 (a combinational read, distributed RAM only) is refused; add an asynchronous-read port when a design needs it.
   localparam integer NOPARAM = MEMORY_INIT_PARAM == "0" || MEMORY_INIT_PARAM == "";
   function [WD-1:0] hexval(input [8*32-1:0] s);
     integer k;
@@ -477,8 +478,8 @@ module xpm_memory_tdpram #(parameter integer MEMORY_SIZE = 2048, parameter MEMOR
   endfunction
   assign sbiterra = 1'b0; assign dbiterra = 1'b0; assign sbiterrb = 1'b0; assign dbiterrb = 1'b0;
   generate
-    if (READ_DATA_WIDTH_A != WD || WRITE_DATA_WIDTH_B != WD || READ_DATA_WIDTH_B != WD || ADDR_WIDTH_B != ADDR_WIDTH_A || !NOECC || !NOPARAM)
-      xpm_memory_tdpram_with_mixed_widths_ecc_or_MEMORY_INIT_PARAM_is_not_supported_HELION_GAPS_G193 u ();
+    if (READ_DATA_WIDTH_A != WD || WRITE_DATA_WIDTH_B != WD || READ_DATA_WIDTH_B != WD || ADDR_WIDTH_B != ADDR_WIDTH_A || !NOECC || !NOPARAM || READ_LATENCY_A < 1 || READ_LATENCY_B < 1)
+      xpm_memory_tdpram_with_mixed_widths_ecc_MEMORY_INIT_PARAM_or_READ_LATENCY_0_is_not_supported_HELION_GAPS_G193 u ();
     else
       vlib_xpm_mem #(.AW(ADDR_WIDTH_A), .W(WD), .BWA(BYTE_WRITE_WIDTH_A), .BWB(BYTE_WRITE_WIDTH_B), .LATA(READ_LATENCY_A), .LATB(READ_LATENCY_B),
         .MODEA(WRITE_MODE_A), .MODEB(WRITE_MODE_B), .RSTA(hexval(READ_RESET_VALUE_A)), .RSTB(hexval(READ_RESET_VALUE_B)), .INIT_FILE(MEMORY_INIT_FILE),
@@ -501,6 +502,7 @@ module xpm_memory_sdpram #(parameter integer MEMORY_SIZE = 2048, parameter MEMOR
   localparam integer WD = WRITE_DATA_WIDTH_A;
   localparam integer NOECC = ECC_MODE == "no_ecc" || ECC_MODE == "NO_ECC";
   // shortcut: contents given as MEMORY_INIT_PARAM are refused; read them as $readmemh does MEMORY_INIT_FILE when a design needs it.
+  // shortcut: READ_LATENCY 0 (a combinational read, distributed RAM only) is refused; add an asynchronous-read port when a design needs it.
   localparam integer NOPARAM = MEMORY_INIT_PARAM == "0" || MEMORY_INIT_PARAM == "";
   function [WD-1:0] hexval(input [8*32-1:0] s);
     integer k;
@@ -514,8 +516,8 @@ module xpm_memory_sdpram #(parameter integer MEMORY_SIZE = 2048, parameter MEMOR
   endfunction
   assign sbiterrb = 1'b0; assign dbiterrb = 1'b0;
   generate
-    if (READ_DATA_WIDTH_B != WD || ADDR_WIDTH_B != ADDR_WIDTH_A || !NOECC || !NOPARAM)
-      xpm_memory_sdpram_with_mixed_widths_ecc_or_MEMORY_INIT_PARAM_is_not_supported_HELION_GAPS_G193 u ();
+    if (READ_DATA_WIDTH_B != WD || ADDR_WIDTH_B != ADDR_WIDTH_A || !NOECC || !NOPARAM || READ_LATENCY_B < 1)
+      xpm_memory_sdpram_with_mixed_widths_ecc_MEMORY_INIT_PARAM_or_READ_LATENCY_0_is_not_supported_HELION_GAPS_G193 u ();
     else
       vlib_xpm_mem #(.AW(ADDR_WIDTH_A), .W(WD), .BWA(BYTE_WRITE_WIDTH_A), .BWB(WD), .LATA(1), .LATB(READ_LATENCY_B),
         .MODEA("read_first"), .MODEB("read_first"), .RSTB(hexval(READ_RESET_VALUE_B)), .INIT_FILE(MEMORY_INIT_FILE),
@@ -536,6 +538,7 @@ module xpm_memory_spram #(parameter integer MEMORY_SIZE = 2048, parameter MEMORY
   localparam integer WD = WRITE_DATA_WIDTH_A;
   localparam integer NOECC = ECC_MODE == "no_ecc" || ECC_MODE == "NO_ECC";
   // shortcut: contents given as MEMORY_INIT_PARAM are refused; read them as $readmemh does MEMORY_INIT_FILE when a design needs it.
+  // shortcut: READ_LATENCY 0 (a combinational read, distributed RAM only) is refused; add an asynchronous-read port when a design needs it.
   localparam integer NOPARAM = MEMORY_INIT_PARAM == "0" || MEMORY_INIT_PARAM == "";
   function [WD-1:0] hexval(input [8*32-1:0] s);
     integer k;
@@ -549,8 +552,8 @@ module xpm_memory_spram #(parameter integer MEMORY_SIZE = 2048, parameter MEMORY
   endfunction
   assign sbiterra = 1'b0; assign dbiterra = 1'b0;
   generate
-    if (READ_DATA_WIDTH_A != WD || !NOECC || !NOPARAM)
-      xpm_memory_spram_with_mixed_widths_ecc_or_MEMORY_INIT_PARAM_is_not_supported_HELION_GAPS_G193 u ();
+    if (READ_DATA_WIDTH_A != WD || !NOECC || !NOPARAM || READ_LATENCY_A < 1)
+      xpm_memory_spram_with_mixed_widths_ecc_MEMORY_INIT_PARAM_or_READ_LATENCY_0_is_not_supported_HELION_GAPS_G193 u ();
     else
       vlib_xpm_mem #(.AW(ADDR_WIDTH_A), .W(WD), .BWA(BYTE_WRITE_WIDTH_A), .BWB(WD), .LATA(READ_LATENCY_A), .MODEA(WRITE_MODE_A),
         .RSTA(hexval(READ_RESET_VALUE_A)), .INIT_FILE(MEMORY_INIT_FILE), .HAS_WB(0), .HAS_RB(0)) m (.clka(clka), .rsta(rsta), .ena(ena), .regcea(regcea),
@@ -594,8 +597,8 @@ module vlib_xpm_fifo #(parameter integer COMMON = 0, parameter integer DEPTH = 2
   localparam integer PE_ADJ = FWFT ? PE - 2 : PE;
   wire rd_clk = COMMON ? wr_clk : rd_clk_in;
   generate
-    if (READ_W != W || !(ECC_MODE == "no_ecc" || ECC_MODE == "NO_ECC") || !(READ_MODE == "std" || READ_MODE == "STD" || FWFT))
-      xpm_fifo_with_mixed_widths_ecc_or_this_read_mode_is_not_supported_HELION_GAPS_G193 u ();
+    if (READ_W != W || !(ECC_MODE == "no_ecc" || ECC_MODE == "NO_ECC") || !(READ_MODE == "std" || READ_MODE == "STD" || FWFT) || LAT < 1)
+      xpm_fifo_with_mixed_widths_ecc_this_read_mode_or_FIFO_READ_LATENCY_0_is_not_supported_HELION_GAPS_G193 u ();
   endgenerate
 
   // reset sequencer
