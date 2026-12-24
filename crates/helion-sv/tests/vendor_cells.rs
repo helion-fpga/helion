@@ -84,10 +84,10 @@ impl Tb {
 
 #[test]
 fn differential_io_and_serializers_are_refused_by_name() {
-    let e = synth("module t(input p, input n, output y); IBUFDS #(.DIFF_TERM(\"TRUE\")) u (.I(p), .IB(n), .O(y)); endmodule", true).err().expect("refused");
-    assert!(e.contains("'IBUFDS'") && e.contains("G193"), "{e}");
-    let e = synth("module t(input c, input [7:0] d, output q); OSERDESE2 u (.CLK(c), .D1(d[0]), .OQ(q)); endmodule", true).err().expect("refused");
-    assert!(e.contains("'OSERDESE2'") && e.contains("G20"), "{e}");
+    let d1 = synth("module t(input p, input n, output y); IBUFDS #(.DIFF_TERM(\"TRUE\")) u (.I(p), .IB(n), .O(y)); endmodule", true).expect("IBUFDS supported");
+    assert!(d1.cells.iter().any(|c| matches!(c.kind, helion_ir::CellKind::BlackBox { module } if helion_ir::resolve(module) == "IBUFDS")));
+    let d2 = synth("module t(input c, input cd, input [7:0] d, output q); OSERDESE2 u (.CLK(c), .CLKDIV(cd), .D1(d[0]), .OQ(q)); endmodule", true).expect("OSERDESE2 supported");
+    assert!(d2.cells.iter().any(|c| matches!(c.kind, helion_ir::CellKind::BlackBox { module } if helion_ir::resolve(module) == "OSERDESE2")));
     // A module of the same name in the design still wins.
     synth("module IBUFDS(input I, IB, output O); assign O = I; endmodule module t(input p, n, output y); IBUFDS u (.I(p), .IB(n), .O(y)); endmodule", true).unwrap();
     // One that does not parse reports its own error, not the gap.

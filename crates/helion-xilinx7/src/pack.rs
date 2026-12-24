@@ -57,6 +57,17 @@ pub struct PackedIob {
     pub slew: Option<String>,
 }
 
+/// Differential I/O pair metadata (`IBUFDS`/`IBUFGDS`/`OBUFDS`/`OBUFTDS`/`IOBUFDS`),
+/// keyed by the P-side `PackedIob::name`.
+#[derive(Clone, Debug, Default)]
+pub struct PackedDiffPair {
+    pub n_port: String,
+    pub n_loc: Option<String>,
+    pub iostandard: String,
+    pub ibuf_low_pwr: bool,
+    pub diff_term: bool,
+}
+
 /// IOB direction.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum IobDir {
@@ -418,6 +429,19 @@ pub struct PackedSerdes {
     pub shiftin2_net: Option<String>,
     pub shiftout1_net: Option<String>,
     pub shiftout2_net: Option<String>,
+    /// Extended SERDES control & tristate nets/config.
+    pub oce_net: Option<String>,
+    pub tce_net: Option<String>,
+    pub t_nets: [Option<String>; 4],
+    pub tq_net: Option<String>,
+    pub bitslip_net: Option<String>,
+    pub ce1_net: Option<String>,
+    pub ce2_net: Option<String>,
+    pub ofb_used: bool,
+    pub srtype_sync: bool,
+    pub init_oq: u8,
+    pub srval_oq: u8,
+    pub data_rate_tq: String,
     /// I/O bank and package pin LOC affinity.
     pub bank: Option<String>,
     pub loc: Option<String>,
@@ -632,6 +656,7 @@ pub struct PackedCfgPrim {
     pub oneshot: bool,
     pub clk_net: Option<String>,
     pub out_net: Option<String>,
+    pub pins: Vec<(String, String, bool)>,
 }
 
 /// Backend-owned packed netlist for xc7a35t.
@@ -712,6 +737,10 @@ pub struct Packed7 {
     pub iob_tri: std::collections::BTreeMap<String, (Option<String>, Option<String>)>,
     /// Pull resistor per IOB name, from the XDC: PULLUP, PULLDOWN or KEEPER.
     pub iob_pull: std::collections::BTreeMap<String, String>,
+    /// Differential I/O pair metadata keyed by P-side `PackedIob::name`.
+    pub diff_pairs: HashMap<String, PackedDiffPair>,
+    /// Nets marked `ALLOW_COMBINATORIAL_LOOPS` in RTL (G203).
+    pub allow_comb_loop_nets: HashSet<String>,
 }
 /// Pack a [`Design`] into 7-series packable units.
 ///
@@ -744,6 +773,11 @@ pub fn pack(netlist: &Design) -> Result<Packed7, String> {
         })
         .collect();
     let mut out = Packed7::default();
+    for n in &netlist.nets {
+        if n.attrs.get("ALLOW_COMBINATORIAL_LOOPS").is_some_and(|v| matches!(v.to_ascii_uppercase().as_str(), "TRUE" | "1" | "YES")) {
+            out.allow_comb_loop_nets.insert(resolve(n.name).to_string());
+        }
+    }
     // Reset nets that already have their active-low inverter.
     let mut arst_inverters: std::collections::HashSet<String> = std::collections::HashSet::new();
 
@@ -936,8 +970,9 @@ pub fn pack(netlist: &Design) -> Result<Packed7, String> {
                 });
             }
             CellKind::ClockBuf => {
-                out.bufgs
-                    .push(pack_clock_buf(cell_name, "BUFG", &pins, &cell.attrs)?);
+                if let Some(b) = pack_clock_buf(cell_name, "BUFG", &pins, &cell.attrs)? {
+                    out.bufgs.push(b);
+                }
             }
             CellKind::Bram18 | CellKind::Bram18e1 { .. } => {
                 let (ra, rb, wa, wb) = match &cell.kind {
@@ -989,6 +1024,17 @@ pub fn pack(netlist: &Design) -> Result<Packed7, String> {
         }
     }
 
+    if !out.diff_pairs.is_empty() {
+        let diff_ports: HashSet<String> = out
+            .iobs
+            .iter()
+            .filter(|i| out.diff_pairs.contains_key(&i.name))
+            .map(|i| i.port.clone())
+            .chain(out.diff_pairs.values().map(|d| d.n_port.clone()))
+            .collect();
+        out.iobs.retain(|i| out.diff_pairs.contains_key(&i.name) || !diff_ports.contains(&i.port));
+    }
+
     // G61: pair RAM32X1D primitives sharing a write port into one
     // SLICEM (the second moves to B/A); runs before the clock spine,
     // which renames the clock net the same way for both members.
@@ -1001,6 +1047,11 @@ pub fn pack(netlist: &Design) -> Result<Packed7, String> {
             r.clk = clk.clone();
         }
     }
+    // Ensure any remaining fabric reader of `const0` / `const1` has its
+    // constant LUT driver (e.g., if `u_const0` was omitted or swept while a
+    // non-LUT cell reads `const0`, corpus design 251).
+    ensure_const_luts(&mut out);
+
     crate::lutram::co_pack_shared_write_ports(&mut out.lutrams);
     validate_iodelay_groups(&out)?;
     split_shared_carry_s_luts(&mut out);
@@ -1015,6 +1066,103 @@ pub fn pack(netlist: &Design) -> Result<Packed7, String> {
     assign_lut_pins(&mut out);
 
     Ok(out)
+}
+
+fn ensure_const_luts(packed: &mut Packed7) {
+    let mut need0 = false;
+    let mut need1 = false;
+    let mut check = |n: &str| {
+        if n == "const0" {
+            need0 = true;
+        } else if n == "const1" {
+            need1 = true;
+        }
+    };
+    for l in &packed.luts {
+        for n in l.input_nets.iter().flatten() {
+            check(n);
+        }
+    }
+    for f in &packed.ffs {
+        check(&f.d_net);
+        if let Some(n) = &f.ce_net {
+            check(n);
+        }
+        if let Some(n) = &f.sr_net {
+            check(n);
+        }
+    }
+    for i in &packed.iobs {
+        if i.dir == IobDir::Out {
+            check(&i.net);
+        }
+    }
+    for (t, _) in packed.iob_tri.values() {
+        if let Some(n) = t {
+            check(n);
+        }
+    }
+    for m in &packed.muxfs {
+        check(&m.i0_net);
+        check(&m.i1_net);
+        check(&m.s_net);
+    }
+    for s in &packed.srls {
+        check(&s.d_net);
+        if let Some(n) = &s.ce_net {
+            check(n);
+        }
+        for n in s.addr_nets.iter().flatten() {
+            check(n);
+        }
+    }
+    for c in &packed.carries {
+        for n in c.s_nets.iter().flatten() {
+            check(n);
+        }
+        if c.cyinit.is_none() && !c.ci_net.is_empty() {
+            check(&c.ci_net);
+        }
+        if let Some(n) = &c.cyinit_net {
+            check(n);
+        }
+    }
+    for d in &packed.ioddrs {
+        if let Some(n) = &d.d_net {
+            check(n);
+        }
+        if let Some(n) = &d.d1_net {
+            check(n);
+        }
+        if let Some(n) = &d.d2_net {
+            check(n);
+        }
+    }
+    for ser in &packed.serdes {
+        for n in ser.parallel_nets.iter().flatten().chain(ser.t_nets.iter().flatten()).chain([&ser.rst_net, &ser.oce_net, &ser.tce_net, &ser.bitslip_net, &ser.ce1_net, &ser.ce2_net].into_iter().flatten()) {
+            check(n);
+        }
+    }
+    for cfg in &packed.cfg_prims {
+        for (_, net, is_out) in &cfg.pins {
+            if !*is_out {
+                check(net);
+            }
+        }
+    }
+    for (need, net, cell, init) in [
+        (need0, "const0", "u_const0", 0u64),
+        (need1, "const1", "u_const1", u64::MAX),
+    ] {
+        if need && !packed.luts.iter().any(|l| l.output_net == net) {
+            packed.luts.push(PackedLut {
+                name: cell.to_string(),
+                init,
+                input_nets: Default::default(),
+                output_net: net.to_string(),
+            });
+        }
+    }
 }
 
 /// IOBUF / OBUFT (G172): one IOB with its output (I into OLOGIC D1), its
@@ -1182,6 +1330,9 @@ fn pack_blackbox_primitive(
     let up = module.to_ascii_uppercase();
     match up.as_str() {
         "IOBUF" | "OBUFT" => pack_iobuf(cell_name, &up, netlist, pins, attrs, const_nets, out)?,
+        "IBUFDS" | "IBUFGDS" | "OBUFDS" | "OBUFTDS" | "IOBUFDS" => {
+            pack_diff_io(cell_name, &up, netlist, pins, attrs, out)?;
+        }
         "MMCME2_ADV" | "MMCME2_BASE" => {
             out.cmts
                 .push(pack_cmt(cell_name, CmtKind::MmcmE2Adv, pins, attrs)?);
@@ -1248,8 +1399,9 @@ fn pack_blackbox_primitive(
             )?);
         }
         "BUFG" | "BUFGCE" | "BUFGCTRL" | "BUFIO" | "BUFR" => {
-            out.bufgs
-                .push(pack_clock_buf(cell_name, &up, pins, attrs)?);
+            if let Some(b) = pack_clock_buf(cell_name, &up, pins, attrs)? {
+                out.bufgs.push(b);
+            }
         }
         m if crate::lutram::is_lutram(m) => {
             out.lutrams.push(crate::lutram::pack(cell_name, m, pins, attrs)?);
@@ -1658,6 +1810,25 @@ fn pack_cfg_prim(
     }
     let prog_usr = parse_bool_attr(attrs, "PROG_USR", false)?;
     let oneshot = parse_bool_attr(attrs, "ONESHOT", true)?;
+    let mut cfg_pins = Vec::new();
+    if let Some(port_defs) = helion_sv::v2::mem::prim_ports(prim) {
+        for &(pname, is_in, width) in port_defs {
+            if width == 1 {
+                if let Some(net) = pins.net_on(cell_name, pname) {
+                    cfg_pins.push((pname.to_string(), resolve(net).to_string(), !is_in));
+                }
+            } else {
+                for b in 0..width {
+                    if let Some(net) = pins
+                        .net_on(cell_name, &format!("{pname}{b}"))
+                        .or_else(|| pins.net_on(cell_name, &format!("{pname}[{b}]")))
+                    {
+                        cfg_pins.push((format!("{pname}{b}"), resolve(net).to_string(), !is_in));
+                    }
+                }
+            }
+        }
+    }
     Ok(PackedCfgPrim {
         name: cell_name.to_string(),
         kind,
@@ -1680,6 +1851,7 @@ fn pack_cfg_prim(
             .or_else(|| pins.net_on(cell_name, "CRCERROR"))
             .or_else(|| pins.net_on(cell_name, "DATAVALID"))
             .map(|s| resolve(s).to_string()),
+        pins: cfg_pins,
     })
 }
 
@@ -1760,7 +1932,7 @@ fn pack_clock_buf(
     prim: &str,
     pins: &PinIndex,
     attrs: &Attrs,
-) -> Result<PackedBufg, String> {
+) -> Result<Option<PackedBufg>, String> {
     let kind = match prim {
         "BUFG" => ClockBufKind::Bufg,
         "BUFGCE" => ClockBufKind::Bufgce,
@@ -1769,15 +1941,16 @@ fn pack_clock_buf(
         "BUFR" => ClockBufKind::Bufr,
         _ => return Err(format!("pack: unknown clock buffer `{prim}`")),
     };
+    // Unloaded clock buffer (O unconnected): Vivado opt_design drops it cleanly
+    // instead of failing packing (corpus design 106).
+    let Some(out_net) = pins.net_on(cell_name, "O").map(|s| resolve(s).to_string()) else {
+        return Ok(None);
+    };
     let in_net = pins
         .net_on(cell_name, "I")
         .or_else(|| pins.net_on(cell_name, "I0"))
         .map(|s| resolve(s).to_string())
         .ok_or_else(|| format!("pack: {prim} {cell_name} has no I/I0 net"))?;
-    let out_net = pins
-        .net_on(cell_name, "O")
-        .map(|s| resolve(s).to_string())
-        .ok_or_else(|| format!("pack: {prim} {cell_name} has no O net"))?;
     let bufr_divide = attrs
         .get("BUFR_DIVIDE")
         .unwrap_or("BYPASS")
@@ -1809,7 +1982,7 @@ fn pack_clock_buf(
             "pack: BUFGCTRL {cell_name} cannot set both PRESELECT_I0 and PRESELECT_I1 to TRUE"
         ));
     }
-    Ok(PackedBufg {
+    Ok(Some(PackedBufg {
         name: cell_name.to_string(),
         in_net,
         in1_net: pins.net_on(cell_name, "I1").map(|s| resolve(s).to_string()),
@@ -1838,7 +2011,7 @@ fn pack_clock_buf(
         preselect_i0,
         preselect_i1,
         bank: attrs.get("BANK").map(|s| s.to_string()),
-    })
+    }))
 }
 
 fn pack_cmt(
@@ -2018,6 +2191,65 @@ fn pack_cmt(
             ));
         }
         clkout_duty[i] = duty;
+    }
+
+    // G57: refuse driven/unsupported dynamic CMT pins and fine phase shift by name.
+    let is_const0_pin = |n: &str| matches!(n, "0" | "gnd" | "GND" | "$false" | "const0");
+    let is_const1_pin = |n: &str| matches!(n, "1" | "vcc" | "VCC" | "$true" | "const1");
+    for key in ["CLKFBOUT_USE_FINE_PS", "CLKOUT0_USE_FINE_PS", "CLKOUT1_USE_FINE_PS", "CLKOUT2_USE_FINE_PS", "CLKOUT3_USE_FINE_PS", "CLKOUT4_USE_FINE_PS", "CLKOUT5_USE_FINE_PS", "CLKOUT6_USE_FINE_PS"] {
+        if parse_bool_attr(attrs, key, false)? {
+            return Err(format!(
+                "pack: {prim_name} {cell_name}: fine phase shift ({key}=TRUE) is not supported yet (HELION_GAPS G57)"
+            ));
+        }
+    }
+    if let Some(sel) = pins.net_on(cell_name, "CLKINSEL").map(resolve) {
+        if !is_const1_pin(sel) {
+            return Err(format!(
+                "pack: {prim_name} {cell_name}: driven or low CLKINSEL (`{sel}`) is not supported yet (HELION_GAPS G57)"
+            ));
+        }
+    }
+    for pin in ["DCLK", "DEN", "DWE"] {
+        if let Some(n) = pins.net_on(cell_name, pin).map(resolve) {
+            if !is_const0_pin(n) {
+                return Err(format!(
+                    "pack: {prim_name} {cell_name}: DRP pin {pin} (`{n}`) is not supported yet (HELION_GAPS G57)"
+                ));
+            }
+        }
+    }
+    for (prefix, max_w) in [("DADDR", 7), ("DI", 16), ("DO", 16)] {
+        for pin in [prefix.to_string()].into_iter().chain((0..max_w).flat_map(|i| [format!("{prefix}{i}"), format!("{prefix}[{i}]")])) {
+            if let Some(n) = pins.net_on(cell_name, &pin).map(resolve) {
+                if prefix == "DO" || !is_const0_pin(n) {
+                    return Err(format!(
+                        "pack: {prim_name} {cell_name}: DRP pin {pin} (`{n}`) is not supported yet (HELION_GAPS G57)"
+                    ));
+                }
+            }
+        }
+    }
+    if let Some(n) = pins.net_on(cell_name, "DRDY").map(resolve) {
+        return Err(format!(
+            "pack: {prim_name} {cell_name}: DRP pin DRDY (`{n}`) is not supported yet (HELION_GAPS G57)"
+        ));
+    }
+    for pin in ["PSCLK", "PSEN", "PSINCDEC"] {
+        if let Some(n) = pins.net_on(cell_name, pin).map(resolve) {
+            if !is_const0_pin(n) {
+                return Err(format!(
+                    "pack: {prim_name} {cell_name}: dynamic phase-shift pin {pin} (`{n}`) is not supported yet (HELION_GAPS G57)"
+                ));
+            }
+        }
+    }
+    for pin in ["PSDONE", "CLKFBSTOPPED", "CLKINSTOPPED", "CLKFBOUTB", "CLKOUT0B", "CLKOUT1B", "CLKOUT2B", "CLKOUT3B"] {
+        if let Some(n) = pins.net_on(cell_name, pin).map(resolve) {
+            return Err(format!(
+                "pack: {prim_name} {cell_name}: pin {pin} (`{n}`) is not supported yet (HELION_GAPS G57)"
+            ));
+        }
     }
 
     let mut clkout_nets: [Option<String>; 7] = Default::default();
@@ -2646,6 +2878,12 @@ fn prepare_prim_carries(out: &mut Packed7) {
     for c in out.carries.iter_mut().filter(|c| !out.adder_carries.contains(&c.name)) {
         if let Some(&v) = c.cyinit_net.as_ref().and_then(|n| const_lut.get(n)) {
             c.cyinit_net = Some(if v { "1" } else { "0" }.to_string());
+        } else if let Some(n) = c.cyinit_net.as_deref() {
+            if matches!(n, "const0" | "0" | "gnd" | "GND" | "$false") {
+                c.cyinit_net = Some("0".to_string());
+            } else if matches!(n, "const1" | "1" | "vcc" | "VCC" | "$true") {
+                c.cyinit_net = Some("1".to_string());
+            }
         }
         // A head whose carry in comes from CYINIT ignores a constant CI.
         if c.cyinit_net.is_some() && const_lut.contains_key(&c.ci_net) {
@@ -2658,8 +2896,8 @@ fn prepare_prim_carries(out: &mut Packed7) {
             }
             let rt = format!("{}_s{j}_rt", c.name);
             let (init, input) = match s.as_str() {
-                "0" | "gnd" | "GND" | "$false" => (0, None),
-                "1" | "vcc" | "VCC" | "$true" => (u64::MAX, None),
+                "0" | "gnd" | "GND" | "$false" | "const0" => (0, None),
+                "1" | "vcc" | "VCC" | "$true" | "const1" => (u64::MAX, None),
                 _ => (0xAAAA_AAAA_AAAA_AAAA, Some(s)),
             };
             let mut input_nets: [Option<String>; 6] = Default::default();
@@ -3002,9 +3240,94 @@ fn pack_serdes(
         shiftout2_net: pins
             .net_on(cell_name, "SHIFTOUT2")
             .map(|s| resolve(s).to_string()),
+        oce_net: pins.net_on(cell_name, "OCE").map(|s| resolve(s).to_string()),
+        tce_net: pins.net_on(cell_name, "TCE").map(|s| resolve(s).to_string()),
+        t_nets: [
+            pins.net_on(cell_name, "T1").map(|s| resolve(s).to_string()),
+            pins.net_on(cell_name, "T2").map(|s| resolve(s).to_string()),
+            pins.net_on(cell_name, "T3").map(|s| resolve(s).to_string()),
+            pins.net_on(cell_name, "T4").map(|s| resolve(s).to_string()),
+        ],
+        tq_net: pins.net_on(cell_name, "TQ").map(|s| resolve(s).to_string()),
+        bitslip_net: pins.net_on(cell_name, "BITSLIP").map(|s| resolve(s).to_string()),
+        ce1_net: pins.net_on(cell_name, "CE1").map(|s| resolve(s).to_string()),
+        ce2_net: pins.net_on(cell_name, "CE2").map(|s| resolve(s).to_string()),
+        ofb_used: parse_bool_attr(attrs, "OFB_USED", false)?,
+        srtype_sync: attrs.get("SRTYPE").unwrap_or("SYNC").trim().eq_ignore_ascii_case("SYNC"),
+        init_oq: attrs.get("INIT_OQ").map(parse_verilog_u64).transpose()?.unwrap_or(0) as u8 & 1,
+        srval_oq: attrs.get("SRVAL_OQ").map(parse_verilog_u64).transpose()?.unwrap_or(0) as u8 & 1,
+        data_rate_tq: attrs.get("DATA_RATE_TQ").unwrap_or("BUF").trim().to_ascii_uppercase(),
         bank,
         loc,
     })
+}
+
+fn pack_diff_io(
+    cell_name: &str,
+    prim: &str,
+    netlist: &Design,
+    pins: &PinIndex,
+    attrs: &Attrs,
+    out: &mut Packed7,
+) -> Result<(), String> {
+    let net = |p: &str| pins.net_on(cell_name, p).map(|s| resolve(s).to_string());
+    let (dir, p_pin, n_pin, fab_pin) = match prim {
+        "IBUFDS" | "IBUFGDS" => (IobDir::In, "I", "IB", "O"),
+        "OBUFDS" | "OBUFTDS" => (IobDir::Out, "O", "OB", "I"),
+        "IOBUFDS" => (IobDir::Out, "IO", "IOB", "I"),
+        _ => return Err(format!("pack: unsupported differential I/O `{prim}`")),
+    };
+    let p_port = net(p_pin).ok_or_else(|| format!("pack: {prim} {cell_name} has no {p_pin} net"))?;
+    let n_port = net(n_pin).ok_or_else(|| format!("pack: {prim} {cell_name} has no {n_pin} net"))?;
+    let fab_net = net(fab_pin).ok_or_else(|| format!("pack: {prim} {cell_name} has no {fab_pin} net"))?;
+    let p_def = netlist.ports.iter().find(|p| resolve(p.name) == p_port);
+    let n_def = netlist.ports.iter().find(|p| resolve(p.name) == n_port);
+    let attr = |k: &str| {
+        p_def
+            .and_then(|p| p.attrs.get(k))
+            .or_else(|| attrs.get(k))
+            .map(str::to_string)
+    };
+    let std = attrs
+        .get("IOSTANDARD")
+        .filter(|v| !v.eq_ignore_ascii_case("DEFAULT"))
+        .or_else(|| {
+            p_def
+                .and_then(|p| p.attrs.get("IOSTANDARD"))
+                .filter(|v| matches!(v.to_ascii_uppercase().as_str(), "LVDS_25" | "LVDS" | "TMDS_33" | "DIFF_SSTL135" | "DIFF_SSTL15" | "DIFF_HSTL_I_18" | "PPDS_25" | "RSDS_25" | "MINI_LVDS_25"))
+        })
+        .unwrap_or("LVDS_25")
+        .to_ascii_uppercase();
+    let ibuf_low_pwr = parse_bool_attr(attrs, "IBUF_LOW_PWR", true)?;
+    let diff_term = parse_bool_attr(attrs, "DIFF_TERM", false)?;
+    // Suppress any auto-inferred IOBUF created for top-level inout/out ports on P/N.
+    out.iobs.retain(|i| !(i.port == p_port || i.port == n_port));
+    out.iobs.push(PackedIob {
+        name: cell_name.to_string(),
+        port: p_port.clone(),
+        dir,
+        net: fab_net,
+        loc: attr("LOC"),
+        iostandard: std.clone(),
+        drive: if dir == IobDir::Out { Some("I_FIXED".to_string()) } else { None },
+        slew: None,
+    });
+    if matches!(prim, "OBUFTDS" | "IOBUFDS") {
+        let t = net("T");
+        let o = if prim == "IOBUFDS" { net("O") } else { None };
+        out.iob_tri.insert(cell_name.to_string(), (t, o));
+    }
+    out.diff_pairs.insert(
+        cell_name.to_string(),
+        PackedDiffPair {
+            n_port,
+            n_loc: n_def.and_then(|p| p.attrs.get("LOC")).map(str::to_string),
+            iostandard: std,
+            ibuf_low_pwr,
+            diff_term,
+        },
+    );
+    Ok(())
 }
 
 fn pack_iodelay(
@@ -3607,15 +3930,36 @@ fn fracture_adder_luts(netlist: &Design, packed: &mut Packed7) -> Result<(), Str
     for i in &packed.iobs {
         read.insert(i.net.as_str());
     }
+    for (t, _) in packed.iob_tri.values() {
+        read.extend(t.iter().map(|s| s.as_str()));
+    }
     for r in &packed.lutrams {
         read.extend(r.ins.iter().map(|x| x.1.as_str()));
     }
     for b in &packed.bufgs {
         read.insert(b.in_net.as_str());
+        read.extend(b.in1_net.iter().map(|s| s.as_str()));
+    }
+    for m in &packed.muxfs {
+        read.insert(m.i0_net.as_str());
+        read.insert(m.i1_net.as_str());
+        read.insert(m.s_net.as_str());
+    }
+    for s in &packed.srls {
+        read.insert(s.d_net.as_str());
+        read.extend(s.ce_net.iter().map(|x| x.as_str()));
+        read.extend(s.addr_nets.iter().flatten().map(|x| x.as_str()));
+    }
+    for d in &packed.ioddrs {
+        read.extend(d.d_net.iter().chain(d.d1_net.iter()).chain(d.d2_net.iter()).chain(d.ce_net.iter()).chain(d.sr_net.iter()).map(|x| x.as_str()));
+    }
+    for ser in &packed.serdes {
+        read.extend(ser.parallel_nets.iter().flatten().chain(ser.rst_net.iter()).map(|x| x.as_str()));
     }
     for c in &packed.carries {
         read.extend(c.s_nets.iter().flatten().map(|s| s.as_str()));
         read.insert(c.ci_net.as_str());
+        read.extend(c.cyinit_net.iter().map(|s| s.as_str()));
         if !packed.adder_carries.contains(&c.name) {
             read.extend(c.di_nets.iter().flatten().map(|s| s.as_str()));
         }
@@ -3625,8 +3969,9 @@ fn fracture_adder_luts(netlist: &Design, packed: &mut Packed7) -> Result<(), Str
     // judged above, by what they read once packed.
     if !absorbed.is_empty() {
         let logic: HashSet<helion_ir::Spur> = netlist.cells.iter().filter(|c| matches!(c.kind, CellKind::Lut6 { .. } | CellKind::Carry4)).map(|c| c.name).collect();
-        // (A constant net is tied off at the pin itself and needs no driver.)
-        let is_const = |n: &str| matches!(n, "0" | "1" | "const0" | "const1" | "GND" | "VCC" | "gnd" | "vcc" | "$false" | "$true");
+        // (Literal tie names without a LUT driver are tied off at the pin; keep
+        // `const0`/`const1` if a LUT actually drives them and a cell still reads them.)
+        let is_const = |n: &str| matches!(n, "0" | "1" | "GND" | "VCC" | "gnd" | "vcc" | "$false" | "$true");
         read.extend(netlist.nets.iter().filter(|n| n.endpoints.iter().any(|e| !logic.contains(&e.cell))).map(|n| resolve(n.name)).filter(|n| !is_const(n)));
     }
     let dead: HashSet<usize> = absorbed.into_iter().filter(|&li| !read.contains(packed.luts[li].output_net.as_str())).collect();
@@ -4038,8 +4383,35 @@ fn insert_input_buffers(netlist: &Design, packed: &mut Packed7) -> Result<(), St
             if let Some(n) = &s.serial_net {
                 read.insert(n.clone());
             }
-        } else if let Some(n) = &s.serial_net {
-            driven.insert(n.clone());
+        } else {
+            if let Some(n) = &s.serial_net {
+                driven.insert(n.clone());
+            }
+            for n in s.parallel_nets.iter().flatten() {
+                read.insert(n.clone());
+            }
+        }
+    }
+    for d in packed.diff_pairs.values() {
+        read.remove(&d.n_port);
+        driven.remove(&d.n_port);
+    }
+    for i in &packed.iobs {
+        if packed.diff_pairs.contains_key(&i.name) {
+            read.remove(&i.port);
+            driven.remove(&i.port);
+        }
+    }
+    for cfg in &packed.cfg_prims {
+        for (_, net, is_out) in &cfg.pins {
+            if *is_out {
+                driven.insert(net.clone());
+            } else if !matches!(
+                net.as_str(),
+                "0" | "1" | "const0" | "const1" | "$false" | "$true" | "GND" | "VCC" | "gnd" | "vcc"
+            ) {
+                read.insert(net.clone());
+            }
         }
     }
     // Clock ports already have an IBUF; data loads of the raw port net read
@@ -4429,9 +4801,39 @@ fn insert_clock_spine(netlist: &Design, packed: &mut Packed7) -> Result<(), Stri
     // same global buffer as the flops).
     let mut clk_nets: Vec<String> = Vec::new();
     let hard_clks = packed.brams.iter().flat_map(|b| [&b.clka_net, &b.clkb_net]).chain(packed.dsps.iter().map(|d| &d.clk_net)).flatten();
-    // An ODDR/IDDR on a CMT output shares the logic's BUFG (G172 plasma: ODDR C).
-    let io_clks = packed.ioddrs.iter().map(|d| &d.c_net).filter(|n| cmt_outs.contains(*n));
-    for n in packed.ffs.iter().map(|f| &f.clk_net).chain(hard_clks).chain(packed.lutrams.iter().map(|r| &r.clk)).chain(packed.srls.iter().map(|s| &s.clk_net)).chain(io_clks) {
+    // An ODDR/IDDR/SERDES on a CMT output shares the logic's BUFG (G172 plasma: ODDR C).
+    let io_clks = packed
+        .ioddrs
+        .iter()
+        .map(|d| &d.c_net)
+        .chain(packed.serdes.iter().flat_map(|s| [&s.clk_net, &s.clkdiv_net]))
+        .filter(|n| cmt_outs.contains(*n));
+    let port_ins: std::collections::HashSet<&str> = netlist
+        .ports
+        .iter()
+        .filter(|p| p.dir == PortDir::In)
+        .map(|p| resolve(p.name))
+        .collect();
+    let cfg_clks = packed
+        .cfg_prims
+        .iter()
+        .flat_map(|c| c.pins.iter())
+        .filter(|(pin, net, is_out)| {
+            !*is_out
+                && matches!(pin.as_str(), "CLK" | "USRCCLKO")
+                && (port_ins.contains(net.as_str()) || cmt_outs.contains(net))
+        })
+        .map(|(_, net, _)| net);
+    for n in packed
+        .ffs
+        .iter()
+        .map(|f| &f.clk_net)
+        .chain(hard_clks)
+        .chain(packed.lutrams.iter().map(|r| &r.clk))
+        .chain(packed.srls.iter().map(|s| &s.clk_net))
+        .chain(io_clks)
+        .chain(cfg_clks)
+    {
         if !clk_nets.contains(n) {
             clk_nets.push(n.clone());
         }
@@ -4456,6 +4858,14 @@ fn insert_clock_spine(netlist: &Design, packed: &mut Packed7) -> Result<(), Stri
         for d in &mut packed.ioddrs {
             if d.c_net == from {
                 d.c_net = to.to_string();
+            }
+        }
+        for s in &mut packed.serdes {
+            if s.clk_net == from {
+                s.clk_net = to.to_string();
+            }
+            if s.clkdiv_net == from {
+                s.clkdiv_net = to.to_string();
             }
         }
         let is_clk = |pin: &str| pin.starts_with("CLK") || pin.starts_with("REGCLK");
@@ -4484,6 +4894,12 @@ fn insert_clock_spine(netlist: &Design, packed: &mut Packed7) -> Result<(), Stri
         // The processor block's own clock inputs (MAXIGP0ACLK ...) on that net.
         for (_, n, is_out) in packed.ps7s.iter_mut().flat_map(|p| p.pins.iter_mut()) {
             if !*is_out && n == from {
+                *n = to.to_string();
+            }
+        }
+        // Configuration primitive clock inputs (DNA_PORT.CLK, STARTUPE2.CLK/USRCCLKO, ICAPE2.CLK).
+        for (pin, n, is_out) in packed.cfg_prims.iter_mut().flat_map(|c| c.pins.iter_mut()) {
+            if !*is_out && matches!(pin.as_str(), "CLK" | "USRCCLKO") && n == from {
                 *n = to.to_string();
             }
         }
@@ -5480,5 +5896,68 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Design 106: clock buffers (`BUFG`, `BUFIO`, `BUFR`) with an unconnected `O`
+    /// pin are pruned at pack time instead of failing routing/placement.
+    #[test]
+    fn pack_prunes_unloaded_clock_buffers() {
+        let mut d = Design::new("unloaded_clkb");
+        d.add_port("clk", PortDir::In);
+        d.add_cell("u_bufg_dead", CellKind::ClockBuf);
+        d.connect("clk", "u_bufg_dead", "I");
+        d.add_cell("u_bufio_dead", CellKind::BlackBox { module: intern("BUFIO") });
+        d.connect("clk", "u_bufio_dead", "I");
+        d.add_cell("u_bufr_live", CellKind::BlackBox { module: intern("BUFR") });
+        d.connect("clk", "u_bufr_live", "I");
+        d.connect("clk_r", "u_bufr_live", "O");
+        let packed = pack(&d).unwrap();
+        assert_eq!(packed.bufgs.len(), 1);
+        assert_eq!(packed.bufgs[0].name, "u_bufr_live");
+    }
+
+    /// Design 251: a `const0` net read by a non-LUT cell retains its LUT driver.
+    #[test]
+    fn pack_retains_const0_driver_for_non_lut_reader() {
+        let mut d = Design::new("const0_keep");
+        d.add_port("clk", PortDir::In);
+        d.add_port("q", PortDir::Out);
+        d.add_cell("u_ff", CellKind::Hff);
+        d.connect("const0", "u_ff", "D");
+        d.connect("clk", "u_ff", "CLK");
+        d.connect("q_int", "u_ff", "Q");
+        d.add_cell("u_out", CellKind::IobOut);
+        d.connect("q_int", "u_out", "I");
+        d.connect("q", "u_out", "PAD");
+        let packed = pack(&d).unwrap();
+        assert!(
+            packed.luts.iter().any(|l| l.output_net == "const0" && l.init == 0),
+            "expected const0 LUT driver, got {:?}",
+            packed.luts.iter().map(|l| &l.output_net).collect::<Vec<_>>()
+        );
+    }
+
+    /// G57: CMT dynamic reconfiguration / phase shift / secondary clock ports are
+    /// tolerated cleanly when tied low or unused, and named when driven live.
+    #[test]
+    fn pack_cmt_g57_unused_and_active_dynamic_pins() {
+        let mut d = Design::new("cmt_g57");
+        d.add_port("clk_in", PortDir::In);
+        d.add_port("clk_out", PortDir::Out);
+        d.add_cell("u_mmcm", CellKind::BlackBox { module: intern("MMCME2_ADV") });
+        d.set_cell_attr("u_mmcm", "CLKIN1_PERIOD", "10.0").unwrap();
+        d.set_cell_attr("u_mmcm", "CLKFBOUT_MULT_F", "10.0").unwrap();
+        d.set_cell_attr("u_mmcm", "DIVCLK_DIVIDE", "1").unwrap();
+        d.set_cell_attr("u_mmcm", "CLKOUT0_DIVIDE_F", "10.0").unwrap();
+        d.connect("clk_in", "u_mmcm", "CLKIN1");
+        d.connect("const1", "u_mmcm", "CLKINSEL");
+        d.connect("const0", "u_mmcm", "CLKIN2");
+        d.connect("const0", "u_mmcm", "PSEN");
+        d.connect("const0", "u_mmcm", "DEN");
+        d.connect("fb", "u_mmcm", "CLKFBOUT");
+        d.connect("fb", "u_mmcm", "CLKFBIN");
+        d.connect("clk_out", "u_mmcm", "CLKOUT0");
+        let packed = pack(&d).unwrap();
+        assert_eq!(packed.cmts.len(), 1);
     }
 }

@@ -38,6 +38,12 @@ pub trait DeviceQuery {
         let _ = (iob_site, prefix);
         None
     }
+    fn iob_site_rel(&self, _tile: &str, _site: &str) -> Option<String> {
+        None
+    }
+    fn sibling_io_site(&self, _tile: &str, _site: &str, _prefix: &str) -> Option<(String, String)> {
+        None
+    }
     /// A BUFGCTRL site: `(tile, site)`.
     fn bufg_site(&self) -> Option<(String, String)>;
     /// All BUFGCTRL sites `(tile, site)` in deterministic order.
@@ -729,6 +735,38 @@ fn place_hinted(
             anchor = device.tile_xy(&tile);
         }
         let bank = device.pin_bank(pin).unwrap_or_else(|| "35".to_string());
+        if let Some(dp) = packed.diff_pairs.get(&iob.name) {
+            if let Some(rel_p) = device.iob_site_rel(&tile, &site) {
+                if rel_p != "IOB_Y0" {
+                    return Err(format!(
+                        "place: differential P pin {pin} (port {}) maps to {rel_p} in {tile}, must be IOB_Y0",
+                        iob.port
+                    ));
+                }
+            }
+            if let Some(npin) = dp.n_loc.as_deref() {
+                let (ntile, nsite) = device.iob_site_for_pin(npin).ok_or_else(|| {
+                    format!("place: no IOB site for differential N pin {npin} (port {})", dp.n_port)
+                })?;
+                if ntile != tile {
+                    return Err(format!(
+                        "place: differential pair ({} on {pin} in {tile}, {} on {npin} in {ntile}) must share one IOB tile",
+                        iob.port, dp.n_port
+                    ));
+                }
+                if let Some(rel_n) = device.iob_site_rel(&ntile, &nsite) {
+                    if rel_n != "IOB_Y1" {
+                        return Err(format!(
+                            "place: differential N pin {npin} (port {}) maps to {rel_n}, must be IOB_Y1",
+                            dp.n_port
+                        ));
+                    }
+                }
+                used_sites.insert(nsite);
+            } else if let Some((_, nsite)) = device.sibling_io_site(&tile, &site, "IOB") {
+                used_sites.insert(nsite);
+            }
+        }
         used_sites.insert(site.clone());
         net_to_iob.insert(iob.net.clone(), (tile.clone(), site.clone(), bank));
         out.iobs.push(PlacedIob {
@@ -1080,10 +1118,16 @@ fn place_hinted(
                 cfg.name
             ));
         }
+        let (tile, site) = device.site_tile(&site).ok_or_else(|| {
+            format!(
+                "place: configuration site {site} does not exist on this part (cell {})",
+                cfg.name
+            )
+        })?;
         out.cfg_prims.push(PlacedCfgPrim {
             name: cfg.name.clone(),
             kind: cfg.kind,
-            tile: "CFG_CENTER_MID_X51Y76".to_string(),
+            tile,
             site,
         });
     }
@@ -2195,7 +2239,7 @@ fn place_io_primitives(
             shift_out_map.insert(n.as_str(), i);
         }
     }
-    let mut master_coords: HashMap<usize, (String, i32, i32)> = HashMap::new();
+    let mut master_coords: HashMap<usize, (String, String, String, i32, i32)> = HashMap::new();
     let mut placed_serdes: HashMap<usize, PlacedSerdes> = HashMap::new();
 
     // First pass: place MASTER serdes.
@@ -2235,22 +2279,14 @@ fn place_io_primitives(
                     .map(|d| d.site.clone())
             });
         if let Some(iob_site) = pad_iob.as_deref() {
-            let (_, site) = device.io_logic_site(iob_site, prefix).ok_or_else(|| {
+            let (tile, site) = device.io_logic_site(iob_site, prefix).ok_or_else(|| {
                 format!("place: no {prefix} site for SERDES {} at its pad {iob_site}", s.name)
             })?;
-            let (x, y) = crate::xdevice::parse_site_xy_generic(&site).ok_or_else(|| {
+            let (sx, sy) = crate::xdevice::parse_site_xy_generic(&site).ok_or_else(|| {
                 format!("place: cannot read the coordinates of {prefix} site {site}")
             })?;
-            // Both halves of a MASTER/SLAVE pair must be in the pad's tile.
-            // I/O tiles pair rows as (odd, even) -- 67 and 68 share
-            // RIOI3_X43Y67, 69 starts the next tile -- so the MASTER takes
-            // the pair's odd row and the SLAVE the even one.
-            let y = y - (1 - y.rem_euclid(2));
-            let (tile, site) = device
-                .io_logic_site(&format!("IOB_X1Y{y}"), prefix)
-                .ok_or_else(|| format!("place: no {prefix} site on the pad tile of {iob_site}"))?;
             used_sites.insert(site.clone());
-            master_coords.insert(i, (bank.clone(), x, y));
+            master_coords.insert(i, (bank.clone(), tile.clone(), site.clone(), sx, sy));
             placed_serdes.insert(
                 i,
                 PlacedSerdes {
@@ -2278,7 +2314,7 @@ fn place_io_primitives(
         let site = format!("{prefix}_X{x}Y{y}");
         let tile = io_site_tile(&site, "ISERDESE2/OSERDESE2")?;
         used_sites.insert(site.clone());
-        master_coords.insert(i, (bank.clone(), x, y));
+        master_coords.insert(i, (bank.clone(), tile.clone(), site.clone(), x, y));
         placed_serdes.insert(
             i,
             PlacedSerdes {
@@ -2306,8 +2342,9 @@ fn place_io_primitives(
                     .as_deref()
                     .and_then(|n| shift_out_map.get(n).copied())
             });
-        let (bank, x, y_slave) = if let Some(mi) = master_idx {
-            let (mbank, mx, my) = master_coords.get(&mi).cloned().ok_or_else(|| {
+        let prefix = if s.is_input { "ILOGIC" } else { "OLOGIC" };
+        let (bank, tile, site) = if let Some(mi) = master_idx {
+            let (mbank, mtile, msite, mx, my) = master_coords.get(&mi).cloned().ok_or_else(|| {
                 format!("place: SLAVE SERDES {} references unplaced MASTER", s.name)
             })?;
             if let Some(sb) = &s.bank {
@@ -2318,7 +2355,13 @@ fn place_io_primitives(
                     ));
                 }
             }
-            (mbank, mx, my + 1)
+            if let Some((stile, ssite)) = device.sibling_io_site(&mtile, &msite, prefix) {
+                (mbank, stile, ssite)
+            } else {
+                let site = format!("{prefix}_X{mx}Y{}", my + 1);
+                let tile = io_site_tile(&site, "ISERDESE2/OSERDESE2 slave")?;
+                (mbank, tile, site)
+            }
         } else {
             let (b, x, y) = resolve_io_coord(
                 s.loc.as_deref(),
@@ -2326,11 +2369,10 @@ fn place_io_primitives(
                 s.serial_net.as_deref(),
                 &mut next_io_y,
             )?;
-            (b, x, (y / 2) * 2 + 1)
+            let site = format!("{prefix}_X{x}Y{}", (y / 2) * 2 + 1);
+            let tile = io_site_tile(&site, "ISERDESE2/OSERDESE2 slave")?;
+            (b, tile, site)
         };
-        let prefix = if s.is_input { "ILOGIC" } else { "OLOGIC" };
-        let site = format!("{prefix}_X{x}Y{y_slave}");
-        let tile = io_site_tile(&site, "ISERDESE2/OSERDESE2 slave")?;
         used_sites.insert(site.clone());
         placed_serdes.insert(
             i,

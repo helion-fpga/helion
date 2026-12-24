@@ -98,6 +98,8 @@ pub struct Scope {
 pub struct Sig {
     /// Keep a net of this name in the netlist (`mark_debug`, `keep`).
     pub debug: bool,
+    /// Marked `(* ALLOW_COMBINATORIAL_LOOPS = "TRUE" *)` in RTL.
+    pub allow_comb_loop: bool,
     pub name: String,
     /// Dotted hierarchical name.
     pub hier: String,
@@ -153,7 +155,7 @@ pub struct Elab {
     pub src_dirs: Vec<std::path::PathBuf>,
     /// Signal ids of `inout` ports (top and submodule). Their bits read
     /// the pad and are never driven through [`Self::drive`].
-    inout_ports: HashSet<u32>,
+    pub(super) inout_ports: HashSet<u32>,
     /// Tristate drive of an inout port signal: (data node, drive-enable
     /// node). The pad is driven with `data` while `oe` is 1; a port with
     /// no entry is never driven and stays tristated.
@@ -207,13 +209,7 @@ module LUT6 #(parameter [63:0] INIT = 0) (output O, input I0, I1, I2, I3, I4, I5
 
 /// Vendor cells the back end cannot build yet, refused by name with their
 /// gap rather than reported as an undefined module.
-const REFUSED: &[(&str, &str)] = &[
-    (
-        "IBUFDS IBUFGDS IBUFDS_DIFF_OUT IBUFGDS_DIFF_OUT IBUFDS_IBUFDISABLE IBUFDS_INTERMDISABLE OBUFDS OBUFTDS IOBUFDS IOBUFDS_DIFF_OUT IOBUFDS_INTERMDISABLE",
-        "differential I/O needs a pin pair and a differential I/O standard the back end does not place yet (HELION_GAPS G193)",
-    ),
-    ("OSERDESE2 ISERDESE2", "serializer I/O logic is not passed to the back end yet (HELION_GAPS G20)"),
-];
+const REFUSED: &[(&str, &str)] = &[];
 
 thread_local! {
     /// The built-in cells, parsed once per thread (vendor_cells.v is ~900 lines).
@@ -359,7 +355,7 @@ impl Elab {
         let w = ty.w() as usize;
         let full = format!("{}{}", self.prefix(sc), name);
         let hier = format!("{}{}", self.scopes[sc].hier, name);
-        self.sigs.push(Sig { debug: false, name: full, hier, ty, drv: vec![Drv::None; w], init: vec![false; w], line: self.line });
+        self.sigs.push(Sig { debug: false, allow_comb_loop: false, name: full, hier, ty, drv: vec![Drv::None; w], init: vec![false; w], line: self.line });
         let id = self.sigs.len() as u32 - 1;
         self.scopes[sc].syms.insert(name.to_string(), Sym::Sig(id));
         id
@@ -576,7 +572,7 @@ impl Elab {
         for phase in 0..3 {
             for (it, _) in flat.iter().zip(&early).filter(|(_, e)| !**e) {
                 let p = match it {
-                    Item::Decl { .. } | Item::Param(_) | Item::Typedef { .. } | Item::Func(_) | Item::Import { .. } | Item::Genvar(_) | Item::PortDir(_) | Item::Debug(_) => 0,
+                    Item::Decl { .. } | Item::Param(_) | Item::Typedef { .. } | Item::Func(_) | Item::Import { .. } | Item::Genvar(_) | Item::PortDir(_) | Item::Debug(_) | Item::AllowCombLoop(_) => 0,
                     Item::Inst(_) | Item::GenFor { .. } | Item::GenIf { .. } | Item::GenCase { .. } | Item::Block(_) => 1,
                     Item::Assign { .. } | Item::Always { .. } | Item::Initial(..) => 2,
                 };
@@ -696,6 +692,15 @@ impl Elab {
                 for n in names {
                     if let Some(Sym::Sig(id)) = self.scopes[sc].syms.get(n) {
                         self.sigs[*id as usize].debug = true;
+                    }
+                }
+                Ok(())
+            }
+            Item::AllowCombLoop(names) => {
+                for n in names {
+                    if let Some(Sym::Sig(id)) = self.scopes[sc].syms.get(n) {
+                        self.sigs[*id as usize].debug = true;
+                        self.sigs[*id as usize].allow_comb_loop = true;
                     }
                 }
                 Ok(())
@@ -880,6 +885,12 @@ impl Elab {
                     continue;
                 }
             }
+            // Two identical continuous drivers compute the same value.
+            if let (Drv::Comb(a, ba), Drv::Comb(b, bb)) = (first, second) {
+                if self.dag.slice(a, ba, 1) == self.dag.slice(b, bb, 1) {
+                    continue;
+                }
+            }
             let Some(k) = self.stuck(sig, bit, first).or(self.stuck(sig, bit, second)) else {
                 self.multi_live.entry((sig, bit)).or_insert((line, second));
                 continue;
@@ -967,7 +978,16 @@ impl Elab {
         // source (X in simulation); the earlier one wins here. A driver
         // that is never high-Z next to another one is still an error.
         if let Some(&(d0, oe0)) = self.inout_drv.get(&sig) {
-            if self.dag.as_const(oe0).is_some() || self.dag.as_const(oe).is_some() {
+            if self.dag.as_const(oe).is_some_and(|b| b.iter().all(|&x| !x)) {
+                return Ok(());
+            }
+            if self.dag.as_const(oe0).is_some_and(|b| b.iter().all(|&x| !x)) {
+                self.inout_drv.insert(sig, (data, oe));
+                return Ok(());
+            }
+            if self.dag.as_const(oe0).is_some_and(|b| b.iter().all(|&x| x))
+                || self.dag.as_const(oe).is_some_and(|b| b.iter().all(|&x| x))
+            {
                 return self.err(format!("'{name}' has more than one driver"));
             }
             data = self.dag.mux(oe0, d0, data);
@@ -1008,12 +1028,12 @@ impl Elab {
                 }
                 return self.err(format!("'{}' (instance '{}') must be connected to a whole signal", d.module, d.name));
             }
+            if let Some((_, why)) = self.broken.iter().find(|b| b.0 == d.module) {
+                return self.err(format!("module '{}' (instance '{}') cannot be synthesized: {why}", d.module, d.name));
+            }
             if let Some(ports) = super::mem::prim_ports(&d.module).filter(|_| self.mem.on) {
                 let name = format!("{}{}", self.prefix(sc), d.name);
                 return self.prim_instance(d, ports, sc, name);
-            }
-            if let Some((_, why)) = self.broken.iter().find(|b| b.0 == d.module) {
-                return self.err(format!("module '{}' (instance '{}') cannot be synthesized: {why}", d.module, d.name));
             }
             if let Some((_, why)) = REFUSED.iter().find(|r| r.0.split(' ').any(|n| n == d.module)) {
                 return self.err(format!("vendor cell '{}' (instance '{}') is not supported yet: {why}", d.module, d.name));
@@ -1180,6 +1200,10 @@ impl Elab {
                         let mut hi = total;
                         for (tsig, lo, tw, _) in targets {
                             hi -= tw;
+                            if d.allow_comb_loop {
+                                self.sigs[tsig as usize].debug = true;
+                                self.sigs[tsig as usize].allow_comb_loop = true;
+                            }
                             for b in 0..tw {
                                 self.drive(tsig, lo + b, Drv::Comb(v, hi + b))?;
                             }
@@ -1427,7 +1451,7 @@ impl Elab {
                     Ty::Bits { w, lo, asc, .. } => Some((0..*w as i64).map(|b| if *asc { lo + *w as i64 - 1 - b } else { lo + b }).collect()),
                     _ => None,
                 };
-                SigInfo { name: s.name, hier: s.hier, index, w: s.drv.len() as u32, drv: s.drv, init: s.init, debug: s.debug }
+                SigInfo { name: s.name, hier: s.hier, index, w: s.drv.len() as u32, drv: s.drv, init: s.init, debug: s.debug, allow_comb_loop: s.allow_comb_loop }
             })
             .collect();
         Ok((Flat { top: m.name.clone(), dag: self.dag, sigs, ports: fp, regs: self.regs, latches: self.latches, instances: self.instances, hard: self.hard, multi: self.multi_live, pulls: self.pulls }, self.warnings))

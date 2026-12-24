@@ -671,7 +671,7 @@ impl P {
     // ------------------------------------------------------------ statements
 
     fn stmt(&mut self) -> R<Stmt> {
-        while self.is_kw("$mark_debug") {
+        while self.is_kw("$mark_debug") || self.is_kw("$allow_comb_loop") {
             self.bump();
         }
         let line = self.line();
@@ -1219,7 +1219,7 @@ impl P {
         Ok(FuncDecl { name, ret, args, decls, body, is_task, line })
     }
 
-    fn instance(&mut self, out: &mut Vec<Item>) -> R<()> {
+    fn instance(&mut self, out: &mut Vec<Item>, allow_comb_loop: bool) -> R<()> {
         let line = self.line();
         let module = self.ident()?;
         let mut params = Vec::new();
@@ -1284,7 +1284,7 @@ impl P {
                 }
             }
             self.expect_op(")")?;
-            out.push(Item::Inst(InstDecl { module: module.clone(), params: params.clone(), name, conns, wildcard, line }));
+            out.push(Item::Inst(InstDecl { module: module.clone(), params: params.clone(), name, conns, wildcard, allow_comb_loop, line }));
             if !self.eat_op(",") {
                 break;
             }
@@ -1295,11 +1295,13 @@ impl P {
     /// One module-level item (may add several entries to `out`).
     fn item(&mut self, out: &mut Vec<Item>) -> R<()> {
         let mut debug = false;
-        while self.is_kw("$full_case") || self.is_kw("$mark_debug") {
+        let mut allow_loop = false;
+        while self.is_kw("$full_case") || self.is_kw("$mark_debug") || self.is_kw("$allow_comb_loop") {
             debug |= self.is_kw("$mark_debug");
+            allow_loop |= self.is_kw("$allow_comb_loop");
             self.bump();
         }
-        if debug && self.at_decl() {
+        if (debug || allow_loop) && self.at_decl() {
             let it = self.decl_item()?;
             let mut names = Vec::new();
             fn collect(it: &Item, names: &mut Vec<String>) {
@@ -1311,7 +1313,12 @@ impl P {
             }
             collect(&it, &mut names);
             out.push(it);
-            out.push(Item::Debug(names));
+            if debug {
+                out.push(Item::Debug(names.clone()));
+            }
+            if allow_loop {
+                out.push(Item::AllowCombLoop(names));
+            }
             return Ok(());
         }
         let line = self.line();
@@ -1569,7 +1576,7 @@ impl P {
                 if self.at_decl() {
                     out.push(self.decl_item()?);
                 } else if matches!(self.peek_at(1), T::Id(_)) || self.op_at(1, "#") {
-                    self.instance(out)?;
+                    self.instance(out, allow_loop)?;
                 } else if self.op_at(1, ":") {
                     // label: assert ...
                     self.bump();
@@ -1623,7 +1630,7 @@ impl P {
             let mut ty = DataType::Vec { signed: false, dims: vec![] };
             let mut ansi = false;
             while !self.is_op(")") {
-                while self.is_kw("$mark_debug") || self.is_kw("$full_case") {
+                while self.is_kw("$mark_debug") || self.is_kw("$full_case") || self.is_kw("$allow_comb_loop") {
                     self.bump();
                 }
                 let l = self.line();
@@ -1680,7 +1687,7 @@ impl P {
     fn source(&mut self) -> R<Source> {
         let mut src = Source::default();
         loop {
-            while self.is_kw("$mark_debug") || self.is_kw("$full_case") {
+            while self.is_kw("$mark_debug") || self.is_kw("$full_case") || self.is_kw("$allow_comb_loop") {
                 self.bump();
             }
             match self.peek().clone() {

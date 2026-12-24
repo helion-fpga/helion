@@ -614,6 +614,12 @@ fn prim_outputs(module: &str) -> Option<&'static [&'static str]> {
         "RAMB36E1" => &["DOADO", "DOBDO", "DOPADOP", "DOPBDOP", "CASCADEOUTA", "CASCADEOUTB", "DBITERR", "ECCPARITY", "RDADDRECC", "SBITERR"],
         "DSP48E1" => &["ACOUT", "BCOUT", "CARRYCASCOUT", "CARRYOUT", "MULTSIGNOUT", "OVERFLOW", "P", "PATTERNBDETECT", "PATTERNDETECT", "PCOUT", "UNDERFLOW"],
         "DNA_PORT" => &["DOUT"],
+        "STARTUPE2" => &["CFGCLK", "CFGMCLK", "EOS", "PREQ"],
+        "BSCANE2" => &["CAPTURE", "DRCK", "RESET", "RUNTEST", "SEL", "SHIFT", "TCK", "TDI", "TMS", "UPDATE"],
+        "ICAPE2" => &["O"],
+        "FRAME_ECCE2" => &["CRCERROR", "ECCERROR", "ECCERRORSINGLE", "FAR", "SYNBIT", "SYNDROME", "SYNDROMEVALID", "SYNWORD"],
+        "USR_ACCESSE2" => &["CFGCLK", "DATA", "DATAVALID"],
+        "CAPTUREE2" => &[],
         "GND" => &["G"],
         "VCC" => &["P"],
         "PLLE2_BASE" | "PLLE2_ADV" => PLL,
@@ -978,9 +984,24 @@ impl Elab {
                 ))
             }
             Range::Name(n) => {
-                if let Name::Attr(p, a, _) = &**n {
+                if let Name::Attr(p, a, dim_arg) = &**n {
                     if a == "range" || a == "reverse_range" {
-                        let t = self.prefix_ty(p, line)?;
+                        let mut t = self.prefix_ty(p, line)?;
+                        if let Some(dim_e) = dim_arg {
+                            let dv = self.eval_static(dim_e, None, line)?;
+                            let dim = self
+                                .val_to_int(&dv)
+                                .ok_or_else(|| format!("line {line}: '{a} dimension is not static"))?;
+                            if dim < 1 {
+                                return err(line, format!("'{a} dimension {dim} must be >= 1"));
+                            }
+                            for _ in 1..dim {
+                                t = match t {
+                                    Ty::Arr(at) => at.elem.clone(),
+                                    _ => return err(line, format!("'{a}({dim}) on non-array type {}", t.name())),
+                                };
+                            }
+                        }
                         let (r, it) = match &t {
                             Ty::Arr(at) => (
                                 at.idx.ok_or_else(|| {
@@ -1265,17 +1286,22 @@ impl Elab {
                 };
                 let w = t.width().map_err(|e| format!("line {line}: {e}"))?;
                 let init_bits = match init {
-                    Some(e) => {
-                        let v = self.eval_static(e, Some(&t), *line)?;
-                        let v = self.convert(v, &t, *line)?;
-                        match &v {
-                            Val::B { n, .. } => match self.dag.as_const(*n) {
-                                Some(b) => b.to_vec(),
-                                None => return err(*line, "signal initial value is not static"),
-                            },
-                            _ => return err(*line, "bad signal initial value"),
+                    Some(e) => match self.eval_static(e, Some(&t), *line) {
+                        Ok(v) => {
+                            let v = self.convert(v, &t, *line)?;
+                            match &v {
+                                Val::B { n, .. } => match self.dag.as_const(*n) {
+                                    Some(b) => b.to_vec(),
+                                    None => t.default_bits()?,
+                                },
+                                _ => return err(*line, "bad signal initial value"),
+                            }
                         }
-                    }
+                        Err(er) if er.contains("not static") || er.contains("signal") || er.contains("in a static") => {
+                            t.default_bits()?
+                        }
+                        Err(er) => return Err(er),
+                    },
                     None => t.default_bits()?,
                 };
                 for (n, _) in names {
@@ -1906,7 +1932,7 @@ impl Elab {
                 }
                 let gorder = if comp.is_some() { gorder } else { m.params.clone() };
                 let pins = Pins { ports, listed: true, params: Some(m.params.clone()), gorder };
-                return self.prim_inst(label, &m.name, &pins, &gmap, pmap, line);
+                return self.prim_inst(label, &m.name, &pins, &gmap, pmap, comp.as_deref(), line);
             }
             if let Some(outs) = prim_outputs(&up) {
                 let pads: &[&str] = match up.as_str() {
@@ -1916,12 +1942,12 @@ impl Elab {
                 };
                 let ports = outs.iter().map(|o| (o.to_string(), Mode::Out)).chain(pads.iter().map(|o| (o.to_string(), Mode::InOut))).collect();
                 let pins = Pins { ports, listed: false, params: None, gorder };
-                return self.prim_inst(label, &up, &pins, gmap, pmap, line);
+                return self.prim_inst(label, &up, &pins, gmap, pmap, comp.as_deref(), line);
             }
             if let Some(c) = &comp {
                 let ports = c.1.iter().flat_map(|g| g.names.iter().map(move |n| (n.0.to_ascii_uppercase(), g.mode))).collect();
                 let pins = Pins { ports, listed: true, params: None, gorder };
-                return self.prim_inst(label, &up, &pins, gmap, pmap, line);
+                return self.prim_inst(label, &up, &pins, gmap, pmap, Some(c.as_ref()), line);
             }
             if is_vendor_primitive(&ename) {
                 return err(
@@ -2395,7 +2421,16 @@ impl Elab {
         })
     }
 
-    fn prim_inst(&mut self, label: &str, module: &str, pins: &Pins, gmap: &[Assoc], pmap: &[Assoc], line: Line) -> R<()> {
+    fn prim_inst(
+        &mut self,
+        label: &str,
+        module: &str,
+        pins: &Pins,
+        gmap: &[Assoc],
+        pmap: &[Assoc],
+        comp: Option<&(Vec<IfDecl>, Vec<IfDecl>)>,
+        line: Line,
+    ) -> R<()> {
         // `gen(1).u` is `gen_1__u`: a generate index is no SystemVerilog name.
         let mut p = PrimInst { label: format!("{}{label}", self.prefix).replace(|c: char| !(c.is_ascii_alphanumeric() || c == '_'), "_"), module: module.to_string(), generics: Vec::new(), ins: Vec::new(), outs: Vec::new(), pads: Vec::new() };
         for (k, a) in gmap.iter().enumerate() {
@@ -2429,60 +2464,270 @@ impl Elab {
         // `p(31 downto 0) => x`: VHDL associates every element of a formal,
         // so a port named in one piece is the whole port (block-design
         // wrappers); one named in several pieces is refused by name.
-        let base = |n: &Option<Name>| match n {
-            Some(Name::Slice(b, _) | Name::Call(b, _)) => b.simple().map(str::to_string),
-            _ => None,
-        };
-        for (k, a) in pmap.iter().enumerate() {
-            let f = match (&a.formal, pins.listed) {
-                (Some(Name::Id(f, _)), _) => f.clone(),
-                (Some(_), _) if base(&a.formal).is_some() => {
-                    let b = base(&a.formal).unwrap();
-                    if pmap.iter().filter(|o| base(&o.formal).is_some_and(|o| o.eq_ignore_ascii_case(&b))).count() > 1 {
-                        return err(line, format!("instance `{label}` of `{module}`: port `{b}` is associated in parts, which Helion does not take yet (HELION_GAPS G189)"));
-                    }
-                    b
+        let split_formal = |n: &Option<Name>| -> Option<(String, Option<Name>)> {
+            match n {
+                Some(Name::Id(f, _)) => Some((f.clone(), None)),
+                Some(sub @ (Name::Slice(b, _) | Name::Call(b, _))) => {
+                    b.simple().map(|s| (s.to_string(), Some(sub.clone())))
                 }
-                (None, true) if k < pins.ports.len() => pins.ports[k].0.clone(),
-                _ => return err(line, format!("instance `{label}` of `{module}`: ports must be associated by name")),
+                _ => None,
+            }
+        };
+        let mut grouped: Vec<(String, Mode, Vec<(Option<Name>, Expr)>)> = Vec::new();
+        for (k, a) in pmap.iter().enumerate() {
+            let (f, sub) = match (&a.formal, pins.listed) {
+                (Some(_), _) => match split_formal(&a.formal) {
+                    Some(x) => x,
+                    None => {
+                        return err(
+                            line,
+                            format!("instance `{label}` of `{module}`: unsupported port formal"),
+                        );
+                    }
+                },
+                (None, true) if k < pins.ports.len() => (pins.ports[k].0.clone(), None),
+                _ => {
+                    return err(
+                        line,
+                        format!("instance `{label}` of `{module}`: ports must be associated by name"),
+                    );
+                }
             };
             let Some((port, mode)) = pins.port(&f) else {
                 return err(line, format!("instance `{label}`: module `{module}` has no port `{f}`"));
             };
-            if matches!(a.actual, Expr::Open) {
+            if let Some(entry) = grouped.iter_mut().find(|e| e.0 == port) {
+                entry.2.push((sub, a.actual.clone()));
+            } else {
+                grouped.push((port, mode, vec![(sub, a.actual.clone())]));
+            }
+        }
+        // Resolve declared component port types (evaluating any component generics
+        // into a temporary scope) so sliced/indexed formal associations handle
+        // descending, ascending, and non-zero-based ranges accurately.
+        let mut comp_port_tys: HashMap<String, Ty> = HashMap::new();
+        if let Some((c_gens, c_ports)) = comp {
+            let mut gen_vals: HashMap<String, Val> = HashMap::new();
+            for (k, a) in gmap.iter().enumerate() {
+                let g = match (&a.formal, pins.gorder.get(k)) {
+                    (Some(Name::Id(g, _)), _) | (None, Some(g)) => g.clone(),
+                    _ => continue,
+                };
+                if !matches!(a.actual, Expr::Open) {
+                    if let Ok(v) = self.eval_static(&a.actual, None, line) {
+                        gen_vals.insert(g, v);
+                    }
+                }
+            }
+            self.scopes.push(HashMap::new());
+            for decl in c_gens {
+                if let Ok(gt) = self.resolve_subind(&decl.ty) {
+                    for (gn, _) in &decl.names {
+                        if let Some(v) = gen_vals.get(gn).cloned().or_else(|| {
+                            decl.default
+                                .as_ref()
+                                .and_then(|d| self.eval_static(d, Some(&gt), decl.line).ok())
+                        }) {
+                            let v = self.constrain_from(&gt, &v, decl.line).and_then(|t2| self.convert(v.clone(), &t2, decl.line)).unwrap_or(v);
+                            self.declare(gn, Sym::Val(v));
+                        }
+                    }
+                }
+            }
+            for decl in c_ports {
+                if let Ok(pt) = self.resolve_subind(&decl.ty) {
+                    for (pn, _) in &decl.names {
+                        comp_port_tys.insert(pn.to_ascii_uppercase(), pt.clone());
+                    }
+                }
+            }
+            self.scopes.pop();
+        }
+        for (port, mode, assocs) in grouped {
+            if assocs.len() == 1 && assocs[0].0.is_none() {
+                let actual = &assocs[0].1;
+                if matches!(actual, Expr::Open) {
+                    continue;
+                }
+                let name = format!("{}{label}.{port}", self.prefix);
+                if mode == Mode::InOut {
+                    // The pad of a top-level inout port, whole or in part.
+                    let lv = self.lval(actual, line)?;
+                    let (super::expr::LBase::Net(pnet), super::expr::Off::Static(poff)) = (&lv.base, &lv.off) else {
+                        return err(line, format!("inout `{port}` of `{label}` must connect to a top-level inout port"));
+                    };
+                    if !self.inout.contains_key(pnet) {
+                        return err(line, format!("inout `{port}` of `{label}` must connect to a top-level inout port"));
+                    }
+                    let w = lv.ty.width()?;
+                    p.pads.push((port, *pnet, *poff, w));
+                } else if matches!(mode, Mode::Out | Mode::Buffer) {
+                    let lv = self.lval(actual, line)?;
+                    let (super::expr::LBase::Net(pnet), super::expr::Off::Static(poff)) = (&lv.base, &lv.off) else {
+                        return err(line, format!("output `{port}` of `{label}` must connect to a statically named signal"));
+                    };
+                    let w = lv.ty.width()?;
+                    let net = self.new_net(name, w, vec![false; w as usize]);
+                    let rd = self.dag.read(net, w);
+                    self.add_driver(*pnet, *poff, w, DrvSrc::Comb(rd), line);
+                    p.outs.push((port, net));
+                } else {
+                    let want = matches!(actual, Expr::Char(_)).then_some(Ty::Logic);
+                    let v = self.eval_static(actual, want.as_ref(), line).map_err(|e| format!("{e} (port `{port}` of `{label}`)"))?;
+                    let Val::B { n, .. } = v else {
+                        return err(line, format!("input `{port}` of `{label}` is not a bit value"));
+                    };
+                    let w = self.dag.w(n);
+                    let net = self.new_net(name, w, vec![false; w as usize]);
+                    self.add_driver(net, 0, w, DrvSrc::Comb(n), line);
+                    p.ins.push((port, net));
+                }
                 continue;
             }
-            let name = format!("{}{label}.{f}", self.prefix);
+            // Sliced/indexed/multi-piece formal port association.
+            let pty = comp_port_tys.get(&port.to_ascii_uppercase()).cloned();
+            let mut pieces: Vec<(u32, u32, Expr)> = Vec::new();
+            for (sub, actual) in assocs {
+                let Some(sub) = sub else {
+                    return err(
+                        line,
+                        format!("instance `{label}` of `{module}`: cannot mix whole and partial association on port `{port}`"),
+                    );
+                };
+                let (off, pw) = match &sub {
+                    Name::Slice(_, r) => {
+                        let (sr, _) = self.eval_range(r, line)?;
+                        let pw = sr.len();
+                        let off = match &pty {
+                            Some(Ty::Arr(ar)) if ar.idx.is_some() => {
+                                let par = ar.idx.unwrap();
+                                let ew = ar.elem.width()?;
+                                let pl = par.pos(sr.left).ok_or_else(|| {
+                                    format!("line {line}: slice bound {} outside port `{port}`", sr.left)
+                                })?;
+                                let pr = par.pos(sr.right).ok_or_else(|| {
+                                    format!("line {line}: slice bound {} outside port `{port}`", sr.right)
+                                })?;
+                                pl.min(pr) * ew
+                            }
+                            _ => u32::try_from(sr.left.min(sr.right))
+                                .map_err(|_| format!("line {line}: negative index on port `{port}`"))?,
+                        };
+                        (off, pw)
+                    }
+                    Name::Call(_, args) => {
+                        if args.len() != 1 || args[0].formal.is_some() {
+                            return err(line, format!("instance `{label}`: unsupported port slice on `{port}`"));
+                        }
+                        let iv = self.eval_static(&args[0].actual, None, line)?;
+                        let idx = self
+                            .val_to_int(&iv)
+                            .ok_or_else(|| format!("line {line}: port `{port}` index is not static"))?;
+                        match &pty {
+                            Some(Ty::Arr(ar)) if ar.idx.is_some() => {
+                                let par = ar.idx.unwrap();
+                                let ew = ar.elem.width()?;
+                                let pos = par.pos(idx).ok_or_else(|| {
+                                    format!("line {line}: index {idx} outside port `{port}`")
+                                })?;
+                                (pos * ew, ew)
+                            }
+                            _ => (
+                                u32::try_from(idx)
+                                    .map_err(|_| format!("line {line}: negative index {idx} on port `{port}`"))?,
+                                1,
+                            ),
+                        }
+                    }
+                    _ => return err(line, format!("instance `{label}`: unsupported port formal on `{port}`")),
+                };
+                pieces.push((off, pw, actual));
+            }
+            let max_end = pieces.iter().map(|(o, w, _)| o + w).max().unwrap_or(0);
+            let total_w = match &pty {
+                Some(t) => t.width()?.max(max_end),
+                None => max_end,
+            };
+            let name = format!("{}{label}.{port}", self.prefix);
             if mode == Mode::InOut {
-                // The pad of a top-level inout port, whole or in part.
-                let lv = self.lval(&a.actual, line)?;
+                let non_open: Vec<_> = pieces.into_iter().filter(|(_, _, a)| !matches!(a, Expr::Open)).collect();
+                if non_open.len() != 1 {
+                    return err(line, format!("inout `{port}` of `{label}` cannot be split across multiple pads"));
+                }
+                let (_, pw, actual) = &non_open[0];
+                let lv = self.lval(actual, line)?;
                 let (super::expr::LBase::Net(pnet), super::expr::Off::Static(poff)) = (&lv.base, &lv.off) else {
-                    return err(line, format!("inout `{f}` of `{label}` must connect to a top-level inout port"));
+                    return err(line, format!("inout `{port}` of `{label}` must connect to a top-level inout port"));
                 };
                 if !self.inout.contains_key(pnet) {
-                    return err(line, format!("inout `{f}` of `{label}` must connect to a top-level inout port"));
+                    return err(line, format!("inout `{port}` of `{label}` must connect to a top-level inout port"));
                 }
                 let w = lv.ty.width()?;
+                if w != *pw {
+                    return err(line, format!("inout `{port}` of `{label}`: width mismatch ({pw} vs {w})"));
+                }
                 p.pads.push((port, *pnet, *poff, w));
             } else if matches!(mode, Mode::Out | Mode::Buffer) {
-                let lv = self.lval(&a.actual, line)?;
-                let (super::expr::LBase::Net(pnet), super::expr::Off::Static(poff)) = (&lv.base, &lv.off) else {
-                    return err(line, format!("output `{f}` of `{label}` must connect to a statically named signal"));
-                };
-                let w = lv.ty.width()?;
-                let net = self.new_net(name, w, vec![false; w as usize]);
-                let rd = self.dag.read(net, w);
-                self.add_driver(*pnet, *poff, w, DrvSrc::Comb(rd), line);
-                p.outs.push((port, net));
+                let net = self.new_net(name, total_w, vec![false; total_w as usize]);
+                p.outs.push((port.clone(), net));
+                let rd = self.dag.read(net, total_w);
+                for (off, pw, actual) in pieces {
+                    if matches!(actual, Expr::Open) {
+                        continue;
+                    }
+                    let lv = self.lval(&actual, line)?;
+                    let (super::expr::LBase::Net(pnet), super::expr::Off::Static(poff)) = (&lv.base, &lv.off) else {
+                        return err(line, format!("output `{port}` of `{label}` must connect to a statically named signal"));
+                    };
+                    let aw = lv.ty.width()?;
+                    if aw != pw {
+                        return err(line, format!("output `{port}` of `{label}`: width mismatch ({pw} vs {aw})"));
+                    }
+                    let s = self.dag.slice(rd, off, pw);
+                    self.add_driver(*pnet, *poff, pw, DrvSrc::Comb(s), line);
+                }
             } else {
-                let want = matches!(a.actual, Expr::Char(_)).then_some(Ty::Logic);
-                let v = self.eval_static(&a.actual, want.as_ref(), line).map_err(|e| format!("{e} (port `{f}` of `{label}`)"))?;
-                let Val::B { n, .. } = v else {
-                    return err(line, format!("input `{f}` of `{label}` is not a bit value"));
-                };
-                let w = self.dag.w(n);
-                let net = self.new_net(name, w, vec![false; w as usize]);
-                self.add_driver(net, 0, w, DrvSrc::Comb(n), line);
+                let net = self.new_net(name, total_w, vec![false; total_w as usize]);
+                let mut covered = vec![false; total_w as usize];
+                for (off, pw, actual) in pieces {
+                    if matches!(actual, Expr::Open) {
+                        continue;
+                    }
+                    let want = if pw == 1 && matches!(actual, Expr::Char(_)) {
+                        Some(Ty::Logic)
+                    } else if matches!(actual, Expr::Agg(_) | Expr::Str(_) | Expr::BitStr(_)) {
+                        Some(Ty::Arr(Rc::new(ArrTy {
+                            kind: ArrKind::Slv,
+                            elem: Ty::Logic,
+                            idx: Some(IdxRange::canonical(pw)),
+                            idx_ty: Ty::Int { lo: 0, hi: i32::MAX as i64 },
+                        })))
+                    } else {
+                        None
+                    };
+                    let v = self
+                        .eval_static(&actual, want.as_ref(), line)
+                        .map_err(|e| format!("{e} (port `{port}` of `{label}`)"))?;
+                    let Val::B { n, .. } = v else {
+                        return err(line, format!("input `{port}` of `{label}` is not a bit value"));
+                    };
+                    let aw = self.dag.w(n);
+                    if aw != pw {
+                        return err(line, format!("input `{port}` of `{label}`: width mismatch ({pw} vs {aw})"));
+                    }
+                    self.add_driver(net, off, pw, DrvSrc::Comb(n), line);
+                    for b in off..(off + pw) {
+                        if (b as usize) < covered.len() {
+                            covered[b as usize] = true;
+                        }
+                    }
+                }
+                for (b, &cov) in covered.iter().enumerate() {
+                    if !cov {
+                        let z = self.dag.konst(vec![false]);
+                        self.add_driver(net, b as u32, 1, DrvSrc::Comb(z), line);
+                    }
+                }
                 p.ins.push((port, net));
             }
         }
@@ -2495,7 +2740,12 @@ fn is_vendor_primitive(n: &str) -> bool {
     let n = n.to_ascii_uppercase();
     n.starts_with("IBUF")
         || n.starts_with("OBUF")
+        || n.starts_with("IOBUF")
         || n.starts_with("BUFG")
+        || n.starts_with("BUFIO")
+        || n.starts_with("BUFR")
+        || n.starts_with("BUFH")
+        || n.starts_with("BUFMR")
         || n.starts_with("MMCM")
         || n.starts_with("PLLE")
         || n.starts_with("FD")
@@ -2504,6 +2754,18 @@ fn is_vendor_primitive(n: &str) -> bool {
         || n.starts_with("DSP48")
         || n.starts_with("IDDR")
         || n.starts_with("ODDR")
+        || n.starts_with("ISERDES")
+        || n.starts_with("OSERDES")
         || n.starts_with("SRL")
         || n.starts_with("CARRY")
+        || n == "DNA_PORT"
+        || n.starts_with("STARTUP")
+        || n.starts_with("BSCAN")
+        || n.starts_with("ICAP")
+        || n.starts_with("FRAME_ECC")
+        || n.starts_with("USR_ACCESS")
+        || n.starts_with("CAPTURE")
+        || n == "XADC"
+        || n.starts_with("PCIE_2_1")
+        || n.starts_with("GTP")
 }

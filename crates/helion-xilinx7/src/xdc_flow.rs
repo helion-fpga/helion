@@ -170,7 +170,7 @@ fn synth_v2(paths: &[&str], ips: &[crate::ip::Ip], top: Option<&str>, log: &mut 
         let (sources, top, r) = mixed_sources(paths, ips, top, log)?;
         renames = r;
         helion_sv::synth_sv_v2_sources(&sources, top.as_deref())?
-    } else if is_vhdl(paths[0]) {
+    } else if !paths.is_empty() && is_vhdl(paths[0]) {
         // `+` and `*` reach the v2 front end as such: carry chains and DSP48s (G99).
         helion_zb_front::set_carry_arith(std::env::var("HELION_NO_CARRY").is_err());
         helion_zb_front::set_native_mul(true);
@@ -572,16 +572,55 @@ static LUT_LEVELS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsi
 
 /// The third value is the elaborated (RTL) netlist; the zb front end has none.
 pub fn synth(design_arg: &str, top: Option<&str>, front: &str, log: &mut dyn FnMut(&str)) -> Result<(Design, Vec<(String, String)>, Option<Design>), String> {
-    // Vivado IP (`.xci`) is built here and joins the design as a module.
-    let (xci, paths): (Vec<&str>, Vec<&str>) = design_arg.split(',').filter(|p| !p.is_empty()).partition(|p| p.ends_with(".xci"));
-    if paths.is_empty() {
+    synth_for_part(design_arg, top, front, None, log)
+}
+
+pub fn synth_for_part(
+    design_arg: &str,
+    top: Option<&str>,
+    front: &str,
+    part: Option<&str>,
+    log: &mut dyn FnMut(&str),
+) -> Result<(Design, Vec<(String, String)>, Option<Design>), String> {
+    // Vivado IP (`.xci`) and Block Designs (`.bd`) are built here and join the design as modules.
+    let mut xci = Vec::new();
+    let mut bds = Vec::new();
+    let mut raw_paths = Vec::new();
+    for p in design_arg.split(',').filter(|p| !p.is_empty()) {
+        if p.ends_with(".xci") {
+            xci.push(p);
+        } else if p.ends_with(".bd") {
+            bds.push(p);
+        } else {
+            raw_paths.push(p);
+        }
+    }
+    let (mut ips, mut unbuilt) = (Vec::new(), Vec::new());
+    let mut built_bds = Vec::new();
+    for b in bds {
+        let src = helion_sv::read_source(Path::new(b)).map_err(|e| format!("{b}: {e}"))?;
+        let built = crate::bd::from_bd(&src, b, part)?;
+        if !built.note.is_empty() {
+            say!(log, "zedbit: warning: {}", built.note);
+        } else {
+            say!(log, "zedbit: BD {} built from {b}", built.module);
+        }
+        ips.push(crate::ip::Ip {
+            module: built.module.clone(),
+            sv: built.sv.clone(),
+            inputs: built.inputs.clone(),
+            outputs: built.outputs.clone(),
+            note: built.note.clone(),
+        });
+        built_bds.push(built);
+    }
+    if raw_paths.is_empty() && ips.is_empty() {
         return Err("no design file".into());
     }
     // An IP Helion cannot build stops the design only if the design uses it,
     // as a project may carry IP it never instantiates.
-    let (mut ips, mut unbuilt) = (Vec::new(), Vec::new());
     for x in xci {
-        match crate::ip::from_xci(&helion_sv::read_source(Path::new(x)).map_err(|e| format!("{x}: {e}"))?, x) {
+        match crate::ip::from_xci_for_part(&helion_sv::read_source(Path::new(x)).map_err(|e| format!("{x}: {e}"))?, x, part) {
             Ok(ip) => {
                 match ip.note.is_empty() {
                     true => say!(log, "zedbit: IP {} built from {x}", ip.module),
@@ -593,23 +632,25 @@ pub fn synth(design_arg: &str, top: Option<&str>, front: &str, log: &mut dyn FnM
         }
     }
     let ips = &ips;
-    // Drop files Vivado generated for an IP Helion just built from its `.xci`,
+    // Drop files Vivado generated for an IP or BD Helion just built,
     // so the generated wrapper/stub does not shadow or break the build (G188).
-    let mut paths = paths;
+    let mut paths = raw_paths;
     if !ips.is_empty() {
         let kept: Vec<&str> = paths
             .iter()
             .copied()
             .filter(|p| {
-                if ips.iter().any(|ip| crate::ip::generated_for(p, &ip.module)) {
-                    say!(log, "zedbit: skipping generated IP file {p}");
+                if ips.iter().any(|ip| crate::ip::generated_for(p, &ip.module))
+                    || built_bds.iter().any(|b| crate::bd::generated_for(p, b))
+                {
+                    say!(log, "zedbit: skipping generated IP/BD file {p}");
                     false
                 } else {
                     true
                 }
             })
             .collect();
-        if !kept.is_empty() {
+        if !kept.is_empty() || !built_bds.is_empty() {
             paths = kept;
         }
     }
@@ -620,13 +661,13 @@ pub fn synth(design_arg: &str, top: Option<&str>, front: &str, log: &mut dyn FnM
             None => e,
         }
     };
-    let mixed = paths.iter().find(|p| is_vhdl(p) != is_vhdl(paths[0]));
+    let mixed = (!paths.is_empty()).then(|| paths.iter().find(|p| is_vhdl(p) != is_vhdl(paths[0]))).flatten();
     if let (Some(other), "zb") = (mixed, front) {
         return Err(format!("the zb front end takes one language; {} and {other} are a design in both VHDL and Verilog (use --front=v2)", paths[0]));
     }
     match front {
         // The zb front end takes one language: nothing to fall back to.
-        "auto" if mixed.is_some() => synth_v2(&paths, ips, top, log).map_err(because),
+        "auto" if mixed.is_some() || paths.is_empty() => synth_v2(&paths, ips, top, log).map_err(because),
         "zb" => synth_zb(&paths, top).map(|d| (d, Vec::new(), None)),
         "v2" => synth_v2(&paths, ips, top, log).map_err(because),
         "auto" => match synth_v2(&paths, ips, top, &mut *log).map_err(because) {
@@ -692,6 +733,57 @@ pub fn parse_xdc(text: &str) -> Vec<(String, String, String)> {
         for (k, v) in props {
             for p in &ports {
                 out.push((k.clone(), v.clone(), p.clone()));
+            }
+        }
+    }
+    out
+}
+
+/// Net patterns marked `ALLOW_COMBINATORIAL_LOOPS true` in the XDC (G203).
+pub fn allow_comb_loop_patterns(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut stmt = String::new();
+    let mut stmts: Vec<String> = Vec::new();
+    for raw in text.lines() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        stmt.push_str(line);
+        if stmt.ends_with('\\') {
+            stmt.pop();
+            stmt.push(' ');
+            continue;
+        }
+        for part in std::mem::take(&mut stmt).split(';') {
+            if !part.trim().is_empty() {
+                stmts.push(part.trim().to_string());
+            }
+        }
+    }
+    for s in stmts {
+        if !s.starts_with("set_property") {
+            continue;
+        }
+        let Some(gn) = s.find("[get_nets") else { continue };
+        let head = s["set_property".len()..gn].trim();
+        let allow = if let Some(rest) = head.strip_prefix("-dict") {
+            let inner = rest.trim().trim_start_matches('{').trim_end_matches('}');
+            let toks: Vec<&str> = inner.split_whitespace().collect();
+            toks.chunks(2).any(|kv| kv.len() == 2 && kv[0].eq_ignore_ascii_case("ALLOW_COMBINATORIAL_LOOPS") && matches!(kv[1].to_ascii_lowercase().as_str(), "true" | "1" | "yes"))
+        } else {
+            let toks: Vec<&str> = head.split_whitespace().collect();
+            toks.len() >= 2 && toks[0].eq_ignore_ascii_case("ALLOW_COMBINATORIAL_LOOPS") && matches!(toks[1].to_ascii_lowercase().as_str(), "true" | "1" | "yes")
+        };
+        if !allow {
+            continue;
+        }
+        let nets_part = s[gn + "[get_nets".len()..].trim();
+        let nets_part = nets_part.trim_end_matches(']').trim().trim_start_matches('{').trim_end_matches('}').trim();
+        for tok in nets_part.split_whitespace() {
+            let clean = tok.trim_matches(|c| c == '{' || c == '}' || c == '"');
+            if !clean.is_empty() && !clean.starts_with('-') {
+                out.push(clean.to_string());
             }
         }
     }
@@ -1023,7 +1115,7 @@ pub fn run_with_io(
             Err(e) => say!(log, "zedbit: no PS7 cell for this part: {e}"),
         }
     }
-    let (mut design, renames, rtl) = synth(design_path, top, front, &mut *log)?;
+    let (mut design, renames, rtl) = synth_for_part(design_path, top, front, Some(part), &mut *log)?;
     let t_synth = t0.elapsed();
     for k in ["SIM_ONLY", "NO_BODY", "WIDE_CONE", "ASSIGN_NOT_LOWERED", "GENERATE_NOT_LOWERED", "FLATTEN_CAP"] {
         if design.attrs.get(k).is_some() {
@@ -1077,30 +1169,47 @@ pub fn run_with_io(
     let mut missing = Vec::new();
     let mut iob_keys: HashMap<String, String> = HashMap::new();
     for iob in packed.iobs.iter_mut() {
-        let key = match iob_attrs.get(&iob.name) {
-            // A scalar port is bit 0 of itself; its XDC names it bare.
-            Some((Some(port), Some(bit))) if bit == "0" && lookup(&format!("{port}[0]"), "PACKAGE_PIN").is_none() && lookup(port, "PACKAGE_PIN").is_some() => port.clone(),
-            Some((Some(port), Some(bit))) => format!("{port}[{bit}]"),
-            Some((Some(port), None)) => port.clone(),
-            _ => {
-                // Input IOB: its net is `port` or `port_<bit>`.
-                if port_names.iter().any(|p| *p == iob.net) {
-                    iob.net.clone()
+        let port_key = |p: &str, fallback: &str| {
+            if port_names.iter().any(|n| n == p) {
+                p.to_string()
+            } else {
+                let (base, bit) = p.rsplit_once('_').unwrap_or((p, ""));
+                if !bit.is_empty() && bit.chars().all(|c| c.is_ascii_digit()) && port_names.iter().any(|n| n == base) {
+                    format!("{base}[{bit}]")
                 } else {
-                    let (base, bit) = iob.net.rsplit_once('_').unwrap_or((&iob.net, ""));
-                    if !bit.is_empty() && bit.chars().all(|c| c.is_ascii_digit()) && port_names.iter().any(|p| p == base) {
-                        format!("{base}[{bit}]")
-                    } else {
-                        iob.port.clone()
-                    }
+                    fallback.to_string()
                 }
+            }
+        };
+        let key = if packed.diff_pairs.contains_key(&iob.name) {
+            port_key(&iob.port, &iob.port)
+        } else {
+            match iob_attrs.get(&iob.name) {
+                // A scalar port is bit 0 of itself; its XDC names it bare.
+                Some((Some(port), Some(bit))) if bit == "0" && lookup(&format!("{port}[0]"), "PACKAGE_PIN").is_none() && lookup(port, "PACKAGE_PIN").is_some() => port.clone(),
+                Some((Some(port), Some(bit))) => format!("{port}[{bit}]"),
+                Some((Some(port), None)) => port.clone(),
+                _ => port_key(&iob.net, &iob.port),
             }
         };
         iob_keys.insert(iob.name.clone(), key.clone());
         match lookup(&key, "PACKAGE_PIN") {
             Some(pin) => {
                 iob.loc = Some(pin);
-                iob.iostandard = lookup(&key, "IOSTANDARD").unwrap_or_else(|| "LVCMOS33".into());
+                iob.iostandard = lookup(&key, "IOSTANDARD").unwrap_or_else(|| iob.iostandard.clone());
+                if let Some(dp) = packed.diff_pairs.get_mut(&iob.name) {
+                    dp.iostandard = iob.iostandard.clone();
+                    let n_key = port_key(&dp.n_port, &dp.n_port);
+                    if let Some(npin) = lookup(&n_key, "PACKAGE_PIN") {
+                        dp.n_loc = Some(npin);
+                    }
+                    if let Some(dt) = lookup(&key, "DIFF_TERM") {
+                        dp.diff_term = matches!(dt.to_ascii_lowercase().as_str(), "true" | "1" | "yes");
+                    }
+                    if let Some(lp) = lookup(&key, "IBUF_LOW_PWR") {
+                        dp.ibuf_low_pwr = matches!(lp.to_ascii_lowercase().as_str(), "true" | "1" | "yes");
+                    }
+                }
                 // Pull resistor: `PULLUP true` / `PULLDOWN true` / `KEEPER true`, or `PULLTYPE <kind>`.
                 let on = |p: &str| lookup(&key, p).is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "yes"));
                 let pull = lookup(&key, "PULLTYPE").map(|v| v.to_ascii_uppercase()).filter(|v| matches!(v.as_str(), "PULLUP" | "PULLDOWN" | "KEEPER"))
@@ -1313,7 +1422,30 @@ pub fn run_with_io(
     );
     say!(log, "zedbit timing: hold: worst slack {:.3} ns ({} of {} endpoints failing)", ta.hold.whs_ps as f64 / 1000.0, ta.hold.failing_endpoints, ta.hold.endpoints);
     if !ta.loops.is_empty() {
-        say!(log, "zedbit timing: {} combinational loop(s) cut during timing analysis", ta.loops.len());
+        let xdc_loop_pats = allow_comb_loop_patterns(&xdc);
+        let loop_allowed = |scc: &[String]| {
+            scc.iter().any(|net| {
+                packed.allow_comb_loop_nets.contains(net)
+                    || xdc_loop_pats.iter().any(|pat| {
+                        let norm = pat.replace('[', "_").replace(']', "");
+                        glob(pat, net) || glob(&norm, net)
+                    })
+            })
+        };
+        let mut disallowed = Vec::new();
+        for scc in &ta.loops {
+            if !loop_allowed(scc) {
+                disallowed.push(scc.join(", "));
+            }
+        }
+        if !disallowed.is_empty() {
+            return Err(format!(
+                "DRC LUTLP-1: Combinatorial Loop Alert: {} combinational loop(s) without ALLOW_COMBINATORIAL_LOOPS ({}); set ALLOW_COMBINATORIAL_LOOPS TRUE on a net in the loop via RTL attribute or XDC (HELION_GAPS G203)",
+                disallowed.len(),
+                disallowed.into_iter().take(4).collect::<Vec<_>>().join("; ")
+            ));
+        }
+        say!(log, "zedbit timing: {} combinational loop(s) allowed (ALLOW_COMBINATORIAL_LOOPS) and cut during timing analysis", ta.loops.len());
     }
     if ta.hold.whs_ps < 0 {
         for st in &ta.hold.worst_path {

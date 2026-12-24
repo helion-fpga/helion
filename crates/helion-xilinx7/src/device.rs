@@ -748,6 +748,7 @@ impl Device {
                             || !td.has_frames
                             || Self::dsp_bitless_input_pip(name, d, s)
                             || Self::ioi_oclkm_clkb_pip(name, d, s)
+                            || name.starts_with("CFG_CENTER_")
                             || td.segbits.contains_key(&key)
                             || (!aliases.is_empty()
                                 && aliases.iter().all(|&(bt, off)| {

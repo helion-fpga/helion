@@ -203,7 +203,7 @@ fn check(c: &PackedCmt, bufgs: &[crate::pack::PackedBufg]) -> Result<(), String>
         return Err(format!("cmt: {n}: CLKIN1 is not connected"));
     }
     if !is_const(&c.clkin2_net) {
-        return Err(format!("cmt: {n}: CLKIN2 driven is not supported yet (only tied low; CLKINSEL selects CLKIN1)"));
+        return Err(format!("cmt: {n}: CLKIN2 driven is not supported yet (only tied low; CLKINSEL selects CLKIN1; HELION_GAPS G57)"));
     }
     Ok(())
 }
