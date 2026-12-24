@@ -14,6 +14,7 @@
 //! currently hold placeholder stage types and will grow the real flow logic.
 
 pub mod backend;
+pub mod bd;
 pub mod bitgen;
 pub mod bram;
 pub mod dsp;

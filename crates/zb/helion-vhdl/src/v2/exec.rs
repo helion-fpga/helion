@@ -367,6 +367,26 @@ impl Elab {
                 }
             }
         }
+        // Single outer synchronous guard wrapping `if rising_edge(clk) then ... end if;`.
+        if body.len() == 1 {
+            if let Seq::If { arms, els: None, line: il } = &body[0] {
+                if arms.len() == 1
+                    && edge_of(&arms[0].0).is_none()
+                    && !expr_has_edge(&arms[0].0)
+                    && arms[0].1.len() == 1
+                {
+                    if let Seq::If { arms: iarms, els: None, line: iil } = &arms[0].1[0] {
+                        if iarms.len() == 1 && !iarms[0].1.iter().any(seq_has_edge) {
+                            if let Some((clk, rising, en2)) = edge_of(&iarms[0].0) {
+                                let inner = wrap_enable(en2, iarms[0].1.clone(), *iil);
+                                let gated = wrap_enable(Some(arms[0].0.clone()), inner, *il);
+                                return self.run_clocked(label, decls, &clk, rising, None, &gated, line);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if body.iter().any(seq_has_edge) {
             return err(
                 line,

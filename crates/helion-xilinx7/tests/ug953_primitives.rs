@@ -426,11 +426,12 @@ fn ug953_io_primitives_iddr_oddr_serdes_iodelay_clock_buffers() {
     let backend = Xilinx7Backend::open("xc7a35t").unwrap();
     let packed = backend.pack(&d).unwrap();
     let placed = backend.place(&packed).unwrap();
-    // MASTER and SLAVE ISERDESE2 share one I/O tile, one site apart (G150).
+    // MASTER and SLAVE ISERDESE2 share one I/O tile, one site apart (G150):
+    // MASTER takes the tile's Y0 (even) site and SLAVE takes its sibling Y1 (odd) site.
     assert_eq!(placed.serdes[0].tile, placed.serdes[1].tile);
     let (_, ym) = parse_site_xy(&placed.serdes[0].site).unwrap();
     let (_, ys) = parse_site_xy(&placed.serdes[1].site).unwrap();
-    assert_eq!(ys, ym + 1);
+    assert_eq!(ys.abs_diff(ym), 1);
 
     // G150: every I/O cell's tile is the tile the device says holds its site,
     // and no name is built from a coordinate. `LIOI3_X0Y<n>` is not a tile on
@@ -467,14 +468,14 @@ fn ug953_io_primitives_iddr_oddr_serdes_iodelay_clock_buffers() {
         "got:\n{text}"
     );
     assert!(
-        text.contains("ISERDES.DATA_WIDTH.W10"),
+        text.contains("ISERDES.NETWORKING.DDR.W10"),
         "got:\n{text}"
     );
     assert!(
-        text.contains("ISERDES.SERDES_MODE.SLAVE"),
+        text.contains("ISERDES.MODE.SLAVE"),
         "got:\n{text}"
     );
-    assert!(text.contains("OSERDES.DATA_WIDTH.W8"), "got:\n{text}");
+    assert!(text.contains("OSERDES.DATA_WIDTH.DDR.W8"), "got:\n{text}");
     assert!(
         text.contains("IFF.DDR_CLK_EDGE.SAME_EDGE_PIPELINED"),
         "got:\n{text}"

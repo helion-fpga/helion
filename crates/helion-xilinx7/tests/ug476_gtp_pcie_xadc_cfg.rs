@@ -152,33 +152,21 @@ fn ug476_gtp_pcie_xadc_and_ug470_cfg_primitives_e2e() {
         text.contains("CFG_CENTER_MID_X51Y76.XADC.INIT_40[15:0] = 16'h9000"),
         "got:\n{text}"
     );
+    let mid_tile = placed.cfg_prims.iter().find(|c| c.name == "u_bscan").unwrap().tile.clone();
+    let dna_tile = placed.cfg_prims.iter().find(|c| c.name == "u_dna").unwrap().tile.clone();
+    assert!(mid_tile.starts_with("CFG_CENTER_MID_") && mid_tile != "CFG_CENTER_MID_X51Y76", "{mid_tile}");
+    assert!(dna_tile.starts_with("CFG_CENTER_TOP_"), "{dna_tile}");
     assert!(
-        text.contains("CFG_CENTER_MID_X51Y76.BSCAN.JTAG_CHAIN_2.IN_USE"),
+        text.contains(&format!("{mid_tile}.BSCAN.JTAG_CHAIN_2")),
         "got:\n{text}"
     );
     assert!(
-        text.contains("CFG_CENTER_MID_X51Y76.ICAP.ICAP_WIDTH.X32"),
+        text.contains(&format!("{mid_tile}.STARTUP.PROG_USR")),
         "got:\n{text}"
     );
     assert!(
-        text.contains("CFG_CENTER_MID_X51Y76.DNA_PORT.SIM_DNA_VALUE[56:0] = 57'h123456789ABCDEF"),
-        "got:\n{text}"
-    );
-    assert!(
-        text.contains("CFG_CENTER_MID_X51Y76.FRAME_ECC.FARSRC.EFAR"),
-        "got:\n{text}"
-    );
-    assert!(
-        text.contains("CFG_CENTER_MID_X51Y76.STARTUP.PROG_USR"),
-        "got:\n{text}"
-    );
-    assert!(
-        text.contains("CFG_CENTER_MID_X51Y76.USR_ACCESS.IN_USE"),
-        "got:\n{text}"
-    );
-    assert!(
-        text.contains("CFG_CENTER_MID_X51Y76.CAPTURE.ONESHOT"),
-        "got:\n{text}"
+        !text.contains("DNA_PORT.SIM_DNA_VALUE") && !text.contains("ICAP.DEVICE_ID") && !text.contains("JTAG_CHAIN_2.IN_USE"),
+        "unexpected unverified CFG FASM features in:\n{text}"
     );
 
     let parsed = parse_fasm(&text).expect("all emitted FASM lines parse cleanly");

@@ -182,7 +182,7 @@ impl Elab {
     }
 
     pub(super) fn hidden_sig(&mut self, name: String, w: u32) -> u32 {
-        self.sigs.push(Sig { debug: false, hier: name.clone(), name, ty: Ty::bits(w, false), drv: vec![Drv::None; w as usize], init: vec![false; w as usize], line: self.line });
+        self.sigs.push(Sig { debug: false, allow_comb_loop: false, ps7_dedicated: false, hier: name.clone(), name, ty: Ty::bits(w, false), drv: vec![Drv::None; w as usize], init: vec![false; w as usize], line: self.line });
         let id = self.sigs.len() as u32 - 1;
         self.mem.hidden.insert(id);
         id
@@ -1451,6 +1451,52 @@ pub fn prim_ports(module: &str) -> Option<&'static [(&'static str, bool, u32)]> 
         ],
         "BUFG" => &[("I", true, 1), ("O", false, 1)],
         "BUFGCE" => &[("I", true, 1), ("CE", true, 1), ("O", false, 1)],
+        "BUFGCTRL" => &[
+            ("CE0", true, 1), ("CE1", true, 1), ("I0", true, 1), ("I1", true, 1), ("IGNORE0", true, 1),
+            ("IGNORE1", true, 1), ("S0", true, 1), ("S1", true, 1), ("O", false, 1),
+        ],
+        "BUFIO" => &[("I", true, 1), ("O", false, 1)],
+        "BUFR" => &[("I", true, 1), ("CE", true, 1), ("CLR", true, 1), ("O", false, 1)],
+        "IBUFDS" | "IBUFGDS" => &[("I", true, 1), ("IB", true, 1), ("O", false, 1)],
+        "OBUFDS" => &[("I", true, 1), ("O", false, 1), ("OB", false, 1)],
+        "OBUFTDS" => &[("I", true, 1), ("T", true, 1), ("O", false, 1), ("OB", false, 1)],
+        "IOBUFDS" => &[("I", true, 1), ("T", true, 1), ("O", false, 1), ("IO", false, 1), ("IOB", false, 1)],
+        "ISERDESE2" => &[
+            ("BITSLIP", true, 1), ("CE1", true, 1), ("CE2", true, 1), ("CLK", true, 1), ("CLKB", true, 1),
+            ("CLKDIV", true, 1), ("CLKDIVP", true, 1), ("D", true, 1), ("DDLY", true, 1),
+            ("DYNCLKDIVSEL", true, 1), ("DYNCLKSEL", true, 1), ("OCLK", true, 1), ("OCLKB", true, 1),
+            ("OFB", true, 1), ("RST", true, 1), ("SHIFTIN1", true, 1), ("SHIFTIN2", true, 1),
+            ("O", false, 1), ("Q1", false, 1), ("Q2", false, 1), ("Q3", false, 1), ("Q4", false, 1),
+            ("Q5", false, 1), ("Q6", false, 1), ("Q7", false, 1), ("Q8", false, 1),
+            ("SHIFTOUT1", false, 1), ("SHIFTOUT2", false, 1),
+        ],
+        "OSERDESE2" => &[
+            ("CLK", true, 1), ("CLKDIV", true, 1), ("D1", true, 1), ("D2", true, 1), ("D3", true, 1),
+            ("D4", true, 1), ("D5", true, 1), ("D6", true, 1), ("D7", true, 1), ("D8", true, 1),
+            ("OCE", true, 1), ("RST", true, 1), ("SHIFTIN1", true, 1), ("SHIFTIN2", true, 1),
+            ("T1", true, 1), ("T2", true, 1), ("T3", true, 1), ("T4", true, 1),
+            ("TBYTEIN", true, 1), ("TCE", true, 1),
+            ("OFB", false, 1), ("OQ", false, 1), ("SHIFTOUT1", false, 1), ("SHIFTOUT2", false, 1),
+            ("TBYTEOUT", false, 1), ("TFB", false, 1), ("TQ", false, 1),
+        ],
+        "DNA_PORT" => &[("CLK", true, 1), ("DIN", true, 1), ("READ", true, 1), ("SHIFT", true, 1), ("DOUT", false, 1)],
+        "STARTUPE2" => &[
+            ("CLK", true, 1), ("GSR", true, 1), ("GTS", true, 1), ("KEYCLEARB", true, 1), ("PACK", true, 1),
+            ("USRCCLKO", true, 1), ("USRCCLKTS", true, 1), ("USRDONEO", true, 1), ("USRDONETS", true, 1),
+            ("CFGCLK", false, 1), ("CFGMCLK", false, 1), ("EOS", false, 1), ("PREQ", false, 1),
+        ],
+        "BSCANE2" => &[
+            ("TDO", true, 1), ("CAPTURE", false, 1), ("DRCK", false, 1), ("RESET", false, 1), ("RUNTEST", false, 1),
+            ("SEL", false, 1), ("SHIFT", false, 1), ("TCK", false, 1), ("TDI", false, 1), ("TMS", false, 1),
+            ("UPDATE", false, 1),
+        ],
+        "ICAPE2" => &[("CLK", true, 1), ("CSIB", true, 1), ("I", true, 32), ("RDWRB", true, 1), ("O", false, 32)],
+        "FRAME_ECCE2" => &[
+            ("CRCERROR", false, 1), ("ECCERROR", false, 1), ("ECCERRORSINGLE", false, 1), ("FAR", false, 26),
+            ("SYNBIT", false, 5), ("SYNDROME", false, 13), ("SYNDROMEVALID", false, 1), ("SYNWORD", false, 7),
+        ],
+        "USR_ACCESSE2" => &[("CFGCLK", false, 1), ("DATA", false, 32), ("DATAVALID", false, 1)],
+        "CAPTUREE2" => &[("CAP", true, 1), ("CLK", true, 1)],
         "IDDR" => &[("C", true, 1), ("CE", true, 1), ("D", true, 1), ("R", true, 1), ("S", true, 1), ("Q1", false, 1), ("Q2", false, 1)],
         "ODDR" => &[("C", true, 1), ("CE", true, 1), ("D1", true, 1), ("D2", true, 1), ("R", true, 1), ("S", true, 1), ("Q", false, 1)],
         "SRL16E" => &[("A0", true, 1), ("A1", true, 1), ("A2", true, 1), ("A3", true, 1), ("CE", true, 1), ("CLK", true, 1), ("D", true, 1), ("Q", false, 1)],
@@ -1538,6 +1584,16 @@ impl Elab {
                 let v = self.eval_assign(e, w, sc, env)?;
                 for k in 0..w {
                     ins.push((pin(port, w, k), v, k));
+                }
+            } else if d.module == "IOBUFDS" && matches!(port.as_str(), "IO" | "IOB") {
+                let targets = self.static_targets(e, sc, env)?;
+                for (sig, lo, tw, _) in targets {
+                    for i in 0..tw {
+                        if !self.inout_ports.contains(&sig) {
+                            return self.err(format!("port '{port}' of IOBUFDS must connect to a top-level inout port"));
+                        }
+                        outs.push((pin(port, w, i), sig, lo + i));
+                    }
                 }
             } else {
                 let targets = self.static_targets(e, sc, env)?;

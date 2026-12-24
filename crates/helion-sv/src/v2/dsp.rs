@@ -813,6 +813,8 @@ pub fn infer(flat: &mut Flat) {
             drv: vec![Drv::Hard(hi); np as usize],
             init: vec![false; np as usize],
             debug: false,
+            allow_comb_loop: false,
+            ps7_dedicated: false,
         });
         let outs = (0..np).map(|i| (format!("P{i}"), psig, i)).collect();
         for (_, n, _) in &ins {

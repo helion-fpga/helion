@@ -760,7 +760,11 @@ pub fn route_with_timing(placed: &Placed7, device: &dyn RouteQuery, timing_drive
     let mut clock_spine_nets: HashSet<String> = HashSet::new();
     for bufg in &packed.bufgs {
         let site = bufg_site.get(bufg.name.as_str()).copied().unwrap_or("");
-        add_ep(bufg.in_net.clone(), site.to_string(), "I0", false);
+        let in_pin = match bufg.kind {
+            crate::pack::ClockBufKind::Bufio | crate::pack::ClockBufKind::Bufr => "I",
+            _ => "I0",
+        };
+        add_ep(bufg.in_net.clone(), site.to_string(), in_pin, false);
         if let Some(in1) = &bufg.in1_net {
             add_ep(in1.clone(), site.to_string(), "I1", false);
         }
@@ -860,7 +864,56 @@ pub fn route_with_timing(placed: &Placed7, device: &dyn RouteQuery, timing_drive
     for ser in &packed.serdes {
         let site = serdes_site.get(ser.name.as_str()).copied().unwrap_or("");
         add_ep(ser.clk_net.clone(), site.to_string(), "CLK", false);
+        if ser.is_input {
+            if let Some(clkb) = ser.clkb_net.as_deref().filter(|n| !is_const_net(n)) {
+                add_ep(clkb.to_string(), site.to_string(), "CLKB", false);
+            } else if ser.data_rate == "DDR" {
+                add_ep(ser.clk_net.clone(), site.to_string(), "CLKB", false);
+            }
+        }
         add_ep(ser.clkdiv_net.clone(), site.to_string(), "CLKDIV", false);
+        if let Some(n) = &ser.rst_net {
+            add_ep(n.clone(), site.to_string(), "SR", false);
+        }
+        if ser.is_input {
+            for (idx, n) in ser.parallel_nets.iter().enumerate() {
+                if let Some(n) = n {
+                    add_ep(n.clone(), site.to_string(), &format!("Q{}", idx + 1), true);
+                }
+            }
+            if let Some(n) = &ser.ce1_net {
+                add_ep(n.clone(), site.to_string(), "CE1", false);
+            }
+            if let Some(n) = &ser.ce2_net {
+                add_ep(n.clone(), site.to_string(), "CE2", false);
+            }
+            if let Some(n) = &ser.bitslip_net {
+                add_ep(n.clone(), site.to_string(), "BITSLIP", false);
+            }
+        } else {
+            if let Some(n) = &ser.serial_net {
+                add_ep(n.clone(), site.to_string(), "OQ", true);
+            }
+            for (idx, n) in ser.parallel_nets.iter().enumerate() {
+                if let Some(n) = n {
+                    add_ep(n.clone(), site.to_string(), &format!("D{}", idx + 1), false);
+                }
+            }
+            for (idx, n) in ser.t_nets.iter().enumerate() {
+                if let Some(n) = n {
+                    add_ep(n.clone(), site.to_string(), &format!("T{}", idx + 1), false);
+                }
+            }
+            if let Some(n) = &ser.oce_net {
+                add_ep(n.clone(), site.to_string(), "OCE", false);
+            }
+            if let Some(n) = &ser.tce_net {
+                add_ep(n.clone(), site.to_string(), "TCE", false);
+            }
+            if let Some(n) = &ser.tq_net {
+                add_ep(n.clone(), site.to_string(), "TQ", true);
+            }
+        }
         if let Some(n) = &ser.shiftin1_net {
             add_ep(n.clone(), site.to_string(), "SHIFTIN1", false);
         }
@@ -935,6 +988,19 @@ pub fn route_with_timing(placed: &Placed7, device: &dyn RouteQuery, timing_drive
             .flatten()
         {
             clock_spine_nets.insert(n.clone());
+        }
+    }
+    let cfg_site: HashMap<&str, &str> = placed
+        .cfg_prims
+        .iter()
+        .map(|c| (c.name.as_str(), c.site.as_str()))
+        .collect();
+    for cfg in &packed.cfg_prims {
+        let Some(&site) = cfg_site.get(cfg.name.as_str()) else {
+            continue;
+        };
+        for (pin, net, is_out) in &cfg.pins {
+            add_ep(net.clone(), site.to_string(), pin, *is_out);
         }
     }
 
@@ -1696,7 +1762,7 @@ fn check_dedicated_cascade(net: &str, driver: &Endpoint, loads: &[&Endpoint]) ->
         let (dx, dy) = parse_site_xy(&driver.site).unwrap_or((0, 0));
         for l in loads {
             let (lx, ly) = parse_site_xy(&l.site).unwrap_or((0, 0));
-            if lx != dx || ly != dy + 1 {
+            if lx != dx || ly.abs_diff(dy) != 1 {
                 return Err(format!(
                     "route: SERDES cascade `{net}` ({}.{} -> {}.{}) requires adjacent MASTER/SLAVE sites in same IOI3 tile",
                     driver.site, driver.pin, l.site, l.pin
@@ -1840,13 +1906,24 @@ fn route_net(
         let opts = RouteOpts { clock: true, ..Default::default() };
         let mut tree: Vec<(String, String, u32)> = vec![(src_tile.clone(), src_wire.clone(), 0)];
         let mut all: Vec<RoutedPip> = Vec::new();
-        for load in &external {
+        // Clock-network loads first so the spine tree is laid before any
+        // fabric/IOB data exit (`A1..D6`, `IOB.O`/`T`).
+        let is_data_exit = |l: &&Endpoint| {
+            matches!(l.pin.as_bytes(), [b'A'..=b'D', b'1'..=b'6'])
+                || (l.site.starts_with("IOB_") && matches!(l.pin.as_str(), "O" | "T"))
+                || (l.site.starts_with("OLOGIC_") && matches!(l.pin.as_str(), "D1" | "D2" | "T1"))
+        };
+        let mut ordered = external;
+        ordered.sort_by_key(|l| is_data_exit(l));
+        for load in &ordered {
             let sinks = device.wire_for_site_pin(&load.site, &load.pin);
             let mut found = device.route_fast((&src_tile, &src_wire), &tree, &sinks, opts, net, claimed);
-            // A clock that is also read as data leaves the clock network
-            // into the interconnect, as Vivado routes it.
-            // shortcut: LUT inputs only (A1..D6); a clock on a flop's D or a block's data pin still stops here.
-            if matches!(found, Some(None)) && matches!(load.pin.as_bytes(), [b'A'..=b'D', b'1'..=b'6']) {
+            // A clock that is also read as data or driven out of a pad leaves
+            // the clock network into the interconnect (`GCLK -> GFAN -> IMUX`),
+            // as Vivado routes it (designs 44, 228). Regional buffers (`BUFIO`/
+            // `BUFR`) still cannot leave their clock region.
+            let regional = driver.site.starts_with("BUFIO") || driver.site.starts_with("BUFR");
+            if matches!(found, Some(None)) && !regional && is_data_exit(load) {
                 for negotiate in [false, true] {
                     found = device.route_fast((&src_tile, &src_wire), &tree, &sinks, RouteOpts { allow_gclk: true, allow_gfan: true, negotiate, ..Default::default() }, net, claimed);
                     if !matches!(found, Some(None)) {
@@ -1961,7 +2038,8 @@ fn route_net(
         // 1,000-load net expanded 161,000 wires a load, 222 s for the net.
         // A critical load keeps the whole tree and the source.
         let lxy = sinks.first().and_then(|(t, _)| parse_site_xy(t));
-        let special = matches!(load.pin.as_str(), "I0" | "I1" | "CLKIN1" | "CLKIN2" | "CLKFBIN");
+        let special = matches!(load.pin.as_str(), "I0" | "I1" | "CLKIN1" | "CLKIN2" | "CLKFBIN")
+            || (load.pin == "I" && (load.site.starts_with("BUFIO") || load.site.starts_with("BUFR")));
         let anchor = lxy.filter(|_| tree.len() >= FOCUS_TREE && crit < FOCUS_CRIT && !special).and_then(|(lx, ly)| {
             let dist = |xy: (i32, i32)| (xy.0 - lx).abs() + (xy.1 - ly).abs();
             (0..tree.len()).filter(|&i| tree_xy[i].is_some_and(|xy| dist(xy) <= FOCUS_TILES)).min_by_key(|&i| (tree_d[i], dist(tree_xy[i].unwrap_or_default())))
@@ -1997,14 +2075,15 @@ fn route_net(
         // (clock-capable pad or CMT -> HCLK_CMT/HROW -> BUFG, CMT feedback)
         // when one exists, else general interconnect.
         let mut fast = None;
-        if matches!(load.pin.as_str(), "CLKIN1" | "CLKIN2") {
+        let is_io_clk = load.pin == "I" && (load.site.starts_with("BUFIO") || load.site.starts_with("BUFR"));
+        if matches!(load.pin.as_str(), "CLKIN1" | "CLKIN2") || is_io_clk {
             if let Some(p) = crate::cmt::dedicated_clock_route(device, (&src_tile, &src_wire), &sinks) {
                 let n = p.len();
                 fast = Some(Some((p, vec![(0, 0); n])));
             }
         }
-        if fast.is_none() && matches!(load.pin.as_str(), "I0" | "I1" | "CLKIN1" | "CLKIN2" | "CLKFBIN") {
-            if let Some(Some(r)) = device.route_fast((&src_tile, &src_wire), &tree, &sinks, RouteOpts { no_int: true, ..opts }, net, claimed) {
+        if fast.is_none() && (matches!(load.pin.as_str(), "I0" | "I1" | "CLKIN1" | "CLKIN2" | "CLKFBIN") || is_io_clk) {
+            if let Some(Some(r)) = device.route_fast((&src_tile, &src_wire), &tree, &sinks, RouteOpts { no_int: true, clock: is_io_clk, ..opts }, net, claimed) {
                 fast = Some(Some(r));
             }
         }

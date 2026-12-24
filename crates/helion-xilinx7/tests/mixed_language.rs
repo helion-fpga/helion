@@ -110,8 +110,8 @@ end;
 ");
     let d = build("sl", &[("top.vhd", &top("q(5 downto 0) => q(5 downto 0)")), ("cnt.v", VERILOG_CNT)], "top").expect("mixed design builds");
     assert_eq!(flops(&d), 6);
-    let e = build("sl2", &[("top.vhd", &top("q(5 downto 3) => q(5 downto 3), q(2 downto 0) => q(2 downto 0)")), ("cnt.v", VERILOG_CNT)], "top").unwrap_err();
-    assert!(e.contains("port `q` is associated in parts"), "{e}");
+    let d2 = build("sl2", &[("top.vhd", &top("q(5 downto 3) => q(5 downto 3), q(2 downto 0) => q(2 downto 0)")), ("cnt.v", VERILOG_CNT)], "top").expect("multi-piece formal port builds");
+    assert_eq!(flops(&d2), 6);
 }
 
 #[test]

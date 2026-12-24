@@ -371,6 +371,10 @@ pub struct SigInfo {
     pub init: Vec<bool>,
     /// Keep a net of this signal's name (`mark_debug`).
     pub debug: bool,
+    /// Marked `(* ALLOW_COMBINATORIAL_LOOPS = "TRUE" *)` in RTL.
+    pub allow_comb_loop: bool,
+    /// Dedicated PS7 pin (`(* PS7_DEDICATED = "TRUE" *)`).
+    pub ps7_dedicated: bool,
 }
 
 /// The flops of one clocked process for one signal: bit `i` is a flop when
@@ -3259,8 +3263,13 @@ pub fn lower(flat: &Flat) -> Result<(Design, Stats, Vec<String>), String> {
     let mut d = Design::new(&flat.top);
     for p in &flat.ports {
         d.add_port(&p.name, p.dir);
-        if let (Some(q), Some(port)) = (flat.pulls.iter().find(|q| Some(q.0) == p.sig), d.ports.last_mut()) {
-            port.attrs.set("PULLTYPE", q.1);
+        if let Some(port) = d.ports.last_mut() {
+            if let Some(q) = flat.pulls.iter().find(|q| Some(q.0) == p.sig) {
+                port.attrs.set("PULLTYPE", q.1);
+            }
+            if p.sig.is_some_and(|s| flat.sigs[s as usize].ps7_dedicated) {
+                port.attrs.set("PS7_DEDICATED", "TRUE");
+            }
         }
     }
     // Net name of every literal that exists as a net.
@@ -3671,18 +3680,28 @@ pub fn lower(flat: &Flat) -> Result<(Design, Stats, Vec<String>), String> {
         for (pin, sig, bit) in &h.outs {
             if let Some(l) = sig_bit.get(&(*sig, *bit)) {
                 d.connect(&net_of[l], &h.name, pin);
+            } else if let Some(p) = flat.ports.iter().find(|p| p.dir == PortDir::Inout && p.sig == Some(*sig)) {
+                d.connect(&bit_name(&p.name, p.w, *bit), &h.name, pin);
             }
         }
     }
     // Debug signals: their nets exist and carry the mark.
-    for &(_, _, l) in &debug_bits {
+    for &(sig, _, l) in &debug_bits {
         let net = emit(l, &aig, &map, &mut d, &mut net_of, &hint, &mut taken, &mut n_lut);
         let _ = d.mark_debug(&net);
+        if flat.sigs[sig as usize].allow_comb_loop {
+            if let Some(n) = d.nets.iter_mut().find(|n| helion_ir::resolve(n.name) == net) {
+                n.attrs.set("ALLOW_COMBINATORIAL_LOOPS", "TRUE");
+            }
+        }
     }
     // Output pads: one per bit, in bit order.
     let mut n_iob = 0usize;
     for &(pi, bit, l) in &out_bits {
         let p = &flat.ports[pi];
+        if p.sig.is_some_and(|s| flat.sigs[s as usize].ps7_dedicated) {
+            continue;
+        }
         depth = depth.max(map.depth[(l / 2) as usize]);
         let src = emit(l, &aig, &map, &mut d, &mut net_of, &hint, &mut taken, &mut n_lut);
         let cell = if n_iob == 0 { "u_iob".to_string() } else { format!("u_iob{n_iob}") };
@@ -3701,9 +3720,14 @@ pub fn lower(flat: &Flat) -> Result<(Design, Stats, Vec<String>), String> {
     // port that is never driven stays tristated (I = 0, T = 1). The
     // packer owns the IOBUF from here: the IR has no IobInout cell
     // kind, so this is a BlackBox like the other device primitives.
+    let hard_inout_sigs: std::collections::HashSet<u32> = flat
+        .hard
+        .iter()
+        .flat_map(|h| h.outs.iter().map(|&(_, sig, _)| sig))
+        .collect();
     let mut n_iobuf = 0usize;
     for (pi, p) in flat.ports.iter().enumerate() {
-        if p.dir != PortDir::Inout {
+        if p.dir != PortDir::Inout || p.sig.is_some_and(|s| hard_inout_sigs.contains(&s) || flat.sigs[s as usize].ps7_dedicated) {
             continue;
         }
         for bit in 0..p.w {
@@ -3716,8 +3740,12 @@ pub fn lower(flat: &Flat) -> Result<(Design, Stats, Vec<String>), String> {
             depth = depth.max(map.depth[(ol / 2) as usize]);
             let src = emit(dl, &aig, &map, &mut d, &mut net_of, &mut hint, &mut taken, &mut n_lut);
             let t = emit(ol ^ 1, &aig, &map, &mut d, &mut net_of, &mut hint, &mut taken, &mut n_lut);
-            let cell = if n_iobuf == 0 { "u_iobuf".to_string() } else { format!("u_iobuf{n_iobuf}") };
+            let mut cell = if n_iobuf == 0 { "u_iobuf".to_string() } else { format!("u_iobuf{n_iobuf}") };
             n_iobuf += 1;
+            while d.cells.iter().any(|c| helion_ir::resolve(c.name) == cell) {
+                cell = format!("u_iobuf{n_iobuf}");
+                n_iobuf += 1;
+            }
             d.add_cell(&cell, CellKind::BlackBox { module: helion_ir::intern("IOBUF") });
             if let Some(c) = d.cells.last_mut() {
                 c.attrs.set("PORT", &p.name);
@@ -3797,8 +3825,8 @@ mod tests {
             top: "t".into(),
             dag,
             sigs: vec![
-                SigInfo { name: "a".into(), hier: "a".into(), index: None, w: 3, drv: vec![Drv::Input; 3], init: vec![false; 3], debug: false },
-                SigInfo { name: "b".into(), hier: "b".into(), index: None, w: 3, drv: vec![Drv::Input; 3], init: vec![false; 3], debug: false },
+                SigInfo { name: "a".into(), hier: "a".into(), index: None, w: 3, drv: vec![Drv::Input; 3], init: vec![false; 3], debug: false, allow_comb_loop: false, ps7_dedicated: false },
+                SigInfo { name: "b".into(), hier: "b".into(), index: None, w: 3, drv: vec![Drv::Input; 3], init: vec![false; 3], debug: false, allow_comb_loop: false, ps7_dedicated: false },
             ],
             ports: vec![
                 Port { name: "a".into(), dir: PortDir::In, w: 3, node: None, oe: None, sig: Some(0) },

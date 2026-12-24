@@ -167,7 +167,14 @@ pub fn lex(src: &str) -> Result<Vec<Tok>, String> {
                 // same way, so the shift register stays in flops (see `srl`).
                 let flat: String = text.chars().filter(|c| !c.is_whitespace() && *c != '"').collect::<String>().to_ascii_lowercase();
                 let no_srl = super::hard() && super::srl::on() && (flat.contains("shreg_extract=no") || flat.contains("srl_style=register") || flat.contains("async_reg"));
-                if text.contains("mark_debug") || text.contains("keep") || no_srl {
+                let allow_loop = flat.contains("allow_combinatorial_loops=true") || flat.contains("allow_combinatorial_loops=1");
+                if allow_loop {
+                    out.push(Tok { t: T::Id("$allow_comb_loop".into()), line: at });
+                }
+                if flat.contains("ps7_dedicated=true") || flat.contains("ps7_dedicated=1") {
+                    out.push(Tok { t: T::Id("$ps7_dedicated".into()), line: at });
+                }
+                if text.contains("mark_debug") || text.contains("keep") || no_srl || allow_loop || flat.contains("dont_touch=true") || flat.contains("dont_touch=1") {
                     out.push(Tok { t: T::Id("$mark_debug".into()), line: at });
                 }
                 i += 2;

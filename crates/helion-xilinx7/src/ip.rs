@@ -13,12 +13,23 @@ use std::collections::HashMap;
 mod arith;
 #[path = "ip_bmg.rs"]
 mod bmg;
+#[path = "ip_cordic.rs"]
+mod cordic;
+#[path = "ip_dds.rs"]
+mod dds;
+#[path = "ip_dynclk.rs"]
+mod dynclk;
+#[path = "ip_fft.rs"]
+mod fft;
 #[path = "ip_fifo.rs"]
 mod fifo;
+#[path = "ip_fir.rs"]
+mod fir;
 #[path = "ip_float.rs"]
 mod float;
 
 /// A generated IP module.
+#[derive(Debug)]
 pub struct Ip {
     pub module: String,
     pub sv: String,
@@ -94,18 +105,40 @@ fn unescape(v: &str) -> String {
 
 /// The module for one `.xci`, or why Helion cannot build it.
 pub fn from_xci(text: &str, file: &str) -> Result<Ip, String> {
+    from_xci_for_part(text, file, None)
+}
+
+/// Like [`from_xci`], using `part` (e.g. `xc7z020clg484-1`) for speed-grade
+/// checks such as `clk_wiz` VCO bounds (`HELION_GAPS G192`).
+pub fn from_xci_for_part(text: &str, file: &str, part: Option<&str>) -> Result<Ip, String> {
     let Xci { kind, name, p, c } = read(text).map_err(|e| format!("{file}: {e}"))?;
-    match kind.as_str() {
-        "clk_wiz" => clk_wiz(&name, &p).map_err(|e| format!("{file}: clocking wizard '{name}': {e}")),
-        "ila" => ila(&name, &p).map_err(|e| format!("{file}: logic analyser '{name}': {e}")),
-        "blk_mem_gen" => bmg::blk_mem_gen(&name, &p, &c, file).map_err(|e| format!("{file}: block memory '{name}': {e}")),
-        "fifo_generator" => fifo::fifo_generator(&name, &p).map_err(|e| format!("{file}: FIFO '{name}': {e}")),
-        "floating_point" => float::floating_point(&name, &p).map_err(|e| format!("{file}: floating-point operator '{name}': {e}")),
-        "c_addsub" => arith::c_addsub(&name, &p).map_err(|e| format!("{file}: adder '{name}': {e}")),
-        "mult_gen" => arith::mult_gen(&name, &p).map_err(|e| format!("{file}: multiplier '{name}': {e}")),
-        "vio" => vio(&name, &p, &c).map_err(|e| format!("{file}: virtual I/O '{name}': {e}")),
-        "c_counter_binary" => arith::c_counter_binary(&name, &p).map_err(|e| format!("{file}: counter '{name}': {e}")),
-        "xlconstant" | "xlconcat" | "xlslice" => glue(&kind, &name, &p).map_err(|e| format!("{file}: {kind} '{name}': {e}")),
+    from_kind_params(&kind, &name, &p, &c, file, part)
+}
+
+pub(crate) fn from_kind_params(
+    kind: &str,
+    name: &str,
+    p: &HashMap<String, String>,
+    c: &HashMap<String, String>,
+    file: &str,
+    part: Option<&str>,
+) -> Result<Ip, String> {
+    match kind {
+        "clk_wiz" => clk_wiz(name, p, part).map_err(|e| format!("{file}: clocking wizard '{name}': {e}")),
+        "ila" => ila(name, p).map_err(|e| format!("{file}: logic analyser '{name}': {e}")),
+        "blk_mem_gen" => bmg::blk_mem_gen(name, p, c, file).map_err(|e| format!("{file}: block memory '{name}': {e}")),
+        "fifo_generator" => fifo::fifo_generator(name, p).map_err(|e| format!("{file}: FIFO '{name}': {e}")),
+        "floating_point" => float::floating_point(name, p).map_err(|e| format!("{file}: floating-point operator '{name}': {e}")),
+        "c_addsub" => arith::c_addsub(name, p).map_err(|e| format!("{file}: adder '{name}': {e}")),
+        "mult_gen" => arith::mult_gen(name, p).map_err(|e| format!("{file}: multiplier '{name}': {e}")),
+        "vio" => vio(name, p, c).map_err(|e| format!("{file}: virtual I/O '{name}': {e}")),
+        "c_counter_binary" => arith::c_counter_binary(name, p).map_err(|e| format!("{file}: counter '{name}': {e}")),
+        "xlconstant" | "xlconcat" | "xlslice" => glue(kind, name, p).map_err(|e| format!("{file}: {kind} '{name}': {e}")),
+        "dds_compiler" => dds::dds_compiler(name, p).map_err(|e| format!("{file}: DDS '{name}': {e}")),
+        "xfft" => fft::xfft(name, p).map_err(|e| format!("{file}: FFT '{name}': {e}")),
+        "fir_compiler" => fir::fir_compiler(name, p, c, file).map_err(|e| format!("{file}: FIR '{name}': {e}")),
+        "cordic" => cordic::cordic(name, p).map_err(|e| format!("{file}: CORDIC '{name}': {e}")),
+        "axi_dynclk" => dynclk::axi_dynclk(name, p).map_err(|e| format!("{file}: axi_dynclk '{name}': {e}")),
         _ => Err(format!("{file}: IP '{kind}' ('{name}') is not built by Helion yet (HELION_GAPS G188)")),
     }
 }
@@ -131,7 +164,7 @@ fn ila(name: &str, p: &HashMap<String, String>) -> Result<Ip, String> {
     let mut ports = vec!["input clk".to_string()];
     let mut inputs = vec!["clk".to_string()];
     for i in 0..n {
-        let w: u32 = p.get(&format!("C_PROBE{i}_WIDTH")).and_then(|v| v.parse().ok()).ok_or(format!("the .xci has no C_PROBE{i}_WIDTH"))?;
+        let w: u32 = p.get(&format!("C_PROBE{i}_WIDTH")).and_then(|v| v.parse().ok()).unwrap_or(1);
         ports.push(format!("input [{}:0] probe{i}", w.max(1) - 1));
         inputs.push(format!("probe{i}"));
     }
@@ -215,21 +248,21 @@ fn glue(kind: &str, name: &str, p: &HashMap<String, String>) -> Result<Ip, Strin
     Ok(Ip { module: name.to_string(), sv: format!("module {name} ({});\n{body}endmodule\n", ports.join(", ")), inputs, outputs: vec![out.into()], note: String::new() })
 }
 
-fn clk_wiz(name: &str, p: &HashMap<String, String>) -> Result<Ip, String> {
+fn clk_wiz(name: &str, p: &HashMap<String, String>, part: Option<&str>) -> Result<Ip, String> {
     let get = |k: &str| p.get(k).map(String::as_str).ok_or_else(|| format!("the .xci has no {k}"));
     let num = |k: &str| get(k)?.trim().parse::<f64>().map_err(|_| format!("{k} is not a number"));
     let on = |k: &str| p.get(k).is_some_and(|v| v == "1");
     for k in [
-        "C_USE_DYN_RECONFIG", "C_USE_DYN_PHASE_SHIFT", "C_USE_INCLK_SWITCHOVER", "C_USE_SPREAD_SPECTRUM", "C_USE_SAFE_CLOCK_STARTUP", "C_USE_POWER_DOWN",
+        "C_USE_DYN_RECONFIG", "C_USE_DYN_PHASE_SHIFT", "C_USE_INCLK_SWITCHOVER", "C_USE_SPREAD_SPECTRUM", "C_USE_SAFE_CLOCK_STARTUP",
         "C_USE_CLK_VALID", "C_USE_STATUS", "C_USE_FREEZE", "C_USE_CLKFB_STOPPED", "C_USE_INCLK_STOPPED", "C_USE_CLOCK_SEQUENCING", "C_USE_CLKOUT1_BAR",
         "C_USE_CLKOUT2_BAR", "C_USE_CLKOUT3_BAR", "C_USE_CLKOUT4_BAR",
     ] {
         if on(k) {
-            return Err(format!("option {k} is not supported yet (HELION_GAPS G188)"));
+            return Err(format!("option {k} is not supported yet (HELION_GAPS G192)"));
         }
     }
     if get("C_PRIM_SOURCE")?.starts_with("Differential") {
-        return Err("a differential input clock is not supported yet (HELION_GAPS G188)".into());
+        return Err("a differential input clock is not supported yet (HELION_GAPS G192)".into());
     }
     if get("C_FEEDBACK_SOURCE").unwrap_or("FDBK_AUTO") != "FDBK_AUTO" {
         return Err("feedback from outside the wizard (FDBK_ONCHIP / FDBK_OFFCHIP) is not supported yet (HELION_GAPS G192)".into());
@@ -240,6 +273,26 @@ fn clk_wiz(name: &str, p: &HashMap<String, String>) -> Result<Ip, String> {
     // The wizard's own solved dividers, fractional ones included (the MMCM's
     // fractional counters are built since G56).
     let (m, d) = (num("C_MMCM_CLKFBOUT_MULT_F")?, num("C_MMCM_DIVCLK_DIVIDE")? as u64);
+    if period <= 0.0 || d == 0 {
+        return Err("CLKIN1_PERIOD and DIVCLK_DIVIDE must be positive (HELION_GAPS G192)".into());
+    }
+    let speed = part
+        .and_then(|s| s.rsplit_once('-').map(|(_, g)| g.trim()))
+        .unwrap_or("1");
+    let (vco_min, vco_max) = match (pll, speed) {
+        (false, "3") => (600.0, 1600.0),
+        (false, "2") => (600.0, 1440.0),
+        (false, _) => (600.0, 1200.0),
+        (true, "3") => (800.0, 2133.0),
+        (true, "2") => (800.0, 1866.0),
+        (true, _) => (800.0, 1600.0),
+    };
+    let vco_mhz = (1000.0 / period) * m / (d as f64);
+    if vco_mhz < vco_min - 0.1 || vco_mhz > vco_max + 0.1 {
+        return Err(format!(
+            "VCO frequency {vco_mhz:.2} MHz outside {vco_min:.0}..={vco_max:.0} MHz for speed grade -{speed} (HELION_GAPS G192)"
+        ));
+    }
     let o: Vec<f64> = (0..n).map(|i| num(&if i == 0 { "C_MMCM_CLKOUT0_DIVIDE_F".to_string() } else { format!("C_MMCM_CLKOUT{i}_DIVIDE") })).collect::<Result<_, _>>()?;
     if pll && (m.fract() != 0.0 || o[0].fract() != 0.0) {
         return Err(format!("a PLL has no fractional divider (multiplier {m}, output divide {})", o[0]));
@@ -254,6 +307,13 @@ fn clk_wiz(name: &str, p: &HashMap<String, String>) -> Result<Ip, String> {
         ports.push(format!("input {r}"));
         inputs.push(r.clone());
         rst = if on("C_RESET_LOW") { format!("~{r}") } else { r };
+    }
+    let mut pwrdwn = "1'b0".to_string();
+    if on("C_USE_POWER_DOWN") {
+        let pd = p.get("C_POWER_DOWN_PORT").map(|s| s.trim().to_string()).unwrap_or_else(|| "power_down".into());
+        ports.push(format!("input {pd}"));
+        inputs.push(pd.clone());
+        pwrdwn = pd;
     }
     ports.extend(outs.iter().map(|o| format!("output {o}")));
     let mut locked = String::new();
@@ -282,7 +342,7 @@ fn clk_wiz(name: &str, p: &HashMap<String, String>) -> Result<Ip, String> {
         false => ("fb", "fb", ""),
     };
     let sv = format!(
-        "module {name} ({});\n  wire {fbw};\n  wire [{}:0] o;\n  {} #({attrs}) cmt (.CLKIN1({clk_in}), .CLKFBIN(fb), .CLKFBOUT({fbo}), .PWRDWN(1'b0), .RST({rst}){pins}{locked});\n{fbbuf}{bufs}endmodule\n",
+        "module {name} ({});\n  wire {fbw};\n  wire [{}:0] o;\n  {} #({attrs}) cmt (.CLKIN1({clk_in}), .CLKFBIN(fb), .CLKFBOUT({fbo}), .PWRDWN({pwrdwn}), .RST({rst}){pins}{locked});\n{fbbuf}{bufs}endmodule\n",
         ports.join(", "),
         n - 1,
         if pll { "PLLE2_BASE" } else { "MMCME2_BASE" },
@@ -352,10 +412,10 @@ mod tests {
     /// Kinds Helion does not build are named; the logic analyser is left out.
     #[test]
     fn unknown_ip_is_named_and_the_logic_analyser_left_out() {
-        let e = from_xci(&xci(true, "10.000", "40.000").replace("clk_wiz:6.0", "xfft:9.1"), "v.xci").err().unwrap();
-        assert!(e.contains("'xfft'") && e.contains("G188"), "{e}");
-        // A logic analyser is an empty module with its ports, and says so.
-        let ila = from_xci("{ \"ip_inst\": { \"xci_name\": \"ila_0\", \"component_reference\": \"xilinx.com:ip:ila:6.2\", \"parameters\": { \"model_parameters\": { \"C_NUM_OF_PROBES\": [ { \"value\": \"2\" } ], \"C_PROBE0_WIDTH\": [ { \"value\": \"1\" } ], \"C_PROBE1_WIDTH\": [ { \"value\": \"11\" } ] } } } }", "i.xci").unwrap();
+        let e = from_xci(&xci(true, "10.000", "40.000").replace("clk_wiz:6.0", "bogus_ip:9.1"), "v.xci").err().unwrap();
+        assert!(e.contains("'bogus_ip'") && e.contains("G188"), "{e}");
+        // A logic analyser is an empty module with its ports, and defaults missing C_PROBE0_WIDTH to 1.
+        let ila = from_xci("{ \"ip_inst\": { \"xci_name\": \"ila_0\", \"component_reference\": \"xilinx.com:ip:ila:6.2\", \"parameters\": { \"model_parameters\": { \"C_NUM_OF_PROBES\": [ { \"value\": \"2\" } ], \"C_PROBE1_WIDTH\": [ { \"value\": \"11\" } ] } } } }", "i.xci").unwrap();
         assert_eq!(ila.sv, "module ila_0 (input clk, input [0:0] probe0, input [10:0] probe1);\nendmodule\n");
         assert!(ila.note.contains("left out"), "{}", ila.note);
     }
@@ -370,8 +430,11 @@ mod tests {
         )
     }
 
+    static HARD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// The device cells (block RAM, DSP) Helion's synthesis makes of `ip`.
     fn hard_cells(ip: &Ip) -> Vec<String> {
+        let _g = HARD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         helion_sv::v2::set_hard(true);
         // As zedbit's v2 flow: word-level `+` and `*` reach carry chains and DSP48s.
         helion_sv::v2::dag::set_carry_arith(true);
@@ -500,8 +563,9 @@ mod tests {
     }
 
     /// G188: design 114's `fifo_before_ram`, a common-clock 32 x 32 FIFO
-    /// with a synchronous reset, has Vivado's ports and is one RAMB18E1; a
-    /// FIFO with independent clocks is refused by name.
+    /// with a synchronous reset, has Vivado's ports and packs into two
+    /// 18-bit TDP `RAMB18E1` cells in `mem.rs`; independent clocks, FWFT,
+    /// counts, almost flags, and asymmetric widths are also built.
     #[test]
     fn fifo_generator_common_clock_is_built_as_block_ram() {
         let mut p = vec![
@@ -512,16 +576,28 @@ mod tests {
         let f = from_xci(&json_xci("fifo_generator", "fifo_before_ram", &p, &[]), "f.xci").unwrap();
         assert!(f.sv.starts_with("module fifo_before_ram (input clk, input srst, input [31:0] din, input wr_en, input rd_en, output [31:0] dout, output full, output empty);"), "{}", f.sv);
         assert_eq!(f.inputs, ["clk", "srst", "din", "wr_en", "rd_en"]);
-        assert_eq!(hard_cells(&f), ["RAMB18E1"], "{}", f.sv);
+        assert_eq!(hard_cells(&f), ["RAMB18E1", "RAMB18E1"], "{}", f.sv);
+        // Independent clocks + FWFT + counts + almost flags + asymmetric widths.
         p[1].1 = "2";
-        let e = from_xci(&json_xci("fifo_generator", "f2", &p, &[]), "f.xci").err().unwrap();
-        assert!(e.contains("common-clock"), "{e}");
+        p.extend([
+            ("C_PRELOAD_REGS", "1"), ("C_PRELOAD_LATENCY", "0"), ("C_HAS_RST", "1"), ("C_HAS_SRST", "0"),
+            ("C_HAS_ALMOST_FULL", "1"), ("C_HAS_ALMOST_EMPTY", "1"), ("C_HAS_WR_DATA_COUNT", "1"), ("C_HAS_RD_DATA_COUNT", "1"),
+            ("C_WR_DATA_COUNT_WIDTH", "5"), ("C_RD_DATA_COUNT_WIDTH", "5"),
+        ]);
+        let f2 = from_xci(&json_xci("fifo_generator", "f2", &p, &[]), "f.xci").unwrap();
+        assert!(f2.inputs.contains(&"wr_clk".to_string()) && f2.inputs.contains(&"rd_clk".to_string()), "{}", f2.sv);
+        assert!(f2.outputs.contains(&"almost_full".to_string()) && f2.outputs.contains(&"wr_data_count".to_string()), "{}", f2.sv);
+        assert!(!hard_cells(&f2).is_empty(), "{}", f2.sv);
+        let asym = vec![
+            ("C_INTERFACE_TYPE", "0"), ("C_IMPLEMENTATION_TYPE", "0"), ("C_DIN_WIDTH", "32"), ("C_DOUT_WIDTH", "8"), ("C_WR_DEPTH", "16"), ("C_RD_DEPTH", "64"),
+            ("C_HAS_SRST", "0"), ("C_HAS_RST", "0"), ("C_PRELOAD_REGS", "0"), ("C_PRELOAD_LATENCY", "1"),
+        ];
+        let f_asym = from_xci(&json_xci("fifo_generator", "f_asym", &asym, &[]), "fa.xci").unwrap();
+        hard_cells(&f_asym);
     }
 
-    /// G188: the HLS single-precision adder and multiplier of design 2
-    /// (`chain_float_fadd_..._ip`, `..._fmul_..._ip`) are built with the
-    /// core's non-blocking ports and synthesize; the multiplier's product
-    /// goes to DSP48s. A divider is refused by name.
+    /// G188: the HLS single-precision operators (add/sub, mul, div, sqrt,
+    /// compare, fix<->float, blocking tready) synthesize cleanly.
     #[test]
     fn floating_point_add_and_multiply_are_built() {
         let p = |op: &'static str| {
@@ -533,12 +609,39 @@ mod tests {
         let add = from_xci(&json_xci("floating_point", "fadd_ip", &p("C_HAS_ADD"), &[]), "a.xci").unwrap();
         assert_eq!(add.inputs, ["aclk", "aclken", "s_axis_a_tvalid", "s_axis_a_tdata", "s_axis_b_tvalid", "s_axis_b_tdata"]);
         assert_eq!(add.outputs, ["m_axis_result_tvalid", "m_axis_result_tdata"]);
-        assert!(add.sv.contains("q4 <= q3;"), "{}", add.sv);
+        assert!(add.sv.contains("q4_d <= q3_d;"), "{}", add.sv);
         hard_cells(&add);
         let mul = from_xci(&json_xci("floating_point", "fmul_ip", &p("C_HAS_MULTIPLY"), &[]), "m.xci").unwrap();
         assert!(hard_cells(&mul).iter().any(|c| c == "DSP48E1"), "{}", mul.sv);
-        let e = from_xci(&json_xci("floating_point", "fdiv_ip", &p("C_HAS_DIVIDE"), &[]), "d.xci").err().unwrap();
-        assert!(e.contains("C_HAS_DIVIDE"), "{e}");
+        for op in ["C_HAS_DIVIDE", "C_HAS_SQRT", "C_HAS_COMPARE", "C_HAS_FIX_TO_FLT", "C_HAS_FLT_TO_FIX"] {
+            let mut spec = p(op);
+            spec.push(("C_HAS_ARESETN", "1"));
+            spec[8] = ("C_THROTTLE_SCHEME", "1");
+            let ip = from_xci(&json_xci("floating_point", "fp_op", &spec, &[]), "op.xci").unwrap();
+            assert!(ip.outputs.contains(&"s_axis_a_tready".to_string()), "{op}: {}", ip.sv);
+            assert!(ip.inputs.contains(&"m_axis_result_tready".to_string()), "{op}: {}", ip.sv);
+            hard_cells(&ip);
+        }
+    }
+
+    /// G188 & G192: dds_compiler, xfft, fir_compiler, cordic, axi_dynclk, and
+    /// clk_wiz speed-grade VCO limits.
+    #[test]
+    fn dsp_and_dynclk_cores_and_vco_limits_work() {
+        let e = from_xci_for_part(&xci(true, "15.000", "40.000"), "v.xci", Some("xc7z020clg484-1")).unwrap_err();
+        assert!(e.contains("G192") && e.contains("1500.00"), "{e}");
+        from_xci_for_part(&xci(true, "15.000", "40.000"), "v.xci", Some("xc7z020clg484-3")).unwrap();
+
+        let dds = from_xci(&json_xci("dds_compiler", "dds_0", &[("C_ACCUMULATOR_WIDTH", "16"), ("C_PHASE_ANGLE_WIDTH", "6"), ("C_OUTPUT_WIDTH", "12"), ("C_HAS_S_CONFIG", "1"), ("C_HAS_M_PHASE", "1"), ("C_M_DATA_TDATA_WIDTH", "32"), ("C_LATENCY", "2")], &[]), "dds.xci").unwrap();
+        hard_cells(&dds);
+        let fft = from_xci(&json_xci("xfft", "fft_0", &[("C_NFFT_MAX", "4"), ("C_INPUT_WIDTH", "16"), ("C_TWIDDLE_WIDTH", "16"), ("C_OUTPUT_WIDTH", "16"), ("C_HAS_ARESETN", "1")], &[]), "fft.xci").unwrap();
+        hard_cells(&fft);
+        let fir = from_xci(&json_xci("fir_compiler", "fir_0", &[("C_NUM_TAPS", "8"), ("C_DATA_WIDTH", "16"), ("C_COEF_WIDTH", "16"), ("C_OUTPUT_WIDTH", "32"), ("C_HAS_ARESETn", "1")], &[]), "fir.xci").unwrap();
+        hard_cells(&fir);
+        let cor = from_xci(&json_xci("cordic", "cor_0", &[("C_CORDIC_FUNCTION", "2"), ("C_INPUT_WIDTH", "16"), ("C_OUTPUT_WIDTH", "16"), ("C_ITERATIONS", "8")], &[]), "cor.xci").unwrap();
+        hard_cells(&cor);
+        let dynclk = from_xci(&json_xci("axi_dynclk", "dynclk_0", &[("C_S00_AXI_ADDR_WIDTH", "5"), ("C_S00_AXI_DATA_WIDTH", "32")], &[]), "dyn.xci").unwrap();
+        assert!(hard_cells(&dynclk).iter().any(|c| c == "MMCME2_BASE"), "{}", dynclk.sv);
     }
 
     /// The files Vivado generated for an IP are known by name and folder:
@@ -572,5 +675,187 @@ mod tests {
                 Err(e) => eprintln!("dump: {e}"),
             }
         }
+    }
+
+    fn sim_for_ip(ip: &Ip) -> helion_sim::Sim {
+        let _g = HARD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        helion_sv::v2::set_hard(false);
+        let mut d = helion_sv::synth_sv_v2(&ip.sv, "ip_sim.sv", Some(&ip.module))
+            .unwrap_or_else(|e| panic!("{e}\n{}", ip.sv))
+            .design;
+        let out_iobs: Vec<(String, String, helion_ir::Spur)> = d
+            .cells
+            .iter()
+            .filter(|c| matches!(c.kind, helion_ir::CellKind::IobOut))
+            .filter_map(|c| {
+                Some((
+                    c.attrs.get("PORT")?.to_string(),
+                    c.attrs.get("BIT")?.to_string(),
+                    c.name,
+                ))
+            })
+            .collect();
+        let mut out_bits: HashMap<String, Vec<(String, helion_ir::Spur)>> = HashMap::new();
+        for (p, b, cname) in out_iobs {
+            out_bits.entry(p).or_default().push((b, cname));
+        }
+        let nets: std::collections::HashSet<String> = d.nets.iter().map(|n| helion_ir::resolve(n.name).to_string()).collect();
+        let mut ports = Vec::new();
+        let orig_ports = std::mem::take(&mut d.ports);
+        for p in orig_ports {
+            let nm = helion_ir::resolve(p.name).to_string();
+            if p.dir == helion_ir::PortDir::Out {
+                if let Some(obs) = out_bits.get(&nm).filter(|v| v.len() > 1) {
+                    let pad_pin = helion_ir::intern("PAD");
+                    for (b, cname) in obs {
+                        for n in &mut d.nets {
+                            n.endpoints.retain(|e| !(e.cell == *cname && e.pin == pad_pin));
+                        }
+                        let bnm = format!("{nm}_{b}");
+                        d.connect(&bnm, helion_ir::resolve(*cname), "PAD");
+                        ports.push(helion_ir::Port { name: helion_ir::intern(&bnm), dir: p.dir, attrs: p.attrs.clone() });
+                    }
+                } else {
+                    ports.push(p);
+                }
+            } else {
+                let bits: Vec<String> = (0..128).map(|i| format!("{nm}_{i}")).filter(|b| nets.contains(b)).collect();
+                if bits.is_empty() {
+                    ports.push(p);
+                } else {
+                    for b in bits {
+                        ports.push(helion_ir::Port { name: helion_ir::intern(&b), dir: p.dir, attrs: p.attrs.clone() });
+                    }
+                }
+            }
+        }
+        d.ports = ports;
+        helion_sim::Sim::new(&d)
+    }
+
+    #[test]
+    fn ip_cores_behavioral_simulation_and_fft_bram() {
+        let drive = |sim: &mut helion_sim::Sim, n: &str, w: u32, v: u64| {
+            if w == 1 {
+                let _ = sim.drive_input(n, (v & 1) == 1);
+            } else {
+                for i in 0..w {
+                    let _ = sim.drive_input(&format!("{n}_{i}"), ((v >> i) & 1) == 1);
+                }
+            }
+        };
+        let get = |sim: &helion_sim::Sim, n: &str, w: u32| -> u64 {
+            if w == 1 {
+                sim.sample(n).unwrap_or(0) & 1
+            } else {
+                (0..w).fold(0u64, |a, i| a | ((sim.sample(&format!("{n}_{i}")).unwrap_or(0) & 1) << i))
+            }
+        };
+        let tick = |sim: &mut helion_sim::Sim, _clk: &str| {
+            sim.step_posedge(10);
+        };
+
+        // 1. xfft: N=8 impulse response ([1,0..0] -> [1,1..1]) + N=1024 uses BRAMs (not >50k FFs).
+        let fft8 = from_xci(&json_xci("xfft", "fft8", &[("C_NFFT_MAX", "3"), ("C_INPUT_WIDTH", "16"), ("C_OUTPUT_WIDTH", "16"), ("C_TWIDDLE_WIDTH", "16"), ("C_HAS_NATURAL_OUTPUT", "1")], &[]), "f8.xci").unwrap();
+        let mut s = sim_for_ip(&fft8);
+        drive(&mut s, "m_axis_data_tready", 1, 1);
+        drive(&mut s, "s_axis_config_tvalid", 1, 1);
+        drive(&mut s, "s_axis_config_tdata", 16, 1);
+        for k in 0..8 {
+            drive(&mut s, "s_axis_data_tvalid", 1, 1);
+            drive(&mut s, "s_axis_data_tlast", 1, u64::from(k == 7));
+            drive(&mut s, "s_axis_data_tdata", 32, if k == 0 { 100 } else { 0 });
+            tick(&mut s, "aclk");
+        }
+        drive(&mut s, "s_axis_data_tvalid", 1, 0);
+        let mut bins = Vec::new();
+        for _ in 0..256 {
+            tick(&mut s, "aclk");
+            if get(&mut s, "m_axis_data_tvalid", 1) == 1 {
+                bins.push((get(&mut s, "m_axis_data_tdata", 32) & 0xFFFF) as i16);
+                if get(&mut s, "m_axis_data_tlast", 1) == 1 { break; }
+            }
+        }
+        assert_eq!(bins, vec![100; 8], "N=8 FFT impulse: {bins:?}");
+
+        let fft1k = from_xci(&json_xci("xfft", "fft1k", &[("C_NFFT_MAX", "10"), ("C_INPUT_WIDTH", "16"), ("C_OUTPUT_WIDTH", "16"), ("C_TWIDDLE_WIDTH", "16")], &[]), "f1k.xci").unwrap();
+        {
+            let _g = HARD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            helion_sv::v2::set_hard(true);
+            helion_sv::v2::dag::set_carry_arith(true);
+            let res = helion_sv::synth_sv_v2(&fft1k.sv, "fft1k.sv", Some("fft1k")).unwrap();
+            assert!(res.ffs < 2000, "N=1024 FFT leaked to {} FFs", res.ffs);
+        }
+        assert!(hard_cells(&fft1k).iter().any(|c| c.starts_with("RAMB")), "{}", fft1k.sv);
+
+        // 2. cordic: Rotate with negative phase & C_SCALE_COMP=1 preserves sign-extension and unit gain.
+        let cord = from_xci(&json_xci("cordic", "c_rot", &[("C_CORDIC_FUNCTION", "2"), ("C_INPUT_WIDTH", "16"), ("C_OUTPUT_WIDTH", "16"), ("C_ITERATIONS", "12"), ("C_SCALE_COMP", "1"), ("C_THROTTLE_SCHEME", "3")], &[]), "c.xci").unwrap();
+        let mut s = sim_for_ip(&cord);
+        let neg_pi_4 = ((-(std::f64::consts::PI / 4.0) * ((1u64 << 14) as f64)).round() as i16) as u16 as u64;
+        drive(&mut s, "s_axis_phase_tvalid", 1, 1);
+        drive(&mut s, "s_axis_phase_tdata", 16, neg_pi_4);
+        for _ in 0..16 { tick(&mut s, "aclk"); }
+        assert_eq!(get(&mut s, "m_axis_dout_tvalid", 1), 1);
+        let out = get(&mut s, "m_axis_dout_tdata", 32);
+        let cos_v = (out & 0xFFFF) as i16;
+        let sin_v = ((out >> 16) & 0xFFFF) as i16;
+        assert!((cos_v - 11585).abs() < 40 && (sin_v + 11585).abs() < 40, "cos={cos_v} sin={sin_v}");
+
+        // 3. floating_point: Div back-to-back blocking tready + FltToFix +2^31 overflow saturation.
+        let fdiv = from_xci(&json_xci("floating_point", "fdiv", &[("C_HAS_DIVIDE", "1"), ("C_A_WIDTH", "32"), ("C_A_FRACTION_WIDTH", "24"), ("C_B_WIDTH", "32"), ("C_B_FRACTION_WIDTH", "24"), ("C_RESULT_WIDTH", "32"), ("C_RESULT_FRACTION_WIDTH", "24"), ("C_LATENCY", "4"), ("C_THROTTLE_SCHEME", "1"), ("C_HAS_ACLKEN", "0"), ("C_HAS_ARESETN", "0")], &[]), "d.xci").unwrap();
+        let mut s = sim_for_ip(&fdiv);
+        drive(&mut s, "m_axis_result_tready", 1, 1);
+        drive(&mut s, "s_axis_a_tvalid", 1, 1);
+        drive(&mut s, "s_axis_b_tvalid", 1, 1);
+        drive(&mut s, "s_axis_a_tdata", 32, 0x40C0_0000); // 6.0
+        drive(&mut s, "s_axis_b_tdata", 32, 0x4000_0000); // 2.0
+        tick(&mut s, "aclk");
+        drive(&mut s, "s_axis_a_tdata", 32, 0x4120_0000); // 10.0 held during completion!
+        drive(&mut s, "s_axis_b_tdata", 32, 0x4000_0000); // 2.0
+        for _ in 0..35 {
+            if get(&mut s, "m_axis_result_tvalid", 1) == 1 { break; }
+            tick(&mut s, "aclk");
+        }
+        assert_eq!(get(&mut s, "m_axis_result_tdata", 32), 0x4040_0000); // 3.0
+        tick(&mut s, "aclk");
+        drive(&mut s, "s_axis_a_tvalid", 1, 0);
+        drive(&mut s, "s_axis_b_tvalid", 1, 0);
+        let mut op2 = None;
+        for _ in 0..40 {
+            if get(&mut s, "m_axis_result_tvalid", 1) == 1 {
+                op2 = Some(get(&mut s, "m_axis_result_tdata", 32));
+                break;
+            }
+            tick(&mut s, "aclk");
+        }
+        assert_eq!(op2, Some(0x40A0_0000), "back-to-back Op 2 (10/2=5.0) dropped!");
+
+        let f2i = from_xci(&json_xci("floating_point", "f2i", &[("C_HAS_FLT_TO_FIX", "1"), ("C_A_WIDTH", "32"), ("C_A_FRACTION_WIDTH", "24"), ("C_RESULT_WIDTH", "32"), ("C_RESULT_FRACTION_WIDTH", "0"), ("C_RESULT_SIGNED", "1"), ("C_LATENCY", "1"), ("C_THROTTLE_SCHEME", "3"), ("C_HAS_ACLKEN", "0"), ("C_HAS_ARESETN", "0")], &[]), "f2i.xci").unwrap();
+        let mut s = sim_for_ip(&f2i);
+        drive(&mut s, "s_axis_a_tvalid", 1, 1);
+        drive(&mut s, "s_axis_a_tdata", 32, 0x4F00_0000); // +2^31
+        tick(&mut s, "aclk");
+        assert_eq!(get(&mut s, "m_axis_result_tdata", 32), 0x7FFF_FFFF);
+
+        // 4. dds_compiler: negative 12-bit sine sign-extends into 16-bit half-word (`0xF...`).
+        let dds = from_xci(&json_xci("dds_compiler", "dds", &[("C_ACCUMULATOR_WIDTH", "8"), ("C_PHASE_ANGLE_WIDTH", "6"), ("C_OUTPUT_WIDTH", "12"), ("C_M_DATA_TDATA_WIDTH", "32"), ("C_PHASE_INCREMENT_VALUE", "11000000"), ("C_LATENCY", "1")], &[]), "dds.xci").unwrap();
+        let mut s = sim_for_ip(&dds);
+        tick(&mut s, "aclk");
+        tick(&mut s, "aclk");
+        let dout = get(&mut s, "m_axis_data_tdata", 32);
+        let sin_hi = (dout >> 16) as u16;
+        assert_eq!(sin_hi >> 12, 0xF, "expected negative sign extension: {sin_hi:#06x}");
+
+        // 5. fir_compiler: C_INTERP_RATE=2 + MSB scaling (`C_OUTPUT_WIDTH=16`).
+        let fir = from_xci(&json_xci("fir_compiler", "fir", &[("C_DATA_WIDTH", "16"), ("C_COEF_WIDTH", "16"), ("C_OUTPUT_WIDTH", "16"), ("C_NUM_TAPS", "4"), ("C_INTERP_RATE", "2"), ("C_FILTER_TYPE", "1"), ("C_COEF_VECTOR", "16384, 16384, 0, 0"), ("C_M_DATA_HAS_TREADY", "1")], &[]), "fir.xci").unwrap();
+        let mut s = sim_for_ip(&fir);
+        drive(&mut s, "m_axis_data_tready", 1, 1);
+        drive(&mut s, "s_axis_data_tvalid", 1, 1);
+        drive(&mut s, "s_axis_data_tdata", 16, 1024);
+        tick(&mut s, "aclk");
+        let y0 = get(&mut s, "m_axis_data_tdata", 16) as i16;
+        tick(&mut s, "aclk");
+        let y1 = get(&mut s, "m_axis_data_tdata", 16) as i16;
+        assert!(y0 > 200 && y1 > 200, "FIR interp=2 scaled outputs: y0={y0}, y1={y1}");
     }
 }

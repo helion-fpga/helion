@@ -47,6 +47,10 @@ pub trait EmitDevice {
     fn pudc_b(&self, _low_v_tiles: &[String], _used: &[(String, String)]) -> Vec<String> {
         Vec::new()
     }
+    /// `HCLK_IOI3` differential I/O features for banks with differential IOBs.
+    fn bank_diff_io(&self, _diff_tiles: &[(String, String)], _non_diff_tiles: &[String]) -> Vec<String> {
+        Vec::new()
+    }
     fn ioi_tile(&self, _iob_tile: &str) -> Option<String> {
         None
     }
@@ -431,6 +435,8 @@ pub fn emit_fasm(routed: &Routed7, device: &dyn EmitDevice) -> Result<Bitstream7
     }
 
     // 5. IOBs.
+    let mut diff_tiles: Vec<(String, String)> = Vec::new();
+    let mut non_diff_tiles: Vec<String> = Vec::new();
     for iob in &placed.iobs {
         let site_rel = device
             .site_rel(&iob.tile, &iob.site)
@@ -440,6 +446,82 @@ pub fn emit_fasm(routed: &Routed7, device: &dyn EmitDevice) -> Result<Bitstream7
             .iter()
             .find(|p| p.name == iob.name)
             .ok_or_else(|| format!("emit: packed IOB {} not found", iob.name))?;
+        if let Some(diff) = packed.diff_pairs.get(&iob.name) {
+            let std_up = p.iostandard.to_ascii_uppercase();
+            if iob.dir == IobDir::In {
+                if !matches!(std_up.as_str(), "LVDS_25" | "TMDS_33" | "DIFF_SSTL135" | "DIFF_SSTL15") {
+                    return Err(format!("emit: unsupported differential input IOSTANDARD `{std_up}` on {}", iob.name));
+                }
+            } else if !matches!(std_up.as_str(), "LVDS_25" | "TMDS_33") {
+                return Err(format!("emit: unsupported differential output IOSTANDARD `{std_up}` on {}", iob.name));
+            }
+            diff_tiles.push((iob.tile.clone(), std_up.clone()));
+            let is_tmds = std_up == "TMDS_33";
+            let in_pfx = if is_tmds { "TMDS_33" } else { "LVDS_25_SSTL135_SSTL15" };
+            let emit_in_diff = |lines: &mut Vec<String>, tile: &str| {
+                lines.push(format!("{tile}.IOB_Y0.{in_pfx}.IN_DIFF"));
+                lines.push(format!("{tile}.IOB_Y0.LVCMOS12_LVCMOS15_LVCMOS18_LVCMOS25_LVCMOS33_LVDS_25_LVTTL_SSTL135_SSTL15_TMDS_33.IN_ONLY"));
+                lines.push(format!("{tile}.IOB_Y1.LVDS_25_SSTL135_SSTL15.IN_DIFF"));
+                lines.push(format!("{tile}.IOB_Y1.LVCMOS12_LVCMOS15_LVCMOS18_LVCMOS25_LVCMOS33_LVDS_25_LVTTL_SSTL135_SSTL15_TMDS_33.IN_ONLY"));
+                if diff.ibuf_low_pwr {
+                    lines.push(format!("{tile}.DIFF.ZIBUF_LOW_PWR"));
+                }
+            };
+            match iob.dir {
+                IobDir::In => {
+                    emit_in_diff(&mut lines, &iob.tile);
+                    let iddr_or_serdes = placed.ioddrs.iter().any(|d| d.is_input && d.site.strip_prefix("ILOGIC_") == iob.site.strip_prefix("IOB_"))
+                        || placed.serdes.iter().any(|s| s.is_input && s.site.strip_prefix("ILOGIC_") == iob.site.strip_prefix("IOB_"));
+                    if let Some(logic_tile) = device.ioi_tile(&iob.tile).filter(|_| !iddr_or_serdes) {
+                        let logic = site_rel.replace("IOB_", "ILOGIC_");
+                        lines.push(format!("{logic_tile}.{logic}.ZINV_D"));
+                    }
+                }
+                IobDir::Out => {
+                    let out_std = if is_tmds { "TMDS_33" } else { "LVDS_25" };
+                    lines.push(format!("{}.{site_rel}.{out_std}.OUT", iob.tile));
+                    lines.push(format!("{}.{site_rel}.{out_std}.DRIVE.I_FIXED", iob.tile));
+                    lines.push(format!("{}.OUT_DIFF", iob.tile));
+                    let oddr_or_serdes = placed.ioddrs.iter().any(|d| !d.is_input && d.site.strip_prefix("OLOGIC_") == iob.site.strip_prefix("IOB_"))
+                        || placed.serdes.iter().any(|s| !s.is_input && s.site.strip_prefix("OLOGIC_") == iob.site.strip_prefix("IOB_"));
+                    if let Some(logic_tile) = device.ioi_tile(&iob.tile).filter(|_| !oddr_or_serdes) {
+                        let logic = site_rel.replace("IOB_", "OLOGIC_");
+                        lines.push(format!("{logic_tile}.{logic}.OQUSED"));
+                        lines.push(format!("{logic_tile}.{logic}.OMUX.D1"));
+                        lines.push(format!("{logic_tile}.{logic}.OSERDES.DATA_RATE_TQ.BUF"));
+                    }
+                    if let Some((t, o)) = packed.iob_tri.get(&iob.name) {
+                        if let Some(logic_tile) = device.ioi_tile(&iob.tile) {
+                            if t.is_some() {
+                                let logic = site_rel.replace("IOB_", "OLOGIC_");
+                                lines.push(format!("{logic_tile}.{logic}.ZINV_T1"));
+                            }
+                            if o.is_some() {
+                                let logic = site_rel.replace("IOB_", "ILOGIC_");
+                                lines.push(format!("{logic_tile}.{logic}.ZINV_D"));
+                            }
+                        }
+                        if o.is_some() {
+                            emit_in_diff(&mut lines, &iob.tile);
+                        }
+                    }
+                }
+            }
+            let pull = packed.iob_pull.get(&iob.name).map(String::as_str).unwrap_or("NONE");
+            let has_in = iob.dir == IobDir::In
+                || packed.iob_tri.get(&iob.name).is_some_and(|(_, o)| o.is_some());
+            let in_term = if diff.diff_term && has_in {
+                "UNTUNED_SPLIT_50"
+            } else {
+                "NONE"
+            };
+            lines.push(format!("{}.{site_rel}.PULLTYPE.{pull}", iob.tile));
+            lines.push(format!("{}.{site_rel}.IN_TERM.{in_term}", iob.tile));
+            lines.push(format!("{}.IOB_Y1.PULLTYPE.{pull}", iob.tile));
+            lines.push(format!("{}.IOB_Y1.IN_TERM.{in_term}", iob.tile));
+            continue;
+        }
+        non_diff_tiles.push(iob.tile.clone());
         match iob.dir {
             IobDir::In => {
                 let prefix = ibuf_in_prefix(&p.iostandard)?;
@@ -491,7 +573,8 @@ pub fn emit_fasm(routed: &Routed7, device: &dyn EmitDevice) -> Result<Bitstream7
                 // Output path: OLOGIC used, D1 mux, single-data-rate
                 // bypass (Vivado ground truth on the LD0 output). An ODDR on
                 // this pad's OLOGIC writes its own lines (section 11).
-                let oddr_here = placed.ioddrs.iter().any(|d| !d.is_input && d.site.strip_prefix("OLOGIC_") == iob.site.strip_prefix("IOB_"));
+                let oddr_here = placed.ioddrs.iter().any(|d| !d.is_input && d.site.strip_prefix("OLOGIC_") == iob.site.strip_prefix("IOB_"))
+                    || placed.serdes.iter().any(|s| !s.is_input && s.site.strip_prefix("OLOGIC_") == iob.site.strip_prefix("IOB_"));
                 if let Some(logic_tile) = device.ioi_tile(&iob.tile).filter(|_| !oddr_here) {
                     let logic = site_rel.replace("IOB_", "OLOGIC_");
                     lines.push(format!("{logic_tile}.{logic}.OQUSED"));
@@ -546,6 +629,9 @@ pub fn emit_fasm(routed: &Routed7, device: &dyn EmitDevice) -> Result<Bitstream7
         lines.extend(device.bank_stepdown(&low_v));
         let used: Vec<(String, String)> = placed.iobs.iter().map(|i| (i.tile.clone(), i.site.clone())).collect();
         lines.extend(device.pudc_b(&low_v, &used));
+    }
+    if !diff_tiles.is_empty() {
+        lines.extend(device.bank_diff_io(&diff_tiles, &non_diff_tiles));
     }
 
     // BUFGCTRLs. Static configuration for an I0 -> O clock buffer (BUFG).
@@ -1013,54 +1099,93 @@ pub fn emit_fasm(routed: &Routed7, device: &dyn EmitDevice) -> Result<Bitstream7
         let Some(pser) = packed.serdes.iter().find(|s| s.name == ser.name) else {
             continue;
         };
-        let y_suffix = if ser.site.ends_with("Y1") || ser.site.ends_with("Y3") {
-            "Y1"
-        } else {
-            "Y0"
+        let xy = ser.site.split_once('_').map(|(_, xy)| xy).unwrap_or("");
+        let pad_rel = placed
+            .iobs
+            .iter()
+            .find(|i| i.site.strip_prefix("IOB_") == Some(xy))
+            .and_then(|i| device.site_rel(&i.tile, &i.site));
+        let y_suffix = match pad_rel.as_deref() {
+            Some("IOB_Y1") => "Y1",
+            Some(_) => "Y0",
+            None => match device.site_rel(&ser.tile, &ser.site).as_deref() {
+                Some(r) if r.ends_with("Y1") => "Y1",
+                Some(r) if r.ends_with("Y0") => "Y0",
+                _ if ser.site.ends_with("Y1") || ser.site.ends_with("Y3") => "Y1",
+                _ => "Y0",
+            },
         };
         if ser.is_input {
             let bel = format!("ILOGIC_{y_suffix}");
             lines.push(format!("{}.{}.IDDR_OR_ISERDES.IN_USE", ser.tile, bel));
             lines.push(format!("{}.{}.ISERDES.IN_USE", ser.tile, bel));
+            if !pser.is_clk_inv {
+                lines.push(format!("{}.{}.IFF.ZINV_C", ser.tile, bel));
+            }
             lines.push(format!(
-                "{}.{}.ISERDES.INTERFACE_TYPE.{}",
-                ser.tile, bel, pser.interface_type
+                "{}.{}.ISERDES.{}.{}.W{}",
+                ser.tile, bel, pser.interface_type, pser.data_rate, pser.data_width
             ));
             lines.push(format!(
-                "{}.{}.ISERDES.DATA_RATE.{}",
-                ser.tile, bel, pser.data_rate
-            ));
-            lines.push(format!(
-                "{}.{}.ISERDES.DATA_WIDTH.W{}",
-                ser.tile, bel, pser.data_width
-            ));
-            lines.push(format!(
-                "{}.{}.ISERDES.SERDES_MODE.{}",
+                "{}.{}.ISERDES.MODE.{}",
                 ser.tile, bel, pser.serdes_mode
             ));
-            lines.push(format!(
-                "{}.{}.IDELAYMUX.{}",
-                ser.tile, bel, pser.iobdelay
-            ));
+            let nce = if pser.ce2_net.is_some() { 2 } else { 1 };
+            lines.push(format!("{}.{}.ISERDES.NUM_CE.N{nce}", ser.tile, bel));
+            if pser.ofb_used {
+                lines.push(format!("{}.{}.ISERDES.OFB_USED", ser.tile, bel));
+            }
         } else {
             let bel = format!("OLOGIC_{y_suffix}");
+            lines.push(format!("{}.{}.OQUSED", ser.tile, bel));
             lines.push(format!("{}.{}.OSERDES.IN_USE", ser.tile, bel));
+            if !pser.is_clk_inv {
+                lines.push(format!("{}.{}.ZINV_CLK", ser.tile, bel));
+            }
+            if pser.is_clkdiv_inv {
+                lines.push(format!("{}.{}.IS_CLKDIV_INVERTED", ser.tile, bel));
+            }
             lines.push(format!(
                 "{}.{}.OSERDES.DATA_RATE_OQ.{}",
                 ser.tile, bel, pser.data_rate
             ));
+            let tq = if matches!(pser.data_rate_tq.as_str(), "SDR" | "DDR" | "BUF") {
+                pser.data_rate_tq.as_str()
+            } else {
+                "BUF"
+            };
             lines.push(format!(
-                "{}.{}.OSERDES.DATA_WIDTH.W{}",
-                ser.tile, bel, pser.data_width
+                "{}.{}.OSERDES.DATA_RATE_TQ.{tq}",
+                ser.tile, bel
             ));
+            let ow_emit = if pser.data_rate == "DDR" && pser.data_width > 8 {
+                8
+            } else {
+                pser.data_width
+            };
             lines.push(format!(
-                "{}.{}.OSERDES.SERDES_MODE.{}",
-                ser.tile, bel, pser.serdes_mode
+                "{}.{}.OSERDES.DATA_WIDTH.{}.W{ow_emit}",
+                ser.tile, bel, pser.data_rate
             ));
-            lines.push(format!(
-                "{}.{}.OSERDES.TRISTATE_WIDTH.W{}",
-                ser.tile, bel, pser.tristate_width
-            ));
+            if pser.serdes_mode == "SLAVE" {
+                lines.push(format!("{}.{}.OSERDES.SERDES_MODE.SLAVE", ser.tile, bel));
+            }
+            if pser.srtype_sync {
+                lines.push(format!("{}.{}.OSERDES.SRTYPE.SYNC", ser.tile, bel));
+                lines.push(format!("{}.{}.OSERDES.TSRTYPE.SYNC", ser.tile, bel));
+            }
+            if pser.init_oq == 0 {
+                lines.push(format!("{}.{}.ZINIT_OQ", ser.tile, bel));
+            }
+            if pser.srval_oq == 0 {
+                lines.push(format!("{}.{}.ZSRVAL_OQ", ser.tile, bel));
+            }
+            if pser.tristate_width == 4 {
+                lines.push(format!(
+                    "{}.{}.OSERDES.TRISTATE_WIDTH.W4",
+                    ser.tile, bel
+                ));
+            }
         }
     }
 
@@ -1229,50 +1354,24 @@ pub fn emit_fasm(routed: &Routed7, device: &dyn EmitDevice) -> Result<Bitstream7
         if let Some(pc) = packed.cfg_prims.iter().find(|x| x.name == cfg.name) {
             match cfg.kind {
                 crate::pack::CfgPrimKind::Bscane2 => {
-                    lines.push(format!(
-                        "{}.BSCAN.JTAG_CHAIN_{}.IN_USE",
-                        cfg.tile, pc.jtag_chain
-                    ));
-                    if pc.disable_jtag {
-                        lines.push(format!("{}.BSCAN.DISABLE_JTAG", cfg.tile));
-                    }
+                    lines.push(format!("{}.BSCAN.JTAG_CHAIN_{}", cfg.tile, pc.jtag_chain));
                 }
                 crate::pack::CfgPrimKind::Icape2 => {
-                    lines.push(format!("{}.ICAP.IN_USE", cfg.tile));
-                    lines.push(format!("{}.ICAP.ICAP_WIDTH.{}", cfg.tile, pc.icap_width));
-                    lines.push(format!(
-                        "{}.ICAP.DEVICE_ID[31:0] = 32'h{:08X}",
-                        cfg.tile, pc.device_id
-                    ));
-                }
-                crate::pack::CfgPrimKind::DnaPort => {
-                    lines.push(format!("{}.DNA_PORT.IN_USE", cfg.tile));
-                    if pc.sim_dna_value != 0 {
-                        lines.push(format!(
-                            "{}.DNA_PORT.SIM_DNA_VALUE[56:0] = 57'h{:015X}",
-                            cfg.tile, pc.sim_dna_value
-                        ));
+                    if matches!(pc.icap_width.as_str(), "X8" | "X16") {
+                        lines.push(format!("{}.ICAP.ICAP_WIDTH_{}", cfg.tile, pc.icap_width));
                     }
                 }
-                crate::pack::CfgPrimKind::FrameEcce2 => {
-                    lines.push(format!("{}.FRAME_ECC.IN_USE", cfg.tile));
-                    lines.push(format!("{}.FRAME_ECC.FARSRC.{}", cfg.tile, pc.farsrc));
-                }
                 crate::pack::CfgPrimKind::Startupe2 => {
-                    lines.push(format!("{}.STARTUP.IN_USE", cfg.tile));
                     if pc.prog_usr {
                         lines.push(format!("{}.STARTUP.PROG_USR", cfg.tile));
                     }
                 }
-                crate::pack::CfgPrimKind::UsrAccesse2 => {
-                    lines.push(format!("{}.USR_ACCESS.IN_USE", cfg.tile));
-                }
-                crate::pack::CfgPrimKind::Capturee2 => {
-                    lines.push(format!("{}.CAPTURE.IN_USE", cfg.tile));
-                    if pc.oneshot {
-                        lines.push(format!("{}.CAPTURE.ONESHOT", cfg.tile));
-                    }
-                }
+                // `DNA_PORT`, `FRAME_ECC`, `USR_ACCESS`, `CAPTURE` have no
+                // X-Ray segbits in 7-series databases (`CFG_CENTER_MID` / `TOP`).
+                crate::pack::CfgPrimKind::DnaPort
+                | crate::pack::CfgPrimKind::FrameEcce2
+                | crate::pack::CfgPrimKind::UsrAccesse2
+                | crate::pack::CfgPrimKind::Capturee2 => {}
             }
         }
     }
@@ -1281,8 +1380,12 @@ pub fn emit_fasm(routed: &Routed7, device: &dyn EmitDevice) -> Result<Bitstream7
     for net in &routed.nets {
         if let RouteKind::Pips(pips) = &net.kind {
             for pip in pips {
-                // The OCLKM -> CLKB default connection has no bits (G172).
-                if !pip.is_pseudo && !crate::device::Device::ioi_oclkm_clkb_pip(&pip.tile, &pip.dst_wire, &pip.src_wire) {
+                // The OCLKM -> CLKB default connection and CFG_CENTER_* internal
+                // routing have no pip bits in prjxray-db (G172).
+                if !pip.is_pseudo
+                    && !pip.tile.starts_with("CFG_CENTER_")
+                    && !crate::device::Device::ioi_oclkm_clkb_pip(&pip.tile, &pip.dst_wire, &pip.src_wire)
+                {
                     lines.push(format!("{}.{}.{}", pip.tile, pip.dst_wire, pip.src_wire));
                 }
             }

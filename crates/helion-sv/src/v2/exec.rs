@@ -319,6 +319,9 @@ impl Elab {
                 }
                 Some(Ty::bits(n as u32 * bt.elem().0.w(), false))
             }
+            other if !matches!(other, Expr::Type(_) | Expr::Pattern(_)) => {
+                self.size(other, sc).ok().map(|(w, s)| Ty::bits(w, s))
+            }
             _ => None,
         })
     }
@@ -587,6 +590,11 @@ impl Elab {
                     let sh = if tw < n { self.dag.zext(sh, n) } else { sh };
                     V { n: self.dag.slice(sh, 0, n), ty: Ty::bits(n, false) }
                 }
+            }
+            other if !matches!(other, Expr::Type(_) | Expr::Pattern(_)) => {
+                let (w, s) = self.size(other, sc)?;
+                let n = self.eval(other, w, s, sc, env)?;
+                V { n, ty: Ty::bits(w, s) }
             }
             _ => return Ok(None),
         }))
@@ -1984,27 +1992,51 @@ impl Elab {
 
     #[allow(clippy::too_many_arguments)]
     fn run_loop(&mut self, cond: Option<&Expr>, step: &[Stmt], body: &Stmt, count: Option<i64>, sc: usize, env: &mut Env, line: u32) -> R<()> {
+        let mut bound = count;
+        let mut guard_mode = false;
         let mut iters: i64 = 0;
         loop {
             self.line = line;
-            if let Some(n) = count {
+            if let Some(n) = bound {
                 if iters >= n {
                     break;
                 }
             }
+            let mut runtime_cond: Option<N> = None;
             if let Some(c) = cond {
                 let cv = self.eval_self(c, sc, env)?;
                 let t = self.truth(cv.n);
                 match self.dag.as_const(t).map(|k| k[0]) {
                     Some(true) => {}
                     Some(false) => break,
-                    None => return self.err("the loop condition is not constant, so the loop cannot be unrolled"),
+                    None => {
+                        if !guard_mode {
+                            if let Some(b) = self.bounded_while_iters(c, step, body, sc, env) {
+                                bound = Some(bound.map_or(b, |n| n.min(b)));
+                                guard_mode = true;
+                            } else {
+                                return self.err("the loop condition is not constant, so the loop cannot be unrolled");
+                            }
+                        }
+                        if iters >= bound.unwrap_or(0) {
+                            break;
+                        }
+                        runtime_cond = Some(t);
+                    }
                 }
             }
-            self.exec(body, sc, env)?;
-            env.cont = None;
-            if self.is_dead(env) {
-                break;
+            if let Some(t) = runtime_cond {
+                let mut hit = env.clone();
+                let miss = env.clone();
+                self.exec(body, sc, &mut hit)?;
+                hit.cont = None;
+                self.merge(t, hit, miss, env);
+            } else {
+                self.exec(body, sc, env)?;
+                env.cont = None;
+                if self.is_dead(env) {
+                    break;
+                }
             }
             // The step runs unconditionally: after a `return` or `break`
             // under a condition, the loop is still unrolled to its bound
@@ -2024,6 +2056,81 @@ impl Elab {
         }
         env.brk = None;
         Ok(())
+    }
+
+    /// Detect a statically bounded iteration count for a `while`/`for` loop
+    /// whose condition mixes a symbolic predicate with a constant-bounded counter
+    /// (e.g. `while (!found && i < 24) begin ... i = i + 1; end`).
+    fn bounded_while_iters(&mut self, cond: &Expr, step: &[Stmt], body: &Stmt, sc: usize, env: &Env) -> Option<i64> {
+        let mut conj = Vec::new();
+        fn collect_and<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) {
+            match e {
+                Expr::Binary("&&", a, b) => {
+                    collect_and(a, out);
+                    collect_and(b, out);
+                }
+                other => out.push(other),
+            }
+        }
+        collect_and(cond, &mut conj);
+
+        // Extract constant counter step inside `step` or trailing `body` assignments.
+        let mut stmts: Vec<&Stmt> = step.iter().collect();
+        if let Stmt::Block { stmts: items, .. } = body {
+            stmts.extend(items.iter());
+        }
+        for c in conj {
+            let Expr::Binary(op, l, r) = c else { continue };
+            let (id_name, limit_expr, swapped) = match (l.as_ref(), r.as_ref()) {
+                (Expr::Id(p), _) if p.len() == 1 => (&p[0], r.as_ref(), false),
+                (_, Expr::Id(p)) if p.len() == 1 => (&p[0], l.as_ref(), true),
+                _ => continue,
+            };
+            let Sym::Var(vid) = self.lookup_path(sc, std::slice::from_ref(id_name)).ok()? else { continue };
+            let cur_n = env.var.get(&vid).copied()?;
+            let init_val = self.const_of(cur_n, self.vars[vid as usize].ty.signed())?;
+            let lim_val = self.const_int(limit_expr, sc).ok()?;
+            // Look for `v = v + k` or `v = v - k` in body/step.
+            let mut delta: Option<i64> = None;
+            for st in &stmts {
+                if let Stmt::Assign { lhs: Expr::Id(p), rhs, nonblocking: false, .. } = st {
+                    if p.len() == 1 && &p[0] == id_name {
+                        if let Expr::Binary(aop @ ("+" | "-"), al, ar) = rhs {
+                            if let Expr::Id(ap) = al.as_ref() {
+                                if ap.len() == 1 && &ap[0] == id_name {
+                                    if let Ok(k) = self.const_int(ar, sc) {
+                                        delta = Some(if *aop == "+" { k } else { -k });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let d = delta.filter(|&x| x != 0)?;
+            let eff_op = if !swapped {
+                *op
+            } else {
+                match *op {
+                    "<" => ">",
+                    "<=" => ">=",
+                    ">" => "<",
+                    ">=" => "<=",
+                    other => other,
+                }
+            };
+            let n = match (eff_op, d > 0) {
+                ("<", true) if lim_val >= init_val => (lim_val - init_val + d - 1) / d,
+                ("<=", true) if lim_val >= init_val => (lim_val - init_val + d) / d,
+                (">", false) if init_val >= lim_val => (init_val - lim_val + (-d) - 1) / (-d),
+                (">=", false) if init_val >= lim_val => (init_val - lim_val + (-d)) / (-d),
+                _ => 0,
+            };
+            if (1..=4096).contains(&n) {
+                return Some(n);
+            }
+        }
+        None
     }
 
     // ------------------------------------------------------------ processes

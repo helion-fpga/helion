@@ -914,16 +914,18 @@ impl Elab {
 
     pub fn prefix_ty(&mut self, p: &Name, line: Line) -> R<Ty> {
         match p {
-            Name::Id(x, _) => {
-                if let Some(Sym::Ty(t)) = self.lookup(x) {
-                    return Ok(t.clone());
-                }
-            }
-            Name::Sel(q, f) if self.is_pkg_prefix(q) => {
-                if let Some(Sym::Ty(t)) = self.lookup(f) {
-                    return Ok(t.clone());
-                }
-            }
+            Name::Id(x, _) => match self.lookup(x) {
+                Some(Sym::Ty(t)) => return Ok(t.clone()),
+                Some(Sym::Sig(sr)) => return Ok(sr.ty.clone()),
+                Some(Sym::Var(_, t)) => return Ok(t.clone()),
+                Some(Sym::Val(v)) => return Ok(v.ty()),
+                _ => {}
+            },
+            Name::Sel(q, f) if self.is_pkg_prefix(q) => match self.lookup(f) {
+                Some(Sym::Ty(t)) => return Ok(t.clone()),
+                Some(Sym::Val(v)) => return Ok(v.ty()),
+                _ => {}
+            },
             Name::Attr(_, a, _) if matches!(a.as_str(), "subtype" | "base" | "element") => {
                 return self.resolve_mark(p, line);
             }
@@ -943,7 +945,22 @@ impl Elab {
     fn attr(&mut self, p: &Name, a: &str, arg: Option<&Expr>, line: Line) -> R<Val> {
         match a {
             "length" | "high" | "low" | "left" | "right" | "ascending" => {
-                let t = self.prefix_ty(p, line)?;
+                let mut t = self.prefix_ty(p, line)?;
+                if let Some(dim_e) = arg {
+                    let dv = self.eval_static(dim_e, None, line)?;
+                    let dim = self
+                        .val_to_int(&dv)
+                        .ok_or_else(|| format!("line {line}: '{a} dimension is not static"))?;
+                    if dim < 1 {
+                        return err(line, format!("'{a} dimension {dim} must be >= 1"));
+                    }
+                    for _ in 1..dim {
+                        t = match t {
+                            Ty::Arr(at) => at.elem.clone(),
+                            _ => return err(line, format!("'{a}({dim}) on non-array type {}", t.name())),
+                        };
+                    }
+                }
                 let (r, it) = match &t {
                     Ty::Arr(at) => (
                         at.idx.ok_or_else(|| {
@@ -2944,6 +2961,10 @@ impl Elab {
         let lo = kl.min(kh);
         let (tlo, thi) = match iv.ty() {
             Ty::Int { lo, hi } => (lo, hi),
+            Ty::Arr(a) if matches!(a.elem, Ty::Logic) && a.idx.is_some() => {
+                let w = a.idx.unwrap().len().min(10);
+                (0, (1i64 << w) - 1)
+            }
             _ => return Ok(None),
         };
         let mut cands = Vec::new();

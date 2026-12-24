@@ -1152,6 +1152,21 @@ impl<'a> DeviceQuery for XDevice<'a> {
             .map(|(tile, site)| (tile, site))
     }
 
+    fn iob_site_rel(&self, tile: &str, site: &str) -> Option<String> {
+        crate::emit::EmitDevice::site_rel(self, tile, site)
+    }
+
+    fn sibling_io_site(&self, tile: &str, site: &str, prefix: &str) -> Option<(String, String)> {
+        let ti = self.tile_idx(tile)?;
+        let t = self.device.tile(ti)?;
+        for s in &t.sites {
+            if s.name.starts_with(prefix) && s.name != site {
+                return Some((tile.to_string(), s.name.clone()));
+            }
+        }
+        None
+    }
+
     fn bufg_site(&self) -> Option<(String, String)> {
         self.device.bufg_sites().into_iter().next()
     }
@@ -1451,6 +1466,7 @@ impl<'a> RouteQuery for XDevice<'a> {
         self.device
             .pips_from(idx, wire)
             .iter()
+            .filter(|p| p.usable)
             .filter_map(|p| {
                 let dst = wires.get(p.dst as usize)?.clone();
                 let src = wires.get(p.src as usize)?.clone();
@@ -2213,6 +2229,63 @@ impl<'a> EmitDevice for XDevice<'a> {
                             }
                         }
                     }
+                }
+            }
+        }
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    fn bank_diff_io(&self, diff_tiles: &[(String, String)], non_diff_tiles: &[String]) -> Vec<String> {
+        let pins: Vec<&crate::db::parse::PackagePin> = self.device.package_pins().collect();
+        let mut by_bank: HashMap<String, (HashSet<String>, Vec<String>)> = HashMap::new();
+        for (t, std) in diff_tiles {
+            if let Some(p) = pins.iter().find(|p| &p.tile == t) {
+                let entry = by_bank.entry(p.bank.clone()).or_default();
+                entry.0.insert(std.to_ascii_uppercase());
+                entry.1.push(t.clone());
+            }
+        }
+        let non_diff_banks: HashSet<String> = non_diff_tiles
+            .iter()
+            .filter_map(|t| pins.iter().find(|p| &p.tile == t).map(|p| p.bank.clone()))
+            .collect();
+        let mut out = Vec::new();
+        for (bank, (stds, _)) in by_bank {
+            let mut ys = Vec::new();
+            let mut xs = Vec::new();
+            for p in pins.iter().filter(|p| p.bank == bank) {
+                if let Some(t) = self.tile_idx(&p.tile).and_then(|i| self.device.tile(i)) {
+                    ys.push(t.grid_y);
+                    xs.push(t.grid_x);
+                }
+            }
+            let (Some(&y0), Some(&y1)) = (ys.iter().min(), ys.iter().max()) else { continue };
+            let x = xs.first().copied().unwrap_or(0);
+            let mut best: Option<(i32, String)> = None;
+            for ti in 0..self.device.tile_count() {
+                if self.device.tile_type_name(ti) != Some("HCLK_IOI3") {
+                    continue;
+                }
+                let Some(t) = self.device.tile(ti) else { continue };
+                if t.grid_y < y0 || t.grid_y > y1 {
+                    continue;
+                }
+                let dx = (t.grid_x - x).abs();
+                if best.as_ref().map(|(b, _)| dx < *b).unwrap_or(true) {
+                    best = Some((dx, t.name.clone()));
+                }
+            }
+            if let Some((_, h)) = best {
+                if stds.iter().any(|s| s == "LVDS_25") {
+                    out.push(format!("{h}.LVDS_25_IN_USE"));
+                }
+                if stds.iter().any(|s| s == "TMDS_33") {
+                    out.push(format!("{h}.TMDS_33_IN_USE"));
+                }
+                if !non_diff_banks.contains(&bank) {
+                    out.push(format!("{h}.ONLY_DIFF_IN_USE"));
                 }
             }
         }
