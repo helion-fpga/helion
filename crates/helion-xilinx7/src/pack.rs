@@ -3736,6 +3736,208 @@ fn lut62_try_pair(a: &PackedLut, b: &PackedLut) -> Option<(u64, [Option<String>;
     Some((((a32 as u64) << 32) | b32 as u64, ins))
 }
 
+/// Every net read by a non-FF sink pin (or a non-D pin of an FF). Any
+/// `paired_o5` net in this set cannot remain internal to a slice (`O5 -> x5FF`)
+/// and must exit via `xMUX`.
+pub(crate) fn non_ff_input_nets(packed: &Packed7) -> HashSet<&str> {
+    let mut readers: HashSet<&str> = HashSet::new();
+    for l in &packed.luts {
+        readers.extend(l.input_nets.iter().flatten().map(|s| s.as_str()));
+    }
+    for c in &packed.carries {
+        readers.extend(c.s_nets.iter().flatten().map(|s| s.as_str()));
+        readers.extend(c.di_nets.iter().flatten().map(|s| s.as_str()));
+        readers.insert(c.ci_net.as_str());
+        readers.extend(c.cyinit_net.iter().map(|s| s.as_str()));
+    }
+    for m in &packed.muxfs {
+        readers.extend([m.i0_net.as_str(), m.i1_net.as_str(), m.s_net.as_str()]);
+    }
+    for i in &packed.iobs {
+        if i.dir == IobDir::Out {
+            readers.insert(i.net.as_str());
+        }
+    }
+    for (t_net, _) in packed.iob_tri.values() {
+        readers.extend(t_net.iter().map(|s| s.as_str()));
+    }
+    for b in &packed.bufgs {
+        readers.insert(b.in_net.as_str());
+        readers.extend(
+            [
+                &b.in1_net,
+                &b.ce0_net,
+                &b.ce1_net,
+                &b.s0_net,
+                &b.s1_net,
+                &b.ignore0_net,
+                &b.ignore1_net,
+                &b.clr_net,
+            ]
+            .into_iter()
+            .flatten()
+            .map(|s| s.as_str()),
+        );
+    }
+    for r in &packed.lutrams {
+        readers.insert(r.clk.as_str());
+        readers.extend(r.ins.iter().map(|x| x.1.as_str()));
+    }
+    for s in &packed.srls {
+        readers.insert(s.clk_net.as_str());
+        readers.insert(s.d_net.as_str());
+        readers.extend(s.ce_net.iter().map(|x| x.as_str()));
+        readers.extend(s.addr_nets.iter().flatten().map(|x| x.as_str()));
+    }
+    for b in &packed.brams {
+        for (_, n, is_out) in &b.pins {
+            if !*is_out {
+                readers.insert(n.as_str());
+            }
+        }
+        readers.extend(b.wea_nets.iter().map(|s| s.as_str()));
+        readers.extend(b.web_nets.iter().map(|s| s.as_str()));
+        readers.extend(
+            [&b.clka_net, &b.clkb_net, &b.cascade_in_a, &b.cascade_in_b]
+                .into_iter()
+                .flatten()
+                .map(|s| s.as_str()),
+        );
+    }
+    for d in &packed.dsps {
+        for (_, n, is_out) in &d.pins {
+            if !*is_out {
+                readers.insert(n.as_str());
+            }
+        }
+        readers.extend(
+            [
+                &d.clk_net,
+                &d.pcin_net,
+                &d.acin_net,
+                &d.bcin_net,
+                &d.carrycascin_net,
+            ]
+            .into_iter()
+            .flatten()
+            .map(|s| s.as_str()),
+        );
+    }
+    for c in &packed.cmts {
+        readers.extend(
+            [
+                &c.clkin1_net,
+                &c.clkin2_net,
+                &c.clkfbin_net,
+                &c.rst_net,
+                &c.pwrdwn_net,
+            ]
+            .into_iter()
+            .flatten()
+            .map(|s| s.as_str()),
+        );
+    }
+    for d in &packed.ioddrs {
+        readers.insert(d.c_net.as_str());
+        readers.extend(
+            [&d.ce_net, &d.sr_net, &d.d_net, &d.d1_net, &d.d2_net]
+                .into_iter()
+                .flatten()
+                .map(|s| s.as_str()),
+        );
+    }
+    for s in &packed.serdes {
+        readers.insert(s.clk_net.as_str());
+        readers.insert(s.clkdiv_net.as_str());
+        readers.extend(
+            [&s.rst_net, &s.shiftin1_net, &s.shiftin2_net]
+                .into_iter()
+                .flatten()
+                .map(|x| x.as_str()),
+        );
+        if s.is_input {
+            readers.extend(s.serial_net.iter().map(|x| x.as_str()));
+        } else {
+            readers.extend(s.parallel_nets.iter().flatten().map(|x| x.as_str()));
+        }
+    }
+    for d in &packed.iodelays {
+        readers.extend(
+            [
+                &d.c_net,
+                &d.rst_net,
+                &d.ce_net,
+                &d.inc_net,
+                &d.ld_net,
+                &d.data_in_net,
+            ]
+            .into_iter()
+            .flatten()
+            .map(|s| s.as_str()),
+        );
+        readers.extend(d.cntvaluein_nets.iter().flatten().map(|s| s.as_str()));
+    }
+    for g in &packed.gtp_channels {
+        readers.extend(
+            [
+                &g.pll0clk_net,
+                &g.pll0refclk_net,
+                &g.pll1clk_net,
+                &g.pll1refclk_net,
+                &g.rxusrclk_net,
+                &g.txusrclk_net,
+                &g.gtprxp_net,
+            ]
+            .into_iter()
+            .flatten()
+            .map(|s| s.as_str()),
+        );
+    }
+    for g in &packed.gtp_commons {
+        readers.extend(
+            [&g.gtrefclk0_net, &g.gtrefclk1_net]
+                .into_iter()
+                .flatten()
+                .map(|s| s.as_str()),
+        );
+    }
+    for i in &packed.ibufds_gte2s {
+        readers.extend([&i.i_net, &i.ib_net, &i.ceb_net].into_iter().flatten().map(|s| s.as_str()));
+    }
+    for p in &packed.pcies {
+        readers.extend(
+            [&p.userclk1_net, &p.userclk2_net, &p.pipeclk_net]
+                .into_iter()
+                .flatten()
+                .map(|s| s.as_str()),
+        );
+    }
+    for x in &packed.xadcs {
+        readers.extend(
+            [&x.dclk_net, &x.den_net, &x.dwe_net, &x.vp_net, &x.vn_net]
+                .into_iter()
+                .flatten()
+                .map(|s| s.as_str()),
+        );
+    }
+    for c in &packed.cfg_prims {
+        readers.extend(c.clk_net.iter().map(|s| s.as_str()));
+    }
+    for p in &packed.ps7s {
+        for (_, n, is_out) in &p.pins {
+            if !*is_out {
+                readers.insert(n.as_str());
+            }
+        }
+    }
+    for f in &packed.ffs {
+        readers.insert(f.clk_net.as_str());
+        readers.extend(f.ce_net.iter().map(|s| s.as_str()));
+        readers.extend(f.sr_net.iter().map(|s| s.as_str()));
+    }
+    readers
+}
+
 /// Pair LUTs into LUT6_2 sites (on by default, HELION_PACK_LUT62=0
 /// turns it off). Greedy and deterministic: O5 candidates hardest first
 /// (most distinct inputs, then lowest index); each takes the
@@ -3808,46 +4010,7 @@ fn pair_lut62(packed: &mut Packed7) {
         for (fi, f) in packed.ffs.iter().enumerate() {
             ff_by_d.entry(f.d_net.as_str()).or_default().push(fi);
         }
-        let mut non_ff_readers: HashSet<&str> = HashSet::new();
-        for l in &packed.luts {
-            non_ff_readers.extend(l.input_nets.iter().flatten().map(|s| s.as_str()));
-        }
-        for c in &packed.carries {
-            non_ff_readers.extend(c.s_nets.iter().flatten().map(|s| s.as_str()));
-            non_ff_readers.extend(c.di_nets.iter().flatten().map(|s| s.as_str()));
-            non_ff_readers.insert(c.ci_net.as_str());
-            non_ff_readers.extend(c.cyinit_net.iter().map(|s| s.as_str()));
-        }
-        for m in &packed.muxfs {
-            non_ff_readers.extend([m.i0_net.as_str(), m.i1_net.as_str(), m.s_net.as_str()]);
-        }
-        for i in &packed.iobs {
-            if i.dir == IobDir::Out {
-                non_ff_readers.insert(i.net.as_str());
-            }
-        }
-        for b in &packed.bufgs {
-            non_ff_readers.insert(b.in_net.as_str());
-            non_ff_readers.extend(b.in1_net.iter().map(|s| s.as_str()));
-        }
-        for r in &packed.lutrams {
-            non_ff_readers.extend(r.ins.iter().map(|x| x.1.as_str()));
-        }
-        for s in &packed.srls {
-            non_ff_readers.insert(s.d_net.as_str());
-            non_ff_readers.extend(s.ce_net.iter().map(|x| x.as_str()));
-            non_ff_readers.extend(s.addr_nets.iter().flatten().map(|x| x.as_str()));
-        }
-        for (p, n, is_out) in packed.brams.iter().flat_map(|b| &b.pins).chain(packed.dsps.iter().flat_map(|d| &d.pins)) {
-            let _ = p;
-            if !*is_out {
-                non_ff_readers.insert(n.as_str());
-            }
-        }
-        for f in &packed.ffs {
-            non_ff_readers.extend(f.ce_net.iter().map(|s| s.as_str()));
-            non_ff_readers.extend(f.sr_net.iter().map(|s| s.as_str()));
-        }
+        let non_ff_readers = non_ff_input_nets(packed);
         packed
             .luts
             .iter()

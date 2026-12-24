@@ -1328,6 +1328,7 @@ fn place_hinted(
         ff5: [Option<usize>; 4],
         byp: [bool; 4],
         xmux: [bool; 4],
+        reserved_ff5: [bool; 4],
         ctrl: Option<CtrlSet>,
         lutram_ctrl: Option<(String, Option<String>)>,
         is_carry: bool,
@@ -1416,46 +1417,10 @@ fn place_hinted(
     }
     // Check which `paired_o5` nets have readers other than a single FF (so O5
     // must leave the slice via xMUX rather than staying internal to x5FF/xFF).
-    let mut non_ff_o5_readers: HashSet<&str> = HashSet::new();
-    for l in &packed.luts {
-        non_ff_o5_readers.extend(l.input_nets.iter().flatten().map(|s| s.as_str()));
-    }
-    for c in &packed.carries {
-        non_ff_o5_readers.extend(c.s_nets.iter().flatten().map(|s| s.as_str()));
-        non_ff_o5_readers.extend(c.di_nets.iter().flatten().map(|s| s.as_str()));
-        non_ff_o5_readers.insert(c.ci_net.as_str());
-        non_ff_o5_readers.extend(c.cyinit_net.iter().map(|s| s.as_str()));
-    }
-    for m in &packed.muxfs {
-        non_ff_o5_readers.extend([m.i0_net.as_str(), m.i1_net.as_str(), m.s_net.as_str()]);
-    }
-    for i in &packed.iobs {
-        if i.dir == IobDir::Out {
-            non_ff_o5_readers.insert(i.net.as_str());
-        }
-    }
-    for b in &packed.bufgs {
-        non_ff_o5_readers.insert(b.in_net.as_str());
-        non_ff_o5_readers.extend(b.in1_net.iter().map(|s| s.as_str()));
-    }
-    for r in &packed.lutrams {
-        non_ff_o5_readers.extend(r.ins.iter().map(|x| x.1.as_str()));
-    }
-    for s in &packed.srls {
-        non_ff_o5_readers.insert(s.d_net.as_str());
-        non_ff_o5_readers.extend(s.ce_net.iter().map(|x| x.as_str()));
-        non_ff_o5_readers.extend(s.addr_nets.iter().flatten().map(|x| x.as_str()));
-    }
-    for (_, n, is_out) in packed.brams.iter().flat_map(|b| &b.pins).chain(packed.dsps.iter().flat_map(|d| &d.pins)) {
-        if !*is_out {
-            non_ff_o5_readers.insert(n.as_str());
-        }
-    }
+    let non_ff_o5_readers = crate::pack::non_ff_input_nets(packed);
     let mut ff_d_counts: HashMap<&str, usize> = HashMap::new();
     for f in &packed.ffs {
         *ff_d_counts.entry(f.d_net.as_str()).or_default() += 1;
-        non_ff_o5_readers.extend(f.ce_net.iter().map(|s| s.as_str()));
-        non_ff_o5_readers.extend(f.sr_net.iter().map(|s| s.as_str()));
     }
     let o5_leaves_slice = |o5: &str| -> bool {
         non_ff_o5_readers.contains(o5) || ff_d_counts.get(o5).copied().unwrap_or(0) != 1
@@ -1499,6 +1464,10 @@ fn place_hinted(
         if let Some(&o5) = paired_o5_map.get(lut.name.as_str()) {
             if !o5_leaves_slice(o5) {
                 if let Some(k) = BEL_LETTERS.iter().position(|&c| lut.bel.starts_with(c)) {
+                    if let Some(e) = occ.get_mut(&lut.site) {
+                        e.xmux[k] = true;
+                        e.reserved_ff5[k] = true;
+                    }
                     lut62_o5_at.insert(o5.to_string(), (lut.tile.clone(), lut.site.clone(), k));
                 }
             }
@@ -1656,9 +1625,10 @@ fn place_hinted(
         if !ctrl.latch {
             if let Some((tile, site, k)) = lut62_o5_at.get(&ff.d_net).cloned() {
                 if let Some(e) = occ.get_mut(&site) {
-                    if !e.is_srl && ctrl_fits(e, &ctrl) && e.ff5[k].is_none() && !e.xmux[k] {
+                    if !e.is_srl && ctrl_fits(e, &ctrl) && e.ff5[k].is_none() && (e.reserved_ff5[k] || !e.xmux[k]) {
                         e.ctrl = Some(ctrl.clone());
                         e.xmux[k] = true;
+                        e.reserved_ff5[k] = false;
                         let ff_idx = placed_ffs_buf.len();
                         e.ff5[k] = Some(ff_idx);
                         sync_site(&site, e, &mut open_ff_sites, &mut open_lut_sites, &mut promo_sites, &mut carry_open_sites, &ff_uses_bypass);
@@ -1724,7 +1694,9 @@ fn place_hinted(
                     e.xmux[k] = true;
                 }
                 if let Some(&o5) = paired_o5_map.get(lut.name.as_str()) {
-                    if !o5_leaves_slice(o5) {
+                    if !o5_leaves_slice(o5) && lut_by_output.contains_key(ff.d_net.as_str()) {
+                        e.xmux[k] = true;
+                        e.reserved_ff5[k] = true;
                         lut62_o5_at.insert(o5.to_string(), (tile.clone(), site.clone(), k));
                     }
                 }
@@ -1742,6 +1714,7 @@ fn place_hinted(
             let ff_idx = placed_ffs_buf.len();
             if is_5ff {
                 e.ff5[k] = Some(ff_idx);
+                e.xmux[k] = true;
             } else {
                 e.ff[k] = Some(ff_idx);
             }
@@ -1801,7 +1774,9 @@ fn place_hinted(
                 e.xmux[k] = true;
             }
             if let Some(&o5) = paired_o5_map.get(lut.name.as_str()) {
-                if !o5_leaves_slice(o5) {
+                if !o5_leaves_slice(o5) && lut_by_output.contains_key(ff.d_net.as_str()) {
+                    e.xmux[k] = true;
+                    e.reserved_ff5[k] = true;
                     lut62_o5_at.insert(o5.to_string(), (tile.clone(), site.clone(), k));
                 }
             }
@@ -1890,18 +1865,21 @@ fn place_hinted(
                 })
             });
             if let Some((tile, site, k, old_idx)) = candidate {
-                let old_d = packed.ffs[placed_ff_packed_idx[old_idx]].d_net.clone();
+                let old_packed_idx = placed_ff_packed_idx[old_idx];
+                let old_d = out.packed.ffs[old_packed_idx].d_net.clone();
                 let thru_name = format!("__ff_thru_{}", extra_luts.len());
+                let thru_net = format!("__ff_thru_net_{}", extra_luts.len());
                 // 1-input identity on I5 (A6, 22 ps): 0xFFFF_FFFF_0000_0000.
                 let init = 0xFFFF_FFFF_0000_0000u64;
                 let mut input_nets: [Option<String>; 6] = Default::default();
-                input_nets[5] = Some(old_d.clone());
+                input_nets[5] = Some(old_d);
                 extra_luts.push(crate::pack::PackedLut {
                     name: thru_name.clone(),
                     init,
                     input_nets,
-                    output_net: old_d,
+                    output_net: thru_net.clone(),
                 });
+                out.packed.ffs[old_packed_idx].d_net = thru_net;
                 out.luts.push(PlacedLut {
                     name: thru_name,
                     init,
@@ -1928,6 +1906,7 @@ fn place_hinted(
             e.ff[k] = Some(ff_idx);
         } else {
             e.ff5[k] = Some(ff_idx);
+            e.xmux[k] = true;
         }
         sync_site(&site, e, &mut open_ff_sites, &mut open_lut_sites, &mut promo_sites, &mut carry_open_sites, &ff_uses_bypass);
         placed_ffs_buf.push(PlacedFf {
@@ -2365,6 +2344,20 @@ pub fn replicate_spatial_fanout(out: &mut Placed7, device: &dyn DeviceQuery) -> 
     for f in &out.packed.ffs {
         blocked_nets.insert(f.clk_net.clone());
     }
+    for s in &out.packed.srls {
+        blocked_nets.insert(s.clk_net.clone());
+        if let Some(ce) = &s.ce_net {
+            blocked_nets.insert(ce.clone());
+        }
+    }
+    for r in &out.packed.lutrams {
+        blocked_nets.insert(r.clk.clone());
+        for (pin, n, _) in &r.ins {
+            if matches!(pin.as_str(), "CE" | "WE") {
+                blocked_nets.insert(n.clone());
+            }
+        }
+    }
     for (_, o5) in crate::pack::paired_o5(&out.packed) {
         blocked_nets.insert(o5.to_string());
     }
@@ -2452,32 +2445,71 @@ pub fn replicate_spatial_fanout(out: &mut Placed7, device: &dyn DeviceQuery) -> 
         FfSr(usize),
         MuxfS(usize),
     }
-    let mut sinks_of: HashMap<String, Vec<(SinkRef, i32, i32)>> = HashMap::new();
+    // Group sinks per slice (`site`) so co-sited FFs (sharing slice CE/SR
+    // control pins) can never be split onto separate replicated copies.
+    let mut sinks_by_site: HashMap<String, HashMap<String, (Vec<SinkRef>, i32, i32)>> = HashMap::new();
     for (li, l) in out.packed.luts.iter().enumerate() {
         let Some(&pi) = lut_p_idx.get(l.name.as_str()) else { continue };
         let Some((x, y)) = xy_of(&out.luts[pi].tile) else { continue };
+        let site = &out.luts[pi].site;
         for (k, inn) in l.input_nets.iter().enumerate() {
             if let Some(n) = inn {
-                sinks_of.entry(n.clone()).or_default().push((SinkRef::Lut(li, k), x, y));
+                let entry = sinks_by_site
+                    .entry(n.clone())
+                    .or_default()
+                    .entry(site.clone())
+                    .or_insert_with(|| (Vec::new(), x, y));
+                entry.0.push(SinkRef::Lut(li, k));
             }
         }
     }
     for (fi, f) in out.packed.ffs.iter().enumerate() {
         let Some(&pi) = ff_p_idx.get(f.name.as_str()) else { continue };
         let Some((x, y)) = xy_of(&out.ffs[pi].tile) else { continue };
-        sinks_of.entry(f.d_net.clone()).or_default().push((SinkRef::FfD(fi), x, y));
+        let site = &out.ffs[pi].site;
+        {
+            let entry = sinks_by_site
+                .entry(f.d_net.clone())
+                .or_default()
+                .entry(site.clone())
+                .or_insert_with(|| (Vec::new(), x, y));
+            entry.0.push(SinkRef::FfD(fi));
+        }
         if let Some(ce) = &f.ce_net {
-            sinks_of.entry(ce.clone()).or_default().push((SinkRef::FfCe(fi), x, y));
+            let entry = sinks_by_site
+                .entry(ce.clone())
+                .or_default()
+                .entry(site.clone())
+                .or_insert_with(|| (Vec::new(), x, y));
+            entry.0.push(SinkRef::FfCe(fi));
         }
         if let Some(sr) = &f.sr_net {
-            sinks_of.entry(sr.clone()).or_default().push((SinkRef::FfSr(fi), x, y));
+            let entry = sinks_by_site
+                .entry(sr.clone())
+                .or_default()
+                .entry(site.clone())
+                .or_insert_with(|| (Vec::new(), x, y));
+            entry.0.push(SinkRef::FfSr(fi));
         }
     }
     let muxf_p_idx: HashMap<&str, usize> = out.muxfs.iter().enumerate().map(|(i, m)| (m.name.as_str(), i)).collect();
     for (mi, m) in out.packed.muxfs.iter().enumerate() {
         let Some(&pi) = muxf_p_idx.get(m.name.as_str()) else { continue };
         let Some((x, y)) = xy_of(&out.muxfs[pi].tile) else { continue };
-        sinks_of.entry(m.s_net.clone()).or_default().push((SinkRef::MuxfS(mi), x, y));
+        let entry = sinks_by_site
+            .entry(m.s_net.clone())
+            .or_default()
+            .entry(out.muxfs[pi].site.clone())
+            .or_insert_with(|| (Vec::new(), x, y));
+        entry.0.push(SinkRef::MuxfS(mi));
+    }
+
+    type SiteGroup = (Vec<SinkRef>, i32, i32);
+    let mut sinks_of: HashMap<String, Vec<SiteGroup>> = HashMap::new();
+    for (net, by_site) in sinks_by_site {
+        let mut groups: Vec<(String, SiteGroup)> = by_site.into_iter().collect();
+        groups.sort_by(|a, b| a.0.cmp(&b.0));
+        sinks_of.insert(net, groups.into_iter().map(|(_, g)| g).collect());
     }
 
     let mut replicated_any = false;
@@ -2487,7 +2519,8 @@ pub fn replicate_spatial_fanout(out: &mut Placed7, device: &dyn DeviceQuery) -> 
             continue;
         }
         let Some(sinks) = sinks_of.get(&net) else { continue };
-        if sinks.len() < MIN_CRIT_SINKS {
+        let total_sinks: usize = sinks.iter().map(|g| g.0.len()).sum();
+        if total_sinks < MIN_CRIT_SINKS || sinks.len() < 2 {
             continue;
         }
         let crit = out.net_crit.get(&net).copied().unwrap_or(0.0);
@@ -2498,12 +2531,13 @@ pub fn replicate_spatial_fanout(out: &mut Placed7, device: &dyn DeviceQuery) -> 
         if span <= 2 * FANOUT_CLUSTER_RADIUS {
             continue;
         }
-        if !(crit >= MIN_CRIT || sinks.len() >= MIN_WIDE_SINKS) {
+        if !(crit >= MIN_CRIT || total_sinks >= MIN_WIDE_SINKS) {
             continue;
         }
-        // Recursive spatial bisection until every cluster has half-span <= FANOUT_CLUSTER_RADIUS.
-        let mut clusters: Vec<Vec<(SinkRef, i32, i32)>> = vec![sinks.clone()];
-        let bbox = |cl: &[(SinkRef, i32, i32)]| -> (i32, i32, i32, i32, i32) {
+        // Recursive spatial bisection over slice-grouped sink atoms until
+        // every cluster has half-span <= FANOUT_CLUSTER_RADIUS.
+        let mut clusters: Vec<Vec<SiteGroup>> = vec![sinks.clone()];
+        let bbox = |cl: &[SiteGroup]| -> (i32, i32, i32, i32, i32) {
             let (a, b, c, d) = cl.iter().fold((i32::MAX, i32::MIN, i32::MAX, i32::MIN), |(a, b, c, d), &(_, x, y)| {
                 (a.min(x), b.max(x), c.min(y), d.max(y))
             });
@@ -2524,9 +2558,9 @@ pub fn replicate_spatial_fanout(out: &mut Placed7, device: &dyn DeviceQuery) -> 
             }
             let mut cl = clusters.swap_remove(ci);
             if x1 - x0 >= y1 - y0 {
-                cl.sort_by_key(|&(_, x, y)| (x, y));
+                cl.sort_by_key(|g| (g.1, g.2));
             } else {
-                cl.sort_by_key(|&(_, x, y)| (y, x));
+                cl.sort_by_key(|g| (g.2, g.1));
             }
             let mid = cl.len() / 2;
             let right = cl.split_off(mid);
@@ -2618,31 +2652,33 @@ pub fn replicate_spatial_fanout(out: &mut Placed7, device: &dyn DeviceQuery) -> 
                     });
                 }
             }
-            for &(sref, _, _) in cl {
-                match sref {
-                    SinkRef::Lut(li, k) => {
-                        if out.packed.luts[li].input_nets[k].as_deref() == Some(net.as_str()) {
-                            out.packed.luts[li].input_nets[k] = Some(copy_net.clone());
+            for (refs, _, _) in cl {
+                for &sref in refs {
+                    match sref {
+                        SinkRef::Lut(li, k) => {
+                            if out.packed.luts[li].input_nets[k].as_deref() == Some(net.as_str()) {
+                                out.packed.luts[li].input_nets[k] = Some(copy_net.clone());
+                            }
                         }
-                    }
-                    SinkRef::FfD(fi) => {
-                        if out.packed.ffs[fi].d_net == net {
-                            out.packed.ffs[fi].d_net = copy_net.clone();
+                        SinkRef::FfD(fi) => {
+                            if out.packed.ffs[fi].d_net == net {
+                                out.packed.ffs[fi].d_net = copy_net.clone();
+                            }
                         }
-                    }
-                    SinkRef::FfCe(fi) => {
-                        if out.packed.ffs[fi].ce_net.as_deref() == Some(net.as_str()) {
-                            out.packed.ffs[fi].ce_net = Some(copy_net.clone());
+                        SinkRef::FfCe(fi) => {
+                            if out.packed.ffs[fi].ce_net.as_deref() == Some(net.as_str()) {
+                                out.packed.ffs[fi].ce_net = Some(copy_net.clone());
+                            }
                         }
-                    }
-                    SinkRef::FfSr(fi) => {
-                        if out.packed.ffs[fi].sr_net.as_deref() == Some(net.as_str()) {
-                            out.packed.ffs[fi].sr_net = Some(copy_net.clone());
+                        SinkRef::FfSr(fi) => {
+                            if out.packed.ffs[fi].sr_net.as_deref() == Some(net.as_str()) {
+                                out.packed.ffs[fi].sr_net = Some(copy_net.clone());
+                            }
                         }
-                    }
-                    SinkRef::MuxfS(mi) => {
-                        if out.packed.muxfs[mi].s_net == net {
-                            out.packed.muxfs[mi].s_net = copy_net.clone();
+                        SinkRef::MuxfS(mi) => {
+                            if out.packed.muxfs[mi].s_net == net {
+                                out.packed.muxfs[mi].s_net = copy_net.clone();
+                            }
                         }
                     }
                 }

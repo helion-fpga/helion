@@ -396,32 +396,10 @@ fn refine_impl(out: &mut Placed7, device: &dyn DeviceQuery, downhill_only: bool)
     let lut_by_name: HashMap<&str, &crate::pack::PackedLut> = packed.luts.iter().map(|l| (l.name.as_str(), l)).collect();
     let ff_by_name: HashMap<&str, &crate::pack::PackedFf> = packed.ffs.iter().map(|f| (f.name.as_str(), f)).collect();
     // Which paired O5 nets leave the slice (need xMUX).
-    let mut non_ff_o5: HashSet<&str> = HashSet::new();
-    for l in &packed.luts {
-        non_ff_o5.extend(l.input_nets.iter().flatten().map(|s| s.as_str()));
-    }
-    for c in &packed.carries {
-        non_ff_o5.extend(c.s_nets.iter().flatten().chain(c.di_nets.iter().flatten()).map(|s| s.as_str()));
-        non_ff_o5.insert(c.ci_net.as_str());
-        non_ff_o5.extend(c.cyinit_net.iter().map(|s| s.as_str()));
-    }
-    for m in &packed.muxfs {
-        non_ff_o5.extend([m.i0_net.as_str(), m.i1_net.as_str(), m.s_net.as_str()]);
-    }
-    for i in &packed.iobs {
-        if i.dir == crate::pack::IobDir::Out {
-            non_ff_o5.insert(i.net.as_str());
-        }
-    }
-    for b in &packed.bufgs {
-        non_ff_o5.insert(b.in_net.as_str());
-        non_ff_o5.extend(b.in1_net.iter().map(|s| s.as_str()));
-    }
+    let non_ff_o5 = crate::pack::non_ff_input_nets(packed);
     let mut ff_d_cnt: HashMap<&str, usize> = HashMap::new();
     for f in &packed.ffs {
         *ff_d_cnt.entry(f.d_net.as_str()).or_default() += 1;
-        non_ff_o5.extend(f.ce_net.iter().map(|s| s.as_str()));
-        non_ff_o5.extend(f.sr_net.iter().map(|s| s.as_str()));
     }
     let paired_o5_map: HashMap<&str, &str> = crate::pack::paired_o5(packed).collect();
 
