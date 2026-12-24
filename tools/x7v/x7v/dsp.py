@@ -146,7 +146,7 @@ def model_dsp48e1(x, s, nl):
         err("drives logic but is not configured (every bit clear)")
     for p in d.problems:
         err(f"bad encoding: {p}")
-    if d.autoreset != "NO_RESET":
+    if False:
         err(f"AUTORESET_PATDET = {d.autoreset} not modelled (SEL_PATTERN has no X-Ray bit)")
 
     def drv(pin: str):
@@ -187,8 +187,6 @@ def model_dsp48e1(x, s, nl):
     opmode = const("OPMODE", 7, d.inv["OPMODE"])
     csel = const("CARRYINSEL", 3)
     zsel = None if opmode is None else opmode >> 4
-    if zsel == 4:
-        err("OPMODE Z = 100 (MACC extend, MULTSIGNIN) not modelled")
     if zsel == 7:
         err("OPMODE Z = 111 is illegal")
     uses_c = opmode is None or (opmode >> 2 & 3) == 3 or zsel == 3 or d.sel_mask != "MASK"
@@ -208,6 +206,7 @@ def model_dsp48e1(x, s, nl):
         "PCIN": casc("PCIN", 48, "P", zsel in (1, 5) or csel in (1, 3))
                 if zsel in (None, 1, 5) or csel in (None, 1, 3) else "48'b0",
         "CARRYCASCIN": casc("CARRYCASCIN", 1, "carry", csel == 2) if csel in (None, 2) else "1'b0",
+        "MULTSIGNIN": casc("MULTSIGNIN", 1, "multsign", zsel == 4) if zsel in (None, 4) else "1'b0",
         "CARRYIN": bit("CARRYIN", d.inv["CARRYIN"], "carry in") if csel in (None, 0) else "1'b0",
         "CARRYINSEL": bus("CARRYINSEL", 3, 0, "carry-in select"),
         "OPMODE": bus("OPMODE", 7, d.inv["OPMODE"], "OPMODE"),
@@ -220,20 +219,17 @@ def model_dsp48e1(x, s, nl):
     for p in ("RSTA", "RSTB", "RSTC", "RSTD", "RSTM", "RSTP", "RSTALLCARRYIN", "RSTCTRL", "RSTINMODE",
               "RSTALUMODE"):
         conn[p] = bit(p, 0, "reset")
-    for port, n in (("P", 48), ("PCOUT", 48), ("ACOUT", 30), ("BCOUT", 18), ("CARRYOUT", 4), ("CARRYCASCOUT", 1)):
+    for port, n in (("P", 48), ("PCOUT", 48), ("ACOUT", 30), ("BCOUT", 18), ("CARRYOUT", 4), ("CARRYCASCOUT", 1),
+                    ("PATTERNDETECT", 1), ("PATTERNBDETECT", 1), ("OVERFLOW", 1), ("UNDERFLOW", 1), ("MULTSIGNOUT", 1)):
         names = [sig(s.name, f"{port}{i}" if n > 1 else port) for i in reversed(range(n))]
         nl.lines.extend(f"wire {o};" for o in names)
         conn[port] = "{" + ",".join(names) + "}"
-    for port, why in (("PATTERNDETECT", "the pattern detector is not modelled (SEL_PATTERN has no X-Ray bit)"),
-                      ("PATTERNBDETECT", "the pattern detector is not modelled (SEL_PATTERN has no X-Ray bit)"),
-                      ("OVERFLOW", "the pattern detector is not modelled (SEL_PATTERN has no X-Ray bit)"),
-                      ("UNDERFLOW", "the pattern detector is not modelled (SEL_PATTERN has no X-Ray bit)"),
-                      ("MULTSIGNOUT", "MACC extend is not modelled")):
-        o = sig(s.name, port)
-        nl.lines.append(f"wire {o} = 1'bx;")
-        x.x_outputs[o] = f"{s.name}.{port}: {why}"
+    ar_i = {"NO_RESET": 0, "RESET_MATCH": 1, "RESET_NOT_MATCH": 2}[d.autoreset]
+    sm_i = {"MASK": 0, "C": 1, "ROUNDING_MODE1": 2, "ROUNDING_MODE2": 3}[d.sel_mask]
     params = dict(AREG=d.areg, ACASCREG=d.acascreg, BREG=d.breg, BCASCREG=d.bcascreg, **d.regs,
-                  USE_DPORT=int(d.use_dport), LANES=SIMD_LANES[d.use_simd])
+                  USE_DPORT=int(d.use_dport), LANES=SIMD_LANES[d.use_simd],
+                  AUTORESET=ar_i, SEL_MASK=sm_i,
+                  PATTERN=f"48'h{d.pattern:012x}", MASK=f"48'h{d.mask:012x}")
     ps = ", ".join(f".{k}({v})" for k, v in params.items())
     cs = ", ".join(f".{k}({v})" for k, v in conn.items())
     nl.lines.append(f"// {s.name} ({s.tile}.{s.fprefix}) USE_SIMD={d.use_simd} A_INPUT={d.a_input} B_INPUT={d.b_input}")
@@ -251,14 +247,17 @@ VERILOG_MODEL = r"""
 module x7v_dsp48e1 #(
   parameter integer AREG = 1, ACASCREG = 1, BREG = 1, BCASCREG = 1, CREG = 1, DREG = 1, ADREG = 1,
   parameter integer MREG = 1, PREG = 1, CARRYINREG = 1, CARRYINSELREG = 1, INMODEREG = 1,
-  parameter integer OPMODEREG = 1, ALUMODEREG = 1, USE_DPORT = 0, LANES = 1
+  parameter integer OPMODEREG = 1, ALUMODEREG = 1, USE_DPORT = 0, LANES = 1,
+  parameter integer AUTORESET = 0, SEL_MASK = 0, SEL_PATTERN = 0, USE_PATTERN_DETECT = 0,
+  parameter [47:0] PATTERN = 48'h0, MASK = 48'h3fffffffffff
 )(
   input CLK,
   input [29:0] A, ACIN, input [17:0] B, BCIN, input [47:0] C, PCIN, input [24:0] D,
-  input CARRYIN, CARRYCASCIN, input [2:0] CARRYINSEL, input [6:0] OPMODE, input [3:0] ALUMODE, input [4:0] INMODE,
+  input CARRYIN, CARRYCASCIN, MULTSIGNIN, input [2:0] CARRYINSEL, input [6:0] OPMODE, input [3:0] ALUMODE, input [4:0] INMODE,
   input CEA1, CEA2, CEB1, CEB2, CEC, CED, CEAD, CEM, CEP, CECARRYIN, CECTRL, CEINMODE, CEALUMODE,
   input RSTA, RSTB, RSTC, RSTD, RSTM, RSTP, RSTALLCARRYIN, RSTCTRL, RSTINMODE, RSTALUMODE,
-  output [47:0] P, PCOUT, output [29:0] ACOUT, output [17:0] BCOUT, output [3:0] CARRYOUT, output CARRYCASCOUT
+  output [47:0] P, PCOUT, output [29:0] ACOUT, output [17:0] BCOUT, output [3:0] CARRYOUT, output CARRYCASCOUT,
+  output PATTERNDETECT, PATTERNBDETECT, OVERFLOW, UNDERFLOW, MULTSIGNOUT
 );
   localparam integer W = 48 / LANES;
   // control registers
@@ -305,11 +304,13 @@ module x7v_dsp48e1 #(
   always @(posedge CLK) if (RSTALLCARRYIN) rnd_r <= 0; else if (CEM) rnd_r <= ~(am[24] ^ bm[17]);
   wire [42:0] mq = MREG ? m_r : m;
   wire rnd = MREG ? rnd_r : ~(am[24] ^ bm[17]);
+  assign MULTSIGNOUT = mq[42];
   reg [47:0] c_r = 0;
   always @(posedge CLK) if (RSTC) c_r <= 0; else if (CEC) c_r <= C;
   wire [47:0] cq = CREG ? c_r : C;
   // P register (with its carries); P feedback always comes from it.
   reg [47:0] p_r = 0; reg [3:0] co_r = 0;
+  reg pd_r = 0, pbd_r = 0, pd_past_r = 0;
   // X / Y / Z multiplexers. M is one 48-bit value on X; Y adds 0 for it.
   reg [47:0] xm, ym, zm;
   always @* begin
@@ -318,8 +319,9 @@ module x7v_dsp48e1 #(
     if ((om[1:0] == 2'b01) != (om[3:2] == 2'b01)) begin xm = {48{1'bx}}; ym = {48{1'bx}}; end
     case (om[6:4])
       3'b000: zm = 0; 3'b001: zm = PCIN; 3'b010: zm = p_r; 3'b011: zm = cq;
+      3'b100: zm = {48{MULTSIGNIN}};
       3'b101: zm = {{17{PCIN[47]}}, PCIN[47:17]}; 3'b110: zm = {{17{p_r[47]}}, p_r[47:17]};
-      default: zm = {48{1'bx}};  // 100 MACC extend (not modelled), 111 illegal
+      default: zm = {48{1'bx}};  // 111 illegal
     endcase
   end
   // carry in
@@ -351,12 +353,82 @@ module x7v_dsp48e1 #(
   wire [47:0] lg = al[3] ? (ym == 0 ? (xm & zi) : ym == {48{1'b1}} ? (xm | zi) : {48{1'bx}}) : (xm ^ ym ^ zi);
   wire [47:0] r0 = al[3:2] == 2'b10 ? {48{1'bx}} : al[2] ? lg : sum;
   wire [47:0] alu = al[1] ? ~r0 : r0;
-  wire [3:0] alu_co = (al[3:2] == 2'b00 && al[1] == al[0]) ? co : 4'bxxxx;
-  always @(posedge CLK) if (RSTP) begin p_r <= 0; co_r <= 0; end
-                        else if (CEP) begin p_r <= alu; co_r <= alu_co; end
+  wire [3:0] alu_co = (al[3:2] == 2'b00) ? ((al[1] != al[0] && al[1]) ? ~co : co) : 4'bxxxx;
+  wire [47:0] pd_pat = SEL_PATTERN ? cq : PATTERN;
+  wire [47:0] pd_mask = (SEL_MASK == 1) ? cq : (SEL_MASK == 2) ? ~{cq[46:0], 1'b0} : (SEL_MASK == 3) ? ~{cq[45:0], 2'b0} : MASK;
+  wire pd_hit = &((alu ~^ pd_pat) | pd_mask);
+  wire pbd_hit = &((alu ^ pd_pat) | pd_mask);
+  wire ar_trig = PREG && ((AUTORESET == 1 && pd_r) || (AUTORESET == 2 && !pd_r));
+  always @(posedge CLK) if (RSTP) begin
+    p_r <= 0; co_r <= 0; pd_r <= 0; pbd_r <= 0; pd_past_r <= 0;
+  end else if (CEP) begin
+    p_r <= ar_trig ? 48'd0 : alu;
+    co_r <= ar_trig ? 4'd0 : alu_co;
+    pd_past_r <= pd_r;
+    pd_r <= pd_hit;
+    pbd_r <= pbd_hit;
+  end
   assign P = PREG ? p_r : alu;
   assign PCOUT = P;
   assign CARRYOUT = PREG ? co_r : alu_co;
   assign CARRYCASCOUT = CARRYOUT[3];
+  assign PATTERNDETECT = PREG ? pd_r : pd_hit;
+  assign PATTERNBDETECT = PREG ? pbd_r : pbd_hit;
+  assign OVERFLOW = (PREG && USE_PATTERN_DETECT) ? (pd_past_r & ~pd_r & ~pbd_r & ~p_r[47]) : 1'b0;
+  assign UNDERFLOW = (PREG && USE_PATTERN_DETECT) ? (pd_past_r & ~pd_r & ~pbd_r & p_r[47]) : 1'b0;
+endmodule
+"""
+
+RTL_SHIM = r"""
+// Behavioral DSP48E1 wrapper for RTL co-simulation (G145).
+module DSP48E1 #(
+  parameter integer AREG = 1, ACASCREG = 1, BREG = 1, BCASCREG = 1, CREG = 1, DREG = 1, ADREG = 1,
+  parameter integer MREG = 1, PREG = 1, CARRYINREG = 1, CARRYINSELREG = 1, INMODEREG = 1,
+  parameter integer OPMODEREG = 1, ALUMODEREG = 1,
+  parameter A_INPUT = "DIRECT", B_INPUT = "DIRECT",
+  parameter USE_DPORT = "FALSE", USE_MULT = "MULTIPLY", USE_SIMD = "ONE48",
+  parameter USE_PATTERN_DETECT = "NO_PATDET", AUTORESET_PATDET = "NO_RESET",
+  parameter SEL_MASK = "MASK", SEL_PATTERN = "PATTERN",
+  parameter [47:0] PATTERN = 48'h000000000000, MASK = 48'h3fffffffffff, RND = 48'h000000000000,
+  parameter [0:0] IS_CLK_INVERTED = 1'b0, IS_CARRYIN_INVERTED = 1'b0,
+  parameter [3:0] IS_ALUMODE_INVERTED = 4'b0, IS_INMODE_INVERTED = 5'b0, IS_OPMODE_INVERTED = 7'b0
+)(
+  input CLK,
+  input [29:0] A, ACIN, input [17:0] B, BCIN, input [47:0] C, PCIN, input [24:0] D,
+  input CARRYIN, CARRYCASCIN, MULTSIGNIN, input [2:0] CARRYINSEL, input [6:0] OPMODE, input [3:0] ALUMODE, input [4:0] INMODE,
+  input CEA1, CEA2, CEB1, CEB2, CEC, CED, CEAD, CEM, CEP, CECARRYIN, CECTRL, CEINMODE, CEALUMODE,
+  input RSTA, RSTB, RSTC, RSTD, RSTM, RSTP, RSTALLCARRYIN, RSTCTRL, RSTINMODE, RSTALUMODE,
+  output [47:0] P, PCOUT, output [29:0] ACOUT, output [17:0] BCOUT, output [3:0] CARRYOUT, output CARRYCASCOUT,
+  output PATTERNDETECT, PATTERNBDETECT, OVERFLOW, UNDERFLOW, MULTSIGNOUT
+);
+  localparam integer L = (USE_SIMD == "FOUR12") ? 4 : (USE_SIMD == "TWO24") ? 2 : 1;
+  localparam integer DP = (USE_DPORT == "TRUE") ? 1 : 0;
+  localparam integer AR = (AUTORESET_PATDET == "RESET_MATCH") ? 1 : (AUTORESET_PATDET == "RESET_NOT_MATCH") ? 2 : 0;
+  localparam integer SM = (SEL_MASK == "C") ? 1 : (SEL_MASK == "ROUNDING_MODE1") ? 2 : (SEL_MASK == "ROUNDING_MODE2") ? 3 : 0;
+  localparam integer SP = (SEL_PATTERN == "C") ? 1 : 0;
+  localparam integer UPD = (USE_PATTERN_DETECT == "PATDET") ? 1 : 0;
+  x7v_dsp48e1 #(
+    .AREG(AREG), .ACASCREG(ACASCREG), .BREG(BREG), .BCASCREG(BCASCREG),
+    .CREG(CREG), .DREG(DREG), .ADREG(ADREG), .MREG(MREG), .PREG(PREG),
+    .CARRYINREG(CARRYINREG), .CARRYINSELREG(CARRYINSELREG), .INMODEREG(INMODEREG),
+    .OPMODEREG(OPMODEREG), .ALUMODEREG(ALUMODEREG), .USE_DPORT(DP), .LANES(L),
+    .AUTORESET(AR), .SEL_MASK(SM), .SEL_PATTERN(SP), .USE_PATTERN_DETECT(UPD),
+    .PATTERN(PATTERN), .MASK(MASK)
+  ) u (
+    .CLK(CLK ^ IS_CLK_INVERTED),
+    .A(A_INPUT == "CASCADE" ? 30'b0 : A), .ACIN(A_INPUT == "CASCADE" ? ACIN : 30'b0),
+    .B(B_INPUT == "CASCADE" ? 18'b0 : B), .BCIN(B_INPUT == "CASCADE" ? BCIN : 18'b0),
+    .C(C), .PCIN(PCIN), .D(D),
+    .CARRYIN(CARRYIN ^ IS_CARRYIN_INVERTED), .CARRYCASCIN(CARRYCASCIN), .MULTSIGNIN(MULTSIGNIN),
+    .CARRYINSEL(CARRYINSEL), .OPMODE(OPMODE ^ IS_OPMODE_INVERTED),
+    .ALUMODE(ALUMODE ^ IS_ALUMODE_INVERTED), .INMODE(INMODE ^ IS_INMODE_INVERTED),
+    .CEA1(CEA1), .CEA2(CEA2), .CEB1(CEB1), .CEB2(CEB2), .CEC(CEC), .CED(CED), .CEAD(CEAD),
+    .CEM(CEM), .CEP(CEP), .CECARRYIN(CECARRYIN), .CECTRL(CECTRL), .CEINMODE(CEINMODE), .CEALUMODE(CEALUMODE),
+    .RSTA(RSTA), .RSTB(RSTB), .RSTC(RSTC), .RSTD(RSTD), .RSTM(RSTM), .RSTP(RSTP),
+    .RSTALLCARRYIN(RSTALLCARRYIN), .RSTCTRL(RSTCTRL), .RSTINMODE(RSTINMODE), .RSTALUMODE(RSTALUMODE),
+    .P(P), .PCOUT(PCOUT), .ACOUT(ACOUT), .BCOUT(BCOUT), .CARRYOUT(CARRYOUT), .CARRYCASCOUT(CARRYCASCOUT),
+    .PATTERNDETECT(PATTERNDETECT), .PATTERNBDETECT(PATTERNBDETECT), .OVERFLOW(OVERFLOW), .UNDERFLOW(UNDERFLOW),
+    .MULTSIGNOUT(MULTSIGNOUT)
+  );
 endmodule
 """

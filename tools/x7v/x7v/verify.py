@@ -126,6 +126,10 @@ def verify(db: Db, design: str, bitfile: str, rtl: list[str] | None = None, top:
             # simulation still drives it, so a real dependency would show
             # up as output mismatches): reported, not a failure.
             items += [f"note: input {b} is unused (no pad in the bitstream)" for b in r.unmapped_inputs]
+            if not r.unknown_ratio_ok:
+                total = r.compared + r.rtl_unknown
+                pct = (100.0 * r.rtl_unknown / total) if total else 100.0
+                items.append(f"RTL don't-care X samples {r.rtl_unknown}/{total} ({pct:.1f}%) exceed 5% floor (G161)")
             rep.checks.append(Check("cosim", r.ok,
                                     f"{r.compared} output samples"
                                     + (f" ({r.tie_checked} of them unconnected PS7 inputs, which must read 0)" if r.tie_checked else "")

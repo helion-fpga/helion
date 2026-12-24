@@ -47,6 +47,9 @@ pub trait EmitDevice {
     fn pudc_b(&self, _low_v_tiles: &[String], _used: &[(String, String)]) -> Vec<String> {
         Vec::new()
     }
+    fn pudc_b_bank(&self, _used_iobs: &[(String, String, String)]) -> Vec<String> {
+        Vec::new()
+    }
     fn ioi_tile(&self, _iob_tile: &str) -> Option<String> {
         None
     }
@@ -544,8 +547,17 @@ pub fn emit_fasm(routed: &Routed7, device: &dyn EmitDevice) -> Result<Bitstream7
         .collect();
     if !low_v.is_empty() {
         lines.extend(device.bank_stepdown(&low_v));
-        let used: Vec<(String, String)> = placed.iobs.iter().map(|i| (i.tile.clone(), i.site.clone())).collect();
-        lines.extend(device.pudc_b(&low_v, &used));
+    }
+    let used_iobs: Vec<(String, String, String)> = placed
+        .iobs
+        .iter()
+        .map(|i| {
+            let std = packed.iobs.iter().find(|p| p.name == i.name).map(|p| p.iostandard.clone()).unwrap_or_default();
+            (i.tile.clone(), i.site.clone(), std)
+        })
+        .collect();
+    if !used_iobs.is_empty() {
+        lines.extend(device.pudc_b_bank(&used_iobs));
     }
 
     // BUFGCTRLs. Static configuration for an I0 -> O clock buffer (BUFG).
@@ -2018,5 +2030,28 @@ mod tests {
             assert!(text.lines().any(|l| l == f), "missing {f}; got:\n{text}");
         }
         assert!(!text.contains("WRITE_FIRST") && !text.contains(".RAMB18.RAMB18_"), "got:\n{text}");
+    }
+
+    #[test]
+    fn pudc_b_emits_bank_34_pullup_when_bank_is_used_and_k16_is_free() {
+        use crate::device::{default_db_root, Device};
+        use crate::xdevice::{build_node_map, XDevice};
+        let mut dev = Device::load_xc7z020(&default_db_root()).unwrap();
+        let maps = build_node_map(&mut dev);
+        let x = XDevice::new(&dev, maps);
+        let pudc = dev.package_pins().find(|p| p.pin_function.contains("PUDC_B")).expect("PUDC_B pin");
+        let bank_other = dev.package_pins().find(|p| p.bank == pudc.bank && p.site != pudc.site).expect("other bank 34 pin");
+        // Unused bank 34 -> no PUDC_B pull-up lines.
+        assert!(x.pudc_b_bank(&[]).is_empty());
+        // Bank 34 used with LVCMOS33 -> PUDC_B gets LVCMOS25_LVCMOS33_LVTTL.IN + IN_ONLY + PULLTYPE.PULLUP.
+        let l33 = x.pudc_b_bank(&[(bank_other.tile.clone(), bank_other.site.clone(), "LVCMOS33".into())]);
+        assert!(l33.iter().any(|l| l.contains(&pudc.tile) && l.ends_with(".LVCMOS25_LVCMOS33_LVTTL.IN")), "{l33:?}");
+        assert!(l33.iter().any(|l| l.ends_with(".IN_ONLY")), "{l33:?}");
+        assert!(l33.iter().any(|l| l.ends_with(".PULLTYPE.PULLUP")), "{l33:?}");
+        // Bank 34 used with SSTL15 -> PUDC_B gets SSTL135_SSTL15.IN.
+        let ls = x.pudc_b_bank(&[(bank_other.tile.clone(), bank_other.site.clone(), "SSTL15".into())]);
+        assert!(ls.iter().any(|l| l.ends_with(".SSTL135_SSTL15.IN")), "{ls:?}");
+        // When PUDC_B itself is placed -> no auto pull-up lines.
+        assert!(x.pudc_b_bank(&[(pudc.tile.clone(), pudc.site.clone(), "LVCMOS33".into())]).is_empty());
     }
 }

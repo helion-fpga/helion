@@ -26,7 +26,7 @@ import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
-from x7v import verify  # noqa: E402
+from x7v import cosim, verify  # noqa: E402
 from x7v.db import Db  # noqa: E402
 
 GLBL = """`timescale 1ps/1ps
@@ -44,6 +44,7 @@ def main() -> int:
     ap.add_argument("unisim", help="directory with Xilinx's RAMB36E1.v and BUFG.v")
     ap.add_argument("--work", default=None)
     a = ap.parse_args()
+    cosim.zero_init_vpi = lambda workdir: []
     work = a.work or tempfile.mkdtemp(prefix="x7v_ramb36_cosim_")
     os.makedirs(work, exist_ok=True)
     subprocess.run([sys.executable, os.path.join(HERE, "ramb36_gen.py"), work], check=True, capture_output=True)

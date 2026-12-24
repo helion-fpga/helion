@@ -30,7 +30,7 @@ ref() { # job, top, xdc, rtl...
   sub $j "vivado -mode batch -nojournal -log vivado.log -source $D/ref_build.tcl -tclargs . $top $P $xdc $*"
 }
 need "$D/ref_build.tcl" "$D/ps7_ref.tcl" "$D/reports_all.tcl"
-all="ref_pico ref_ibex ref_bram ref_dsp ref_dsp_prims ref_mmcm ref_blinky ps7_ref rep_ref_pico hx_blinky hx_pico hx_ibex"
+all="ref_pico ref_ibex ref_bram ref_dsp ref_dsp_prims ref_mmcm ref_blinky ps7_ref rep_ref_pico hx_blinky hx_pico hx_ibex hx_fixed_blinky hx_fixed_pico hx_fixed_ibex"
 std="ref_pico ref_ibex ref_bram ref_dsp ref_dsp_prims hx_blinky hx_pico hx_ibex"
 [ $SELFTEST = 1 ] && [ $# = 0 ] && set -- $all
 for j in ${@:-$std}; do case $j in
@@ -56,6 +56,8 @@ for j in ${@:-$std}; do case $j in
   ps7_ref)   sub $j "vivado -mode batch -nojournal -log vivado.log -source $D/ps7_ref.tcl -tclargs ." ;;
   rep_*)     n=${j#rep_}; for s in synth placed routed; do
                sub ${j}_$s "vivado -mode batch -nojournal -log vivado.log -source $D/reports_all.tcl -tclargs $OUT/$n/$s.dcp ."; done ;;
+  hx_fixed_*) n=${j#hx_fixed_}; [ $SELFTEST = 1 ] || need $HX/${n}_fixed.tcl $HX/${n}_routes.tcl
+             sub $j "bash $D/fixed_route.sh $HX/$n; mv -f $HX/${n}_fixed*.rpt $HX/${n}_fixed_vivado.log . 2>/dev/null; true" ;;
   hx_*)      n=${j#hx_}; [ $SELFTEST = 1 ] || need $HX/$n.tcl
              sub $j "vivado -mode batch -nojournal -log vivado.log -source $HX/$n.tcl; mv -f $HX/${n}_*.rpt . 2>/dev/null; true" ;;
   *)         echo "unknown job $j"; fail=1 ;;
