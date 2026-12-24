@@ -458,4 +458,40 @@ mod tests {
         );
         let _ = std::fs::remove_file(&path);
     }
+
+    /// G208: a long Recent Projects list at a 2-card viewport width must not
+    /// push `TASKS` down to match the `RECENT PROJECTS` card height; `START`
+    /// and `TASKS` stack in the left column with their normal 16 px gap.
+    #[test]
+    fn long_recent_list_keeps_start_and_tasks_stacked_without_gap() {
+        let mut s = start_state();
+        s.recent = (0..14)
+            .map(|i| format!("/tmp/helion-g208-{i}/project_{i}.prj"))
+            .collect();
+        // Default 1440x900 shell puts start-page at 2-card width beside the sidebars.
+        let mut rt = harness_with(s);
+        rt.frame(0.0);
+
+        let (quick, _) = rt.presented("start-quick").expect("start-quick rect");
+        let (tasks, _) = rt.presented("start-tasks").expect("start-tasks rect");
+        let (recent, _) = rt.presented("start-recent").expect("start-recent rect");
+
+        assert!(
+            (quick[0] - tasks[0]).abs() <= 1.0,
+            "START and TASKS must share the left column: quick={quick:?} tasks={tasks:?}"
+        );
+        assert!(
+            recent[0] >= quick[0] + quick[2] + 15.0,
+            "RECENT PROJECTS must sit in the second card column: quick={quick:?} recent={recent:?}"
+        );
+        assert!(
+            recent[3] > quick[3] + tasks[3] + 50.0,
+            "RECENT PROJECTS must be taller than START + TASKS combined: quick={quick:?} tasks={tasks:?} recent={recent:?}"
+        );
+        let gap = tasks[1] - (quick[1] + quick[3]);
+        assert!(
+            (gap - 16.0).abs() <= 1.0,
+            "START and TASKS must stack with a 16 px gap (no hole from RECENT PROJECTS), got {gap}: quick={quick:?} tasks={tasks:?} recent={recent:?}"
+        );
+    }
 }

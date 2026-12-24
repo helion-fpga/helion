@@ -95,3 +95,98 @@ fn pico_muxes_have_their_own_luts() {
 fn mask_gen_muxes_have_their_own_luts() {
     check("mask_gen", "ip/h_mask_gen/h_mask_gen.v", "h_mask_gen");
 }
+
+/// G170: a design containing MUXF7 (`F7AMUX`/`F7BMUX`) and MUXF8 (`F8MUX`)
+/// routes every `muxf.s_net` to the slice's expected bypass select pin
+/// (`AX` for `F7AMUX`, `CX` for `F7BMUX`, `BX` for `F8MUX`).
+#[test]
+fn muxf7_and_muxf8_select_nets_route_to_slice_bypass_pins() {
+    let mut design = helion_ir::Design::new("muxf_tree");
+    let in_ports = [
+        ("a0", "F22"),
+        ("a1", "G22"),
+        ("a2", "H22"),
+        ("a3", "F21"),
+        ("sel_ab", "H19"),
+        ("sel_cd", "H18"),
+        ("sel_f8", "H17"),
+    ];
+    for (p, loc) in in_ports {
+        design.add_port(p, helion_ir::PortDir::In);
+        design.ports.last_mut().unwrap().attrs.set("LOC", loc);
+        design.ports.last_mut().unwrap().attrs.set("IOSTANDARD", "LVCMOS33");
+    }
+    design.add_port("y", helion_ir::PortDir::Out);
+    design.ports.last_mut().unwrap().attrs.set("LOC", "T22");
+    design.ports.last_mut().unwrap().attrs.set("IOSTANDARD", "LVCMOS33");
+
+    for (i, (lut_name, out_net)) in [("u_l0", "la"), ("u_l1", "lb"), ("u_l2", "lc"), ("u_l3", "ld")].into_iter().enumerate() {
+        design.add_cell(lut_name, helion_ir::CellKind::Lut6 { init: 0xAAAA_AAAA_AAAA_AAAA ^ ((i as u64 + 1) << 4) });
+        for (pin_idx, (p, _)) in in_ports[..4].iter().enumerate() {
+            design.connect(p, lut_name, &format!("I{pin_idx}"));
+        }
+        design.connect(out_net, lut_name, "O");
+    }
+
+    design.add_cell("u_f7a", helion_ir::CellKind::BlackBox { module: helion_ir::intern("MUXF7") });
+    design.connect("la", "u_f7a", "I0");
+    design.connect("lb", "u_f7a", "I1");
+    design.connect("sel_ab", "u_f7a", "S");
+    design.connect("f7_ab", "u_f7a", "O");
+
+    design.add_cell("u_f7b", helion_ir::CellKind::BlackBox { module: helion_ir::intern("MUXF7") });
+    design.connect("lc", "u_f7b", "I0");
+    design.connect("ld", "u_f7b", "I1");
+    design.connect("sel_cd", "u_f7b", "S");
+    design.connect("f7_cd", "u_f7b", "O");
+
+    design.add_cell("u_f8", helion_ir::CellKind::BlackBox { module: helion_ir::intern("MUXF8") });
+    design.connect("f7_ab", "u_f8", "I0");
+    design.connect("f7_cd", "u_f8", "I1");
+    design.connect("sel_f8", "u_f8", "S");
+    design.connect("f8_o", "u_f8", "O");
+
+    design.add_cell("u_obuf", helion_ir::CellKind::IobOut);
+    design.connect("f8_o", "u_obuf", "I");
+    design.connect("y", "u_obuf", "PAD");
+
+    let be = Xilinx7Backend::open("xc7z020clg484-1").expect("xc7z020");
+    let packed = be.pack(&design).expect("pack");
+    assert_eq!(packed.muxfs.iter().filter(|m| m.kind == MuxfKind::Muxf7).count(), 2, "expected 2 MUXF7s: {:?}", packed.muxfs);
+    assert_eq!(packed.muxfs.iter().filter(|m| m.kind == MuxfKind::Muxf8).count(), 1, "expected 1 MUXF8: {:?}", packed.muxfs);
+    assert!(muxf_problems(&packed).is_empty());
+
+    let placed = be.place(&packed).expect("place");
+    let routed = be.route(&placed).expect("route");
+
+    let mut seen_pins = Vec::new();
+    for muxf in &packed.muxfs {
+        let pm = placed.muxfs.iter().find(|p| p.name == muxf.name).expect("placed muxf");
+        let expected_pin = match pm.bel.as_str() {
+            "F7AMUX" => "AX",
+            "F7BMUX" => "CX",
+            "F8MUX" => "BX",
+            other => panic!("unexpected MUXF BEL `{other}` for {}", muxf.name),
+        };
+        seen_pins.push(expected_pin);
+        let eps = routed.net_pins.get(&muxf.s_net).unwrap_or_else(|| panic!("no endpoints for select net {}", muxf.s_net));
+        assert!(
+            eps.iter().any(|e| !e.is_driver && e.site == pm.site && e.pin == expected_pin),
+            "{} ({} at {}): select net `{}` missing endpoint {expected_pin}; got {eps:?}",
+            muxf.name,
+            pm.bel,
+            pm.site,
+            muxf.s_net
+        );
+        assert!(
+            routed.load_delays.contains_key(&(muxf.s_net.clone(), pm.site.clone(), expected_pin.to_string())),
+            "{} ({} at {}): select net `{}` was not routed to {expected_pin}",
+            muxf.name,
+            pm.bel,
+            pm.site,
+            muxf.s_net
+        );
+    }
+    seen_pins.sort();
+    assert_eq!(seen_pins, ["AX", "BX", "CX"]);
+}

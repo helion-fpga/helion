@@ -134,11 +134,18 @@ pub(crate) fn run_blocked(s: &AppState) -> Option<&'static str> {
 }
 
 /// The example at `examples/<rel>`: in the app bundle
-/// (`Contents/Resources/examples`), else in the source checkout this was built from.
-pub(crate) fn example(rel: &str) -> Option<std::path::PathBuf> {
-    let bundled = std::env::current_exe().ok().and_then(|e| Some(e.parent()?.parent()?.join("Resources/examples").join(rel)));
+/// (`Contents/Resources/examples`) relative to `exe`, else in the source
+/// checkout this was built from.
+pub(crate) fn example_from(exe: Option<&std::path::Path>, rel: &str) -> Option<std::path::PathBuf> {
+    let bundled = exe.and_then(|e| Some(e.parent()?.parent()?.join("Resources/examples").join(rel)));
     let checkout = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples").join(rel);
     bundled.into_iter().chain([checkout]).find(|p| p.is_file()).map(|p| p.canonicalize().unwrap_or(p))
+}
+
+/// The example at `examples/<rel>`: in the app bundle
+/// (`Contents/Resources/examples`), else in the source checkout this was built from.
+pub(crate) fn example(rel: &str) -> Option<std::path::PathBuf> {
+    example_from(std::env::current_exe().ok().as_deref(), rel)
 }
 
 /// The bundled example project (`examples/counter.prj`), when present.
@@ -2351,5 +2358,40 @@ mod tests {
             rt.state.editor.xdc_lines[2], before,
             "toolbar redo must reapply the xdc toggle"
         );
+    }
+
+    /// G209: `example_from` prefers `<app>/Contents/Resources/examples/<rel>`
+    /// over compile-time `CARGO_MANIFEST_DIR/../../examples/<rel>` regardless
+    /// of current working directory or `current_exe()`.
+    #[test]
+    fn example_from_prefers_app_bundle_resources_regardless_of_cwd() {
+        let root = std::env::temp_dir().join(format!("helion-g209-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let macos = root.join("Helion.app/Contents/MacOS");
+        let examples = root.join("Helion.app/Contents/Resources/examples");
+        std::fs::create_dir_all(&macos).unwrap();
+        std::fs::create_dir_all(examples.join("mnist")).unwrap();
+
+        let fake_exe = macos.join("helion");
+        std::fs::write(&fake_exe, "").unwrap();
+        let bundled_counter = examples.join("counter.prj");
+        let bundled_mnist = examples.join("mnist/mnist.prj");
+        std::fs::write(&bundled_counter, "# bundled counter\n").unwrap();
+        std::fs::write(&bundled_mnist, "# bundled mnist\n").unwrap();
+
+        let got_counter = example_from(Some(&fake_exe), "counter.prj").expect("bundled counter.prj");
+        assert_eq!(got_counter, bundled_counter.canonicalize().unwrap());
+
+        let got_mnist = example_from(Some(&fake_exe), "mnist/mnist.prj").expect("bundled mnist/mnist.prj");
+        assert_eq!(got_mnist, bundled_mnist.canonicalize().unwrap());
+
+        assert!(example_from(Some(&fake_exe), "does_not_exist.prj").is_none());
+
+        // Without a bundle path, falls back to the source checkout's examples/.
+        let fallback = example_from(None, "counter.prj").expect("checkout counter.prj");
+        assert!(fallback.ends_with("examples/counter.prj"), "{fallback:?}");
+        assert_ne!(fallback, got_counter);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

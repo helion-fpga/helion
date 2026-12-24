@@ -1098,4 +1098,133 @@ mod tests {
         assert!(!text.contains("clk_bufg"), "clock spines stay with Vivado's router");
         assert_eq!(unnamed, 1, "a routed net the export never named is counted");
     }
+
+    /// G64: end-to-end export of both RAM32M and RAM64X1D LUT RAMs writes the
+    /// UNISIM instances, INIT* parameters, and SLICEM LOC constraints.
+    #[test]
+    fn lut_ram_export_writes_instance_init_and_loc() {
+        let mut d = Design::new("t");
+        for (p, dir) in [
+            ("clk", PortDir::In),
+            ("we", PortDir::In),
+            ("wa", PortDir::In),
+            ("di", PortDir::In),
+            ("ra", PortDir::In),
+            ("y32", PortDir::Out),
+            ("y64", PortDir::Out),
+        ] {
+            d.add_port(p, dir);
+        }
+        let mut packed = Packed7::default();
+        let iob = |name: &str, dir, net: &str| PackedIob {
+            name: name.into(),
+            port: String::new(),
+            dir,
+            net: net.into(),
+            loc: Some("Y9".into()),
+            iostandard: "LVCMOS33".into(),
+            drive: None,
+            slew: None,
+        };
+        packed.iobs = vec![
+            iob("ib_clk", IobDir::In, "clk_ibuf"),
+            iob("ib_we", IobDir::In, "we"),
+            iob("ib_wa", IobDir::In, "wa"),
+            iob("ib_di", IobDir::In, "di"),
+            iob("ib_ra", IobDir::In, "ra"),
+            iob("ob_y32", IobDir::Out, "do32_0"),
+            iob("ob_y64", IobDir::Out, "dpo64"),
+        ];
+        packed.bufgs.push(crate::pack::PackedBufg {
+            name: "bufg_clk".into(),
+            in_net: "clk_ibuf".into(),
+            out_net: "clk_bufg".into(),
+            ..Default::default()
+        });
+
+        // RAM32M instance with INIT_A..INIT_D and bus pins.
+        d.add_cell("u_ram32m", helion_ir::CellKind::BlackBox { module: helion_ir::intern("RAM32M") });
+        let r32 = d.cells.last_mut().unwrap();
+        for (k, v) in [
+            ("INIT_A", "64'h0123456789abcdef"),
+            ("INIT_B", "64'h1111222233334444"),
+            ("INIT_C", "64'h5555666677778888"),
+            ("INIT_D", "64'h9999aaaabbbbcccc"),
+        ] {
+            r32.attrs.set(k, v);
+        }
+        d.connect("clk_ibuf", "u_ram32m", "WCLK");
+        d.connect("we", "u_ram32m", "WE");
+        for b in 0..5 {
+            d.connect(if b == 0 { "ra" } else { "0" }, "u_ram32m", &format!("ADDRA[{b}]"));
+            d.connect(if b == 0 { "wa" } else { "0" }, "u_ram32m", &format!("ADDRD[{b}]"));
+        }
+        d.connect("di", "u_ram32m", "DIA[0]");
+        d.connect("do32_0", "u_ram32m", "DOA[0]");
+        d.connect("do32_1", "u_ram32m", "DOA[1]");
+        packed.lutrams.push(crate::lutram::PackedLutRam {
+            name: "u_ram32m".into(),
+            module: "RAM32M".into(),
+            clk: "clk_bufg".into(),
+            ins: Vec::new(),
+            outs: Vec::new(),
+            features: Vec::new(),
+            init: [None; 4],
+        });
+
+        // RAM64X1D instance with INIT and scalar pins.
+        d.add_cell("u_ram64x1d", helion_ir::CellKind::BlackBox { module: helion_ir::intern("RAM64X1D") });
+        d.cells.last_mut().unwrap().attrs.set("INIT", "0xfedcba9876543210");
+        d.connect("clk_ibuf", "u_ram64x1d", "WCLK");
+        d.connect("we", "u_ram64x1d", "WE");
+        d.connect("di", "u_ram64x1d", "D");
+        for b in 0..6 {
+            d.connect(if b == 0 { "wa" } else { "0" }, "u_ram64x1d", &format!("A{b}"));
+            d.connect(if b == 0 { "ra" } else { "0" }, "u_ram64x1d", &format!("DPRA{b}"));
+        }
+        d.connect("spo64", "u_ram64x1d", "SPO");
+        d.connect("dpo64", "u_ram64x1d", "DPO");
+        packed.lutrams.push(crate::lutram::PackedLutRam {
+            name: "u_ram64x1d".into(),
+            module: "RAM64X1D".into(),
+            clk: "clk_bufg".into(),
+            ins: Vec::new(),
+            outs: Vec::new(),
+            features: Vec::new(),
+            init: [None; 4],
+        });
+
+        let placed = Placed7 {
+            lutrams: vec![
+                crate::lutram::PlacedLutRam { name: "u_ram32m".into(), tile: "CLBLM_L_X2Y10".into(), site: "SLICE_X2Y10".into(), aliases: Vec::new() },
+                crate::lutram::PlacedLutRam { name: "u_ram64x1d".into(), tile: "CLBLM_L_X4Y10".into(), site: "SLICE_X4Y10".into(), aliases: Vec::new() },
+            ],
+            packed,
+            ..Default::default()
+        };
+        let ports: HashMap<String, String> = [
+            ("ib_clk", "clk"),
+            ("ib_we", "we"),
+            ("ib_wa", "wa"),
+            ("ib_di", "di"),
+            ("ib_ra", "ra"),
+            ("ob_y32", "y32"),
+            ("ob_y64", "y64"),
+        ]
+        .into_iter()
+        .map(|(a, b)| (a.to_string(), b.to_string()))
+        .collect();
+        let f = export(&d, &placed, &ports, "create_clock -period 10 [get_ports clk]\n", "t", "xc7z020clg484-1", "t").unwrap();
+        let v = &f.verilog;
+        assert!(v.contains("RAM32M #(") && v.contains("u_ram32m ("), "missing RAM32M instance:\n{v}");
+        assert!(v.contains(".INIT_A(64'h0123456789abcdef)"), "missing RAM32M INIT_A:\n{v}");
+        assert!(v.contains(".INIT_D(64'h9999aaaabbbbcccc)"), "missing RAM32M INIT_D:\n{v}");
+        assert!(v.contains(".WCLK(clk_bufg)") && v.contains(".DOA({do32_1, do32_0})"), "missing RAM32M buses/clk:\n{v}");
+        assert!(v.contains("RAM64X1D #(") && v.contains("u_ram64x1d ("), "missing RAM64X1D instance:\n{v}");
+        assert!(v.contains(".INIT(64'hfedcba9876543210)"), "missing RAM64X1D INIT:\n{v}");
+        assert!(v.contains(".DPO(dpo64)"), "missing RAM64X1D DPO:\n{v}");
+        let x = &f.xdc;
+        assert!(x.contains("set_property LOC SLICE_X2Y10 [get_cells u_ram32m]"), "missing RAM32M LOC:\n{x}");
+        assert!(x.contains("set_property LOC SLICE_X4Y10 [get_cells u_ram64x1d]"), "missing RAM64X1D LOC:\n{x}");
+    }
 }

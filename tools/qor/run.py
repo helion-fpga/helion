@@ -205,6 +205,10 @@ def check_targets(targets, cur):
     return out
 
 
+def target_failures(tres):
+    return [t for t in tres if t["result"] == "FAIL"]
+
+
 def fmt(v):
     return "-" if v is None else ("yes" if v is True else "no" if v is False else str(v))
 
@@ -238,6 +242,7 @@ def main():
     ap.add_argument("--json", help="write the results to this file")
     ap.add_argument("--timeout", type=float, help="seconds per build; a build killed by it counts as failed")
     ap.add_argument("--only", help="comma-separated design names: build just these (any set)")
+    ap.add_argument("--strict-targets", action="store_true", help="exit 1 if any evaluated target in targets.json fails")
     ap.add_argument("--selftest", action="store_true", help="check the parser and the gate, build nothing")
     a = ap.parse_args()
     if a.selftest:
@@ -289,6 +294,9 @@ def main():
     if a.json:
         with open(a.json, "w") as f:
             json.dump(dict(commit=commit, date=date, set=a.set, designs=cur, targets=tres, regressions=fails, warnings=warns), f, indent=1)
+    target_fails = target_failures(tres) if a.strict_targets else []
+    for t in target_fails:
+        print(f"TARGET FAILED ({t['gap']}): {t['design']} {t['metric']}={fmt(t['value'])} ({t['goal']})")
     if a.accept:
         designs = dict(base or {})
         designs.update(cur)
@@ -296,9 +304,9 @@ def main():
             json.dump({"designs": designs}, f, indent=1, sort_keys=True)
             f.write("\n")
         print(f"qor: baseline.json updated from this run ({', '.join(cur)})")
-        return 0
+        return 1 if target_fails else 0
     print(f"\nqor: {len(fails)} regression(s), {len(warns)} warning(s)")
-    return 1 if fails else 0
+    return 1 if (fails or target_fails) else 0
 
 
 def selftest():
@@ -355,6 +363,8 @@ zedbit timing: synth 0.1s, device 1.6s, pack+place 2.7s, route 17.0s, bitgen 1.4
                        {"gap": "G9", "design": "d", "metric": "ok", "eq": True, "goal": ""},
                        {"gap": "G4", "design": "x", "metric": "t_route", "max": 1, "goal": ""}], {"d": b})
     assert [x["result"] for x in t] == ["FAIL", "pass", "not run"], t
+    assert [x["gap"] for x in target_failures(t)] == ["G1"]
+    assert target_failures([x for x in t if x["gap"] != "G1"]) == []
     viv = {"designs": {"d": {"ref": {"lut": 30, "period_ns": 20.0, "fmax_mhz": 100.0, "runtime_s": 10.0},
                              "hx": {"route_s": 17.0, "wns_all_ns": 8.359}}}}
     assert vs_vivado("d", b, viv) == dict(lut_ratio=2.0, fmax_ratio=0.73, wall_ratio=3.0, route_ratio_hx=1.0, slack_gap_hx=2.0)

@@ -576,20 +576,25 @@ fn route_crit(c: f32) -> u8 {
 }
 
 pub fn route(placed: &Placed7, device: &dyn RouteQuery) -> Result<Routed7, String> {
+    route_with_timing(placed, device, std::env::var("HELION_ROUTE_NO_TIMING").is_err())
+}
+
+/// [`route`] with explicit control over timing-driven criticality weighting
+/// (used by tests to compare timing-driven vs congestion-only routing without
+/// mutating process-wide environment variables).
+pub fn route_with_timing(placed: &Placed7, device: &dyn RouteQuery, timing_driven: bool) -> Result<Routed7, String> {
     NET_CRIT.with(|m| {
         let mut m = m.borrow_mut();
         m.clear();
-        if std::env::var("HELION_ROUTE_NO_TIMING").is_err() {
+        if timing_driven {
             m.extend(placed.net_crit.iter().map(|(n, &c)| (n.clone(), route_crit(c))));
         }
     });
     SINK_CRIT.with(|m| {
         let mut m = m.borrow_mut();
         m.clear();
-        if std::env::var("HELION_ROUTE_NO_TIMING").is_err() {
-            if std::env::var("HELION_G71_OFF").is_err() {
-                m.extend(placed.sink_crit.iter().map(|((n, s), &c)| ((n.clone(), s.clone()), route_crit(c))));
-            }
+        if timing_driven && std::env::var("HELION_G71_OFF").is_err() {
+            m.extend(placed.sink_crit.iter().map(|((n, s), &c)| ((n.clone(), s.clone()), route_crit(c))));
         }
     });
     // A slice output reaches its own tile's LUT inputs only through a bounce
@@ -3727,5 +3732,146 @@ mod tests {
         let pips: usize = routed.iter().map(|n| if let RouteKind::Pips(p) = &n.kind { p.len() } else { 0 }).sum();
         let worst = delays.values().max().copied().unwrap_or(0);
         eprintln!("pf_bench nets={nets} result={:?} time={:.1}s pips={pips} worst_delay={worst}ps", r.as_ref().map_err(|e| e.lines().next().unwrap_or("").to_string()), t.elapsed().as_secs_f64());
+    }
+
+    /// G71: timing-driven routing (`timing_driven = true`) gives a critical
+    /// sink lower routed delay / better slack than congestion-only routing
+    /// (`timing_driven = false`, equivalent to `HELION_ROUTE_NO_TIMING=1`)
+    /// when competing with non-critical nets over the same corridor.
+    #[test]
+    fn timing_driven_routing_beats_congestion_only() {
+        use crate::device::{default_db_root, Device};
+        use crate::pack::{IobDir, PackedBufg, PackedFf, PackedIob, Packed7};
+        use crate::place::{PlacedBufg, PlacedFf, PlacedIob, Placed7};
+        use crate::xdevice::{build_node_map, XDevice};
+
+        let mut dev = Device::load_xc7z020(&default_db_root()).expect("load xc7z020");
+        let maps = build_node_map(&mut dev);
+        let mut x = XDevice::new(&dev, maps);
+        x.clock_nets.insert("clk".to_string());
+
+        let mut packed = Packed7::default();
+        packed.iobs.push(PackedIob {
+            name: "clk_ibuf".into(),
+            port: "clk".into(),
+            dir: IobDir::In,
+            net: "clk_pad".into(),
+            loc: Some("Y9".into()),
+            iostandard: "LVCMOS33".into(),
+            drive: None,
+            slew: None,
+        });
+        packed.bufgs.push(PackedBufg {
+            name: "clk_bufg".into(),
+            in_net: "clk_pad".into(),
+            out_net: "clk".into(),
+            ..Default::default()
+        });
+        let tile_of = |s: &str| dev.site_by_name(s).and_then(|(ti, _)| dev.tile(ti)).map(|t| t.name.clone()).unwrap_or_else(|| "CLBLL_L_X0Y0".to_string());
+        let clk_site = dev.package_pin("Y9").map(|p| p.site.clone()).unwrap_or_else(|| "IOB_X1Y76".to_string());
+        let bufg_site = "BUFGCTRL_X0Y0";
+        let placed_iobs = vec![PlacedIob {
+            name: "clk_ibuf".into(),
+            port: "clk".into(),
+            dir: IobDir::In,
+            tile: tile_of(&clk_site),
+            site: clk_site,
+        }];
+        let placed_bufgs = vec![PlacedBufg {
+            name: "clk_bufg".into(),
+            tile: tile_of(bufg_site),
+            site: bufg_site.into(),
+        }];
+
+        let mut placed_ffs = Vec::new();
+        let ff_names = ["AFF", "BFF", "CFF", "DFF"];
+        let q_pins = ["AQ", "BQ", "CQ", "DQ"];
+        let mut add_pair = |name: &str, net: &str, src_site: &str, dst_site: &str, bel_idx: usize| {
+            let src_n = format!("{name}_src");
+            let dst_n = format!("{name}_dst");
+            packed.ffs.push(PackedFf {
+                name: src_n.clone(),
+                d_net: String::new(),
+                q_net: net.to_string(),
+                clk_net: "clk".into(),
+                ce_net: None,
+                sr_net: None,
+                init: false,
+                srval: false,
+                sr_async: false,
+            });
+            packed.ffs.push(PackedFf {
+                name: dst_n.clone(),
+                d_net: net.to_string(),
+                q_net: format!("{name}_out"),
+                clk_net: "clk".into(),
+                ce_net: None,
+                sr_net: None,
+                init: false,
+                srval: false,
+                sr_async: false,
+            });
+            let bel = ff_names[bel_idx];
+            placed_ffs.push(PlacedFf { name: src_n, tile: tile_of(src_site), site: src_site.into(), bel: bel.into() });
+            placed_ffs.push(PlacedFf { name: dst_n, tile: tile_of(dst_site), site: dst_site.into(), bel: bel.into() });
+        };
+
+        // Critical net spanning SLICE_X40Y40 -> SLICE_X74Y40 (uses long lines when critical).
+        add_pair("crit", "z_crit", "SLICE_X40Y40", "SLICE_X74Y40", 0);
+        // Competing non-critical nets across the same horizontal corridor.
+        let mut idx = 0usize;
+        for dy in -1i32..=1 {
+            for sx in [40, 41, 42, 43] {
+                for bel_idx in 0..4 {
+                    if dy == 0 && sx == 40 && bel_idx == 0 {
+                        continue;
+                    }
+                    let src_site = format!("SLICE_X{sx}Y{}", 40 + dy);
+                    let dst_site = format!("SLICE_X{}Y{}", sx + 34, 40 + dy);
+                    if x.site_pin_wire(&src_site, q_pins[bel_idx]).is_none()
+                        || x.wire_for_site_pin(&dst_site, &format!("{}X", ['A', 'B', 'C', 'D'][bel_idx])).is_empty()
+                    {
+                        continue;
+                    }
+                    add_pair(&format!("n{idx:02}"), &format!("a_noise_{idx:02}"), &src_site, &dst_site, bel_idx);
+                    idx += 1;
+                }
+            }
+        }
+        assert!(idx >= 20, "expected enough competing corridor nets, got {idx}");
+
+        let mut placed = Placed7 {
+            iobs: placed_iobs,
+            bufgs: placed_bufgs,
+            ffs: placed_ffs,
+            packed,
+            net_crit: HashMap::from([("z_crit".to_string(), 1.0)]),
+            sink_crit: HashMap::from([(("z_crit".to_string(), "SLICE_X74Y40".to_string()), 1.0)]),
+            ..Default::default()
+        };
+        for i in 0..idx {
+            placed.net_crit.insert(format!("a_noise_{i:02}"), 0.0);
+        }
+
+        let timed = route_with_timing(&placed, &x, true).expect("timing-driven route");
+        let untimed = route_with_timing(&placed, &x, false).expect("congestion-only route");
+
+        let key = ("z_crit".to_string(), "SLICE_X74Y40".to_string(), "AX".to_string());
+        let d_timed = timed.load_delays[&key];
+        let d_untimed = untimed.load_delays[&key];
+        let sta_timed = crate::timing::analyze_clocks(&timed, &|_| Some(10_000)).unwrap();
+        let sta_untimed = crate::timing::analyze_clocks(&untimed, &|_| Some(10_000)).unwrap();
+        assert!(
+            d_timed < d_untimed,
+            "timing-driven routing must yield lower critical-sink delay than congestion-only: timed={d_timed}ps vs untimed={d_untimed}ps (wns {}/{})",
+            sta_timed.wns_ps,
+            sta_untimed.wns_ps
+        );
+        assert!(
+            sta_timed.wns_ps >= sta_untimed.wns_ps,
+            "timing-driven WNS must not be worse: timed={}ps vs untimed={}ps",
+            sta_timed.wns_ps,
+            sta_untimed.wns_ps
+        );
     }
 }
