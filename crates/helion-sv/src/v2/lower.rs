@@ -660,6 +660,12 @@ impl<'a> Blaster<'a> {
             }
             Drv::Comb(n, b) => {
                 if !self.visiting.insert((sig, bit)) {
+                    // A loop of wires alone has no driver: Vivado reads it as 0
+                    // (probe job 27528), as any undriven net.
+                    if self.loop_key(sig, bit).is_none() {
+                        self.undriven.push(bit_name(&s.name, s.w, bit));
+                        return Ok(FALSE);
+                    }
                     // A combinational loop (a ring oscillator): Vivado builds it
                     // (Synth 8-295), so every bit on it becomes a net of its own,
                     // read as an input here and driven by its own logic below, and

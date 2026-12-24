@@ -1,6 +1,6 @@
 //! G203: combinational loops (ring oscillators) are built as Vivado builds
 //! them: every net on the loop is its own kept LUT, nothing is optimised
-//! through the loop, and a loop of plain wires is still an error.
+//! through the loop, and a loop of plain wires reads 0, as in Vivado.
 
 use helion_ir::{resolve, CellKind, Design};
 use std::collections::HashMap;
@@ -138,13 +138,18 @@ fn a_loop_through_a_feedback_xor_and_an_alias_is_one_lut_per_net() {
 }
 
 #[test]
-fn a_loop_of_wires_alone_is_still_an_error() {
-    let e = helion_sv::synth_sv_v2(
+fn a_loop_of_wires_alone_reads_0_as_in_vivado() {
+    // Vivado 2017.3 (probe job 27528, `lp_wire`) builds this: the loop has no
+    // driver, reads 0, and q_reg loads `a`.
+    let s = helion_sv::synth_sv_v2(
         "module t(input a, output y);\n wire w, v;\n assign w = v;\n assign v = w;\n assign y = w ^ a;\nendmodule",
         "t.sv",
         None,
     )
-    .err()
-    .expect("no logic on the loop");
-    assert!(e.contains("combinational loop through"), "{e}");
+    .unwrap_or_else(|e| panic!("a loop of wires builds: {e}"));
+    assert!(s.warnings.iter().any(|w| w.contains("never driven and read 0") && (w.ends_with(": w") || w.ends_with(": v"))), "{:?}", s.warnings);
+    let l = luts(&s.design);
+    assert!(on_cycle(&l).is_empty(), "no loop is left: {l:?}");
+    // y follows a: no LUT, or one that passes a through.
+    assert!(l.iter().all(|(init, ins, _, _)| ins.len() == 1 && init & 3 == 2), "{l:?}");
 }
