@@ -14,6 +14,9 @@ fn build(name: &str, files: &[(&str, &str)], top: &str) -> Result<Design, String
         .iter()
         .map(|(f, text)| {
             let p = dir.join(f);
+            if let Some(parent) = p.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
             std::fs::write(&p, text).unwrap();
             p.display().to_string()
         })
@@ -182,4 +185,38 @@ end;
 ";
     let e = build("none", &[("top.vhd", top)], "top").unwrap_err();
     assert!(e.contains("NO_SUCH_CELL"), "{e}");
+}
+
+/// G188: when a design passes both an `.xci` and Vivado's generated IP
+/// wrapper/stub, `synth()` drops the generated files so Helion's built IP
+/// replaces them cleanly (web corpus designs 78, 85, 173, 181).
+#[test]
+fn generated_ip_wrapper_is_skipped_when_xci_is_built() {
+    let xci = r#"{
+  "ip_inst": {
+    "xci_name": "vio_0",
+    "component_reference": "xilinx.com:ip:vio:3.0",
+    "parameters": {
+      "model_parameters": {
+        "C_NUM_PROBE_IN": [{"value": "0"}],
+        "C_NUM_PROBE_OUT": [{"value": "1"}],
+        "C_PROBE_OUT0_WIDTH": [{"value": "1"}],
+        "C_PROBE_OUT0_INIT_VAL": [{"value": "0x1"}]
+      },
+      "component_parameters": {}
+    }
+  }
+}"#;
+    let stub = "module vio_0 (input clk, output [0:0] probe_out0);
+  vio_v3_0_27_vio inst (.clk(clk), .probe_out0(probe_out0));
+endmodule
+";
+    let top = "module top (input clk, output y);
+  wire [0:0] p;
+  vio_0 u (.clk(clk), .probe_out0(p));
+  assign y = p[0];
+endmodule
+";
+    let d = build("ipskip", &[("top.v", top), ("ip/vio_0/synth/vio_0.v", stub), ("ip/vio_0/vio_0.xci", xci)], "top").expect("generated IP wrapper should be skipped");
+    assert!(d.ports.iter().any(|p| helion_ir::resolve(p.name) == "y"));
 }

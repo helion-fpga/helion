@@ -593,6 +593,26 @@ pub fn synth(design_arg: &str, top: Option<&str>, front: &str, log: &mut dyn FnM
         }
     }
     let ips = &ips;
+    // Drop files Vivado generated for an IP Helion just built from its `.xci`,
+    // so the generated wrapper/stub does not shadow or break the build (G188).
+    let mut paths = paths;
+    if !ips.is_empty() {
+        let kept: Vec<&str> = paths
+            .iter()
+            .copied()
+            .filter(|p| {
+                if ips.iter().any(|ip| crate::ip::generated_for(p, &ip.module)) {
+                    say!(log, "zedbit: skipping generated IP file {p}");
+                    false
+                } else {
+                    true
+                }
+            })
+            .collect();
+        if !kept.is_empty() {
+            paths = kept;
+        }
+    }
     let because = |e: String| -> String {
         let low = e.to_lowercase();
         match unbuilt.iter().find(|(m, _)| low.contains(&format!("module '{m}' is not defined")) || low.contains(&format!("no entity `{m}`"))) {
@@ -1292,6 +1312,9 @@ pub fn run_with_io(
         ta.fmax_mhz()
     );
     say!(log, "zedbit timing: hold: worst slack {:.3} ns ({} of {} endpoints failing)", ta.hold.whs_ps as f64 / 1000.0, ta.hold.failing_endpoints, ta.hold.endpoints);
+    if !ta.loops.is_empty() {
+        say!(log, "zedbit timing: {} combinational loop(s) cut during timing analysis", ta.loops.len());
+    }
     if ta.hold.whs_ps < 0 {
         for st in &ta.hold.worst_path {
             say!(log, "  hold {:>6.3} ns  wire {:>6.3}  {}", st.arrival_ps as f64 / 1000.0, st.wire_ps as f64 / 1000.0, st.what);
