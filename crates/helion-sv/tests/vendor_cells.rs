@@ -418,15 +418,31 @@ fn xpm_fifo_sync_keeps_order_and_capacity() {
 /// built one clock late.
 #[test]
 fn xpm_read_latency_0_is_refused_by_name() {
-    for (m, lat, ports) in [
-        ("xpm_memory_spram", ".READ_LATENCY_A(0)", ".clka(c), .ena(1'b1), .wea(1'b0), .addra(a), .dina(8'b0), .douta(q)"),
-        ("xpm_memory_sdpram", ".READ_LATENCY_B(0)", ".clka(c), .clkb(c), .ena(1'b1), .enb(1'b1), .wea(1'b0), .addra(a), .addrb(a), .dina(8'b0), .doutb(q)"),
-        ("xpm_memory_tdpram", ".READ_LATENCY_A(0)", ".clka(c), .clkb(c), .ena(1'b1), .enb(1'b1), .wea(1'b0), .web(1'b0), .addra(a), .addrb(a), .dina(8'b0), .dinb(8'b0), .douta(q)"),
+    for (m, params, ports) in [
+        (
+            "xpm_memory_spram",
+            ".ADDR_WIDTH_A(4), .WRITE_DATA_WIDTH_A(8), .READ_DATA_WIDTH_A(8), .BYTE_WRITE_WIDTH_A(8), .READ_LATENCY_A(0)",
+            ".clka(c), .ena(1'b1), .wea(1'b0), .addra(a), .dina(8'b0), .douta(q)",
+        ),
+        (
+            "xpm_memory_sdpram",
+            ".ADDR_WIDTH_A(4), .ADDR_WIDTH_B(4), .WRITE_DATA_WIDTH_A(8), .BYTE_WRITE_WIDTH_A(8), .READ_DATA_WIDTH_B(8), .READ_LATENCY_B(0)",
+            ".clka(c), .clkb(c), .ena(1'b1), .enb(1'b1), .wea(1'b0), .addra(a), .addrb(a), .dina(8'b0), .doutb(q)",
+        ),
+        (
+            "xpm_memory_tdpram",
+            ".ADDR_WIDTH_A(4), .ADDR_WIDTH_B(4), .WRITE_DATA_WIDTH_A(8), .READ_DATA_WIDTH_A(8), .BYTE_WRITE_WIDTH_A(8), .WRITE_DATA_WIDTH_B(8), .READ_DATA_WIDTH_B(8), .BYTE_WRITE_WIDTH_B(8), .READ_LATENCY_A(0)",
+            ".clka(c), .clkb(c), .ena(1'b1), .enb(1'b1), .wea(1'b0), .web(1'b0), .addra(a), .addrb(a), .dina(8'b0), .dinb(8'b0), .douta(q)",
+        ),
+        (
+            "xpm_memory_tdpram",
+            ".ADDR_WIDTH_A(4), .ADDR_WIDTH_B(4), .WRITE_DATA_WIDTH_A(8), .READ_DATA_WIDTH_A(8), .BYTE_WRITE_WIDTH_A(8), .WRITE_DATA_WIDTH_B(8), .READ_DATA_WIDTH_B(8), .BYTE_WRITE_WIDTH_B(8), .READ_LATENCY_B(0)",
+            ".clka(c), .clkb(c), .ena(1'b1), .enb(1'b1), .wea(1'b0), .web(1'b0), .addra(a), .addrb(a), .dina(8'b0), .dinb(8'b0), .douta(q)",
+        ),
     ] {
         let src = format!(
             "module t(input c, input [3:0] a, output [7:0] q);
-               {m} #(.ADDR_WIDTH_A(4), .ADDR_WIDTH_B(4), .WRITE_DATA_WIDTH_A(8), .READ_DATA_WIDTH_A(8), .BYTE_WRITE_WIDTH_A(8), .WRITE_DATA_WIDTH_B(8),
-                 .READ_DATA_WIDTH_B(8), .BYTE_WRITE_WIDTH_B(8), .MEMORY_SIZE(128), .MEMORY_PRIMITIVE(\"distributed\"), {lat}) u ({ports});
+               {m} #({params}, .MEMORY_SIZE(128), .MEMORY_PRIMITIVE(\"distributed\")) u ({ports});
              endmodule"
         );
         let e = synth(&src, true).err().unwrap_or_else(|| panic!("{m}: latency 0 built"));
