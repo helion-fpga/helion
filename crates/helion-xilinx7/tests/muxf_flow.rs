@@ -224,7 +224,7 @@ fn muxf_flow() {
         ("carry", "tools/x7v/tests/micro_vhdl/carry_add_sub_cmp.vhd", "top", (42, 42, 1, 0)),
         ("edge_cnt", "ip/h_edge_cnt/h_edge_cnt.v", "h_edge_cnt", (21, 5, 1, 0)),
         ("mmcm", "examples/zedboard_mmcm.sv", "zedboard_mmcm", (147, 31, 3, 0)),
-        ("hamming", "ip/h_hamming/h_hamming.v", "h_hamming", (61, 61, 8, 0)),
+        ("hamming", "ip/h_hamming/h_hamming.v", "h_hamming", (63, 63, 8, 0)),
         ("iir", "ip/h_iir_biquad/h_iir_biquad.v", "h_iir_biquad", (120, 120, 1, 0)),
         ("dsp_wide_regs", "tools/svcheck/tests_hard/dsp_wide_regs.sv", "dsp_wide_regs", (949, 762, 1, 0)),
         ("popcount", "ip/h_popcount/h_popcount.v", "h_popcount", (48, 48, 8, 0)),
@@ -232,7 +232,7 @@ fn muxf_flow() {
         ("dsp_comb", "tools/svcheck/tests_hard/dsp_comb.sv", "dsp_comb", (82, 69, 2, 0)),
         ("mask_gen", "ip/h_mask_gen/h_mask_gen.v", "h_mask_gen", (117, 117, 4, 6)),
         ("pico", "examples/zedboard_pico_soc.sv,third_party/picorv32/picorv32.v", "zedboard_pico_soc", (1237, 1206, 5, 0)),
-        ("ibex", "examples/ysyx_ibex.sv,examples/ibex_obs_wrap.sv", "ibex_obs_wrap", (4382, 4130, 15, 224)),
+        ("ibex", "examples/ysyx_ibex.sv,examples/ibex_obs_wrap.sv", "ibex_obs_wrap", (4364, 4112, 15, 233)),
     ];
     let mut bad = Vec::new();
     for (name, paths, top, expect) in cases {

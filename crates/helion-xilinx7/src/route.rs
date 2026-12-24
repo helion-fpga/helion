@@ -2059,6 +2059,7 @@ fn route_net(
         });
         let base = anchor.map_or(0, |a| tree_d[a]);
         let anchor_wid = anchor.and_then(|a| if fast_ids { tree_wids[a] } else { None }).or(src_wid);
+        let mut has_near = false;
         let near_pairs: Vec<(u32, u32)> = if fast_ids && anchor.is_some() {
             let (lx, ly) = lxy.unwrap_or_default();
             tree_wids
@@ -2066,8 +2067,14 @@ fn route_net(
                 .enumerate()
                 .filter_map(|(i, oid)| {
                     let id = (*oid)?;
-                    let xy = tree_xy[i]?;
-                    ((xy.0 - lx).abs() + (xy.1 - ly).abs() <= FOCUS_TILES).then(|| (id, tree_d[i].saturating_sub(base)))
+                    let d = if tree_xy[i].is_some_and(|(x, y)| (x - lx).abs() + (y - ly).abs() <= FOCUS_TILES) {
+                        has_near = true;
+                        tree_d[i].saturating_sub(base)
+                    } else {
+                        // Guard far tree wires against re-entry without pushing to heap.
+                        u32::MAX
+                    };
+                    Some((id, d))
                 })
                 .collect()
         } else {
@@ -2102,7 +2109,7 @@ fn route_net(
         }
         if fast.is_none() {
             let mut skip = false;
-            if anchor.is_some() && !near_pairs.is_empty() {
+            if anchor.is_some() && has_near {
                 for &(negotiate, bbox, cap_detour) in &search_tries(PF_MARGIN.with(|m| m.get())) {
                     if negotiate && FREE_ONLY.with(|f| f.get()) {
                         skip = true;
@@ -3898,5 +3905,79 @@ mod tests {
         let pips: usize = routed.iter().map(|n| if let RouteKind::Pips(p) = &n.kind { p.len() } else { 0 }).sum();
         let worst = delays.values().max().copied().unwrap_or(0);
         eprintln!("pf_bench nets={nets} result={:?} time={:.1}s pips={pips} worst_delay={worst}ps", r.as_ref().map_err(|e| e.lines().next().unwrap_or("").to_string()), t.elapsed().as_secs_f64());
+    }
+
+    #[test]
+    fn near_pairs_guards_far_tree_wires_against_reentry() {
+        use std::cell::RefCell;
+        struct FocusMock {
+            seen_trees: RefCell<Vec<Vec<(u32, u32)>>>,
+        }
+        impl RouteQuery for FocusMock {
+            fn pips_from(&self, _: &str, _: &str) -> Vec<(String, String, bool)> { vec![] }
+            fn node_wires(&self, _: &str, _: &str) -> Vec<(String, String)> { vec![] }
+            fn site_pin_wire(&self, s: &str, _: &str) -> Option<(String, String)> {
+                Some(("INT_L_X0Y0".into(), format!("SRC_{s}")))
+            }
+            fn wire_for_site_pin(&self, s: &str, p: &str) -> Vec<(String, String)> {
+                let tile = if s == "SLICE_X10Y10" { "INT_L_X10Y10" } else { "INT_L_X100Y100" };
+                vec![(tile.into(), format!("SINK_{s}_{p}"))]
+            }
+            fn is_clock_net(&self, _: &str) -> bool { false }
+            fn bufg_tieoff_pips(&self, _: &str) -> Result<BufgTieoff, String> { Ok(BufgTieoff::default()) }
+            fn bufg_spine(&self, _: &str) -> Result<BufgSpine, String> { Ok(BufgSpine::default()) }
+            fn supports_fast_ids(&self) -> bool { true }
+            fn wire_id(&self, t: &str, w: &str) -> Option<u32> {
+                let mut h = 1u32;
+                for b in t.bytes().chain([b':']).chain(w.bytes()) {
+                    h = h.wrapping_mul(16777619) ^ b as u32;
+                }
+                Some(h)
+            }
+            fn route_fast_ids(
+                &self,
+                _src_id: u32,
+                tree_ids: &[(u32, u32)],
+                _targets: &[u32],
+                _opts: RouteOpts,
+                _net: &str,
+                _claimed: &HashMap<(String, String), String>,
+            ) -> Option<Option<(Vec<RoutedPip>, Vec<(u32, u32)>)>> {
+                self.seen_trees.borrow_mut().push(tree_ids.to_vec());
+                Some(Some((
+                    vec![RoutedPip {
+                        tile: "INT_L_X10Y10".into(),
+                        src_wire: "NEAR_W".into(),
+                        dst_wire: "SINK".into(),
+                        is_pseudo: false,
+                    }],
+                    vec![(100, 200)],
+                )))
+            }
+        }
+        let dev = FocusMock { seen_trees: RefCell::new(Vec::new()) };
+        let drv = Endpoint { site: "SLICE_X0Y0".into(), pin: "AQ".into(), is_driver: true };
+        let far_seed: Vec<(String, String, u32)> = (0..FOCUS_TREE)
+            .map(|i| ("INT_L_X100Y100".into(), format!("FAR_{i}"), 50 + i as u32))
+            .collect();
+        let near_seed = ("INT_L_X10Y10".to_string(), "NEAR_W".to_string(), 10u32);
+        let mut seed = far_seed.clone();
+        seed.push(near_seed.clone());
+        let load = Endpoint { site: "SLICE_X10Y10".into(), pin: "A1".into(), is_driver: false };
+        let claimed = HashMap::new();
+        let mut delays = Vec::new();
+        route_net("n_focus", &drv, &[&load], &HashSet::new(), &dev, &claimed, &mut delays, &seed).unwrap();
+        let calls = dev.seen_trees.borrow();
+        assert_eq!(calls.len(), 1);
+        let passed = &calls[0];
+        let near_wid = dev.wire_id(&near_seed.0, &near_seed.1).unwrap();
+        assert!(passed.iter().any(|&(id, d)| id == near_wid && d == 0));
+        for (t, w, _) in &far_seed {
+            let fwid = dev.wire_id(t, w).unwrap();
+            assert!(
+                passed.contains(&(fwid, u32::MAX)),
+                "far tree wire {t}.{w} must remain guarded (u32::MAX) during near_pairs search"
+            );
+        }
     }
 }

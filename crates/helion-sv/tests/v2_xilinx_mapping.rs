@@ -683,7 +683,7 @@ fn manual_popcount32_is_a_lut_tree() {
     assert_eq!(
         count(&d, |k| matches!(k, CellKind::Lut6 { .. })),
         58,
-        "popcount32 tree LUTs (required-time cover, Dec 3, 2026: was 56)"
+        "popcount32 tree LUTs (aig_opt: 58)"
     );
     bit_blast_ports(&mut d);
     let mut sim = helion_sim::Sim::new(&d);
@@ -724,8 +724,8 @@ fn manual_hamming32_is_a_lut_tree() {
     assert_eq!(carries(&d), 0, "hamming tree uses no Carry4");
     assert_eq!(
         count(&d, |k| matches!(k, CellKind::Lut6 { .. })),
-        73,
-        "hamming32 tree LUTs (depth-primary AIG optimizer: 73)"
+        75,
+        "hamming32 tree LUTs (depth-primary AIG optimizer: 75)"
     );
     bit_blast_ports(&mut d);
     let mut sim = helion_sim::Sim::new(&d);
@@ -1656,8 +1656,8 @@ fn ibex_alu_bneg_fusion() {
     assert_eq!(carries(d), 9, "ibex_alu keeps its 9 Carry4 adder chain");
     assert_eq!(
         count(d, |k| matches!(k, CellKind::Lut6 { .. })),
-        490,
-        "ibex_alu B-negation fusion (unfused is 665; depth-primary AIG optimizer: 490)"
+        485,
+        "ibex_alu B-negation fusion (unfused is 665; depth-primary AIG optimizer: 485)"
     );
     assert_eq!(s.depth, 8, "ibex_alu depth drops to 8");
 }

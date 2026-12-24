@@ -655,8 +655,8 @@ pub fn infer(flat: &mut Flat) {
     let mut room = DSP_SITES.load(Ordering::Relaxed).saturating_sub(flat.hard.iter().filter(|h| h.module == "DSP48E1").count());
     // Partial products of a split one: combinational, as the sum reads them.
     let mut parts: HashSet<N> = HashSet::new();
-    // Combinational `Mul` nodes replaced by `DSP48E1` (`m -> (hard_idx, psig, is_nonneg)`).
-    let mut comb_dsp: HashMap<N, (usize, u32, bool)> = HashMap::new();
+    // Combinational `Mul` nodes replaced by `DSP48E1` (`m -> CombDsp`).
+    let mut comb_dsp: HashMap<N, CombDsp> = HashMap::new();
     while !pending.is_empty() || !parts_pending.is_empty() {
         let (from_parts, at) = if pending.is_empty() {
             (true, pick_next(flat, &parts_pending, &done))
@@ -747,7 +747,8 @@ pub fn infer(flat: &mut Flat) {
         let b_nonneg = flat.dag.as_const(b.bits[b.e as usize - 1].0).is_some_and(|c| !c[b.bits[b.e as usize - 1].1 as usize]);
         let ua = if a_nonneg { a.e - 1 } else { a.e };
         let ub = if b_nonneg { b.e - 1 } else { b.e };
-        let np = if acc { wp } else { wp.min((ua + ub).max(1)) };
+        let prod_bits = (ua + ub).max(1);
+        let np = if acc { wp } else { wp.min(prod_bits) };
         let prod_nonneg = !acc && a_nonneg && b_nonneg;
         let dag = &mut flat.dag;
         let (zero, one) = (dag.bit(false), dag.bit(true));
@@ -844,7 +845,13 @@ pub fn infer(flat: &mut Flat) {
             None => {
                 flat.dag.nodes[m as usize] = flat.dag.nodes[v as usize].clone();
                 if !acc {
-                    comb_dsp.insert(m, (hi as usize, psig, prod_nonneg));
+                    comb_dsp.insert(m, CombDsp {
+                        hi: hi as usize,
+                        psig,
+                        nonneg: prod_nonneg,
+                        wp,
+                        prod_bits,
+                    });
                 }
             }
         }
@@ -854,14 +861,31 @@ pub fn infer(flat: &mut Flat) {
     }
 }
 
+#[derive(Clone, Copy)]
+struct CombDsp {
+    hi: usize,
+    psig: u32,
+    nonneg: bool,
+    wp: u32,
+    prod_bits: u32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExtKind {
+    Direct,
+    Zext,
+    Sext,
+}
+
 /// Absorb `t_a + t_b` / `t_a - t_b` additive trees of combinational `DSP48E1`
 /// products (`<= 48` bits) into the `DSP48E1.C` post-adder (`OPMODE = 7'b0110101`,
 /// `ALUMODE = 4'b0000` / `4'b0011`), keeping at most one `C -> P` hop per path
 /// so 100 MHz (`10 ns`) combinational budgets hold cleanly (`G202`: `h_iir_biquad`).
-fn absorb_c_port(flat: &mut Flat, comb_dsp: &HashMap<N, (usize, u32, bool)>) {
+fn absorb_c_port(flat: &mut Flat, comb_dsp: &HashMap<N, CombDsp>) {
     let (live_refs, live_reads) = refs(flat);
     // Unwrap a sign- or zero-extension (and optional single-reader `Read(sig)`)
-    // of a `comb_dsp` node `m`, returning `(base_m, signed_ext, ref_check_node, expected_refs)`.
+    // of a `comb_dsp` node `m`, returning
+    // `(base_m, signed_c, ref_check_node, expected_refs, ext_kind)`.
     let peel_read = |dag: &Dag, sigs: &[SigInfo], u: N| -> Option<(N, N)> {
         if comb_dsp.contains_key(&u) {
             return Some((u, u));
@@ -883,13 +907,13 @@ fn absorb_c_port(flat: &mut Flat, comb_dsp: &HashMap<N, (usize, u32, bool)>) {
         }
         None
     };
-    let unwrap_dsp = |dag: &Dag, sigs: &[SigInfo], n: N| -> Option<(N, bool, N, u32)> {
+    let unwrap_dsp = |dag: &Dag, sigs: &[SigInfo], n: N| -> Option<(N, bool, N, u32, ExtKind)> {
         if let Some((base, holder)) = peel_read(dag, sigs, n) {
-            return Some((base, !comb_dsp[&base].2, holder, 1));
+            return Some((base, !comb_dsp[&base].nonneg, holder, 1, ExtKind::Direct));
         }
         if let Op::Slice(x, 0) = *dag.op(n) {
             if let Some((base, holder)) = peel_read(dag, sigs, x) {
-                return Some((base, !comb_dsp[&base].2, holder, 1));
+                return Some((base, !comb_dsp[&base].nonneg, holder, 1, ExtKind::Direct));
             }
         }
         if let Op::Concat(parts) = dag.op(n) {
@@ -903,13 +927,13 @@ fn absorb_c_port(flat: &mut Flat, comb_dsp: &HashMap<N, (usize, u32, bool)>) {
                 dag.w(p) == 1 && *dag.op(p) == Op::Slice(holder, bw - 1)
             });
             if is_sext {
-                return Some((base, !comb_dsp[&base].2, holder, 2));
+                return Some((base, true, holder, 2, ExtKind::Sext));
             }
             let is_zext = parts[..parts.len() - 1].iter().all(|&p| {
                 dag.as_const(p).is_some_and(|b| b.iter().all(|&bit| !bit))
             });
             if is_zext {
-                return Some((base, false, holder, 1));
+                return Some((base, false, holder, 1, ExtKind::Zext));
             }
         }
         None
@@ -1064,39 +1088,60 @@ fn absorb_c_port(flat: &mut Flat, comb_dsp: &HashMap<N, (usize, u32, bool)>) {
         }
 
         // Partition into eligible single-user combinational DSP terms and others.
-        let mut pos_dsps: Vec<(usize, N, usize, u32, bool)> = Vec::new(); // (term_idx, base_m, hard_idx, psig, signed_c)
+        let mut pos_dsps: Vec<(usize, N, usize, u32, bool, bool)> = Vec::new(); // (term_idx, base_m, hard_idx, psig, signed_c, can_be_m)
         let mut neg_dsps: Vec<(usize, N, usize, u32)> = Vec::new();
         let mut keep = vec![true; terms.len()];
         for (ti, &(is_neg, tn)) in terms.iter().enumerate() {
-            let Some((base_m, signed_c, ref_node, exp_refs)) = unwrap_dsp(&flat.dag, &flat.sigs, tn) else { continue };
-            let (hi, psig, _) = comb_dsp[&base_m];
+            let Some((base_m, signed_c, ref_node, exp_refs, ext_kind)) = unwrap_dsp(&flat.dag, &flat.sigs, tn) else { continue };
+            let cd = comb_dsp[&base_m];
+            let (hi, psig) = (cd.hi, cd.psig);
             let tn_ok = tn == ref_node || live_refs.get(tn as usize).copied().unwrap_or(0) <= 1;
             if used_dsp.contains(&hi) || !tn_ok || live_refs.get(ref_node as usize).copied().unwrap_or(0) != exp_refs {
                 continue;
             }
-            if is_neg {
-                neg_dsps.push((ti, base_m, hi, psig));
+            // Widening `M` (`w > cd.wp`) is sound only when `base_m` did not
+            // truncate the product (`cd.wp >= cd.prod_bits`) and the extension
+            // matches `DSP48E1.M`'s sign (`is_zext => nonneg`,
+            // `is_sext => !nonneg || cd.wp > cd.prod_bits`).
+            let can_be_m = if w <= cd.wp {
+                true
             } else {
-                pos_dsps.push((ti, base_m, hi, psig, signed_c));
+                cd.wp >= cd.prod_bits
+                    && match ext_kind {
+                        ExtKind::Direct => false,
+                        ExtKind::Zext => cd.nonneg,
+                        ExtKind::Sext => !cd.nonneg || cd.wp > cd.prod_bits,
+                    }
+            };
+            if is_neg {
+                if can_be_m {
+                    neg_dsps.push((ti, base_m, hi, psig));
+                }
+            } else {
+                pos_dsps.push((ti, base_m, hi, psig, signed_c, can_be_m));
             }
         }
         if pos_dsps.is_empty() || (pos_dsps.len() + neg_dsps.len() < 2) {
             continue;
         }
+        // Prefer `!can_be_m` terms as `C` sources first so only sound terms land on `M`.
+        pos_dsps.sort_by_key(|p| (p.5, p.0));
 
         // Pair each `C` source (`pos_dsp`) with a `M` target (`neg_dsp` first, then `pos_dsp`),
         // forming balanced 1-hop `DSP(C ± A*B)` terms.
         let mut combined: Vec<(bool, N)> = Vec::new();
+        let mut used_pos = vec![false; pos_dsps.len()];
         let mut pi = 0usize;
         let mut ni = 0usize;
         // First pair `+c_src - m_dst` -> `DSP_dst(C = c_src, ALUMODE = 0011)` (`+` result!).
         while pi < pos_dsps.len() && ni < neg_dsps.len() {
-            let (c_ti, c_base, c_hi, c_psig, c_signed) = pos_dsps[pi];
+            let (c_ti, c_base, c_hi, _, c_signed, _) = pos_dsps[pi];
             let (m_ti, _, m_hi, m_psig) = neg_dsps[ni];
             if depends_on(flat, c_base, m_psig) {
                 ni += 1;
                 continue;
             }
+            used_pos[pi] = true;
             pi += 1;
             ni += 1;
             keep[c_ti] = false;
@@ -1104,24 +1149,28 @@ fn absorb_c_port(flat: &mut Flat, comb_dsp: &HashMap<N, (usize, u32, bool)>) {
             used_dsp.insert(c_hi);
             used_dsp.insert(m_hi);
             let res = wire_c_add_sub(flat, m_hi, m_psig, terms[c_ti].1, c_signed, true, w);
-            let _ = c_psig;
             combined.push((false, res));
         }
         // Then pair remaining `(+c_src) + (+m_dst)` -> `DSP_dst(C = c_src, ALUMODE = 0000)`.
-        while pi + 1 < pos_dsps.len() {
-            let (c_ti, c_base, c_hi, _, c_signed) = pos_dsps[pi];
-            let (m_ti, _, m_hi, m_psig, _) = pos_dsps[pi + 1];
-            if depends_on(flat, c_base, m_psig) {
-                pi += 1;
+        for i in 0..pos_dsps.len() {
+            if used_pos[i] {
                 continue;
             }
-            pi += 2;
-            keep[c_ti] = false;
-            keep[m_ti] = false;
-            used_dsp.insert(c_hi);
-            used_dsp.insert(m_hi);
-            let res = wire_c_add_sub(flat, m_hi, m_psig, terms[c_ti].1, c_signed, false, w);
-            combined.push((false, res));
+            let (c_ti, c_base, c_hi, _, c_signed, _) = pos_dsps[i];
+            let partner = (0..pos_dsps.len())
+                .rev()
+                .find(|&j| j != i && !used_pos[j] && pos_dsps[j].5 && !depends_on(flat, c_base, pos_dsps[j].3));
+            if let Some(j) = partner {
+                let (m_ti, _, m_hi, m_psig, _, _) = pos_dsps[j];
+                used_pos[i] = true;
+                used_pos[j] = true;
+                keep[c_ti] = false;
+                keep[m_ti] = false;
+                used_dsp.insert(c_hi);
+                used_dsp.insert(m_hi);
+                let res = wire_c_add_sub(flat, m_hi, m_psig, terms[c_ti].1, c_signed, false, w);
+                combined.push((false, res));
+            }
         }
         if combined.is_empty() {
             continue;

@@ -683,8 +683,8 @@ fn compute_levels(aig: &Aig, arrive: &HashMap<u32, Vec<u32>>) -> Vec<u32> {
             lvl[i] = 1 + lvl[(a / 2) as usize].max(lvl[(b / 2) as usize]);
         }
     }
-    // Second pass in case a carry-chain input had a higher-index dependency after rewriting.
-    for _ in 0..2 {
+    // Propagate until fixed point so multi-hop `arrive` chains converge.
+    for _ in 0..n {
         let mut changed = false;
         for i in 1..n {
             let (a, b) = aig.nodes[i];
@@ -1468,6 +1468,31 @@ fn rewrite_pass(
     // Keep strash pure during cut rewriting so `two_level` never reaches through
     // stale un-remapped fanins of rewritten `< n_orig` nodes.
     work.two_level = false;
+
+    fn ensure_cuts(
+        u: usize,
+        work: &Aig,
+        lvl: &mut [u32],
+        node_map: &[Lit],
+        cuts_memo: &mut [Vec<Vec<u32>>],
+    ) {
+        if !cuts_memo[u].is_empty() {
+            return;
+        }
+        let (a_raw, b_raw) = work.nodes[u];
+        if a_raw == u32::MAX {
+            cuts_memo[u] = vec![vec![u as u32]];
+            return;
+        }
+        let ma = if ((a_raw / 2) as usize) < u { node_map[(a_raw / 2) as usize] ^ (a_raw & 1) } else { a_raw };
+        let mb = if ((b_raw / 2) as usize) < u { node_map[(b_raw / 2) as usize] ^ (b_raw & 1) } else { b_raw };
+        let na = (ma / 2) as usize;
+        let nb = (mb / 2) as usize;
+        ensure_cuts(na, work, lvl, node_map, cuts_memo);
+        ensure_cuts(nb, work, lvl, node_map, cuts_memo);
+        lvl[u] = 1 + lvl[na].max(lvl[nb]);
+        cuts_memo[u] = enumerate_cuts_from_children(u as u32, na, nb, lvl, cuts_memo);
+    }
     let mut lvl = compute_levels(&work, arrive);
     let max_depth = roots.iter().map(|&r| lvl[(r / 2) as usize]).max().unwrap_or(0);
     let req = compute_req(&work, roots, &lvl, arrive, allow_slack);
@@ -1628,6 +1653,8 @@ fn rewrite_pass(
                         if nb > 0 {
                             refs[nb] += 1;
                         }
+                        ensure_cuts(na, &work, &mut lvl, &node_map, &mut cuts_memo);
+                        ensure_cuts(nb, &work, &mut lvl, &node_map, &mut cuts_memo);
                         cuts_memo[u] = enumerate_cuts_from_children(u as u32, na, nb, &lvl, &cuts_memo);
                     } else {
                         cuts_memo[u] = vec![vec![u as u32]];
@@ -1647,6 +1674,7 @@ fn rewrite_pass(
             } else if new_node == i {
                 cuts
             } else {
+                ensure_cuts(new_node, &work, &mut lvl, &node_map, &mut cuts_memo);
                 cuts_memo[new_node].clone()
             };
         } else if is_global_crit {
@@ -1684,6 +1712,8 @@ fn rewrite_pass(
                             let nb = (ub / 2) as usize;
                             if na > 0 { refs[na] += 1; }
                             if nb > 0 { refs[nb] += 1; }
+                            ensure_cuts(na, &work, &mut lvl, &node_map, &mut cuts_memo);
+                            ensure_cuts(nb, &work, &mut lvl, &node_map, &mut cuts_memo);
                             cuts_memo[u] = enumerate_cuts_from_children(u as u32, na, nb, &lvl, &cuts_memo);
                         } else {
                             cuts_memo[u] = vec![vec![u as u32]];
@@ -1701,6 +1731,7 @@ fn rewrite_pass(
                 } else if new_node == i {
                     cuts
                 } else {
+                    ensure_cuts(new_node, &work, &mut lvl, &node_map, &mut cuts_memo);
                     cuts_memo[new_node].clone()
                 };
             } else {
@@ -2012,7 +2043,9 @@ fn check_equiv_sat(aig: &Aig, u: u32, v: u32, same_pol: bool) -> SatResult {
         let (a, b) = aig.nodes[nd as usize];
         if a == u32::MAX {
             true_pis.push(nd);
-        } else if !var_of.contains_key(&(a / 2)) || !var_of.contains_key(&(b / 2)) {
+        } else if (a / 2 != 0 && !var_of.contains_key(&(a / 2)))
+            || (b / 2 != 0 && !var_of.contains_key(&(b / 2)))
+        {
             frontier_pis.push(nd);
         }
     }

@@ -808,6 +808,17 @@ impl<'a> XDevice<'a> {
         heap.push(Reverse((h_start, 0, start)));
         let mut near = (h_start, start);
         for &(id, d) in tree_wids {
+            if d == u32::MAX {
+                // Guarded far tree wire in a focused search: block re-entry
+                // without pushing it onto the A* heap so later loads cannot
+                // double-drive an existing wire's mux.
+                if target_stamp[id as usize] != stampv && stamp[id as usize] != stampv {
+                    stamp[id as usize] = stampv;
+                    best[id as usize] = 0;
+                    parent[id as usize] = u32::MAX;
+                }
+                continue;
+            }
             // Branch only from general interconnect: wires past a site
             // pin (IOI/OLOGIC route-throughs, CLB pins) are not fanout
             // points.
@@ -3028,5 +3039,40 @@ mod tests {
         xdev.pf_occupy(&[b.clone()], -1);
         assert!(!xdev.pf_overused(&[a, b]));
         xdev.pf_present(None);
+    }
+
+    /// Guarded far tree wires (`d == u32::MAX` in `astar_ids`) must never be
+    /// re-entered by a later load search, so an existing wire's mux cannot be
+    /// double-driven even when searching past `FOCUS_TILES`.
+    #[test]
+    fn guarded_far_tree_wires_cannot_be_reentered() {
+        let (dev, maps) = test_z020();
+        let xdev = XDevice::new(dev, maps.clone());
+        let src = xdev.site_pin_wire("SLICE_X10Y10", "AQ").expect("src");
+        let dst = xdev.site_pin_wire("SLICE_X14Y12", "A1").expect("dst");
+        let start = xdev.wire_id_of(&src.0, &src.1).expect("start wid");
+        let target = xdev.wire_id_of(&dst.0, &dst.1).expect("dst wid");
+        let claimed = HashMap::new();
+        let opts = crate::route::RouteOpts { bbox: 16, ..Default::default() };
+        let (pips, _) = xdev
+            .astar_ids(start, &[], &[target], &[], opts, "n", &claimed)
+            .expect("supported")
+            .expect("base route");
+        // Pick an intermediate INT_ wire on the path and guard it with u32::MAX.
+        let mid_pip = pips
+            .iter()
+            .find(|p| p.tile.starts_with("INT_") && !p.dst_wire.starts_with("IMUX"))
+            .expect("intermediate INT pip");
+        let guard_wid = xdev.wire_id_of(&mid_pip.tile, &mid_pip.dst_wire).expect("guard wid");
+        let (detour, _) = xdev
+            .astar_ids(start, &[(guard_wid, u32::MAX)], &[target], &[], opts, "n", &claimed)
+            .expect("supported")
+            .expect("detour route");
+        assert!(
+            !detour.iter().any(|p| p.tile == mid_pip.tile && p.dst_wire == mid_pip.dst_wire),
+            "guarded far tree wire {}.{} was re-entered and double-driven",
+            mid_pip.tile,
+            mid_pip.dst_wire
+        );
     }
 }
