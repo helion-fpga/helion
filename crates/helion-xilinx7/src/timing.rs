@@ -716,6 +716,85 @@ pub struct Analysis {
     pub endpoint_slacks: Vec<EndpointSlack>,
     /// Hold analysis of the same endpoints.
     pub hold: Hold,
+    /// Combinational loops (G203), each as the nets on it, sorted
+    /// ([`comb_loops`]); as Vivado's check_timing -loops. The walk cuts the
+    /// arc back into a loop, so paths around it are not timed.
+    pub loops: Vec<Vec<String>>,
+}
+
+/// Every combinational loop of the netlist, each as its nets (sorted): the
+/// strongly connected components of the net graph over LUT, MUXF and
+/// CARRY4 arcs that hold a cycle. Vivado counts these in check_timing
+/// (`There is 1 combinational loop in the design`) and refuses each at
+/// write_bitstream (DRC LUTLP-1) unless a net on it has
+/// ALLOW_COMBINATORIAL_LOOPS (probe job 27392).
+/// shortcut: LUT RAM read and DSP arcs are not followed; a loop through one is cut by the walk but not listed.
+pub fn comb_loops(packed: &Packed7) -> Vec<Vec<String>> {
+    let mut fanin: HashMap<&str, Vec<&str>> = HashMap::new();
+    for l in &packed.luts {
+        fanin.entry(&l.output_net).or_default().extend(l.input_nets.iter().flatten().map(|n| n.as_str()));
+    }
+    for m in &packed.muxfs {
+        fanin.entry(&m.o_net).or_default().extend([m.i0_net.as_str(), m.i1_net.as_str(), m.s_net.as_str()]);
+    }
+    for c in &packed.carries {
+        let ins: Vec<&str> = c.s_nets.iter().chain(&c.di_nets).flatten().map(|n| n.as_str()).chain((!c.ci_net.is_empty()).then_some(c.ci_net.as_str())).collect();
+        for o in c.o_nets.iter().chain(&c.co_nets).chain(std::iter::once(&c.co_net)).flatten() {
+            fanin.entry(o).or_default().extend(&ins);
+        }
+    }
+    // Tarjan's algorithm without recursion, over nets in a fixed order.
+    let mut nets: Vec<&str> = fanin.keys().copied().collect();
+    nets.sort_unstable();
+    let (mut index, mut low, mut on): (HashMap<&str, usize>, HashMap<&str, usize>, HashSet<&str>) = Default::default();
+    let (mut stack, mut out) = (Vec::new(), Vec::new());
+    for &root in &nets {
+        if index.contains_key(root) {
+            continue;
+        }
+        let mut work: Vec<(&str, usize)> = vec![(root, 0)];
+        while let Some(&mut (v, ref mut ei)) = work.last_mut() {
+            if *ei == 0 && !index.contains_key(v) {
+                let k = index.len();
+                index.insert(v, k);
+                low.insert(v, k);
+                stack.push(v);
+                on.insert(v);
+            }
+            let succ = fanin.get(v).map(|x| x.as_slice()).unwrap_or(&[]);
+            if let Some(&w) = succ.get(*ei) {
+                *ei += 1;
+                if !index.contains_key(w) {
+                    work.push((w, 0));
+                } else if on.contains(w) {
+                    let m = low[v].min(index[w]);
+                    low.insert(v, m);
+                }
+                continue;
+            }
+            work.pop();
+            if let Some(&(u, _)) = work.last() {
+                let m = low[u].min(low[v]);
+                low.insert(u, m);
+            }
+            if low[v] == index[v] {
+                let mut scc = Vec::new();
+                while let Some(x) = stack.pop() {
+                    on.remove(x);
+                    scc.push(x.to_string());
+                    if x == v {
+                        break;
+                    }
+                }
+                if scc.len() > 1 || succ.contains(&v) {
+                    scc.sort();
+                    out.push(scc);
+                }
+            }
+        }
+    }
+    out.sort();
+    out
 }
 
 /// What the hold check charges a path whose launch and capture clock pins
@@ -830,7 +909,7 @@ impl Analysis {
 /// using routed interconnect delays (`Routed7::load_delays`) and SDF cell
 /// delays. Paths start at flip-flop outputs (I/O is unconstrained, as in
 /// Vivado without set_input_delay/set_output_delay). A combinational loop
-/// is an error.
+/// is cut where the walk meets it and listed in [`Analysis::loops`].
 pub fn analyze(routed: &Routed7, period_ps: u32) -> Result<Analysis, String> {
     let mut a = analyze_clocks(routed, &|_| Some(period_ps))?;
     a.period_ps = period_ps;
@@ -912,7 +991,8 @@ fn analyze_impl(
             worst = Some(a);
         }
     }
-    let mut w = worst.unwrap_or(Analysis { period_ps: 0, wns_ps: 0, failing_endpoints: 0, endpoints: 0, worst_path: Vec::new(), clocks: Vec::new(), endpoint_slacks: Vec::new(), hold: Hold::default() });
+    let mut w = worst.unwrap_or(Analysis { period_ps: 0, wns_ps: 0, failing_endpoints: 0, endpoints: 0, worst_path: Vec::new(), clocks: Vec::new(), endpoint_slacks: Vec::new(), hold: Hold::default(), loops: Vec::new() });
+    w.loops = comb_loops(&routed.placed.packed);
     if domains.is_empty() {
         w.period_ps = period_of("").unwrap_or(0);
         w.wns_ps = w.period_ps as i64;
@@ -1374,7 +1454,7 @@ fn analyze_domain(routed: &Routed7, domain: &str, period_ps: u32) -> Result<Anal
     if endpoints == 0 {
         wns = period_ps as i64;
     }
-    Ok(Analysis { period_ps, wns_ps: wns, failing_endpoints: failing, endpoints, worst_path, clocks: vec![(domain.to_string(), wns)], endpoint_slacks: slacks, hold })
+    Ok(Analysis { period_ps, wns_ps: wns, failing_endpoints: failing, endpoints, worst_path, clocks: vec![(domain.to_string(), wns)], endpoint_slacks: slacks, hold, loops: Vec::new() })
 }
 
 /// The hold analysis of one domain: every input the clock ends at, walked
@@ -1494,8 +1574,14 @@ fn arrival<'a>(
     if let Some(x) = memo.get(net) {
         return Ok(x.clone());
     }
-    if depth > 10_000 || !visiting.insert(net.to_string()) {
-        return Err(format!("timing: combinational loop through net `{net}`"));
+    if depth > 10_000 {
+        return Err(format!("timing: path through net `{net}` is over 10000 cells deep"));
+    }
+    if !visiting.insert(net.to_string()) {
+        // A combinational loop (a ring oscillator, G203): the arc back into
+        // it is cut here, as Vivado's timer breaks a loop; `comb_loops`
+        // lists it. Nothing launches through the cut arc.
+        return Ok((0, Vec::new()));
     }
     let r = if let Some((what, cko)) = dsp_out.get(net) {
         // P (or another clock-launched DSP or PS7 output) starts a path here.
@@ -1748,7 +1834,7 @@ struct HoldCand {
 /// the earliest from another clock leaf (which of the two is worse at an
 /// endpoint depends on whether the endpoint shares the launch's leaf). Empty
 /// when no clocked element launches into the net (pads, constants). A loop
-/// was already refused by the setup pass, so a revisit simply ends the walk.
+/// is cut as in the setup pass: a revisit simply ends the walk.
 fn min_arrival(net: &str, memo: &mut HashMap<String, Vec<HoldCand>>, c: &HoldCtx) -> Vec<HoldCand> {
     if let Some(x) = memo.get(net) {
         return x.clone();
@@ -2291,6 +2377,43 @@ mod tests {
         let (o5, m) = (step("h/O5 (LUT"), step("m (LUT"));
         let arc = |i: usize| a.worst_path[i].arrival_ps - a.worst_path[i - 1].arrival_ps - a.worst_path[i].wire_ps;
         assert_eq!((arc(o5), arc(m)), (LUT_O5_PS[0], LUT_XMUX_PS), "{:?}", a.worst_path);
+    }
+
+    /// G203: a ring oscillator (three LUTs in a loop, one also fed by a flop)
+    /// is timed with the arc back into the loop cut, as Vivado's timer does,
+    /// and the loop is reported; it used to stop the analysis.
+    #[test]
+    fn a_combinational_loop_is_cut_and_reported() {
+        let ff = |name: &str, d: &str, q: &str| crate::pack::PackedFf {
+            name: name.into(), d_net: d.into(), q_net: q.into(), clk_net: "clk".into(),
+            ce_net: None, sr_net: None, init: false, srval: false, sr_async: false,
+        };
+        let pff = |name: &str, x: i32| crate::place::PlacedFf { name: name.into(), tile: format!("CLBLL_L_X{x}Y0"), site: format!("SLICE_X{x}Y0"), bel: "AFF".into() };
+        let lut = |name: &str, ins: [Option<String>; 6], out: &str| crate::pack::PackedLut { name: name.into(), init: 1, input_nets: ins, output_net: out.into() };
+        let plut = |name: &str, x: i32| crate::place::PlacedLut { name: name.into(), init: 1, tile: format!("CLBLL_L_X{x}Y0"), site: format!("SLICE_X{x}Y0"), bel: "A6LUT".into() };
+        let mut r = Routed7::default();
+        let p = &mut r.placed;
+        p.packed.ffs = vec![ff("s", "d", "p"), ff("t", "r2", "q")];
+        p.ffs = vec![pff("s", 0), pff("t", 4)];
+        p.packed.luts = vec![
+            lut("a", [Some("p".into()), Some("r2".into()), None, None, None, None], "r0"),
+            lut("b", [Some("r0".into()), None, None, None, None, None], "r1"),
+            lut("c", [Some("r1".into()), None, None, None, None, None], "r2"),
+        ];
+        p.luts = vec![plut("a", 1), plut("b", 2), plut("c", 3)];
+        // A second ring that no timed path reaches (it drives only a pad) is
+        // listed too, as Vivado's check_timing lists every loop.
+        p.packed.luts.push(lut("u", [Some("o1".into()), None, None, None, None, None], "o0"));
+        p.packed.luts.push(lut("v", [Some("o0".into()), None, None, None, None, None], "o1"));
+        let a = analyze_clocks(&r, &|_| Some(10_000)).expect("a loop is cut, not an error");
+        let nets = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(a.loops, vec![nets(&["o0", "o1"]), nets(&["r0", "r1", "r2"])], "each loop once, with its nets");
+        // The flop's path through the three LUTs is still timed to t.
+        let luts: Vec<&str> = a.worst_path.iter().map(|s| s.what.as_str()).filter(|w| w.contains("(LUT")).collect();
+        assert_eq!(luts.len(), 3, "{:?}", a.worst_path);
+        assert!(a.endpoints >= 1 && a.wns_ps < 10_000, "{a:?}");
+        // The hold pass walks the same loop and ends.
+        assert!(a.hold.endpoints >= 1, "{:?}", a.hold);
     }
 
     #[test]

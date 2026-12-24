@@ -455,39 +455,34 @@ pub fn bit_name(sig: &str, w: u32, bit: u32) -> String {
 /// bits, down to the node that computes or stores the bit.
 pub(super) fn wire(flat: &Flat, mut n: N, mut bit: u32) -> (N, u32) {
     loop {
-        match flat.dag.op(n) {
-            Op::Slice(a, lo) => {
-                bit += lo;
-                n = *a;
-            }
-            Op::Concat(parts) => {
-                let mut off = 0;
-                let mut next = None;
-                for p in parts.iter().rev() {
-                    let pw = flat.dag.w(*p);
-                    if bit < off + pw {
-                        next = Some((*p, bit - off));
-                        break;
-                    }
-                    off += pw;
-                }
-                match next {
-                    Some((p, b)) => {
-                        n = p;
-                        bit = b;
-                    }
-                    None => return (n, bit),
-                }
-            }
-            Op::Read(sig) => match flat.sigs[*sig as usize].drv[bit as usize] {
-                Drv::Comb(m, b) => {
-                    n = m;
-                    bit = b;
-                }
-                _ => return (n, bit),
-            },
-            _ => return (n, bit),
+        let next = wire_step(flat, n, bit);
+        if next == (n, bit) {
+            return next;
         }
+        (n, bit) = next;
+    }
+}
+
+/// One step of [`wire`]; `(n, bit)` itself where the bit is computed.
+fn wire_step(flat: &Flat, n: N, bit: u32) -> (N, u32) {
+    match flat.dag.op(n) {
+        Op::Slice(a, lo) => (*a, bit + lo),
+        Op::Concat(parts) => {
+            let mut off = 0;
+            for p in parts.iter().rev() {
+                let pw = flat.dag.w(*p);
+                if bit < off + pw {
+                    return (*p, bit - off);
+                }
+                off += pw;
+            }
+            (n, bit)
+        }
+        Op::Read(sig) => match flat.sigs[*sig as usize].drv[bit as usize] {
+            Drv::Comb(m, b) => (m, b),
+            _ => (n, bit),
+        },
+        _ => (n, bit),
     }
 }
 
@@ -533,6 +528,13 @@ struct Blaster<'a> {
     /// (signal, bit) -> literal of that bit.
     sig_bit: HashMap<(u32, u32), Lit>,
     visiting: std::collections::HashSet<(u32, u32)>,
+    /// The bits in `visiting`, in the order they were entered.
+    stack: Vec<(u32, u32)>,
+    /// Combinational loops (G203): each logic bit on a loop, by the node bit
+    /// that computes it, -> index into `loops`.
+    cut: HashMap<(N, u32), usize>,
+    /// (input literal standing for the loop net, the logic that drives it).
+    loops: Vec<(Lit, Option<Lit>)>,
     /// Inputs of the logic: (literal, signal, bit).
     pi_name: Vec<(Lit, u32, u32)>,
     /// Register bits whose output is used, in first-use order.
@@ -596,6 +598,21 @@ impl<'a> Blaster<'a> {
         dag.as_const(clk).is_some() || matches!(dag.op(clk), Op::Read(s) if matches!(self.flat.sigs[*s as usize].drv[0], Drv::Comb(v, _) if dag.as_const(v).is_some()))
     }
 
+    /// The node bit that computes a combinationally driven signal bit, through
+    /// wires (as [`wire`]): one key for a net and all its aliases. `None`
+    /// for a loop made of wires only.
+    fn loop_key(&self, sig: u32, bit: u32) -> Option<(N, u32)> {
+        let Drv::Comb(mut n, mut b) = self.flat.sigs[sig as usize].drv[bit as usize] else { return None };
+        for _ in 0..1 << 20 {
+            let next = wire_step(self.flat, n, b);
+            if next == (n, b) {
+                return Some(next);
+            }
+            (n, b) = next;
+        }
+        None
+    }
+
     fn read_bit(&mut self, sig: u32, bit: u32) -> Result<Lit, String> {
         if let Some(&l) = self.sig_bit.get(&(sig, bit)) {
             return Ok(l);
@@ -643,11 +660,47 @@ impl<'a> Blaster<'a> {
             }
             Drv::Comb(n, b) => {
                 if !self.visiting.insert((sig, bit)) {
-                    return Err(format!("combinational loop through '{}'", bit_name(&s.name, s.w, bit)));
+                    // A loop of wires alone has no driver: Vivado reads it as 0
+                    // (probe job 27528), as any undriven net.
+                    if self.loop_key(sig, bit).is_none() {
+                        self.undriven.push(bit_name(&s.name, s.w, bit));
+                        return Ok(FALSE);
+                    }
+                    // A combinational loop (a ring oscillator): Vivado builds it
+                    // (Synth 8-295), so every bit on it becomes a net of its own,
+                    // read as an input here and driven by its own logic below, and
+                    // nothing is optimised through the loop.
+                    let at = self.stack.iter().rposition(|&k| k == (sig, bit)).unwrap_or(0);
+                    for k in at..self.stack.len() {
+                        let (s, t) = self.stack[k];
+                        let key = self.loop_key(s, t).ok_or_else(|| format!("combinational loop through '{}' with no logic on it", bit_name(&self.flat.sigs[s as usize].name, self.flat.sigs[s as usize].w, t)))?;
+                        if !self.cut.contains_key(&key) {
+                            let x = self.aig.input();
+                            self.pi_name.push((x, s, t));
+                            self.cut.insert(key, self.loops.len());
+                            self.loops.push((x, None));
+                        }
+                    }
+                    let key = self.loop_key(sig, bit).expect("checked above");
+                    return Ok(self.loops[self.cut[&key]].0);
                 }
-                let l = self.bit(n, b)?;
+                self.stack.push((sig, bit));
+                let mut l = self.bit(n, b)?;
+                self.stack.pop();
                 self.visiting.remove(&(sig, bit));
-                self.hints.push((l, sig, bit));
+                let on_loop = if self.cut.is_empty() { None } else { self.loop_key(sig, bit).and_then(|key| self.cut.get(&key).copied()) };
+                match on_loop {
+                    // On a loop: the bit that computes the net records its logic
+                    // (an alias of it reads back the net itself); all read the net.
+                    Some(k) => {
+                        let lp = &mut self.loops[k];
+                        if l != lp.0 {
+                            lp.1.get_or_insert(l);
+                        }
+                        l = lp.0;
+                    }
+                    None => self.hints.push((l, sig, bit)),
+                }
                 l
             }
         };
@@ -2157,6 +2210,7 @@ impl Mapper {
                 refs[(b / 2) as usize] += 1;
             }
         }
+        let mut left = refs.clone();
         let mut m = Mapper { cuts: vec![Vec::new(); n], dcuts: vec![Vec::new(); n], depth: vec![0; n], flow: vec![0.0; n], aflow: vec![0.0; n], best: vec![usize::MAX; n], arrive: arrive.clone() };
         for i in 0..n {
             let (a, b) = aig.nodes[i];
@@ -2258,6 +2312,18 @@ impl Mapper {
             m.best[i] = out.iter().position(|c| c.leaves == baseline_leaves).unwrap();
             m.cuts[i] = out;
             m.dcuts[i] = dout;
+            // A depth list only feeds the fanouts' candidates: once the last
+            // fanout is built, keep just the baseline cut (`recover` reads
+            // `dcuts[i][0]`). Holding every list to the end ran e203 (web
+            // corpus 3) out of memory here.
+            left[na] -= 1;
+            left[nb] -= 1;
+            for k in [na, nb, i] {
+                if left[k] == 0 && m.dcuts[k].len() > 1 {
+                    m.dcuts[k].truncate(1);
+                    m.dcuts[k].shrink_to_fit();
+                }
+            }
         }
         m
     }
@@ -2767,6 +2833,9 @@ pub fn lower(flat: &Flat) -> Result<(Design, Stats, Vec<String>), String> {
         whole: HashMap::new(),
         sig_bit: HashMap::new(),
         visiting: Default::default(),
+        stack: Vec::new(),
+        cut: HashMap::new(),
+        loops: Vec::new(),
         pi_name: Vec::new(),
         live_regs: Vec::new(),
         hints: Vec::new(),
@@ -2989,7 +3058,17 @@ pub fn lower(flat: &Flat) -> Result<(Design, Stats, Vec<String>), String> {
             rb.ce = None;
         }
     }
-    let Blaster { aig, pi_name, hints, undriven, mut chains, mut sig_bit, .. } = bl;
+    let Blaster { aig, pi_name, hints, undriven, mut chains, mut sig_bit, loops, .. } = bl;
+    // Loop nets: (the input that stands for the net, the logic driving it).
+    let mut loops: Vec<(Lit, Lit)> = loops
+        .into_iter()
+        .map(|(x, l)| {
+            // A net whose logic folds to the net itself (`w = w | 1'b0`) has no driver.
+            let (_, s, t) = pi_name.iter().find(|p| p.0 == x).expect("a loop net is named");
+            let sg = &flat.sigs[*s as usize];
+            l.map(|l| (x, l)).ok_or_else(|| format!("combinational loop through '{}' with no logic on it", bit_name(&sg.name, sg.w, *t)))
+        })
+        .collect::<Result<_, _>>()?;
     let (aig, pi_name, hints) = if !super::dag::carry_arith() {
         (aig, pi_name, hints)
     } else {
@@ -3028,6 +3107,7 @@ pub fn lower(flat: &Flat) -> Result<(Design, Stats, Vec<String>), String> {
         }
         // Block RAM / DSP inputs are roots too (their outputs are inputs).
         roots.extend(hard_ins.iter().flatten());
+        roots.extend(loops.iter().map(|lp| lp.1));
         let mut before: HashMap<u32, Vec<u32>> = HashMap::new();
         for ch in &chains {
             roots.extend(ch.xs.iter().chain(&ch.ys).chain(&ch.sums[ch.lo..]));
@@ -3089,6 +3169,8 @@ pub fn lower(flat: &Flat) -> Result<(Design, Stats, Vec<String>), String> {
                 *l = m(*l).unwrap();
             }
         }
+        // A loop net nothing reads any more is dropped with its logic.
+        loops = loops.into_iter().filter_map(|(x, l)| Some((m(x)?, m(l).unwrap()))).collect();
         // Hard-cell outputs are found by signal bit; an unread one is dropped
         // here and stays open below, as before.
         sig_bit = sig_bit.into_iter().filter_map(|(k, l)| m(l).map(|n| (k, n))).collect();
@@ -3151,6 +3233,9 @@ pub fn lower(flat: &Flat) -> Result<(Design, Stats, Vec<String>), String> {
         for &l in ins {
             roots.push(l / 2);
         }
+    }
+    for &(_, l) in &loops {
+        roots.push(l / 2);
     }
     for ch in &chains {
         if let Some(sel) = ch.sel {
@@ -3377,6 +3462,28 @@ pub fn lower(flat: &Flat) -> Result<(Design, Stats, Vec<String>), String> {
             let name = fresh(hint.get(&l), &mut taken, &n_lut);
             net_of.insert(l, name);
         }
+    }
+    // Loop nets (G203): each one's logic is a LUT that drives the loop net
+    // itself, kept (DONT_TOUCH, as Vivado keeps a ring) so that no later
+    // pass folds the loop; logic that is only a wire gets a buffer.
+    for &(x, l) in &loops {
+        let Some(net) = net_of.get(&x).cloned() else { continue };
+        let src = match net_of.get(&l) {
+            Some(s) => s.clone(),
+            None => {
+                taken.remove(&net);
+                hint.insert(l, net.clone());
+                emit(l, &aig, &map, &mut d, &mut net_of, &hint, &mut taken, &mut n_lut)
+            }
+        };
+        let cell = format!("{net}_lut");
+        if src != net {
+            d.add_cell(&cell, CellKind::Lut6 { init: 0xAAAA_AAAA_AAAA_AAAA });
+            d.connect(&src, &cell, "I0");
+            d.connect(&net, &cell, "O");
+            n_lut += 1;
+        }
+        let _ = d.dont_touch(&cell);
     }
     for (ci, ch) in chains.iter().enumerate() {
         let bits = ch.sums.len() - ch.lo;
