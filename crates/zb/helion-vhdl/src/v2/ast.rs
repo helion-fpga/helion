@@ -253,6 +253,13 @@ pub enum Decl {
         target: Name,
         line: Line,
     },
+    /// `attribute INIT of u1 : label is "FFFF";` (lowercased names).
+    LabelAttr {
+        attr: String,
+        labels: Vec<String>,
+        value: Expr,
+        line: Line,
+    },
     /// Attribute declarations/specifications, use clauses, file declarations
     /// and anything else that does not affect the netlist.
     Ignored {

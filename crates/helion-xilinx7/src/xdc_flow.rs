@@ -164,10 +164,17 @@ fn synth_v2(paths: &[&str], ips: &[crate::ip::Ip], top: Option<&str>, log: &mut 
     // 16-bit add/sub/compare costs 158 LUTs with 0 Carry4 instead of 42
     // with 9. synth_zb sets the zb flag (line 53); synth_v2 must too.
     helion_zb_front::set_carry_arith(std::env::var("HELION_NO_CARRY").is_err());
-    let s = if is_vhdl(paths[0]) {
+    let mixed = paths.iter().any(|p| is_vhdl(p)) && !paths.iter().all(|p| is_vhdl(p));
+    let s = if mixed {
+        helion_zb_front::set_native_mul(true);
+        let (sources, top, r) = mixed_sources(paths, ips, top, log)?;
+        renames = r;
+        helion_sv::synth_sv_v2_sources(&sources, top.as_deref())?
+    } else if is_vhdl(paths[0]) {
         // `+` and `*` reach the v2 front end as such: carry chains and DSP48s (G99).
         helion_zb_front::set_carry_arith(std::env::var("HELION_NO_CARRY").is_err());
         helion_zb_front::set_native_mul(true);
+        helion_zb_front::set_vhdl_verilog_modules(Vec::new());
         let (src, starts) = join_sources(paths)?;
         // A ROM's data file is found next to the sources, wherever the tool was started.
         helion_zb_front::set_vhdl_file_dirs(paths.iter().filter_map(|p| std::path::Path::new(p).parent().map(|d| d.to_path_buf())).collect());
@@ -224,6 +231,341 @@ fn synth_v2(paths: &[&str], ips: &[crate::ip::Ip], top: Option<&str>, log: &mut 
     Ok((s.design, renames, Some(s.rtl)))
 }
 
+/// A design in VHDL and Verilog (G189), as SystemVerilog sources for the
+/// v2 front end, the top module's name, and the VHDL top's renamed ports.
+/// Each VHDL entity a Verilog module instantiates is translated as a module
+/// of its own, once per set of parameters (the instance is renamed to the
+/// translation it uses); a VHDL top is translated with the Verilog modules
+/// it instantiates left as instances. VHDL names have no case.
+fn mixed_sources(paths: &[&str], ips: &[crate::ip::Ip], top: Option<&str>, log: &mut dyn FnMut(&str)) -> Result<(Vec<(String, String)>, Option<String>, Vec<(String, String)>), String> {
+    let (vhdl, verilog): (Vec<&str>, Vec<&str>) = paths.iter().copied().partition(|p| is_vhdl(p));
+    let (src, starts) = join_sources(&vhdl)?;
+    helion_zb_front::set_vhdl_file_dirs(paths.iter().filter_map(|p| Path::new(p).parent().map(|d| d.to_path_buf())).collect());
+    for ip in ips {
+        helion_zb_front::register_vhdl_module(&ip.module, &ip.outputs);
+    }
+    let ents = helion_zb_front::vhdl_entities(&src).map_err(|e| locate(&e, &starts))?;
+    let mut vsrc: Vec<(String, String)> = Vec::new();
+    for p in &verilog {
+        vsrc.push((p.to_string(), helion_sv::read_source(Path::new(p)).map_err(|e| format!("{p}: {e}"))?));
+    }
+    let vmods = verilog_modules(&vsrc);
+    let vnames: std::collections::HashSet<&str> = vmods.iter().map(|m| m.name.as_str()).collect();
+    // Verilog instances of VHDL entities: one translation per parameter set.
+    let mut variants: Vec<(String, Vec<(String, helion_zb_front::TopGeneric)>, String)> = Vec::new();
+    for (file, text) in vsrc.iter_mut() {
+        let mut edits = Vec::new();
+        for site in verilog_instances(text, &|n: &str| !vnames.contains(n) && ents.iter().any(|e| e.0.eq_ignore_ascii_case(n))) {
+            let (ent, gens, ports) = ents.iter().find(|e| e.0.eq_ignore_ascii_case(&site.module)).unwrap();
+            let mut given = Vec::new();
+            for (k, (name, val)) in site.params.iter().enumerate() {
+                let g = match name {
+                    // Vivado ignores it with a warning (Synth 8-3819; web corpus design 78).
+                    Some(n) => match gens.iter().find(|g| g.eq_ignore_ascii_case(n)) {
+                        Some(g) => g,
+                        None => {
+                            say!(log, "zedbit: warning: {file}: instance of VHDL entity `{ent}` sets parameter `{n}`, which it does not have; ignored");
+                            continue;
+                        }
+                    },
+                    None => gens.get(k).ok_or_else(|| format!("{file}: instance of VHDL entity `{ent}` sets more parameters than it has"))?,
+                };
+                let v = verilog_literal(val).ok_or_else(|| format!("{file}: parameter `{g}` of VHDL entity `{ent}` is set to `{val}`; Helion takes only a literal here (HELION_GAPS G189)"))?;
+                given.push((g.clone(), v));
+            }
+            given.sort_by(|a, b| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()));
+            let name = match variants.iter().find(|v| v.0 == *ent && v.1 == given) {
+                Some(v) => v.2.clone(),
+                None => {
+                    let n = match given.is_empty() {
+                        true => ent.clone(),
+                        false => format!("{ent}__p{}", variants.iter().filter(|v| v.0 == *ent).count()),
+                    };
+                    variants.push((ent.clone(), given, n.clone()));
+                    n
+                }
+            };
+            // The translation has its parameters built in: drop the `#(...)`.
+            if name != site.module || site.end > site.at + site.module.len() {
+                edits.push((site.at, site.end, name));
+            }
+            // `.CLK(x)` binds VHDL port `clk` (Vivado, probe job 27479).
+            for (at, f) in &site.ports {
+                if let Some(p) = ports.iter().find(|p| p.eq_ignore_ascii_case(f) && *p != f) {
+                    edits.push((*at, at + f.len(), p.clone()));
+                }
+            }
+        }
+        edits.sort_by_key(|e| e.0);
+        for (at, end, name) in edits.into_iter().rev() {
+            text.replace_range(at..end, &name);
+        }
+    }
+    helion_zb_front::set_vhdl_verilog_modules(vmods.clone());
+    // IP first: with no top named, a tie goes to the last module read.
+    let mut out: Vec<(String, String)> = ips.iter().map(|ip| (format!("{}.xci", ip.module), format!("{}{}", ip.sv, ip.upper_case_wrapper()))).collect();
+    out.extend(vsrc);
+    let mut keep = String::new();
+    let mut translate = |ent: Option<&str>, given: &[(String, helion_zb_front::TopGeneric)]| -> Result<(String, Vec<(String, String)>), String> {
+        let r = helion_zb_front::vhdl_to_sv_with(&src, ent, given).map_err(|e| locate(&e, &starts));
+        for w in helion_zb_front::vhdl_warnings() {
+            say!(log, "zedbit: warning: {}", locate(&w, &starts));
+        }
+        r
+    };
+    for (ent, given, name) in &variants {
+        let sv = translate(Some(ent.as_str()), &given[..])?.0;
+        let flat = sv_module_name(&sv);
+        let sv = sv.replacen(&format!("module {flat}("), &format!("module {name}("), 1);
+        keep.push_str(&sv);
+        out.push((format!("{name}.vhd.sv"), sv));
+    }
+    // The top is VHDL when it names an entity and no Verilog module; with
+    // no top named, when the first file is VHDL and its top entity is not
+    // instantiated from Verilog.
+    let vtop = match top {
+        Some(t) => ents.iter().find(|e| e.0.eq_ignore_ascii_case(t) && !vnames.contains(t)).map(|e| translate(Some(e.0.as_str()), &[])).transpose()?,
+        None if is_vhdl(paths[0]) => Some(translate(None, &[])?).filter(|(sv, _)| !variants.iter().any(|v| v.0.eq_ignore_ascii_case(&sv_module_name(sv)))),
+        None => None,
+    };
+    let (top, renames) = match vtop {
+        Some((sv, r)) => {
+            let flat = sv_module_name(&sv);
+            keep.push_str(&sv);
+            out.push((format!("{flat}.vhd.sv"), sv));
+            (Some(flat), r)
+        }
+        None => (top.map(str::to_string), Vec::new()),
+    };
+    if let Ok(p) = std::env::var("HELION_KEEP_SV") {
+        let _ = std::fs::write(p, &keep);
+    }
+    Ok((out, top, renames))
+}
+
+/// The name of the one module in SystemVerilog the VHDL front end wrote.
+fn sv_module_name(sv: &str) -> String {
+    sv.split_once("module ").map(|(_, r)| r.split(|c: char| !(c.is_alphanumeric() || c == '_')).next().unwrap_or("").to_string()).unwrap_or_default()
+}
+
+/// The modules of Verilog sources as VHDL sees them: name, parameters and
+/// ports in order. A file the preprocessor or parser refuses adds none (the
+/// synthesis that follows names its error).
+fn verilog_modules(sources: &[(String, String)]) -> Vec<helion_zb_front::VerilogModule> {
+    use helion_sv::v2::ast::{Dir, Item};
+    use helion_zb_front::VhdlMode;
+    let dirs: Vec<std::path::PathBuf> = sources.iter().filter_map(|(n, _)| Path::new(n).parent().map(|p| p.to_path_buf())).collect();
+    let mut pre = helion_sv::v2::pre::Pre::new(dirs, &[("SYNTHESIS".to_string(), String::new())]);
+    let mut out = Vec::new();
+    for (name, text) in sources {
+        let mut t = String::new();
+        let Ok(src) = pre.run(text, name, &mut t).and_then(|_| helion_sv::v2::parse::parse(&t)) else { continue };
+        for m in src.modules {
+            let mode = |d: Dir| match d {
+                Dir::In => VhdlMode::In,
+                Dir::Out => VhdlMode::Out,
+                Dir::Inout => VhdlMode::InOut,
+            };
+            let mut ports: Vec<(String, VhdlMode)> = m.ports.iter().map(|p| (p.decl.name.clone(), mode(p.dir))).collect();
+            for n in &m.port_names {
+                let d = m.items.iter().find_map(|i| match i {
+                    Item::PortDir(p) if p.decl.name == *n => Some(mode(p.dir)),
+                    _ => None,
+                });
+                ports.push((n.clone(), d.unwrap_or(VhdlMode::In)));
+            }
+            let body = m.items.iter().filter_map(|i| match i {
+                Item::Param(p) => Some(p),
+                _ => None,
+            });
+            let params = m.params.iter().chain(body).filter(|p| !p.local && !p.is_type).map(|p| p.name.clone()).collect();
+            out.push(helion_zb_front::VerilogModule { name: m.name, params, ports });
+        }
+    }
+    out
+}
+
+/// A module instance in Verilog text: the byte span of the module name and
+/// its `#(...)`, the name's spelling, the parameter overrides as written
+/// (name, value text), and the named port connections (offset, name).
+struct VerilogSite {
+    at: usize,
+    end: usize,
+    module: String,
+    params: Vec<(Option<String>, String)>,
+    ports: Vec<(usize, String)>,
+}
+
+/// The instances in Verilog text of modules `want` accepts. A light scan:
+/// comments and strings are skipped, macros are not expanded.
+fn verilog_instances(text: &str, want: &dyn Fn(&str) -> bool) -> Vec<VerilogSite> {
+    let b = text.as_bytes();
+    // (start, end) of each token.
+    let mut toks: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0;
+    let idc = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'$';
+    while i < b.len() {
+        let c = b[i];
+        let s = i;
+        if c.is_ascii_whitespace() || !c.is_ascii() {
+            i += 1;
+            continue;
+        } else if b[i..].starts_with(b"//") {
+            while i < b.len() && b[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        } else if b[i..].starts_with(b"/*") {
+            i = text[i + 2..].find("*/").map_or(b.len(), |k| i + 4 + k);
+            continue;
+        } else if c == b'"' {
+            i += 1;
+            while i < b.len() && b[i] != b'"' {
+                i += if b[i] == b'\\' { 2 } else { 1 };
+            }
+            i = (i + 1).min(b.len());
+        } else if c == b'\\' {
+            while i < b.len() && !b[i].is_ascii_whitespace() {
+                i += 1;
+            }
+        } else if idc(c) || c == b'\'' || c == b'`' {
+            i += 1;
+            while i < b.len() && (idc(b[i]) || b[i] == b'\'' || b[i] == b'.' && b[i - 1].is_ascii_digit()) {
+                i += 1;
+            }
+        } else {
+            i += 1;
+        }
+        toks.push((s, i));
+    }
+    let tok = |k: usize| toks.get(k).map_or("", |&(s, e)| &text[s..e]);
+    let is_id = |t: &str| t.as_bytes().first().is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_' || *c == b'\\');
+    // The token after the parenthesis that `open` starts.
+    let close = |open: usize| -> usize {
+        let mut depth = 0;
+        for k in open..toks.len() {
+            match tok(k) {
+                "(" => depth += 1,
+                ")" => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return k + 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        toks.len()
+    };
+    let mut out = Vec::new();
+    for k in 0..toks.len() {
+        let name = tok(k);
+        if !is_id(name) || !want(name) || matches!(tok(k.wrapping_sub(1)), "module" | "." | "macromodule" | "endmodule" | "`define") {
+            continue;
+        }
+        let mut j = k + 1;
+        let mut end_at = toks[k].1;
+        let mut params = Vec::new();
+        if tok(j) == "#" && tok(j + 1) == "(" {
+            let end = close(j + 1);
+            // Split at top-level commas: `.P(v)` or `v`.
+            let mut a = j + 2;
+            while a < end - 1 {
+                let mut e = a;
+                let mut depth = 0;
+                while e < end - 1 && !(depth == 0 && tok(e) == ",") {
+                    match tok(e) {
+                        "(" | "{" | "[" => depth += 1,
+                        ")" | "}" | "]" => depth -= 1,
+                        _ => {}
+                    }
+                    e += 1;
+                }
+                if e > a {
+                    let span = |x: usize, y: usize| text[toks[x].0..toks[y - 1].1].trim().to_string();
+                    if tok(a) == "." && tok(a + 2) == "(" && e > a + 3 {
+                        params.push((Some(tok(a + 1).to_string()), if e > a + 4 { span(a + 3, e - 1) } else { String::new() }));
+                    } else {
+                        params.push((None, span(a, e)));
+                    }
+                }
+                a = e + 1;
+            }
+            end_at = toks[end - 1].1;
+            j = end;
+        }
+        if is_id(tok(j)) && matches!(tok(j + 1), "(" | "[") {
+            // `.name(` at the top level of the first instance's port list.
+            let mut ports = Vec::new();
+            let p0 = (j + 1..toks.len()).find(|&x| tok(x) == "(").unwrap_or(toks.len());
+            let (mut x, pend, mut depth) = (p0, close(p0), 0);
+            while x < pend {
+                match tok(x) {
+                    "(" | "{" | "[" => depth += 1,
+                    ")" | "}" | "]" => depth -= 1,
+                    "." if depth == 1 && is_id(tok(x + 1)) && tok(x + 2) == "(" => ports.push((toks[x + 1].0, tok(x + 1).to_string())),
+                    _ => {}
+                }
+                x += 1;
+            }
+            out.push(VerilogSite { at: toks[k].0, end: end_at, module: name.to_string(), params, ports });
+        }
+    }
+    out
+}
+
+/// A Verilog literal as a VHDL generic's value: an integer, a based number
+/// (`8'hFF`, `'b1`), a real or a string. `None` for anything else.
+fn verilog_literal(v: &str) -> Option<helion_zb_front::TopGeneric> {
+    use helion_zb_front::TopGeneric;
+    let v = v.trim();
+    let v = v.strip_prefix('(').and_then(|x| x.strip_suffix(')')).map_or(v, str::trim);
+    if let Some(s) = v.strip_prefix('"').and_then(|x| x.strip_suffix('"')) {
+        return Some(TopGeneric::Str(s.to_string()));
+    }
+    let clean = v.replace('_', "");
+    if let Some(n) = clean.strip_prefix('-') {
+        return match verilog_literal(n)? {
+            TopGeneric::Int(i) => Some(TopGeneric::Int(-i)),
+            TopGeneric::Real(r) => Some(TopGeneric::Real(-r)),
+            _ => None,
+        };
+    }
+    if let Ok(i) = clean.parse::<i128>() {
+        return Some(TopGeneric::Int(i));
+    }
+    if clean.contains('.') || clean.contains(['e', 'E']) && !clean.contains('\'') {
+        return clean.parse::<f64>().ok().map(TopGeneric::Real);
+    }
+    let (size, rest) = clean.split_once('\'')?;
+    let rest = rest.strip_prefix(['s', 'S']).unwrap_or(rest);
+    if rest.len() < 2 || !rest.is_char_boundary(1) {
+        return None;
+    }
+    let (base, digits) = rest.split_at(1);
+    let per = match base {
+        "b" | "B" => 1,
+        "o" | "O" => 3,
+        "h" | "H" => 4,
+        "d" | "D" => {
+            let n = digits.parse::<u128>().ok()?;
+            let w = size.parse::<usize>().unwrap_or(32);
+            return Some(TopGeneric::Bits((0..w).rev().map(|i| if i < 128 && (n >> i) & 1 == 1 { '1' } else { '0' }).collect()));
+        }
+        _ => return None,
+    };
+    let mut bits = String::new();
+    for c in digits.chars() {
+        let d = c.to_digit(1 << per)?;
+        bits.extend((0..per).rev().map(|i| if (d >> i) & 1 == 1 { '1' } else { '0' }));
+    }
+    let w = size.parse::<usize>().unwrap_or(bits.len().max(32));
+    Some(TopGeneric::Bits(match bits.len() >= w {
+        true => bits[bits.len() - w..].to_string(),
+        false => format!("{}{bits}", "0".repeat(w - bits.len())),
+    }))
+}
+
 /// LUT levels from the front end (G44: the summary line reports it, and
 /// `synth()` does not return it, so the synthesis pass records it here).
 static LUT_LEVELS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -258,10 +600,13 @@ pub fn synth(design_arg: &str, top: Option<&str>, front: &str, log: &mut dyn FnM
             None => e,
         }
     };
-    if let Some(other) = paths.iter().find(|p| is_vhdl(p) != is_vhdl(paths[0])) {
-        return Err(format!("a design in both VHDL and Verilog is not supported yet (HELION_GAPS G189): {} and {other}", paths[0]));
+    let mixed = paths.iter().find(|p| is_vhdl(p) != is_vhdl(paths[0]));
+    if let (Some(other), "zb") = (mixed, front) {
+        return Err(format!("the zb front end takes one language; {} and {other} are a design in both VHDL and Verilog (use --front=v2)", paths[0]));
     }
     match front {
+        // The zb front end takes one language: nothing to fall back to.
+        "auto" if mixed.is_some() => synth_v2(&paths, ips, top, log).map_err(because),
         "zb" => synth_zb(&paths, top).map(|d| (d, Vec::new(), None)),
         "v2" => synth_v2(&paths, ips, top, log).map_err(because),
         "auto" => match synth_v2(&paths, ips, top, &mut *log).map_err(because) {
@@ -1249,6 +1594,41 @@ mod tests {
             end;";
         let (sv, _) = helion_zb_front::vhdl_to_sv(src, Some("t")).unwrap();
         assert!(sv.contains("[0:63]; // hidden"), "{sv}");
+    }
+
+    /// G206: a string literal given to a `string` generic (`C_DEFAULT_DATA
+    /// => "0"` in Vivado's blk_mem_gen) was read as a one-bit vector first:
+    /// "type mismatch: expected string, got std_logic_vector(0 to 0)".
+    #[test]
+    fn vhdl_a_string_literal_for_a_string_generic_stays_a_string() {
+        let src = "library ieee; use ieee.std_logic_1164.all;
+            entity c is generic (MODE : string := \"abc\"; INIT : std_logic_vector(3 downto 0) := \"0000\"; B : std_logic := '0');
+              port (q : out std_logic_vector(3 downto 0); r : out std_logic); end;
+            architecture a of c is begin q <= INIT; r <= B; end;
+            library ieee; use ieee.std_logic_1164.all;
+            entity t is port (q : out std_logic_vector(3 downto 0); r : out std_logic); end;
+            architecture a of t is begin u : entity work.c generic map (MODE => \"0\", INIT => \"1010\", B => '1') port map (q => q, r => r); end;";
+        let (sv, _) = helion_zb_front::vhdl_to_sv(src, Some("t")).unwrap();
+        assert!(sv.contains("4'b1010") && sv.contains("1'b1"), "{sv}");
+    }
+
+    /// G189: the Verilog parameter values a VHDL entity's generics take.
+    #[test]
+    fn verilog_literals_become_vhdl_generic_values() {
+        use helion_zb_front::TopGeneric::*;
+        assert_eq!(verilog_literal(" 12 "), Some(Int(12)));
+        assert_eq!(verilog_literal("-3"), Some(Int(-3)));
+        assert_eq!(verilog_literal("4'b1_01"), Some(Bits("0101".into())));
+        assert_eq!(verilog_literal("8'hA5"), Some(Bits("10100101".into())));
+        assert_eq!(verilog_literal("3'd6"), Some(Bits("110".into())));
+        assert_eq!(verilog_literal("\"zynq\""), Some(Str("zynq".into())));
+        assert_eq!(verilog_literal("1.5"), Some(Real(1.5)));
+        assert_eq!(verilog_literal("N + 1"), None);
+        let text = "/* a u (x); */ a #(.P(1), .Q(\"s,t\")) u1 (.x(y)), u2 (.x(z)); b u3 (); a.c d (e);";
+        let sites = verilog_instances(text, &|n: &str| n == "a");
+        assert_eq!(sites.len(), 1);
+        assert_eq!(&text[sites[0].at..sites[0].end], "a #(.P(1), .Q(\"s,t\"))");
+        assert_eq!(sites[0].params, vec![(Some("P".to_string()), "1".to_string()), (Some("Q".to_string()), "\"s,t\"".to_string())]);
     }
 
     #[test]

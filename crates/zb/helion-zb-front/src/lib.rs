@@ -126,3 +126,23 @@ pub fn vhdl_warnings() -> Vec<String> {
 pub fn register_vhdl_module(name: &str, outputs: &[String]) {
     zb_vhdl::v2::elab::register_module(name, outputs)
 }
+
+pub use zb_vhdl::v2::ast::Mode as VhdlMode;
+pub use zb_vhdl::v2::elab::{TopGeneric, VerilogModule};
+
+/// [`vhdl_to_sv`] with values for the top entity's generics (G189: a
+/// VHDL entity instantiated from Verilog with parameters).
+pub fn vhdl_to_sv_with(source: &str, top: Option<&str>, generics: &[(String, TopGeneric)]) -> Result<(String, Vec<(String, String)>), String> {
+    zb_vhdl::v2::translate_with(source, top, generics)
+}
+
+/// The entities of a VHDL source, each with its generics and ports in order.
+pub fn vhdl_entities(source: &str) -> Result<Vec<(String, Vec<String>, Vec<String>)>, String> {
+    zb_vhdl::v2::entities(source)
+}
+
+/// The Verilog modules VHDL may instantiate in the next [`vhdl_to_sv`]
+/// calls on this thread (G189).
+pub fn set_vhdl_verilog_modules(m: Vec<VerilogModule>) {
+    zb_vhdl::v2::elab::set_verilog_modules(m)
+}

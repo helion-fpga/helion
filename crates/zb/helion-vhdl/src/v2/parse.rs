@@ -767,6 +767,26 @@ impl P {
                 line,
             });
         }
+        // `attribute INIT of u1, u2 : label is "FFFF";` (Xilinx IP VHDL)
+        if self.kw("attribute") && matches!(self.peek_at(1), Some(T::Id(_))) && self.kw_at(2, "of") {
+            let save = self.i;
+            let attr = self.peek_at(1).map(|t| match t {
+                T::Id(x) => x.clone(),
+                _ => String::new(),
+            });
+            self.i += 3;
+            if let Ok(labels) = self.names_orig() {
+                if self.eat_sym(":") && self.eat_kw("label") && self.eat_kw("is") {
+                    if let Ok(value) = self.expr() {
+                        if self.eat_sym(";") {
+                            let labels = labels.into_iter().map(|l| l.0).collect();
+                            return Ok(Decl::LabelAttr { attr: attr.unwrap_or_default(), labels, value, line });
+                        }
+                    }
+                }
+            }
+            self.i = save;
+        }
         // attribute / use / group / disconnect
         let what = match self.peek() {
             Some(T::Id(x)) => x.clone(),

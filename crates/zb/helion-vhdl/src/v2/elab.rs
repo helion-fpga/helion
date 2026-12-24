@@ -462,6 +462,45 @@ pub struct Elab {
     pub mem_ports: Vec<MemPort>,
     /// Nets declared as `shared variable`.
     pub shared: std::collections::HashSet<u32>,
+    /// Values for the top entity's generics, by name (G189).
+    pub top_generics: Vec<(String, TopGeneric)>,
+    /// `attribute A of l : label is v;`: (scope prefix + label, A, v).
+    pub label_attrs: Vec<(String, String, Expr)>,
+}
+
+/// A generic value given from outside VHDL: a Verilog instance's parameter.
+#[derive(Clone, Debug, PartialEq)]
+pub enum TopGeneric {
+    Int(i128),
+    /// A sized literal, most significant bit first.
+    Bits(String),
+    Str(String),
+    Real(f64),
+}
+
+impl TopGeneric {
+    /// The VHDL literal of this value for a generic of type `t`.
+    fn to_expr(&self, t: &Ty, line: Line) -> Expr {
+        let int = |b: &str| b.chars().fold(0i128, |a, c| (a << 1) | (c == '1') as i128);
+        let bits = |v: i128, w: usize| (0..w).rev().map(|i| if i < 127 && (v >> i) & 1 == 1 { '1' } else { '0' }).collect::<String>();
+        match (self, t) {
+            (TopGeneric::Str(s), _) => Expr::Str(s.clone()),
+            (TopGeneric::Real(r), _) => Expr::Real(*r),
+            (TopGeneric::Int(v), Ty::Bool) => Expr::Name(Box::new(Name::Id(if *v != 0 { "true" } else { "false" }.into(), line))),
+            (TopGeneric::Bits(b), Ty::Bool) => Expr::Name(Box::new(Name::Id(if b.contains('1') { "true" } else { "false" }.into(), line))),
+            (TopGeneric::Int(v), Ty::Logic | Ty::Bit) => Expr::Char(if v & 1 == 1 { '1' } else { '0' }),
+            (TopGeneric::Bits(b), Ty::Logic | Ty::Bit) => Expr::Char(if b.ends_with('1') { '1' } else { '0' }),
+            (TopGeneric::Int(v), Ty::Arr(_)) => Expr::BitStr(bits(*v, t.width().unwrap_or(32) as usize)),
+            (TopGeneric::Bits(b), Ty::Arr(_)) => Expr::BitStr(match t.width().map(|w| w as usize) {
+                Ok(w) if b.len() >= w => b[b.len() - w..].to_string(),
+                Ok(w) => format!("{}{b}", "0".repeat(w - b.len())),
+                Err(_) => b.clone(),
+            }),
+            (TopGeneric::Bits(b), _) => Expr::Int(int(b)),
+            (TopGeneric::Int(v), Ty::Real) => Expr::Real(*v as f64),
+            (TopGeneric::Int(v), _) => Expr::Int(*v),
+        }
+    }
 }
 
 /// One write port of a memory net: on `clk`'s edge (falling when `neg`),
@@ -491,6 +530,60 @@ pub struct PrimInst {
     /// (port, net).
     pub ins: Vec<(String, u32)>,
     pub outs: Vec<(String, u32)>,
+    /// (port, top-level inout pad net, first bit, width): the pad itself.
+    pub pads: Vec<(String, u32, u32, u32)>,
+}
+
+/// A module of the design's Verilog sources (G189), spelled as there.
+#[derive(Clone, Debug)]
+pub struct VerilogModule {
+    pub name: String,
+    pub params: Vec<String>,
+    /// In header order.
+    pub ports: Vec<(String, Mode)>,
+}
+
+thread_local! {
+    static VERILOG: std::cell::RefCell<Vec<VerilogModule>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The Verilog modules VHDL may instantiate in the next translations on
+/// this thread.
+pub fn set_verilog_modules(m: Vec<VerilogModule>) {
+    VERILOG.with(|v| *v.borrow_mut() = m);
+}
+
+/// The Verilog module a VHDL name binds to: the same spelling first, then
+/// any case, as VHDL names have none.
+fn verilog_module(name: &str) -> Option<VerilogModule> {
+    VERILOG.with(|v| {
+        let v = v.borrow();
+        v.iter().find(|m| m.name == name).or_else(|| v.iter().find(|m| m.name.eq_ignore_ascii_case(name))).cloned()
+    })
+}
+
+/// The ports of a pass-through instance, as the module spells them.
+struct Pins {
+    ports: Vec<(String, Mode)>,
+    /// Every port is listed, so positional association works; otherwise
+    /// an unlisted port is an input named in upper case (UNISIM).
+    listed: bool,
+    /// The module's parameters; `None`: generics are named in upper case.
+    params: Option<Vec<String>>,
+    /// Generic names in declaration order, for positional association.
+    gorder: Vec<String>,
+}
+
+impl Pins {
+    fn port(&self, f: &str) -> Option<(String, Mode)> {
+        self.ports.iter().find(|p| p.0.eq_ignore_ascii_case(f)).cloned().or_else(|| (!self.listed).then(|| (f.to_ascii_uppercase(), Mode::In)))
+    }
+    fn param(&self, g: &str) -> Option<String> {
+        match &self.params {
+            Some(ps) => ps.iter().find(|p| p.eq_ignore_ascii_case(g)).cloned(),
+            None => Some(g.to_ascii_uppercase()),
+        }
+    }
 }
 
 /// Output ports of the device primitives the VHDL front end passes through
@@ -507,7 +600,20 @@ fn prim_outputs(module: &str) -> Option<&'static [&'static str]> {
         "BUFG" | "BUFGCE" => &["O"],
         // Plain cells helion_sv models itself (its `UNISIM` list).
         "IBUF" | "IBUFG" | "OBUF" | "BUFH" | "INV" | "MUXF7" | "MUXF8" | "MUXCY" | "XORCY" | "LUT1" | "LUT2" | "LUT3" | "LUT4" | "LUT5" | "LUT6" => &["O"],
-        "FDRE" | "FDSE" | "FDCE" | "FDPE" => &["Q"],
+        "FDRE" | "FDSE" | "FDCE" | "FDPE" | "SRL16E" => &["Q"],
+        "SRLC32E" => &["Q", "Q31"],
+        "IOBUF" | "IOBUFDS" | "BUFIO" | "BUFR" | "BUFMR" | "BUFMRCE" | "BUFHCE" | "BUFGMUX" | "BUFGCTRL" | "IBUFDS" | "IBUFGDS" | "OBUFT" => &["O"],
+        "OBUFDS" | "OBUFTDS" => &["O", "OB"],
+        "FD" | "FDE" | "FDR" | "FDS" | "FDC" | "FDP" | "SRL16" => &["Q"],
+        "SRLC16E" => &["Q", "Q15"],
+        "IDELAYCTRL" => &["RDY"],
+        "IDELAYE2" => &["CNTVALUEOUT", "DATAOUT"],
+        "OSERDESE2" => &["OFB", "OQ", "SHIFTOUT1", "SHIFTOUT2", "TBYTEOUT", "TFB", "TQ"],
+        "ISERDESE2" => &["O", "Q1", "Q2", "Q3", "Q4", "Q5", "Q6", "Q7", "Q8", "SHIFTOUT1", "SHIFTOUT2"],
+        "RAMB18E1" => &["DOADO", "DOBDO", "DOPADOP", "DOPBDOP"],
+        "RAMB36E1" => &["DOADO", "DOBDO", "DOPADOP", "DOPBDOP", "CASCADEOUTA", "CASCADEOUTB", "DBITERR", "ECCPARITY", "RDADDRECC", "SBITERR"],
+        "DSP48E1" => &["ACOUT", "BCOUT", "CARRYCASCOUT", "CARRYOUT", "MULTSIGNOUT", "OVERFLOW", "P", "PATTERNBDETECT", "PATTERNDETECT", "PCOUT", "UNDERFLOW"],
+        "DNA_PORT" => &["DOUT"],
         "GND" => &["G"],
         "VCC" => &["P"],
         "PLLE2_BASE" | "PLLE2_ADV" => PLL,
@@ -566,6 +672,8 @@ impl Elab {
             mem_shape: HashMap::new(),
             mem_ports: Vec::new(),
             shared: Default::default(),
+            top_generics: Vec::new(),
+            label_attrs: Vec::new(),
         };
         e.std_env();
         e
@@ -1327,6 +1435,11 @@ impl Elab {
                 };
                 self.declare(name, sym);
             }
+            Decl::LabelAttr { attr, labels, value, .. } => {
+                for l in labels {
+                    self.label_attrs.push((format!("{}{l}", self.prefix), attr.clone(), value.clone()));
+                }
+            }
             Decl::Ignored { .. } => {}
             Decl::File { name, path, line } => {
                 let Val::S(file) = self.eval_static(path, Some(&Ty::Str), *line)? else {
@@ -1505,7 +1618,9 @@ impl Elab {
         for g in &ent.generics {
             let t = self.resolve_subind(&g.ty)?;
             for (n, _) in &g.names {
-                let Some(d) = &g.default else {
+                // A value from a Verilog instance (G189) replaces the default.
+                let given = self.top_generics.iter().find(|(k, _)| k.eq_ignore_ascii_case(n)).map(|(_, v)| v.to_expr(&t, g.line));
+                let Some(d) = given.as_ref().or(g.default.as_ref()) else {
                     return err(
                         g.line,
                         format!("top-level generic `{n}` has no default value"),
@@ -1752,15 +1867,67 @@ impl Elab {
             }
         };
         let Some((ent, _)) = self.entities.get(&ename).cloned() else {
+            // No entity: a Verilog module, a device primitive or a declared
+            // component becomes a module instance in the SystemVerilog, which
+            // resolves it (or names it as not defined).
             let up = ename.to_ascii_uppercase();
+            let comp_names = |l: &[IfDecl]| -> Vec<String> { l.iter().flat_map(|g| g.names.iter().map(|n| n.0.clone())).collect() };
+            let gorder = comp.as_ref().map(|c| comp_names(&c.0)).unwrap_or_default();
+            if let Some(m) = verilog_module(&ename) {
+                // Positional association follows the component declaration.
+                let mut ports = Vec::new();
+                for f in comp.as_ref().map(|c| comp_names(&c.1)).unwrap_or_default() {
+                    match m.ports.iter().find(|p| p.0.eq_ignore_ascii_case(&f)) {
+                        Some(p) => ports.push(p.clone()),
+                        None => return err(line, format!("component `{ename}` has port `{f}`, which Verilog module `{}` does not", m.name)),
+                    }
+                }
+                let rest: Vec<(String, Mode)> = m.ports.iter().filter(|p| !ports.contains(p)).cloned().collect();
+                ports.extend(rest);
+                // A generic the instance leaves out takes the component's
+                // default, not the module's (Vivado 2017.3, probe job 27479).
+                let mut gmap = gmap.to_vec();
+                if let Some(c) = &comp {
+                    let given: Vec<String> = gmap.iter().enumerate().filter_map(|(k, a)| match &a.formal {
+                        Some(Name::Id(g, _)) => Some(g.to_ascii_lowercase()),
+                        _ => gorder.get(k).cloned(),
+                    }).collect();
+                    for g in &c.0 {
+                        for (n, _) in &g.names {
+                            // shortcut: a default the parent scope cannot evaluate (one naming another generic) is left to the module
+                            let has = m.params.iter().any(|p| p.eq_ignore_ascii_case(n));
+                            if let (Some(d), false, true) = (&g.default, given.contains(n), has) {
+                                if self.sv_generic_val(d, line).is_ok() {
+                                    gmap.push(Assoc { formal: Some(Name::Id(n.clone(), line)), actual: d.clone() });
+                                }
+                            }
+                        }
+                    }
+                }
+                let gorder = if comp.is_some() { gorder } else { m.params.clone() };
+                let pins = Pins { ports, listed: true, params: Some(m.params.clone()), gorder };
+                return self.prim_inst(label, &m.name, &pins, &gmap, pmap, line);
+            }
             if let Some(outs) = prim_outputs(&up) {
-                return self.prim_inst(label, &up, outs, gmap, pmap, line);
+                let pads: &[&str] = match up.as_str() {
+                    "IOBUF" => &["IO"],
+                    "IOBUFDS" => &["IO", "IOB"],
+                    _ => &[],
+                };
+                let ports = outs.iter().map(|o| (o.to_string(), Mode::Out)).chain(pads.iter().map(|o| (o.to_string(), Mode::InOut))).collect();
+                let pins = Pins { ports, listed: false, params: None, gorder };
+                return self.prim_inst(label, &up, &pins, gmap, pmap, line);
+            }
+            if let Some(c) = &comp {
+                let ports = c.1.iter().flat_map(|g| g.names.iter().map(move |n| (n.0.to_ascii_uppercase(), g.mode))).collect();
+                let pins = Pins { ports, listed: true, params: None, gorder };
+                return self.prim_inst(label, &up, &pins, gmap, pmap, line);
             }
             if is_vendor_primitive(&ename) {
                 return err(
                     line,
                     format!(
-                        "instance `{label}` of vendor primitive `{ename}`: device primitives are not supported in VHDL yet"
+                        "instance `{label}` of vendor primitive `{ename}`: declare its component (or use one Helion knows the ports of)"
                     ),
                 );
             }
@@ -1841,10 +2008,17 @@ impl Elab {
             }
         }
         let mut gstatic: HashMap<String, Val> = HashMap::new();
+        let mut glits: HashMap<String, Expr> = HashMap::new();
         for g in &ent.generics {
             for (n, _) in &g.names {
                 if let Some((e, _)) = gvals.get(n) {
                     if matches!(e, Expr::Open) {
+                        continue;
+                    }
+                    // A literal string or character takes the generic's type,
+                    // known in the child scope (`"0"` for a `string`).
+                    if matches!(e, Expr::Str(_) | Expr::Char(_)) {
+                        glits.insert(n.clone(), e.clone());
                         continue;
                     }
                     // Type of the generic is resolved in the child scope;
@@ -1972,7 +2146,7 @@ impl Elab {
                 for (n, _) in &g.names {
                     let v = match gstatic.get(n) {
                         Some(v) => v.clone(),
-                        None => match &g.default {
+                        None => match glits.get(n).or(g.default.as_ref()) {
                             Some(d) => self.eval_static(d, Some(&t), g.line)?,
                             None => {
                                 return err(
@@ -2205,24 +2379,92 @@ fn sv_generic(e: &Expr, line: Line) -> R<String> {
 }
 
 impl Elab {
-    fn prim_inst(&mut self, label: &str, module: &str, outs: &[&str], gmap: &[Assoc], pmap: &[Assoc], line: Line) -> R<()> {
-        let mut p = PrimInst { label: format!("{}{label}", self.prefix).replace('.', "_"), module: module.to_string(), generics: Vec::new(), ins: Vec::new(), outs: Vec::new() };
-        for a in gmap {
-            let Some(Name::Id(g, _)) = &a.formal else {
-                return err(line, format!("instance `{label}` of `{module}`: generics must be associated by name"));
-            };
-            p.generics.push((g.to_ascii_uppercase(), sv_generic(&a.actual, line)?));
+    /// A generic's value as an SV literal: a literal as written, anything
+    /// else evaluated (a parent's generic, `W - 1`).
+    fn sv_generic_val(&mut self, e: &Expr, line: Line) -> R<String> {
+        if let Ok(s) = sv_generic(e, line) {
+            return Ok(s);
         }
-        for a in pmap {
-            let Some(Name::Id(f, _)) = &a.formal else {
-                return err(line, format!("instance `{label}` of `{module}`: ports must be associated by name"));
+        let v = self.eval_static(e, None, line)?;
+        Ok(match &v {
+            Val::S(s) => format!("\"{s}\""),
+            Val::R(r) => format!("{r:?}"),
+            Val::B { ty: Ty::Int { .. } | Ty::Bool, .. } => self.val_to_int(&v).ok_or_else(|| format!("line {line}: generic value is not static"))?.to_string(),
+            Val::B { n, .. } => super::emit::lit(self.dag.as_const(*n).ok_or_else(|| format!("line {line}: generic value is not static"))?),
+            Val::T => return err(line, "a time generic is not supported on a module instance"),
+        })
+    }
+
+    fn prim_inst(&mut self, label: &str, module: &str, pins: &Pins, gmap: &[Assoc], pmap: &[Assoc], line: Line) -> R<()> {
+        // `gen(1).u` is `gen_1__u`: a generate index is no SystemVerilog name.
+        let mut p = PrimInst { label: format!("{}{label}", self.prefix).replace(|c: char| !(c.is_ascii_alphanumeric() || c == '_'), "_"), module: module.to_string(), generics: Vec::new(), ins: Vec::new(), outs: Vec::new(), pads: Vec::new() };
+        for (k, a) in gmap.iter().enumerate() {
+            let g = match (&a.formal, pins.gorder.get(k)) {
+                (Some(Name::Id(g, _)), _) | (None, Some(g)) => g.clone(),
+                _ => return err(line, format!("instance `{label}` of `{module}`: generics must be associated by name")),
             };
-            let port = f.to_ascii_uppercase();
+            if matches!(a.actual, Expr::Open) {
+                continue;
+            }
+            let Some(g2) = pins.param(&g) else {
+                return err(line, format!("instance `{label}`: module `{module}` has no parameter `{g}`"));
+            };
+            let v = self.sv_generic_val(&a.actual, line)?;
+            p.generics.push((g2, v));
+        }
+        // `attribute INIT of u : label is "FFFF";` is the cell's INIT, a hex
+        // string (proc_sys_reset's power-on SRL16).
+        let full = format!("{}{label}", self.prefix);
+        for (l, attr, v) in self.label_attrs.clone() {
+            let Some(g) = pins.param(&attr).filter(|_| l.eq_ignore_ascii_case(&full) && attr.starts_with("init")) else { continue };
+            if p.generics.iter().any(|(k, _)| k.eq_ignore_ascii_case(&g)) {
+                continue;
+            }
+            let val = match &v {
+                Expr::Str(s) if !s.is_empty() && s.chars().all(|c| c.is_ascii_hexdigit()) => format!("{}'h{s}", s.len() * 4),
+                _ => self.sv_generic_val(&v, line)?,
+            };
+            p.generics.push((g, val));
+        }
+        // `p(31 downto 0) => x`: VHDL associates every element of a formal,
+        // so a port named in one piece is the whole port (block-design
+        // wrappers); one named in several pieces is refused by name.
+        let base = |n: &Option<Name>| match n {
+            Some(Name::Slice(b, _) | Name::Call(b, _)) => b.simple().map(str::to_string),
+            _ => None,
+        };
+        for (k, a) in pmap.iter().enumerate() {
+            let f = match (&a.formal, pins.listed) {
+                (Some(Name::Id(f, _)), _) => f.clone(),
+                (Some(_), _) if base(&a.formal).is_some() => {
+                    let b = base(&a.formal).unwrap();
+                    if pmap.iter().filter(|o| base(&o.formal).is_some_and(|o| o.eq_ignore_ascii_case(&b))).count() > 1 {
+                        return err(line, format!("instance `{label}` of `{module}`: port `{b}` is associated in parts, which Helion does not take yet (HELION_GAPS G189)"));
+                    }
+                    b
+                }
+                (None, true) if k < pins.ports.len() => pins.ports[k].0.clone(),
+                _ => return err(line, format!("instance `{label}` of `{module}`: ports must be associated by name")),
+            };
+            let Some((port, mode)) = pins.port(&f) else {
+                return err(line, format!("instance `{label}`: module `{module}` has no port `{f}`"));
+            };
             if matches!(a.actual, Expr::Open) {
                 continue;
             }
             let name = format!("{}{label}.{f}", self.prefix);
-            if outs.contains(&port.as_str()) {
+            if mode == Mode::InOut {
+                // The pad of a top-level inout port, whole or in part.
+                let lv = self.lval(&a.actual, line)?;
+                let (super::expr::LBase::Net(pnet), super::expr::Off::Static(poff)) = (&lv.base, &lv.off) else {
+                    return err(line, format!("inout `{f}` of `{label}` must connect to a top-level inout port"));
+                };
+                if !self.inout.contains_key(pnet) {
+                    return err(line, format!("inout `{f}` of `{label}` must connect to a top-level inout port"));
+                }
+                let w = lv.ty.width()?;
+                p.pads.push((port, *pnet, *poff, w));
+            } else if matches!(mode, Mode::Out | Mode::Buffer) {
                 let lv = self.lval(&a.actual, line)?;
                 let (super::expr::LBase::Net(pnet), super::expr::Off::Static(poff)) = (&lv.base, &lv.off) else {
                     return err(line, format!("output `{f}` of `{label}` must connect to a statically named signal"));
