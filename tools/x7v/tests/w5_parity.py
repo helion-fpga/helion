@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Regression tests for M5 x7v parity fixes (G165, G161, G18, G145)."""
+"""Regression tests for M5 x7v parity fixes (G165, G161, G18, G145, G171)."""
 from __future__ import annotations
 
 import os
@@ -9,7 +9,7 @@ import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
-from x7v import bit, bram, cosim, decode, dsp  # noqa: E402
+from x7v import bit, bram, cosim, decode, dsp, netlist  # noqa: E402
 from x7v.db import Db  # noqa: E402
 
 
@@ -156,8 +156,58 @@ endmodule
     print("g18_g145: ok")
 
 
+def test_g171_ioi_d1_and_vivado_refs() -> None:
+    db_root = os.environ.get("HELION_XILINX_DB", os.path.expanduser("~/.cache/helion/prjxray-db"))
+    zroot = os.path.join(db_root, "zynq7") if os.path.isdir(os.path.join(db_root, "zynq7")) else db_root
+    if not os.path.exists(os.path.join(zroot, "xc7z020/tilegrid.json")):
+        print("g171: skipped (no zynq7 prjxray-db)")
+        return
+    d = Db(zroot)
+    fab = netlist.Fabric(d)
+    for ttype in ("LIOI3", "RIOI3", "LIOI3_SING", "RIOI3_SING", "LIOI3_TBYTESRC", "RIOI3_TBYTESRC", "LIOI3_TBYTETERM", "RIOI3_TBYTETERM"):
+        tt = fab.tt(ttype)
+        if ttype.endswith("_SING"):
+            assert tt.ppips.get("IOI_OLOGIC0_D1.IOI_IMUX34_0") == "always", f"{ttype} missing D1->IMUX34_0 always ppip"
+        else:
+            assert tt.ppips.get("IOI_OLOGIC0_D1.IOI_IMUX34_1") == "always", f"{ttype} missing D1->IMUX34_1 always ppip"
+            assert tt.ppips.get("IOI_OLOGIC1_D1.IOI_IMUX34_0") == "always", f"{ttype} missing D1->IMUX34_0 always ppip"
+
+    # Verify active fabric vs GND tie vs unrouted VCC default on OLOGIC D1 through IOI->INT.
+    rio_td = decode.TileDecode(tile="RIOI3_X73Y45", tile_type="RIOI3", features={"OLOGIC_Y0.OMUX.D1", "OLOGIC_Y0.OQUSED"})
+    ex_plain = netlist.Extractor(d, decode.DesignDecode(tiles={"RIOI3_X73Y45": rio_td}))
+    s_olog = ex_plain.sites["OLOGIC_X1Y46"]
+    assert ex_plain.pin_driver(s_olog, "D1") == ("const", 1), "unrouted INT IMUX34 defaults to VCC"
+    ex_gnd = netlist.Extractor(d, decode.DesignDecode(tiles={
+        "RIOI3_X73Y45": rio_td,
+        "INT_R_X73Y46": decode.TileDecode(tile="INT_R_X73Y46", tile_type="INT_R", features={"IMUX34.GFAN0", "GFAN0.GND_WIRE"}),
+    }))
+    assert ex_gnd.pin_driver(ex_gnd.sites["OLOGIC_X1Y46"], "D1") == ("const", 0), "GFAN0->GND_WIRE resolves to 0"
+
+    # Check local Vivado reference bitstreams when present (no unknown bits, ac_sda/hd_sda OLOGICs driven by SLICEs).
+    refs = os.path.expanduser("~/helion-zed-builds/vivado_refs")
+    hdmi_bit = os.path.expanduser("~/helion-zed-builds/hdmi_vivado/zedboard_hdmi_vivado.bit")
+    for fn, site_pins in [
+        (os.path.join(refs, "zedboard_audio.bit"), [("OLOGIC_X0Y17", "site"), ("OLOGIC_X1Y46", "const")]),
+        (os.path.join(refs, "zedboard_pmod_loopback.bit"), [("OLOGIC_X0Y30", "site"), ("OLOGIC_X1Y46", "const"), ("OLOGIC_X1Y48", "const")]),
+        (hdmi_bit, [("OLOGIC_X1Y25", "site"), ("OLOGIC_X1Y46", "const")]),
+    ]:
+        if not os.path.exists(fn):
+            continue
+        bs = bit.parse(fn, d.part)
+        dec = decode.decode(d, bs.frames)
+        assert not dec.unknown(), f"{fn} unknown bits: {dec.unknown()}"
+        ex = netlist.Extractor(d, dec)
+        nl = ex.build()
+        assert not nl.errors, f"{fn} extract errors: {nl.errors}"
+        for osite, expected_kind in site_pins:
+            drv = ex.pin_driver(ex.sites[osite], "D1")
+            assert drv[0] == expected_kind, f"{fn} {osite}.D1 got {drv}, expected {expected_kind}"
+    print("g171: ok")
+
+
 if __name__ == "__main__":
     test_g165_sing_ilogic_decode()
     test_g161_cosim_floor_and_unisim_detection()
     test_g18_g145_behavioral_models()
+    test_g171_ioi_d1_and_vivado_refs()
     print("w5_parity: PASS")

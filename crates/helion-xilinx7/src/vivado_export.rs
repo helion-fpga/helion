@@ -777,15 +777,13 @@ pub fn export(
             .flatten()
             .map(|(k, v)| (k.clone(), if v.contains('\'') { v.clone() } else { format!("{}'h{}", if r.module.starts_with("RAM32X") { 32 } else { 64 }, v.trim_start_matches("0x")) }))
             .collect();
-        let mut r_pins: Vec<(String, String)> = vec![("WCLK".to_string(), r.clk.clone()), ("CLK".to_string(), r.clk.clone())];
-        for (pin, net, _) in &r.ins {
-            r_pins.push((pin.clone(), net.clone()));
+        let mut r_pins: Vec<(&str, &str)> = vec![("WCLK", r.clk.as_str())];
+        if let Some((_, ce_net, _)) = r.ins.iter().find(|(p, _, _)| p == "CE") {
+            if cell_pins.get(&r.name).is_some_and(|ps| ps.iter().any(|(p, _)| p == "WE")) {
+                r_pins.push(("WE", ce_net.as_str()));
+            }
         }
-        for (pin, net, _, _) in &r.outs {
-            r_pins.push((pin.clone(), net.clone()));
-        }
-        let r_ref: Vec<(&str, &str)> = r_pins.iter().map(|(p, n)| (p.as_str(), n.as_str())).collect();
-        ir_instance(&mut o, &cell_pins, &r.module, &r.name, params, &[], &r_ref)?;
+        ir_instance(&mut o, &cell_pins, &r.module, &r.name, params, &[], &r_pins)?;
         let id = o.cell(&r.name);
         o.fix(&id, placed.lutrams.iter().find(|x| x.name == r.name).map(|x| x.site.as_str()), None);
     }
@@ -1282,9 +1280,52 @@ mod tests {
         };
         let ports: HashMap<String, String> = [("ib_clk", "clk"), ("ib_a", "a"), ("ib_wd", "wd"), ("ob_y", "y")].iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
         let f = export(&d, &placed, &ports, "create_clock -period 10 [get_ports clk]\n", "g20_ram", "xc7z020clg484-1", "t").unwrap();
-        assert!(f.verilog.contains("RAM32X1S") && f.verilog.contains(".O(y)"), "{}", f.verilog);
+        assert!(f.verilog.contains("RAM32X1S") && f.verilog.contains(".O(y)") && f.verilog.contains(".WCLK(clk_b)"), "{}", f.verilog);
+        assert!(!f.verilog.contains(".CLK("), "LUTRAM must use WCLK, never CLK: {}", f.verilog);
         assert!(f.verilog.contains(".REGCEAREGCE(1'b0)") && f.verilog.contains(".DOADO("), "{}", f.verilog);
         assert!(!f.verilog.contains("wire y;"), "top-level output port y must not be redeclared as wire");
         assert!(!f.verilog.contains("bdo0 = 1'b0"), "bram output must be treated as driven, not tied low: {}", f.verilog);
+    }
+
+    #[test]
+    fn export_real_packed_lutram_emits_only_unisim_ports() {
+        let mut d = Design::new("g20_real_lutram");
+        for p in ["clk", "we", "a0", "a1", "a2", "a3", "a4", "d0"] {
+            d.add_port(p, PortDir::In);
+        }
+        d.add_port("o0", PortDir::Out);
+        d.add_cell("u_ram", helion_ir::CellKind::BlackBox { module: helion_ir::intern("RAM32X1S") });
+        d.cells.last_mut().unwrap().attrs.set("INIT", "32'h00000001");
+        d.connect("clk", "u_ram", "WCLK");
+        d.connect("we", "u_ram", "WE");
+        d.connect("a0", "u_ram", "A0");
+        d.connect("a1", "u_ram", "A1");
+        d.connect("a2", "u_ram", "A2");
+        d.connect("a3", "u_ram", "A3");
+        d.connect("a4", "u_ram", "A4");
+        d.connect("d0", "u_ram", "D");
+        d.connect("o0", "u_ram", "O");
+        let pins = d.pin_index();
+        let mut packed_ram = crate::lutram::pack("u_ram", "RAM32X1S", &pins, &d.cells[0].attrs).unwrap();
+        // Simulate pack re-attaching WCLK to the inserted BUFG clock net.
+        packed_ram.clk = "clk_bufg".into();
+        let mut packed = Packed7::default();
+        packed.iobs = vec![
+            PackedIob { name: "ib_clk".into(), port: String::new(), dir: IobDir::In, net: "clk".into(), loc: Some("Y9".into()), iostandard: "LVCMOS33".into(), drive: None, slew: None },
+            PackedIob { name: "ob_o0".into(), port: String::new(), dir: IobDir::Out, net: "o0".into(), loc: Some("T22".into()), iostandard: "LVCMOS33".into(), drive: None, slew: None },
+        ];
+        packed.bufgs.push(crate::pack::PackedBufg { name: "bg".into(), in_net: "clk".into(), out_net: "clk_bufg".into(), ..Default::default() });
+        packed.lutrams.push(packed_ram);
+        let placed = Placed7 {
+            lutrams: vec![crate::lutram::PlacedLutRam { name: "u_ram".into(), tile: "CLBLM_L_X2Y2".into(), site: "SLICE_X2Y2".into(), aliases: vec![] }],
+            packed,
+            ..Default::default()
+        };
+        let ports: HashMap<String, String> = [("ib_clk", "clk"), ("ob_o0", "o0")].iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
+        let f = export(&d, &placed, &ports, "create_clock -period 10 [get_ports clk]\n", "g20_real_lutram", "xc7z020clg484-1", "t").unwrap();
+        for bad in [".CLK(", ".CE(", ".DX(", ".D1(", ".D2(", ".D3(", ".D4(", ".D5(", ".DMUX("] {
+            assert!(!f.verilog.contains(bad), "unexpected site/invalid port `{bad}` in:\n{}", f.verilog);
+        }
+        assert!(f.verilog.contains(".WCLK(clk_bufg)") && f.verilog.contains(".WE(we_1)") && f.verilog.contains(".O(o0_1)"), "{}", f.verilog);
     }
 }

@@ -835,10 +835,26 @@ fn reqp(view: &ImplView) -> Result<Vec<String>, String> {
                 let sdp = attr_str(c, "RAM_MODE").is_some_and(|m| m.eq_ignore_ascii_case("SDP"));
                 let is_18 = c.kind.starts_with("RAMB18");
                 for (wattr, allowed) in [
-                    ("READ_WIDTH_A", [0i64, 1, 2, 4, 9, 18, 36].as_slice()),
+                    (
+                        "READ_WIDTH_A",
+                        if !is_18 && sdp {
+                            [0i64, 1, 2, 4, 9, 18, 36, 72].as_slice()
+                        } else {
+                            [0i64, 1, 2, 4, 9, 18, 36].as_slice()
+                        },
+                    ),
                     ("READ_WIDTH_B", if is_18 { &[0, 1, 2, 4, 9, 18] } else { &[0, 1, 2, 4, 9, 18, 36] }),
                     ("WRITE_WIDTH_A", if is_18 { &[0, 1, 2, 4, 9, 18] } else { &[0, 1, 2, 4, 9, 18, 36] }),
-                    ("WRITE_WIDTH_B", if is_18 && !sdp { &[0, 1, 2, 4, 9, 18] } else { &[0, 1, 2, 4, 9, 18, 36] }),
+                    (
+                        "WRITE_WIDTH_B",
+                        if is_18 && !sdp {
+                            &[0, 1, 2, 4, 9, 18]
+                        } else if !is_18 && sdp {
+                            &[0, 1, 2, 4, 9, 18, 36, 72]
+                        } else {
+                            &[0, 1, 2, 4, 9, 18, 36]
+                        },
+                    ),
                 ] {
                     if let Some(w) = attr_int(c, wattr) {
                         if !allowed.contains(&w) {
@@ -853,12 +869,40 @@ fn reqp(view: &ImplView) -> Result<Vec<String>, String> {
                         }
                     }
                 }
-                let port_a = attr_int(c, "READ_WIDTH_A").unwrap_or(0) > 0 || attr_int(c, "WRITE_WIDTH_A").unwrap_or(0) > 0;
-                if port_a && !has_connected_pin(c, &["CLKARDCLK", "CLKA"]) {
+                let port_a_pins = c.pins.iter().any(|p| {
+                    !p.net.is_empty()
+                        && (p.name.starts_with("ADDRARDADDR")
+                            || p.name.starts_with("ENARDEN")
+                            || p.name.starts_with("DIADI")
+                            || p.name.starts_with("DIPADIP")
+                            || p.name.starts_with("DOADO")
+                            || p.name.starts_with("DOPADOP")
+                            || p.name.starts_with("WEA"))
+                });
+                let port_b_pins = c.pins.iter().any(|p| {
+                    !p.net.is_empty()
+                        && (p.name.starts_with("ADDRBWRADDR")
+                            || p.name.starts_with("ENBWREN")
+                            || p.name.starts_with("DIBDI")
+                            || p.name.starts_with("DIPBDIP")
+                            || p.name.starts_with("DOBDO")
+                            || p.name.starts_with("DOPBDOP")
+                            || p.name.starts_with("WEBWE"))
+                });
+                let port_a_width = if sdp {
+                    attr_int(c, "READ_WIDTH_A").unwrap_or(0) > 0
+                } else {
+                    attr_int(c, "READ_WIDTH_A").unwrap_or(0) > 0 || attr_int(c, "WRITE_WIDTH_A").unwrap_or(0) > 0
+                };
+                if port_a_width && port_a_pins && !has_connected_pin(c, &["CLKARDCLK", "CLKA"]) {
                     out.push(format!("REQP-10: {}: {} port A active without CLKARDCLK connected", c.name, c.kind));
                 }
-                let port_b = attr_int(c, "READ_WIDTH_B").unwrap_or(0) > 0 || attr_int(c, "WRITE_WIDTH_B").unwrap_or(0) > 0;
-                if port_b && !has_connected_pin(c, &["CLKBWRCLK", "CLKB"]) {
+                let port_b_width = if sdp {
+                    attr_int(c, "WRITE_WIDTH_B").unwrap_or(0) > 0
+                } else {
+                    attr_int(c, "READ_WIDTH_B").unwrap_or(0) > 0 || attr_int(c, "WRITE_WIDTH_B").unwrap_or(0) > 0
+                };
+                if port_b_width && port_b_pins && !has_connected_pin(c, &["CLKBWRCLK", "CLKB"]) {
                     out.push(format!("REQP-11: {}: {} port B active without CLKBWRCLK connected", c.name, c.kind));
                 }
             }
@@ -1284,5 +1328,61 @@ mod tests {
         assert!(found.iter().any(|r| r.0 == "REQP" && r.1.contains("REQP-168")), "{found:?}");
         assert!(found.iter().any(|r| r.0 == "REQP" && r.1.contains("REQP-1839")), "{found:?}");
         assert!(found.iter().any(|r| r.0 == "REQP" && r.1.contains("REQP-20")), "{found:?}");
+    }
+
+    #[test]
+    fn reqp_allows_72bit_sdp_ramb36_and_1port_bram_without_false_positives() {
+        let mut v = clean();
+        let s = syn(&mut v);
+
+        // 72-bit SDP RAMB36E1 (as lowered by helion-sv/src/v2/mem.rs)
+        let mut sdp72 = cellp(
+            "m_sdp72",
+            "RAMB36E1",
+            &[("CLKARDCLK", "clk_g"), ("CLKBWRCLK", "clk_g"), ("ENARDEN", "d"), ("ENBWREN", "d")],
+            &[("DOADO[0]", "q")],
+        );
+        sdp72.attrs.insert("RAM_MODE".into(), "SDP".into());
+        sdp72.attrs.insert("READ_WIDTH_A".into(), "72".into());
+        sdp72.attrs.insert("READ_WIDTH_B".into(), "0".into());
+        sdp72.attrs.insert("WRITE_WIDTH_A".into(), "0".into());
+        sdp72.attrs.insert("WRITE_WIDTH_B".into(), "72".into());
+        sdp72.attrs.insert("DOA_REG".into(), "1".into());
+        sdp72.attrs.insert("DOB_REG".into(), "0".into());
+
+        // 1-port TDP RAMB18E1 with READ_WIDTH_B/WRITE_WIDTH_B = 18 and port B completely unconnected
+        let mut one_port = cellp(
+            "m_1p",
+            "RAMB18E1",
+            &[("CLKARDCLK", "clk_g"), ("ENARDEN", "d"), ("ADDRARDADDR[0]", "d")],
+            &[("DOADO[0]", "q")],
+        );
+        one_port.attrs.insert("RAM_MODE".into(), "TDP".into());
+        one_port.attrs.insert("READ_WIDTH_A".into(), "18".into());
+        one_port.attrs.insert("READ_WIDTH_B".into(), "18".into());
+        one_port.attrs.insert("WRITE_WIDTH_A".into(), "18".into());
+        one_port.attrs.insert("WRITE_WIDTH_B".into(), "18".into());
+        one_port.attrs.insert("DOA_REG".into(), "1".into());
+        one_port.attrs.insert("DOB_REG".into(), "0".into());
+
+        // Active port B missing CLKBWRCLK must still flag REQP-11
+        let mut bad_b = cellp(
+            "m_bad_b",
+            "RAMB18E1",
+            &[("CLKARDCLK", "clk_g"), ("ENARDEN", "d"), ("ENBWREN", "d"), ("ADDRBWRADDR[0]", "d")],
+            &[("DOBDO[0]", "q")],
+        );
+        bad_b.attrs.insert("RAM_MODE".into(), "TDP".into());
+        bad_b.attrs.insert("READ_WIDTH_A".into(), "18".into());
+        bad_b.attrs.insert("READ_WIDTH_B".into(), "18".into());
+        bad_b.attrs.insert("DOA_REG".into(), "1".into());
+        bad_b.attrs.insert("DOB_REG".into(), "1".into());
+
+        s.cells.extend([sdp72, one_port, bad_b]);
+        let found = run(&mut v);
+        let reqps: Vec<&str> = found.iter().filter(|r| r.0 == "REQP").map(|r| r.1.as_str()).collect();
+        assert!(!reqps.iter().any(|m| m.contains("m_sdp72")), "unexpected REQP on 72-bit SDP RAMB36E1: {reqps:?}");
+        assert!(!reqps.iter().any(|m| m.contains("m_1p")), "unexpected REQP on 1-port BRAM: {reqps:?}");
+        assert!(reqps.iter().any(|m| m.contains("REQP-11") && m.contains("m_bad_b")), "expected REQP-11 on active unwired port B: {reqps:?}");
     }
 }
