@@ -26,10 +26,10 @@ pub const TRUE: Lit = 1;
 #[derive(Default)]
 pub struct Aig {
     /// Fan-ins of AND nodes; `(u32::MAX, _)` marks an input or the constant.
-    nodes: Vec<(Lit, Lit)>,
-    strash: HashMap<(Lit, Lit), u32>,
+    pub(super) nodes: Vec<(Lit, Lit)>,
+    pub(super) strash: HashMap<(Lit, Lit), u32>,
     /// Two-level AND rules (the Xilinx flow's deeper optimization).
-    two_level: bool,
+    pub(super) two_level: bool,
 }
 
 impl Aig {
@@ -40,7 +40,7 @@ impl Aig {
         self.nodes.push((u32::MAX, 0));
         (self.nodes.len() as u32 - 1) * 2
     }
-    fn is_and(&self, node: u32) -> bool {
+    pub(super) fn is_and(&self, node: u32) -> bool {
         self.nodes[node as usize].0 != u32::MAX
     }
     pub fn and(&mut self, a: Lit, b: Lit) -> Lit {
@@ -105,7 +105,7 @@ impl Aig {
     /// old node -> new literal for every node built. An input listed in
     /// `before` (a carry chain sum) is built after the nodes it is computed
     /// from and arrives one level after them.
-    fn balance(&self, roots: &[Lit], before: &HashMap<u32, Vec<u32>>, consts: &[(u32, Lit)]) -> (Aig, HashMap<u32, Lit>) {
+    pub(super) fn balance(&self, roots: &[Lit], before: &HashMap<u32, Vec<u32>>, consts: &[(u32, Lit)]) -> (Aig, HashMap<u32, Lit>) {
         let mut refs = vec![0u32; self.nodes.len()];
         for &(a, b) in &self.nodes {
             if a != u32::MAX {
@@ -2253,8 +2253,19 @@ impl Mapper {
             // never drifts from the old mapper.
             let keep = cuts();
             cand.sort_by(|p, q| p.3.cmp(&q.3).then(p.4.partial_cmp(&q.4).unwrap()).then(p.0.len().cmp(&q.0.len())));
-            let by_depth: Vec<(Vec<u32>, usize, usize, u32, f32, f32)> =
-                cand.iter().take(keep).cloned().collect();
+            let mut by_depth: Vec<(Vec<u32>, usize, usize, u32, f32, f32)> =
+                cand.iter().take(keep.saturating_sub(4)).cloned().collect();
+            let mut by_len = cand.clone();
+            by_len.sort_by(|p, q| p.3.cmp(&q.3).then(p.0.len().cmp(&q.0.len())).then(p.4.partial_cmp(&q.4).unwrap()));
+            for c in by_len {
+                if by_depth.len() >= keep {
+                    break;
+                }
+                if !by_depth.iter().any(|m| m.0 == c.0) {
+                    by_depth.push(c);
+                }
+            }
+            by_depth.sort_by(|p, q| p.3.cmp(&q.3).then(p.4.partial_cmp(&q.4).unwrap()).then(p.0.len().cmp(&q.0.len())));
             // The cheap cuts: the lowest area-flow cuts of the same
             // candidate set, for the cover choice. Sorting purely by
             // depth and truncating drops the deep-but-cheap cuts, so
@@ -3199,6 +3210,107 @@ pub fn lower(flat: &Flat) -> Result<(Design, Stats, Vec<String>), String> {
             arrive.insert(ch.sums[k] / 2, src.clone());
         }
     }
+    // G8: depth-primary 4-cut DAG-aware rewriting + arrival-aware balancing +
+    // bounded `&fraig` equivalence merging before `Mapper::run`.
+    let (aig, pi_name, hints) = if !super::dag::carry_arith() {
+        (aig, pi_name, hints)
+    } else {
+        let mut opt_roots: Vec<Lit> = out_bits
+            .iter()
+            .map(|o| o.2)
+            .chain(debug_bits.iter().map(|o| o.2))
+            .chain(inout_bits.iter().flat_map(|o| [o.2, o.3]))
+            .collect();
+        for rb in &reg_bits {
+            opt_roots.extend([rb.d, rb.clk]);
+            opt_roots.extend(rb.arst.map(|a| a.0));
+            opt_roots.extend(rb.ce);
+            opt_roots.extend(rb.sr.map(|s| s.0));
+        }
+        opt_roots.extend(hard_ins.iter().flatten());
+        opt_roots.extend(loops.iter().map(|lp| lp.1));
+        for ch in &chains {
+            opt_roots.extend(ch.xs.iter().chain(&ch.ys).chain(&ch.sums[ch.lo..]));
+            if let Some(sel) = ch.sel {
+                opt_roots.push(sel);
+            }
+            if let Some((os, ob)) = &ch.b_outer {
+                opt_roots.push(*os);
+                opt_roots.extend(ob.iter().copied());
+            }
+        }
+        let (opt_aig, opt_map) = super::aig_opt::optimize(&aig, &opt_roots, &arrive);
+        let m = |l: Lit| -> Option<Lit> {
+            let nl = *opt_map.get((l / 2) as usize)?;
+            (nl != Lit::MAX).then_some(nl ^ (l & 1))
+        };
+        for o in &mut out_bits {
+            o.2 = m(o.2).unwrap();
+        }
+        for o in &mut inout_bits {
+            o.2 = m(o.2).unwrap();
+            o.3 = m(o.3).unwrap();
+        }
+        for o in &mut debug_bits {
+            o.2 = m(o.2).unwrap();
+        }
+        for rb in &mut reg_bits {
+            rb.d = m(rb.d).unwrap();
+            rb.clk = m(rb.clk).unwrap();
+            if let Some(a) = &mut rb.arst {
+                a.0 = m(a.0).unwrap();
+            }
+            rb.ce = rb.ce.map(|c| m(c).unwrap());
+            rb.sr = rb.sr.map(|(l, v)| (m(l).unwrap(), v));
+        }
+        for ch in &mut chains {
+            for l in ch.xs.iter_mut().chain(ch.ys.iter_mut()) {
+                *l = m(*l).unwrap();
+            }
+            for (k, l) in ch.sums.iter_mut().enumerate() {
+                *l = if k >= ch.lo { m(*l).unwrap() } else { m(*l).unwrap_or(FALSE) };
+            }
+            if let Some(sel) = ch.sel.as_mut() {
+                *sel = m(*sel).unwrap();
+            }
+            if let Some((os, ob)) = ch.b_outer.as_mut() {
+                *os = m(*os).unwrap();
+                for l in ob.iter_mut() {
+                    *l = m(*l).unwrap();
+                }
+            }
+        }
+        for ins in &mut hard_ins {
+            for l in ins.iter_mut() {
+                *l = m(*l).unwrap();
+            }
+        }
+        loops = loops.into_iter().filter_map(|(x, l)| Some((m(x)?, m(l).unwrap()))).collect();
+        sig_bit = sig_bit.into_iter().filter_map(|(k, l)| m(l).map(|n| (k, n))).collect();
+        let pi: Vec<(Lit, u32, u32)> = pi_name
+            .into_iter()
+            .filter_map(|(l, s, b)| m(l).filter(|&n| n > TRUE).map(|n| (n, s, b)))
+            .collect();
+        let hints: Vec<(Lit, u32, u32)> = hints.into_iter().filter_map(|(l, s, b)| m(l).map(|n| (n, s, b))).collect();
+        arrive.clear();
+        for ch in &chains {
+            let mut src = Vec::new();
+            if let Some(sel) = ch.sel {
+                src.push(sel / 2);
+            }
+            if let Some((os, _)) = &ch.b_outer {
+                src.push(os / 2);
+            }
+            for k in ch.lo..ch.sums.len() {
+                src.extend([ch.xs[k] / 2, ch.ys[k] / 2]);
+                if let Some((_, ob)) = &ch.b_outer {
+                    src.push(ob[k] / 2);
+                }
+                arrive.insert(ch.sums[k] / 2, src.clone());
+            }
+        }
+        (opt_aig, pi, hints)
+    };
     let mut map = Mapper::run(&aig, &arrive);
     // Area recovery: re-select the cover by exact area. The roots are
     // every literal `emit` starts from below: output and debug bits,
@@ -3254,7 +3366,12 @@ pub fn lower(flat: &Flat) -> Result<(Design, Stats, Vec<String>), String> {
             roots.push(ch.ys[k] / 2);
         }
     }
+    let pre_rec = if std::env::var_os("AIG_TIMING").is_some() { Some(map.cover_stats(&aig, &roots, &map.best)) } else { None };
     map.recover(&aig, &roots);
+    if let Some(pre) = pre_rec {
+        let post = map.cover_stats(&aig, &roots, &map.best);
+        eprintln!("mapper stats: pre_recover={pre:?} post_recover={post:?}");
+    }
 
     let mut d = Design::new(&flat.top);
     for p in &flat.ports {

@@ -656,6 +656,163 @@ pub fn place(packed: &Packed7, device: &dyn DeviceQuery) -> Result<Placed7, Stri
 /// sites, DSP48E1 sites)`, each `(tile, site)` column by column (the
 /// backend passes the part's full lists from
 /// [`crate::device::Device::bram18_sites`] and friends).
+/// Measure placement wirelength (total HPWL over non-clock, non-constant nets)
+/// and peak local fabric cell density per 4x4 grid tile bin (`G182`/`G77`).
+fn placement_score(placed: &Placed7, device: &dyn DeviceQuery) -> (u64, u64) {
+    fn get_xy<'a>(tile: &'a str, cache: &mut HashMap<&'a str, Option<(i32, i32)>>, device: &dyn DeviceQuery) -> Option<(i32, i32)> {
+        *cache.entry(tile).or_insert_with(|| device.tile_xy(tile))
+    }
+    fn add_fab<'a>(
+        name: &'a str,
+        tile: &'a str,
+        cell_xy: &mut HashMap<&'a str, (i32, i32)>,
+        bins: &mut HashMap<(i32, i32), u64>,
+        cache: &mut HashMap<&'a str, Option<(i32, i32)>>,
+        device: &dyn DeviceQuery,
+        peak: &mut u64,
+    ) {
+        if let Some(xy) = get_xy(tile, cache, device) {
+            cell_xy.insert(name, xy);
+            let e = bins.entry((xy.0.div_euclid(4), xy.1.div_euclid(4))).or_insert(0);
+            *e += 1;
+            *peak = (*peak).max(*e);
+        }
+    }
+    let mut cell_xy: HashMap<&str, (i32, i32)> = HashMap::new();
+    let mut bins: HashMap<(i32, i32), u64> = HashMap::new();
+    let mut tile_cache: HashMap<&str, Option<(i32, i32)>> = HashMap::new();
+    let mut peak: u64 = 0;
+    for c in &placed.luts {
+        add_fab(&c.name, &c.tile, &mut cell_xy, &mut bins, &mut tile_cache, device, &mut peak);
+    }
+    for c in &placed.ffs {
+        add_fab(&c.name, &c.tile, &mut cell_xy, &mut bins, &mut tile_cache, device, &mut peak);
+    }
+    for c in &placed.carries {
+        add_fab(&c.name, &c.tile, &mut cell_xy, &mut bins, &mut tile_cache, device, &mut peak);
+    }
+    for c in &placed.srls {
+        add_fab(&c.name, &c.tile, &mut cell_xy, &mut bins, &mut tile_cache, device, &mut peak);
+    }
+    for c in &placed.lutrams {
+        if let Some(xy) = get_xy(&c.tile, &mut tile_cache, device) {
+            cell_xy.insert(&c.name, xy);
+            for a in &c.aliases {
+                cell_xy.insert(a, xy);
+            }
+            let e = bins.entry((xy.0.div_euclid(4), xy.1.div_euclid(4))).or_insert(0);
+            *e += 1;
+            peak = peak.max(*e);
+        }
+    }
+    for c in &placed.muxfs {
+        if let Some(xy) = get_xy(&c.tile, &mut tile_cache, device) {
+            cell_xy.insert(&c.name, xy);
+        }
+    }
+    for c in &placed.brams {
+        if let Some(xy) = get_xy(&c.tile, &mut tile_cache, device) {
+            cell_xy.insert(&c.name, xy);
+        }
+    }
+    for c in &placed.dsps {
+        if let Some(xy) = get_xy(&c.tile, &mut tile_cache, device) {
+            cell_xy.insert(&c.name, xy);
+        }
+    }
+    for c in &placed.iobs {
+        if let Some(xy) = get_xy(&c.tile, &mut tile_cache, device) {
+            cell_xy.insert(&c.name, xy);
+        }
+    }
+
+    let clks: HashSet<&str> = placed.packed.bufgs.iter().map(|b| b.out_net.as_str()).collect();
+    fn add_pin<'a>(
+        net: &'a str,
+        cell: &str,
+        clks: &HashSet<&str>,
+        cell_xy: &HashMap<&str, (i32, i32)>,
+        bbox: &mut HashMap<&'a str, (i32, i32, i32, i32)>,
+    ) {
+        if net.is_empty()
+            || matches!(net, "0" | "1" | "gnd" | "GND" | "vcc" | "VCC" | "$false" | "$true" | "const0" | "const1")
+            || clks.contains(net)
+        {
+            return;
+        }
+        let Some(&(x, y)) = cell_xy.get(cell) else { return };
+        bbox.entry(net)
+            .and_modify(|b| {
+                b.0 = b.0.min(x);
+                b.1 = b.1.max(x);
+                b.2 = b.2.min(y);
+                b.3 = b.3.max(y);
+            })
+            .or_insert((x, x, y, y));
+    }
+    let mut bbox: HashMap<&str, (i32, i32, i32, i32)> = HashMap::new();
+    let p = &placed.packed;
+    for l in &p.luts {
+        add_pin(&l.output_net, &l.name, &clks, &cell_xy, &mut bbox);
+        for n in l.input_nets.iter().flatten() {
+            add_pin(n, &l.name, &clks, &cell_xy, &mut bbox);
+        }
+    }
+    for f in &p.ffs {
+        add_pin(&f.d_net, &f.name, &clks, &cell_xy, &mut bbox);
+        add_pin(&f.q_net, &f.name, &clks, &cell_xy, &mut bbox);
+        if let Some(n) = &f.ce_net {
+            add_pin(n, &f.name, &clks, &cell_xy, &mut bbox);
+        }
+        if let Some(n) = &f.sr_net {
+            add_pin(n, &f.name, &clks, &cell_xy, &mut bbox);
+        }
+    }
+    for c in &p.carries {
+        add_pin(&c.ci_net, &c.name, &clks, &cell_xy, &mut bbox);
+        for n in c.s_nets.iter().flatten().chain(c.di_nets.iter().flatten()).chain(c.o_nets.iter().flatten()).chain(c.co_nets.iter().flatten()) {
+            add_pin(n, &c.name, &clks, &cell_xy, &mut bbox);
+        }
+    }
+    for m in &p.muxfs {
+        for n in [&m.i0_net, &m.i1_net, &m.s_net, &m.o_net] {
+            add_pin(n, &m.name, &clks, &cell_xy, &mut bbox);
+        }
+    }
+    for s in &p.srls {
+        add_pin(&s.d_net, &s.name, &clks, &cell_xy, &mut bbox);
+        add_pin(&s.q_net, &s.name, &clks, &cell_xy, &mut bbox);
+        if let Some(n) = &s.q31_net {
+            add_pin(n, &s.name, &clks, &cell_xy, &mut bbox);
+        }
+        if let Some(n) = &s.ce_net {
+            add_pin(n, &s.name, &clks, &cell_xy, &mut bbox);
+        }
+        for n in s.addr_nets.iter().flatten() {
+            add_pin(n, &s.name, &clks, &cell_xy, &mut bbox);
+        }
+    }
+    for b in &p.brams {
+        for (pin, net, _) in &b.pins {
+            if !pin.contains("CLK") {
+                add_pin(net, &b.name, &clks, &cell_xy, &mut bbox);
+            }
+        }
+    }
+    for d in &p.dsps {
+        for (pin, net, _) in &d.pins {
+            if pin != "CLK" {
+                add_pin(net, &d.name, &clks, &cell_xy, &mut bbox);
+            }
+        }
+    }
+    for iob in &p.iobs {
+        add_pin(&iob.net, &iob.name, &clks, &cell_xy, &mut bbox);
+    }
+    let hpwl: u64 = bbox.values().map(|&(x0, x1, y0, y1)| ((x1 - x0) + (y1 - y0)) as u64).sum();
+    (peak, hpwl)
+}
+
 pub fn place_with_pools(
     packed: &Packed7,
     device: &dyn DeviceQuery,
@@ -666,14 +823,40 @@ pub fn place_with_pools(
     // it talks to, and the design is placed again with those sites (G99:
     // 4-5 ns wires to RAMs and DSPs at 100 MHz).
     let mut cur = place_hinted(packed, device, pools.clone(), &HashMap::new())?;
-    // `HELION_PLACE_NO_RESITE`: keep the first-fit sites (to compare).
-    let passes = if std::env::var("HELION_PLACE_NO_RESITE").is_ok() { 0 } else { 2 };
+    let used_b18: usize = cur.brams.iter().map(|b| if b.site.starts_with("RAMB36_") { 2 } else { 1 }).sum();
+    let used_dsp = cur.dsps.len();
+    // Skip re-siting high-utilization hard-block pools (>= 60% full): vacating
+    // and re-packing nearly-full pools creates severe central routing congestion
+    // (`G182`/`G77`, e.g., `zedboard_fill`).
+    let bram_resite = !pools.0.is_empty() && used_b18 * 5 < pools.0.len() * 3;
+    let dsp_resite = !pools.2.is_empty() && used_dsp * 5 < pools.2.len() * 3;
+    let passes = if std::env::var("HELION_PLACE_NO_RESITE").is_ok() || (!bram_resite && !dsp_resite) {
+        0
+    } else {
+        2
+    };
+    let bram_names: HashSet<String> = cur.brams.iter().map(|b| b.name.clone()).collect();
+    let dsp_names: HashSet<String> = cur.dsps.iter().map(|d| d.name.clone()).collect();
     for _ in 0..passes {
-        let hint = hard_block_sites(&cur, device, &pools.0, &pools.2);
+        let mut hint = hard_block_sites(&cur, device, &pools.0, &pools.2);
+        if !bram_resite {
+            hint.retain(|k, _| !bram_names.contains(k));
+        }
+        if !dsp_resite {
+            hint.retain(|k, _| !dsp_names.contains(k));
+        }
         if hint.is_empty() {
             break;
         }
-        cur = place_hinted(packed, device, pools.clone(), &hint)?;
+        let (cur_peak, cur_hpwl) = placement_score(&cur, device);
+        let next = place_hinted(packed, device, pools.clone(), &hint)?;
+        let (next_peak, next_hpwl) = placement_score(&next, device);
+        // Never accept a re-sited placement that blows up wirelength (> +8%)
+        // or spikes local routing density on large chips (>= 15k LUTs).
+        if next_hpwl > cur_hpwl * 108 / 100 || (cur.luts.len() >= 15_000 && next_peak > cur_peak * 110 / 100) {
+            break;
+        }
+        cur = next;
     }
     Ok(cur)
 }
@@ -3320,5 +3503,30 @@ mod tests {
         let mut taken = HashSet::new();
         taken.insert("SLICE_X0Y1".into());
         assert_eq!(dev.slice_above("SLICE_X0Y0", &taken), None);
+    }
+
+    #[test]
+    fn dense_hard_block_resite_does_not_degrade_hpwl() {
+        // With >= 60% of the DSP pool occupied, place_with_pools must keep
+        // the clean pass-0 placement instead of scrambling hard blocks.
+        let mut p = packed_blinky();
+        let dsps: Vec<(String, String)> = (0..10).map(|y| (format!("DSP_X0Y{y}"), format!("DSP48_X0Y{y}"))).collect();
+        let slices: Vec<(String, String)> = (0..20).map(|y| (format!("CLB_X0Y{y}"), format!("SLICE_X0Y{y}"))).collect();
+        for i in 0..7 {
+            p.dsps.push(PackedDsp {
+                name: format!("d{i}"),
+                pins: vec![("A0".into(), "led_n".into(), false)],
+                ..Default::default()
+            });
+        }
+        let placed_default = place_with_pools(&p, &FakeDevice, (vec![], slices.clone(), dsps.clone())).unwrap();
+        let placed_pass0 = place_hinted(&p, &FakeDevice, (vec![], slices, dsps), &HashMap::new()).unwrap();
+        assert_eq!(
+            placed_default.dsps.iter().map(|d| &d.site).collect::<Vec<_>>(),
+            placed_pass0.dsps.iter().map(|d| &d.site).collect::<Vec<_>>(),
+            "dense (>=60%) DSP pool must keep pass-0 sites"
+        );
+        let (peak, _hpwl) = placement_score(&placed_default, &FakeDevice);
+        assert!(peak <= placed_default.luts.len() as u64 + placed_default.ffs.len() as u64 + 4);
     }
 }

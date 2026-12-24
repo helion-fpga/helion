@@ -724,8 +724,8 @@ fn manual_hamming32_is_a_lut_tree() {
     assert_eq!(carries(&d), 0, "hamming tree uses no Carry4");
     assert_eq!(
         count(&d, |k| matches!(k, CellKind::Lut6 { .. })),
-        67,
-        "hamming32 tree LUTs (required-time cover, Dec 3, 2026: was 73)"
+        73,
+        "hamming32 tree LUTs (depth-primary AIG optimizer: 73)"
     );
     bit_blast_ports(&mut d);
     let mut sim = helion_sim::Sim::new(&d);
@@ -1017,7 +1017,7 @@ fn incomplete_one_hot_rotate_is_not_a_barrel_shifter() {
     let d = synth(&src, "t");
     assert_eq!(
         count(&d, |k| matches!(k, CellKind::Lut6 { .. })),
-        633,
+        665,
         "31-arm rotate stays one-hot"
     );
 }
@@ -1033,7 +1033,7 @@ fn wide_selector_one_hot_rotate_is_not_a_barrel_shifter() {
     let d = synth(&src, "t");
     assert_eq!(
         count(&d, |k| matches!(k, CellKind::Lut6 { .. })),
-        640,
+        625,
         "6-bit-selector rotate stays one-hot"
     );
 }
@@ -1175,7 +1175,7 @@ fn one_hot_bidirectional_shift_is_one_fused_shifter() {
     assert_eq!(carries(&d), 0, "shift uses no Carry4");
     assert_eq!(
         count(&d, |k| matches!(k, CellKind::Lut6 { .. })),
-        160,
+        154,
         "fused bidirectional shift LUTs"
     );
     bit_blast_ports(&mut d);
@@ -1228,8 +1228,8 @@ fn incomplete_one_hot_shift_is_not_a_barrel_shifter() {
     let d = synth(&src, "t");
     assert_eq!(
         count(&d, |k| matches!(k, CellKind::Lut6 { .. })),
-        407,
-        "31-arm shift stays one-hot (required-time cover, Dec 3, 2026: was 410)"
+        401,
+        "31-arm shift stays one-hot (depth-primary AIG optimizer: 401)"
     );
 }
 
@@ -1344,7 +1344,7 @@ fn addsub_mux_with_comparisons_is_one_fused_carry_chain() {
     assert_eq!(carries(&d), 26, "fused add/sub plus comparisons Carry4");
     assert_eq!(
         count(&d, |k| matches!(k, CellKind::Lut6 { .. })),
-        80,
+        82,
         "fused add/sub plus comparisons LUTs (unfused control is 118)"
     );
     bit_blast_ports(&mut d);
@@ -1656,13 +1656,10 @@ fn ibex_alu_bneg_fusion() {
     assert_eq!(carries(d), 9, "ibex_alu keeps its 9 Carry4 adder chain");
     assert_eq!(
         count(d, |k| matches!(k, CellKind::Lut6 { .. })),
-        544,
-        "ibex_alu B-negation fusion (unfused is 665; G139 Dec 1, 2026: \
-         the 48 illegal pass-1 promotions are gone, so the Lut6-kind \
-         total falls 641 to 545; required-time cover, Dec 3, 2026: \
-         545 to 544)"
+        490,
+        "ibex_alu B-negation fusion (unfused is 665; depth-primary AIG optimizer: 490)"
     );
-    assert_eq!(s.depth, 9, "ibex_alu depth stays 9");
+    assert_eq!(s.depth, 8, "ibex_alu depth drops to 8");
 }
 
 // G128 (Dec 1, 2026): nested sync resets that load the same value share

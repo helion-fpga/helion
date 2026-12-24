@@ -548,6 +548,52 @@ impl Dag {
         }
         terms.pop().unwrap_or_else(|| self.zero(w))
     }
+    /// Upper bound on effective unsigned bit-width of `n` (bits `[ew..w]` are
+    /// guaranteed constant `0`). Memoized per call to stay linear on shared DAGs.
+    pub fn eff_width(&self, n: N) -> u32 {
+        fn rec(dag: &Dag, n: N, memo: &mut HashMap<N, u32>) -> u32 {
+            if let Some(&w) = memo.get(&n) {
+                return w;
+            }
+            let full = dag.w(n);
+            let ew = match dag.op(n) {
+                Op::Const(b) => b.iter().rposition(|&x| x).map_or(0, |i| i as u32 + 1),
+                Op::Slice(x, lo) => rec(dag, *x, memo).saturating_sub(*lo).min(full),
+                Op::Concat(parts) => {
+                    let mut rem = full;
+                    let mut res = 0;
+                    for &p in parts {
+                        let pw = dag.w(p);
+                        rem -= pw;
+                        let pe = rec(dag, p, memo);
+                        if pe > 0 {
+                            res = pe + rem;
+                            break;
+                        }
+                    }
+                    res
+                }
+                Op::And(a, b) => rec(dag, *a, memo).min(rec(dag, *b, memo)),
+                Op::Or(a, b) | Op::Xor(a, b) | Op::Mux(_, a, b) => rec(dag, *a, memo).max(rec(dag, *b, memo)),
+                Op::Add(a, b) => (rec(dag, *a, memo).max(rec(dag, *b, memo)) + 1).min(full),
+                Op::Mul(a, b) => rec(dag, *a, memo).saturating_add(rec(dag, *b, memo)).min(full),
+                Op::Lshr(a, s) => {
+                    let ea = rec(dag, *a, memo);
+                    if let Some(k) = dag.const_u128(*s) {
+                        ea.saturating_sub(k.min(full as u128) as u32)
+                    } else {
+                        ea
+                    }
+                }
+                Op::Eq(..) | Op::Ult(..) | Op::RedAnd(..) | Op::RedOr(..) | Op::RedXor(..) => 1.min(full),
+                _ => full,
+            };
+            memo.insert(n, ew);
+            ew
+        }
+        rec(self, n, &mut HashMap::new())
+    }
+
     pub fn udiv(&mut self, a: N, b: N) -> N {
         let w = self.w(a);
         if w <= 128 {
@@ -568,26 +614,109 @@ impl Dag {
         self.divmod(a, b).0
     }
 
-    /// Restoring division, built from subtract/compare/mux (no `/` in the
-    /// emitted SV). Division by zero gives all-ones quotient, remainder `a`.
+    /// Constant- and width-aware restoring division (`q = a / b`, `r = a % b`).
+    /// Division by zero gives all-ones quotient and remainder `a`.
+    /// Uses single `(bw + 1)`-bit subtraction per active iteration (the MSB borrow
+    /// bit is exact `r_next < b`), factors powers of two out of constant divisors,
+    /// skips leading iterations guaranteed `< c_odd`, and trims zero MSBs of `a`/`b`.
     pub fn divmod(&mut self, a: N, b: N) -> (N, N) {
         let w = self.w(a);
-        let bx = self.zext(b, w + 1);
-        let mut r = self.zero(w + 1);
-        let mut q: Vec<N> = Vec::with_capacity(w as usize);
-        for i in (0..w).rev() {
+        let ones_w = || Op::Const(vec![true; w as usize]);
+        if let Some(c) = self.const_u128(b) {
+            if c == 0 {
+                let q = self.intern(ones_w(), w);
+                return (q, a);
+            }
+            if c == 1 {
+                return (a, self.zero(w));
+            }
+            if c.is_power_of_two() {
+                let k = c.trailing_zeros();
+                let amt = self.kval(k as u128, bits_for_u(k as u128).max(1));
+                let q = self.lshr(a, amt);
+                let lo = self.slice(a, 0, k.min(w));
+                let r = self.zext(lo, w);
+                return (q, r);
+            }
+            let c_bits = 128 - c.leading_zeros();
+            if c_bits > w {
+                return (self.zero(w), a);
+            }
+            // Factor out 2^k: a / (c_odd << k) = (a >> k) / c_odd.
+            let k = c.trailing_zeros();
+            let c_odd = c >> k;
+            let a_hi = if k > 0 { self.slice(a, k, w - k) } else { a };
+            let aw = self.eff_width(a_hi);
+            let bw = 128 - c_odd.leading_zeros(); // >= 2 because c_odd >= 3 is odd
+            if aw < bw {
+                return (self.zero(w), a);
+            }
+            // Top `skip = bw - 1` bits of `a_hi` are strictly `< 2^(bw - 1) <= c_odd`,
+            // so those quotient bits are 0 and `r` starts directly at `a_hi[aw-skip..aw]`.
+            let skip = bw - 1;
+            let r_init = self.slice(a_hi, aw - skip, skip);
+            let mut r_cur = self.zext(r_init, bw);
+            let bx = self.kval(c_odd, bw + 1);
+            let mut q: Vec<N> = Vec::with_capacity((aw - skip) as usize);
+            for i in (0..(aw - skip)).rev() {
+                let ai = self.slice(a_hi, i, 1);
+                let r_next = self.concat(vec![r_cur, ai]);
+                let d = self.sub(r_next, bx);
+                let lt = self.slice(d, bw, 1);
+                let ge = self.not(lt);
+                let d_lo = self.slice(d, 0, bw);
+                let r_lo = self.slice(r_next, 0, bw);
+                r_cur = self.mux(ge, d_lo, r_lo);
+                q.push(ge);
+            }
+            let qc = self.concat(q);
+            let qn = self.zext(qc, w);
+            let r_hi = self.zext(r_cur, w - k);
+            let rn = if k > 0 {
+                let a_lo = self.slice(a, 0, k);
+                self.concat(vec![r_hi, a_lo])
+            } else {
+                r_hi
+            };
+            return (qn, rn);
+        }
+
+        let aw = self.eff_width(a);
+        let bw = self.eff_width(b);
+        if bw == 0 {
+            let q = self.intern(ones_w(), w);
+            return (q, a);
+        }
+        let b_lo = self.slice(b, 0, bw);
+        let z_bw = self.zero(bw);
+        let b_zero = self.eq(b_lo, z_bw);
+        if aw == 0 {
+            let all1 = self.intern(ones_w(), w);
+            let zw = self.zero(w);
+            let qz = self.mux(b_zero, all1, zw);
+            return (qz, zw);
+        }
+        let bx = self.zext(b_lo, bw + 1);
+        let mut r_cur = self.zero(bw);
+        let mut q: Vec<N> = Vec::with_capacity(aw as usize);
+        for i in (0..aw).rev() {
             let ai = self.slice(a, i, 1);
-            let rl = self.slice(r, 0, w);
-            r = self.concat(vec![rl, ai]);
-            let lt = self.ult(r, bx);
+            let r_next = self.concat(vec![r_cur, ai]);
+            let d = self.sub(r_next, bx);
+            let lt = self.slice(d, bw, 1);
             let ge = self.not(lt);
-            let d = self.sub(r, bx);
-            r = self.mux(ge, d, r);
+            let d_lo = self.slice(d, 0, bw);
+            let r_lo = self.slice(r_next, 0, bw);
+            r_cur = self.mux(ge, d_lo, r_lo);
             q.push(ge);
         }
-        let qn = self.concat(q);
-        let rn = self.slice(r, 0, w);
-        (qn, rn)
+        let q_cat = self.concat(q);
+        let q_res = self.zext(q_cat, w);
+        let r_res = self.zext(r_cur, w);
+        let all1 = self.intern(ones_w(), w);
+        let q_out = self.mux(b_zero, all1, q_res);
+        let r_out = self.mux(b_zero, a, r_res);
+        (q_out, r_out)
     }
     pub fn urem(&mut self, a: N, b: N) -> N {
         let w = self.w(a);
@@ -989,5 +1118,82 @@ mod tests {
         assert_eq!(d.concat(vec![x, y]), a);
         let one = d.bit(true);
         assert_eq!(d.mux(one, a, z), a);
+    }
+
+    fn eval_dag_u128(d: &Dag, n: N, reads: &HashMap<u32, u128>) -> u128 {
+        fn mask(w: u32) -> u128 {
+            if w >= 128 { u128::MAX } else { (1u128 << w) - 1 }
+        }
+        let mut vals = vec![0u128; d.nodes.len()];
+        for (i, nd) in d.nodes.iter().enumerate() {
+            let w = nd.w;
+            let v = match &nd.op {
+                Op::Const(b) => to_u128(b).unwrap_or(0),
+                Op::Read(s) => reads[s],
+                Op::Slice(x, lo) => (vals[*x as usize] >> lo) & mask(w),
+                Op::Concat(parts) => {
+                    let mut acc = 0u128;
+                    for &p in parts {
+                        let pw = d.w(p);
+                        acc = (acc << pw) | (vals[p as usize] & mask(pw));
+                    }
+                    acc
+                }
+                Op::Not(x) => (!vals[*x as usize]) & mask(w),
+                Op::And(a, b) => vals[*a as usize] & vals[*b as usize],
+                Op::Or(a, b) => vals[*a as usize] | vals[*b as usize],
+                Op::Xor(a, b) => vals[*a as usize] ^ vals[*b as usize],
+                Op::Add(a, b) => vals[*a as usize].wrapping_add(vals[*b as usize]) & mask(w),
+                Op::Sub(a, b) => vals[*a as usize].wrapping_sub(vals[*b as usize]) & mask(w),
+                Op::Eq(a, b) => (vals[*a as usize] == vals[*b as usize]) as u128,
+                Op::Ult(a, b) => (vals[*a as usize] < vals[*b as usize]) as u128,
+                Op::Mux(s, a, b) => if (vals[*s as usize] & 1) == 1 { vals[*a as usize] } else { vals[*b as usize] },
+                Op::Lshr(a, s) => vals[*a as usize].checked_shr(vals[*s as usize] as u32).unwrap_or(0),
+                Op::Shl(a, s) => vals[*a as usize].checked_shl(vals[*s as usize] as u32).unwrap_or(0) & mask(w),
+                _ => 0,
+            };
+            vals[i] = v & mask(w);
+        }
+        vals[n as usize]
+    }
+
+    #[test]
+    fn divmod_const_and_width_trimmed_equiv() {
+        // Constant non-power-of-two (including divide-by-80 from zedboard_hdmi).
+        for c in [3u128, 5, 10, 80, 127, 255] {
+            let mut d = Dag::default();
+            let a = d.read(0, 10);
+            let k = d.kval(c, 10);
+            let (q, r) = d.divmod(a, k);
+            for av in [0u128, 1, 79, 80, 81, 159, 639, 799, 1023] {
+                let env = HashMap::from([(0, av)]);
+                assert_eq!(eval_dag_u128(&d, q, &env), av / c, "q for {av} / {c}");
+                assert_eq!(eval_dag_u128(&d, r, &env), av % c, "r for {av} % {c}");
+            }
+        }
+        // Width-trimmed 120b % 60b (design 54 shape): verify node count drops and semantics hold.
+        let prev_ca = carry_arith();
+        set_carry_arith(true);
+        let mut d = Dag::default();
+        let a = d.read(0, 120);
+        let b_narrow = d.read(1, 60);
+        let b = d.zext(b_narrow, 120);
+        assert_eq!(d.eff_width(b), 60);
+        let (q, r) = d.divmod(a, b);
+        set_carry_arith(prev_ca);
+        assert!(d.nodes.len() < 20_000, "trimmed 120b/60b divmod should stay compact, got {}", d.nodes.len());
+        for (av, bv) in [
+            (0u128, 0u128),
+            (12345678901234567890u128, 0u128),
+            (123456789012345678901234567890u128, 987654321098765u128),
+            ((1u128 << 119) + 42, 1u128),
+            ((1u128 << 119) + 42, (1u128 << 59) + 7),
+        ] {
+            let env = HashMap::from([(0, av), (1, bv)]);
+            let want_q = if bv == 0 { (1u128 << 120) - 1 } else { av / bv };
+            let want_r = if bv == 0 { av } else { av % bv };
+            assert_eq!(eval_dag_u128(&d, q, &env), want_q, "120b/60b q");
+            assert_eq!(eval_dag_u128(&d, r, &env), want_r, "120b/60b r");
+        }
     }
 }

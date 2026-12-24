@@ -116,6 +116,33 @@ pub trait RouteQuery {
     fn pf_overused(&self, _wires: &[(String, String)]) -> bool {
         false
     }
+    /// Whether this device implementation supports pre-resolved `u32` wire ids.
+    fn supports_fast_ids(&self) -> bool {
+        false
+    }
+    /// Resolve `(tile, wire)` to a dense `u32` wire id.
+    fn wire_id(&self, _tile: &str, _wire: &str) -> Option<u32> {
+        None
+    }
+    /// Add (`1`) or remove (`-1`) one net's use of pre-resolved wire ids.
+    fn pf_occupy_ids(&self, _wires: &[u32], _delta: i32) {}
+    /// Whether any of the pre-resolved wire ids has more than one net on it.
+    fn pf_overused_ids(&self, _wires: &[u32]) -> bool {
+        false
+    }
+    /// Fast path of [`Self::route_fast`] taking pre-resolved wire ids.
+    #[allow(clippy::too_many_arguments)]
+    fn route_fast_ids(
+        &self,
+        _src_id: u32,
+        _tree_ids: &[(u32, u32)],
+        _targets: &[u32],
+        _opts: RouteOpts,
+        _net: &str,
+        _claimed: &HashMap<(String, String), String>,
+    ) -> Option<Option<(Vec<RoutedPip>, Vec<(u32, u32)>)>> {
+        None
+    }
     /// Add history cost to every overused wire; returns how many there are.
     fn pf_history(&self) -> usize {
         0
@@ -331,8 +358,9 @@ fn pf_margin(fails: u32, open: u32, cap: i32) -> i32 {
 fn search_tries(pf: Option<i32>) -> Vec<(bool, i32, bool)> {
     match pf {
         Some(0) => vec![(false, 0, false)],
+        Some(m) if m < 48 => vec![(false, m, false), (false, (m * 3).min(48), false), (false, 0, false)],
         Some(m) => vec![(false, m, false), (false, 0, false)],
-        None => vec![(false, 8, true), (true, 8, false), (true, 0, false)],
+        None => vec![(false, 8, true), (true, 8, false), (true, 24, false), (true, 0, false)],
     }
 }
 
@@ -1497,6 +1525,18 @@ fn pathfinder(
         v.dedup();
         v
     };
+    let fast_ids = device.supports_fast_ids();
+    let pips_to_wids = |pips: &[RoutedPip]| -> Vec<u32> {
+        let mut v: Vec<u32> = pips
+            .iter()
+            .flat_map(|p| [(&p.tile, &p.src_wire), (&p.tile, &p.dst_wire)])
+            .filter(|(_, w)| !is_power_wire(w))
+            .filter_map(|(t, w)| device.wire_id(t, w))
+            .collect();
+        v.sort_unstable();
+        v.dedup();
+        v
+    };
     let mut pf: std::collections::BTreeMap<String, Vec<RoutedPip>> = std::collections::BTreeMap::new();
     for n in nets.iter() {
         if let RouteKind::Pips(p) = &n.kind {
@@ -1517,8 +1557,21 @@ fn pathfinder(
     // HELION_ROUTE_PF_PRESENT: the first iteration's sharing price, ps (200).
     let mut present: u32 = std::env::var("HELION_ROUTE_PF_PRESENT").ok().and_then(|v| v.parse().ok()).unwrap_or(200);
     device.pf_present(Some(present));
-    for p in pf.values() {
-        device.pf_occupy(&wires_of(p), 1);
+    let mut pf_wids: HashMap<String, Vec<u32>> = if fast_ids {
+        HashMap::with_capacity(pf.len())
+    } else {
+        HashMap::new()
+    };
+    if fast_ids {
+        for (n, p) in &pf {
+            let wids = pips_to_wids(p);
+            device.pf_occupy_ids(&wids, 1);
+            pf_wids.insert(n.clone(), wids);
+        }
+    } else {
+        for p in pf.values() {
+            device.pf_occupy(&wires_of(p), 1);
+        }
     }
     let t0 = std::time::Instant::now();
     let mut done = false;
@@ -1531,10 +1584,19 @@ fn pathfinder(
     let cap = std::env::var("HELION_ROUTE_PF_CAP").ok().and_then(|v| v.parse().ok()).unwrap_or(16);
     for it in 1..=MAX_ITERATIONS {
         last_it = it;
-        for (n, p) in &pf {
-            if device.pf_overused(&wires_of(p)) {
-                todo.insert(n.clone());
-                *fails.entry(n.clone()).or_insert(0) += 1;
+        if fast_ids {
+            for (n, wids) in &pf_wids {
+                if device.pf_overused_ids(wids) {
+                    todo.insert(n.clone());
+                    *fails.entry(n.clone()).or_insert(0) += 1;
+                }
+            }
+        } else {
+            for (n, p) in &pf {
+                if device.pf_overused(&wires_of(p)) {
+                    todo.insert(n.clone());
+                    *fails.entry(n.clone()).or_insert(0) += 1;
+                }
             }
         }
         let count = todo.len();
@@ -1553,7 +1615,14 @@ fn pathfinder(
                 let hot: HashSet<u64> = old
                     .iter()
                     .flat_map(|p| [(&p.tile, &p.src_wire), (&p.tile, &p.dst_wire)])
-                    .filter(|(t, w)| !is_power_wire(w) && device.pf_overused(&[(t.to_string(), w.to_string())]))
+                    .filter(|(t, w)| {
+                        !is_power_wire(w)
+                            && if fast_ids {
+                                device.wire_id(t, w).is_some_and(|id| device.pf_overused_ids(&[id]))
+                            } else {
+                                device.pf_overused(&[(t.to_string(), w.to_string())])
+                            }
+                    })
                     .filter_map(|(t, w)| device.node_key(t, w))
                     .collect();
                 if let Some((k, lost)) = cut_tree(device, drv, eps, old, &hot).filter(|(k, _)| !k.is_empty()) {
@@ -1561,7 +1630,13 @@ fn pathfinder(
                     kept = k;
                 }
             }
-            device.pf_occupy(&wires_of(&pf[&net]), -1);
+            if fast_ids {
+                if let Some(old_wids) = pf_wids.get(&net) {
+                    device.pf_occupy_ids(old_wids, -1);
+                }
+            } else {
+                device.pf_occupy(&wires_of(&pf[&net]), -1);
+            }
             let seed = if kept.is_empty() { Vec::new() } else { tree_arrivals(device, drv, &kept)?.1 };
             let mut delays = Vec::new();
             PF_MARGIN.with(|m| m.set(Some(pf_margin(fails.get(&net).copied().unwrap_or(0), open, cap))));
@@ -1576,7 +1651,13 @@ fn pathfinder(
                 p.sort_by(|a, b| (&a.tile, &a.dst_wire, &a.src_wire).cmp(&(&b.tile, &b.dst_wire, &b.src_wire)));
                 p.dedup_by(|a, b| a.tile == b.tile && a.dst_wire == b.dst_wire && a.src_wire == b.src_wire && a.is_pseudo == b.is_pseudo);
             }
-            device.pf_occupy(&wires_of(&p), 1);
+            if fast_ids {
+                let new_wids = pips_to_wids(&p);
+                device.pf_occupy_ids(&new_wids, 1);
+                pf_wids.insert(net.clone(), new_wids);
+            } else {
+                device.pf_occupy(&wires_of(&p), 1);
+            }
             if count <= 4 && std::env::var("HELION_ROUTE_DEBUG").is_ok() {
                 let hot = |t: &str, w: &str| device.pf_overused(&[(t.to_string(), w.to_string())]);
                 let near: Vec<String> = p.iter().filter(|x| hot(&x.tile, &x.src_wire) || hot(&x.tile, &x.dst_wire)).map(|x| format!("{}.{}->{}", x.tile, x.src_wire, x.dst_wire)).collect();
@@ -1932,10 +2013,24 @@ fn route_net(
     // Wires this net already reaches: later loads branch off the tree
     // instead of re-entering one of its wires from a second source (which
     // would double-drive that wire's mux).
+    let fast_ids = device.supports_fast_ids();
     let mut tree: Vec<(String, String, u32)> = vec![(src_tile.clone(), src_wire.clone(), 0)];
     // A partly ripped-up net keeps the rest of its tree: new loads branch off
     // it, with the arrival times it already has.
     tree.extend(seed.iter().cloned());
+    // Pre-resolved `(wire_id, arrival)` for fast A* seeding (avoids O(N^2)
+    // `wire_id_of` HashMap lookups across large fanout nets).
+    let mut tree_wids: Vec<Option<u32>> = if fast_ids {
+        tree.iter().map(|(t, w, _)| device.wire_id(t, w)).collect()
+    } else {
+        Vec::new()
+    };
+    let mut tree_pairs: Vec<(u32, u32)> = if fast_ids {
+        tree_wids.iter().zip(&tree).filter_map(|(oid, e)| Some(((*oid)?, e.2))).collect()
+    } else {
+        Vec::new()
+    };
+    let src_wid = if fast_ids { device.wire_id(&src_tile, &src_wire) } else { None };
     // Each tree wire's own arrival and tile position, for focused searches.
     let mut tree_d: Vec<u32> = tree.iter().map(|e| e.2).collect();
     let mut tree_xy: Vec<Option<(i32, i32)>> = tree.iter().map(|e| e.0.starts_with("INT_").then(|| parse_site_xy(&e.0)).flatten()).collect();
@@ -1947,50 +2042,51 @@ fn route_net(
                 load.site, load.pin
             ));
         }
+        let sink_wids: Vec<u32> = if fast_ids {
+            sinks.iter().filter_map(|(t, w)| device.wire_id(t, w)).collect()
+        } else {
+            Vec::new()
+        };
         let crit = sink_crit(*load);
         // G196: a load of a large tree starts at the tree's interconnect wires
         // within FOCUS_TILES of it, and its search box spans them and the
-        // load. From
-        // the source with the whole tree as seeds, every seed that looked
-        // about as good flooded its surroundings: on corpus design 99 a
-        // 1,000-load net expanded 161,000 wires a load, 222 s for the net.
-        // A critical load keeps the whole tree and the source.
+        // load.
         let lxy = sinks.first().and_then(|(t, _)| parse_site_xy(t));
         let special = matches!(load.pin.as_str(), "I0" | "I1" | "CLKIN1" | "CLKIN2" | "CLKFBIN");
         let anchor = lxy.filter(|_| tree.len() >= FOCUS_TREE && crit < FOCUS_CRIT && !special).and_then(|(lx, ly)| {
             let dist = |xy: (i32, i32)| (xy.0 - lx).abs() + (xy.1 - ly).abs();
             (0..tree.len()).filter(|&i| tree_xy[i].is_some_and(|xy| dist(xy) <= FOCUS_TILES)).min_by_key(|&i| (tree_d[i], dist(tree_xy[i].unwrap_or_default())))
         });
-        // The search's arrivals count from its start, the earliest tree wire
-        // near the load (so no other near wire arrives before it): the
-        // anchor's arrival goes back on afterwards (and FOCUS_FAR_PS off,
-        // from a far seed).
         let base = anchor.map_or(0, |a| tree_d[a]);
-        for (i, e) in tree.iter_mut().enumerate() {
-            e.2 = match anchor {
-                None => tree_d[i],
-                Some(_) if tree_xy[i].is_some_and(|xy| lxy.is_some_and(|(lx, ly)| (xy.0 - lx).abs() + (xy.1 - ly).abs() <= FOCUS_TILES)) => tree_d[i].saturating_sub(base),
-                Some(_) => tree_d[i] + FOCUS_FAR_PS - base,
-            };
-        }
-        let (src_tile, src_wire) = match anchor {
+        let anchor_wid = anchor.and_then(|a| if fast_ids { tree_wids[a] } else { None }).or(src_wid);
+        let near_pairs: Vec<(u32, u32)> = if fast_ids && anchor.is_some() {
+            let (lx, ly) = lxy.unwrap_or_default();
+            tree_wids
+                .iter()
+                .enumerate()
+                .filter_map(|(i, oid)| {
+                    let id = (*oid)?;
+                    let xy = tree_xy[i]?;
+                    ((xy.0 - lx).abs() + (xy.1 - ly).abs() <= FOCUS_TILES).then(|| (id, tree_d[i].saturating_sub(base)))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let (adj_tile, adj_wire) = match anchor {
             Some(a) => (&tree[a].0, &tree[a].1),
             None => (&src_tile, &src_wire),
         };
-        let (src_tile, src_wire) = (src_tile.clone(), src_wire.clone());
-        // A DSP48E1 input reached over `DSP_BYP*` also comes in through an
-        // INT tile `BYP_ALT` mux, so it needs the same exemption as a slice
-        // bypass pin (G35). Keying on the pin name alone would not catch it:
-        // `D0` is a DSP data bit, not a slice `D` input.
+        let (src_tile, src_wire) = (adj_tile.clone(), adj_wire.clone());
         let allow_byp = is_bypass_pin(&load.pin) || is_dsp_site(&load.site);
-        // G71: price this sink, not its net. A driver feeding one critical
-        // sink and many slack ones used to give every branch the critical
-        // sink's weight; the placer records each connection's own
-        // criticality (`sink_crit`), so a slack branch is routed as slack.
         let opts = RouteOpts { allow_power, allow_byp, crit, ..Default::default() };
-        // A BUFG or CMT clock input takes the dedicated clock path
-        // (clock-capable pad or CMT -> HCLK_CMT/HROW -> BUFG, CMT feedback)
-        // when one exists, else general interconnect.
+        let run_fast = |try_opts: RouteOpts, tree_ref: &[(String, String, u32)], pairs_ref: &[(u32, u32)], a_wid: Option<u32>| {
+            if let (true, Some(sw)) = (fast_ids && !sink_wids.is_empty(), a_wid) {
+                device.route_fast_ids(sw, pairs_ref, &sink_wids, try_opts, net, claimed)
+            } else {
+                device.route_fast((&src_tile, &src_wire), tree_ref, &sinks, try_opts, net, claimed)
+            }
+        };
         let mut fast = None;
         if matches!(load.pin.as_str(), "CLKIN1" | "CLKIN2") {
             if let Some(p) = crate::cmt::dedicated_clock_route(device, (&src_tile, &src_wire), &sinks) {
@@ -1999,20 +2095,92 @@ fn route_net(
             }
         }
         if fast.is_none() && matches!(load.pin.as_str(), "I0" | "I1" | "CLKIN1" | "CLKIN2" | "CLKFBIN") {
-            if let Some(Some(r)) = device.route_fast((&src_tile, &src_wire), &tree, &sinks, RouteOpts { no_int: true, ..opts }, net, claimed) {
+            let need_tree = if fast_ids { &[][..] } else { &tree[..] };
+            if let Some(Some(r)) = run_fast(RouteOpts { no_int: true, ..opts }, need_tree, &tree_pairs, src_wid) {
                 fast = Some(Some(r));
             }
         }
         if fast.is_none() {
             let mut skip = false;
-            for &(negotiate, bbox, cap_detour) in &search_tries(PF_MARGIN.with(|m| m.get())) {
-                if negotiate && FREE_ONLY.with(|f| f.get()) {
-                    skip = true;
-                    break;
+            if anchor.is_some() && !near_pairs.is_empty() {
+                for &(negotiate, bbox, cap_detour) in &search_tries(PF_MARGIN.with(|m| m.get())) {
+                    if negotiate && FREE_ONLY.with(|f| f.get()) {
+                        skip = true;
+                        break;
+                    }
+                    fast = run_fast(RouteOpts { negotiate, bbox, cap_detour, ..opts }, &[], &near_pairs, anchor_wid);
+                    if !matches!(fast, Some(None)) {
+                        break;
+                    }
                 }
-                fast = device.route_fast((&src_tile, &src_wire), &tree, &sinks, RouteOpts { negotiate, bbox, cap_detour, ..opts }, net, claimed);
-                if !matches!(fast, Some(None)) {
-                    break;
+            }
+            if !skip && (anchor.is_none() || matches!(fast, None | Some(None))) {
+                let (tree_ref, pairs_ref): (&[(String, String, u32)], &[(u32, u32)]) = if anchor.is_some() {
+                    let (lx, ly) = lxy.unwrap_or_default();
+                    if fast_ids {
+                        let focused_pairs: Vec<(u32, u32)> = tree_wids
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(i, oid)| {
+                                let id = (*oid)?;
+                                let d = if tree_xy[i].is_some_and(|(x, y)| (x - lx).abs() + (y - ly).abs() <= FOCUS_TILES) {
+                                    tree_d[i].saturating_sub(base)
+                                } else {
+                                    tree_d[i] + FOCUS_FAR_PS - base
+                                };
+                                Some((id, d))
+                            })
+                            .collect();
+                        for &(negotiate, bbox, cap_detour) in &search_tries(PF_MARGIN.with(|m| m.get())) {
+                            if negotiate && FREE_ONLY.with(|f| f.get()) {
+                                skip = true;
+                                break;
+                            }
+                            fast = run_fast(RouteOpts { negotiate, bbox, cap_detour, ..opts }, &[], &focused_pairs, anchor_wid);
+                            if !matches!(fast, Some(None)) {
+                                break;
+                            }
+                        }
+                        (&[], &[])
+                    } else {
+                        let focused_tree: Vec<(String, String, u32)> = tree
+                            .iter()
+                            .enumerate()
+                            .map(|(i, e)| {
+                                let d = if tree_xy[i].is_some_and(|(x, y)| (x - lx).abs() + (y - ly).abs() <= FOCUS_TILES) {
+                                    tree_d[i].saturating_sub(base)
+                                } else {
+                                    tree_d[i] + FOCUS_FAR_PS - base
+                                };
+                                (e.0.clone(), e.1.clone(), d)
+                            })
+                            .collect();
+                        for &(negotiate, bbox, cap_detour) in &search_tries(PF_MARGIN.with(|m| m.get())) {
+                            if negotiate && FREE_ONLY.with(|f| f.get()) {
+                                skip = true;
+                                break;
+                            }
+                            fast = run_fast(RouteOpts { negotiate, bbox, cap_detour, ..opts }, &focused_tree, &[], anchor_wid);
+                            if !matches!(fast, Some(None)) {
+                                break;
+                            }
+                        }
+                        (&[], &[])
+                    }
+                } else {
+                    (&tree, &tree_pairs)
+                };
+                if anchor.is_none() {
+                    for &(negotiate, bbox, cap_detour) in &search_tries(PF_MARGIN.with(|m| m.get())) {
+                        if negotiate && FREE_ONLY.with(|f| f.get()) {
+                            skip = true;
+                            break;
+                        }
+                        fast = run_fast(RouteOpts { negotiate, bbox, cap_detour, ..opts }, tree_ref, pairs_ref, anchor_wid);
+                        if !matches!(fast, Some(None)) {
+                            break;
+                        }
+                    }
                 }
             }
             if skip {
@@ -2026,19 +2194,15 @@ fn route_net(
             // A clock made in the fabric: global clock wires lead from the
             // interconnect to the buffer inputs.
             for negotiate in [false, true] {
-                fast = device.route_fast((&src_tile, &src_wire), &tree, &sinks, RouteOpts { allow_gclk: true, negotiate, ..opts }, net, claimed);
+                fast = run_fast(RouteOpts { allow_gclk: true, negotiate, ..opts }, &tree, &tree_pairs, src_wid);
                 if !matches!(fast, Some(None)) {
                     break;
                 }
             }
         }
         if matches!(fast, Some(None)) && matches!(load.pin.as_str(), "I0" | "I1") && from_pad {
-            // Parts whose database lacks the clock-input wiring: the old
-            // permissive search (clock wires allowed) as a last resort.
-            // Only from a pad: from the fabric it took pips with no
-            // configuration bits through unused buffers (x7v rejects that).
             eprintln!("route: `{net}` has no clean path to {}.{}; retrying with clock wires allowed", load.site, load.pin);
-            fast = device.route_fast((&src_tile, &src_wire), &tree, &sinks, RouteOpts { allow_power: true, any_pip: true, ..opts }, net, claimed);
+            fast = run_fast(RouteOpts { allow_power: true, any_pip: true, ..opts }, &tree, &tree_pairs, src_wid);
         }
         let (pips, arr) = match fast {
             Some(Some((p, mut a))) => {
@@ -2058,6 +2222,13 @@ fn route_net(
             tree.push((t.to_string(), w.to_string(), d));
             tree_d.push(d);
             tree_xy.push(t.starts_with("INT_").then(|| parse_site_xy(t)).flatten());
+            if fast_ids {
+                let wid = device.wire_id(t, w);
+                tree_wids.push(wid);
+                if let Some(id) = wid {
+                    tree_pairs.push((id, d));
+                }
+            }
         };
         match &arr {
             Some(a) => {
