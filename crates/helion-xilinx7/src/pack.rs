@@ -3797,11 +3797,84 @@ fn pair_lut62(packed: &mut Packed7) {
             by_net.entry(net.as_str()).or_default().push(i);
         }
     }
-    // Flop D nets: a LUT feeding a flop reaches it inside the slice. Only
-    // one LUT of a pair can (the flop of the letter takes O6 or O5; there
-    // is no 5FF placement yet), so two LUTs that both feed flops stay
-    // apart: the second flop would read its D through the fabric.
-    let ff_d: HashSet<&str> = packed.ffs.iter().map(|f| f.d_net.as_str()).collect();
+    // Flop D nets: a LUT feeding a flop reaches it inside the slice. Two
+    // LUTs that both feed flops can pair into one LUT6_2 (O6 -> xFF,
+    // O5 -> x5FF) when the O5 net feeds only a single non-latch flop (with
+    // no other readers, so O5 stays internal and leaves xMUX free for
+    // x5FF Q) and that flop shares the O6 flop's control set (G200).
+    let lut_ff_tag: Vec<Option<(usize, bool, bool)>> = {
+        let mut ctrl_ids: HashMap<(String, Option<String>, Option<String>, bool, bool), usize> = HashMap::new();
+        let mut ff_by_d: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (fi, f) in packed.ffs.iter().enumerate() {
+            ff_by_d.entry(f.d_net.as_str()).or_default().push(fi);
+        }
+        let mut non_ff_readers: HashSet<&str> = HashSet::new();
+        for l in &packed.luts {
+            non_ff_readers.extend(l.input_nets.iter().flatten().map(|s| s.as_str()));
+        }
+        for c in &packed.carries {
+            non_ff_readers.extend(c.s_nets.iter().flatten().map(|s| s.as_str()));
+            non_ff_readers.extend(c.di_nets.iter().flatten().map(|s| s.as_str()));
+            non_ff_readers.insert(c.ci_net.as_str());
+            non_ff_readers.extend(c.cyinit_net.iter().map(|s| s.as_str()));
+        }
+        for m in &packed.muxfs {
+            non_ff_readers.extend([m.i0_net.as_str(), m.i1_net.as_str(), m.s_net.as_str()]);
+        }
+        for i in &packed.iobs {
+            if i.dir == IobDir::Out {
+                non_ff_readers.insert(i.net.as_str());
+            }
+        }
+        for b in &packed.bufgs {
+            non_ff_readers.insert(b.in_net.as_str());
+            non_ff_readers.extend(b.in1_net.iter().map(|s| s.as_str()));
+        }
+        for r in &packed.lutrams {
+            non_ff_readers.extend(r.ins.iter().map(|x| x.1.as_str()));
+        }
+        for s in &packed.srls {
+            non_ff_readers.insert(s.d_net.as_str());
+            non_ff_readers.extend(s.ce_net.iter().map(|x| x.as_str()));
+            non_ff_readers.extend(s.addr_nets.iter().flatten().map(|x| x.as_str()));
+        }
+        for (p, n, is_out) in packed.brams.iter().flat_map(|b| &b.pins).chain(packed.dsps.iter().flat_map(|d| &d.pins)) {
+            let _ = p;
+            if !*is_out {
+                non_ff_readers.insert(n.as_str());
+            }
+        }
+        for f in &packed.ffs {
+            non_ff_readers.extend(f.ce_net.iter().map(|s| s.as_str()));
+            non_ff_readers.extend(f.sr_net.iter().map(|s| s.as_str()));
+        }
+        packed
+            .luts
+            .iter()
+            .map(|l| {
+                let ffs = ff_by_d.get(l.output_net.as_str())?;
+                let f = &packed.ffs[ffs[0]];
+                let key = (
+                    f.clk_net.clone(),
+                    f.ce_net.clone(),
+                    f.sr_net.clone(),
+                    f.sr_async && f.sr_net.is_some(),
+                    packed.negedge_ffs.contains(&f.name),
+                );
+                let next_id = ctrl_ids.len();
+                let cid = *ctrl_ids.entry(key).or_insert(next_id);
+                let is_latch = packed.latch_ffs.contains(&f.name);
+                let pure_o5 = ffs.len() == 1 && !non_ff_readers.contains(l.output_net.as_str()) && !is_latch;
+                Some((cid, is_latch, pure_o5))
+            })
+            .collect()
+    };
+    let can_pair_ffs = |o6_i: usize, o5_i: usize| -> bool {
+        let (Some((c6, l6, _)), Some((c5, l5, pure5))) = (lut_ff_tag[o6_i], lut_ff_tag[o5_i]) else {
+            return true;
+        };
+        pure5 && !l5 && !l6 && c5 == c6
+    };
     let mut paired = vec![false; n];
     // Hardest O5 candidates first.
     let mut b_order: Vec<usize> = (0..n).filter(|&i| eligible[i]).collect();
@@ -3831,8 +3904,9 @@ fn pair_lut62(packed: &mut Packed7) {
             if ai == bi || paired[ai] || !eligible[ai] {
                 continue;
             }
+            let a_out = packed.luts[ai].output_net.as_str();
             let union = inputs[ai].len() + b_ins.iter().filter(|net| !inputs[ai].contains(net)).count();
-            if union > 5 || (ff_d.contains(b_out.as_str()) && ff_d.contains(packed.luts[ai].output_net.as_str())) {
+            if union > 5 || (!can_pair_ffs(ai, bi) && !can_pair_ffs(bi, ai)) {
                 continue;
             }
             if packed.luts[ai]
@@ -3843,12 +3917,11 @@ fn pair_lut62(packed: &mut Packed7) {
             {
                 continue;
             }
-            let a_out = packed.luts[ai].output_net.clone();
             if packed.luts[bi]
                 .input_nets
                 .iter()
                 .flatten()
-                .any(|net| net == &a_out)
+                .any(|net| net == a_out)
             {
                 continue;
             }
@@ -3863,8 +3936,12 @@ fn pair_lut62(packed: &mut Packed7) {
             }
         }
         if let Some((init, ins)) = best_merged {
-            // The wider function keeps O6, the faster output.
-            let (ai, bi, (init, ins)) = if inputs[bi].len() > inputs[best_ai].len() {
+            // The wider function keeps O6, the faster output, unless only one
+            // orientation keeps the O5 flop path internal (leaving xMUX free).
+            let ab_ok = can_pair_ffs(best_ai, bi);
+            let ba_ok = can_pair_ffs(bi, best_ai);
+            let swap = (inputs[bi].len() > inputs[best_ai].len() && ba_ok) || !ab_ok;
+            let (ai, bi, (init, ins)) = if swap {
                 (bi, best_ai, lut62_try_pair(&packed.luts[bi], &packed.luts[best_ai]).expect("pairing is symmetric"))
             } else {
                 (best_ai, bi, (init, ins))

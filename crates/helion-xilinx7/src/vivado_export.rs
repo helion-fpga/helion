@@ -1098,4 +1098,48 @@ mod tests {
         assert!(!text.contains("clk_bufg"), "clock spines stay with Vivado's router");
         assert_eq!(unnamed, 1, "a routed net the export never named is counted");
     }
+
+    #[test]
+    fn export_writes_a5ff_to_d5ff_bels() {
+        let mut d = Design::new("t5");
+        d.add_port("clk", PortDir::In);
+        d.add_port("a", PortDir::In);
+        d.add_port("y", PortDir::Out);
+        let mut packed = Packed7::default();
+        packed.iobs = vec![
+            PackedIob { name: "ib_clk".into(), port: "clk".into(), dir: IobDir::In, net: "clk_ibuf".into(), loc: Some("Y9".into()), iostandard: "LVCMOS33".into(), drive: None, slew: None },
+            PackedIob { name: "ib_a".into(), port: "a".into(), dir: IobDir::In, net: "a".into(), loc: Some("T22".into()), iostandard: "LVCMOS33".into(), drive: None, slew: None },
+            PackedIob { name: "ob_y".into(), port: "y".into(), dir: IobDir::Out, net: "q3".into(), loc: Some("T21".into()), iostandard: "LVCMOS33".into(), drive: None, slew: None },
+        ];
+        packed.bufgs.push(crate::pack::PackedBufg { name: "bufg".into(), in_net: "clk_ibuf".into(), out_net: "clk_bufg".into(), ..Default::default() });
+        let mut placed_ffs = Vec::new();
+        for (k, bel) in ["A5FF", "B5FF", "C5FF", "D5FF"].iter().enumerate() {
+            let name = format!("ff_{k}");
+            let d_net = if k == 0 { "a".into() } else { format!("q{}", k - 1) };
+            let q_net = format!("q{k}");
+            packed.ffs.push(PackedFf {
+                name: name.clone(),
+                d_net,
+                q_net,
+                clk_net: "clk_bufg".into(),
+                ce_net: None,
+                sr_net: None,
+                init: false,
+                srval: false,
+                sr_async: false,
+            });
+            placed_ffs.push(PlacedFf {
+                name,
+                tile: "CLBLL_L_X2Y3".into(),
+                site: "SLICE_X2Y3".into(),
+                bel: (*bel).into(),
+            });
+        }
+        let placed = Placed7 { packed, ffs: placed_ffs, ..Default::default() };
+        let ports: HashMap<String, String> = [("ib_clk", "clk"), ("ib_a", "a"), ("ob_y", "y")].into_iter().map(|(a, b)| (a.into(), b.into())).collect();
+        let f = export(&d, &placed, &ports, "create_clock -period 10 [get_ports clk]\n", "t5", "xc7z020clg484-1", "t5").unwrap();
+        for bel in ["A5FF", "B5FF", "C5FF", "D5FF"] {
+            assert!(f.xdc.contains(&format!("set_property BEL {bel} ")), "missing {bel} in xdc:\n{}", f.xdc);
+        }
+    }
 }

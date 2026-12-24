@@ -196,28 +196,58 @@ pub fn emit_fasm(routed: &Routed7, device: &dyn EmitDevice) -> Result<Bitstream7
     let mut sr_slices: HashSet<(String, String)> = HashSet::new();
     // Slices whose SR acts asynchronously (FDCE/FDPE): no FFSYNC.
     let mut async_slices: HashSet<(String, String)> = HashSet::new();
+    let ff_d_srcs = crate::place::ff_d_sources(placed);
+    let ff_by_name: HashMap<&str, &crate::pack::PackedFf> = packed.ffs.iter().map(|p| (p.name.as_str(), p)).collect();
+    let routed_ext_nets: HashSet<&str> = routed
+        .nets
+        .iter()
+        .filter(|n| !matches!(n.kind, RouteKind::SiteInternal))
+        .map(|n| n.net.as_str())
+        .collect();
     for ff in &placed.ffs {
         let site_rel = device
             .site_rel(&ff.tile, &ff.site)
             .ok_or_else(|| format!("emit: no rel site for {} {}", ff.tile, ff.site))?;
-        let bel = ff_bel(&ff.bel)?; // "AFF" -> "AFF"
-        // D source (shared rule with the router): same-letter LUT O6 or
-        // carry sum inside the slice, else the routed bypass pin.
+        let bel = ff_bel(&ff.bel)?; // "AFF" -> "AFF", "A5FF" -> "A5FF"
+        let is_5ff = bel.contains('5');
         let letter = ff.bel.chars().next().unwrap_or('A');
-        let mux_src = match crate::place::ff_d_source(ff, placed) {
-            crate::place::FfDSource::LutO6 => "O6".to_string(),
-            crate::place::FfDSource::CarryXor => "XOR".to_string(),
-            crate::place::FfDSource::LutO5 => "O5".to_string(),
-            crate::place::FfDSource::Bypass => format!("{letter}X"),
-        };
-        let pff = packed.ffs.iter().find(|p| p.name == ff.name);
-        // ZINI: power-on value 0 (absent: INIT=1).
-        if !pff.map(|p| p.init).unwrap_or(false) {
-            lines.push(format!("{}.{}.{}.ZINI", ff.tile, site_rel, bel));
+        let src = ff_d_srcs.get(ff.name.as_str()).copied().unwrap_or(crate::place::FfDSource::Bypass);
+        let pff = ff_by_name.get(ff.name.as_str()).copied();
+        if is_5ff {
+            if packed.latch_ffs.contains(&ff.name) {
+                return Err(format!("emit: 5FF {} cannot be a latch", ff.name));
+            }
+            let mux_src = match src {
+                crate::place::FfDSource::LutO5 => "IN_A",
+                crate::place::FfDSource::Bypass => "IN_B",
+                crate::place::FfDSource::LutO6 | crate::place::FfDSource::CarryXor => {
+                    return Err(format!("emit: 5FF {} on {site_rel}.{bel} cannot read O6 or XOR", ff.name));
+                }
+            };
+            if !pff.map(|p| p.init).unwrap_or(false) {
+                lines.push(format!("{}.{}.{}.ZINI", ff.tile, site_rel, bel));
+            }
+            lines.push(format!("{}.{}.{}MUX.{}", ff.tile, site_rel, bel, mux_src));
+            if let Some(p) = pff {
+                if routed_ext_nets.contains(p.q_net.as_str()) {
+                    lines.push(format!("{}.{}.{}OUTMUX.{}5Q", ff.tile, site_rel, letter, letter));
+                }
+            }
+        } else {
+            let mux_src = match src {
+                crate::place::FfDSource::LutO6 => "O6".to_string(),
+                crate::place::FfDSource::CarryXor => "XOR".to_string(),
+                crate::place::FfDSource::LutO5 => "O5".to_string(),
+                crate::place::FfDSource::Bypass => format!("{letter}X"),
+            };
+            // ZINI: power-on value 0 (absent: INIT=1).
+            if !pff.map(|p| p.init).unwrap_or(false) {
+                lines.push(format!("{}.{}.{}.ZINI", ff.tile, site_rel, bel));
+            }
+            lines.push(format!("{}.{}.{}MUX.{}", ff.tile, site_rel, bel, mux_src));
         }
-        lines.push(format!("{}.{}.{}MUX.{}", ff.tile, site_rel, bel, mux_src));
         // Control signals: look up the packed FF for CE/SR nets.
-        if let Some(p) = packed.ffs.iter().find(|p| p.name == ff.name) {
+        if let Some(p) = pff {
             if p.ce_net.is_some() {
                 ce_slices.insert((ff.tile.clone(), site_rel.clone()));
             }
@@ -324,11 +354,25 @@ pub fn emit_fasm(routed: &Routed7, device: &dyn EmitDevice) -> Result<Bitstream7
         ("BLUT", "DI_CMC31"),
         ("CLUT", "DI_DMC31"),
     ];
+    let di1_set: HashSet<(String, String, String)> = lines
+        .iter()
+        .filter_map(|l| {
+            let mut it = l.split('.');
+            let tile = it.next()?;
+            let slice = it.next()?;
+            let bel = it.next()?;
+            let feat = it.next()?;
+            (feat == "DI1MUX").then(|| (tile.to_string(), slice.to_string(), bel.to_string()))
+        })
+        .collect();
     for (tile, slice) in &used_slices {
         if !slice.starts_with("SLICEM") {
             continue;
         }
         for (bel, src) in DI1_DEFAULTS {
+            if di1_set.contains(&(tile.clone(), slice.clone(), bel.to_string())) {
+                continue;
+            }
             lines.push(format!("{tile}.{slice}.{bel}.DI1MUX.{src}"));
         }
     }
@@ -1310,16 +1354,22 @@ fn lut_bel(bel: &str) -> Result<String, String> {
     Ok(format!("{letter}LUT"))
 }
 
-/// `"AFF"` → `"AFF"` (validate shape).
+/// `"AFF"` → `"AFF"`, `"A5FF"` → `"A5FF"` (validate shape).
 fn ff_bel(bel: &str) -> Result<String, String> {
     let letter = bel
         .chars()
         .next()
         .ok_or_else(|| format!("emit: bad FF bel `{bel}`"))?;
-    if !('A'..='D').contains(&letter) || !bel.ends_with("FF") {
+    if !('A'..='D').contains(&letter) {
         return Err(format!("emit: bad FF bel `{bel}`"));
     }
-    Ok(format!("{letter}FF"))
+    if bel.len() == 4 && bel.ends_with("5FF") {
+        Ok(format!("{letter}5FF"))
+    } else if bel.len() == 3 && bel.ends_with("FF") {
+        Ok(format!("{letter}FF"))
+    } else {
+        Err(format!("emit: bad FF bel `{bel}`"))
+    }
 }
 
 /// Which FFMUX input feeds this FF's D. When the FF is paired with a LUT
@@ -2018,5 +2068,54 @@ mod tests {
             assert!(text.lines().any(|l| l == f), "missing {f}; got:\n{text}");
         }
         assert!(!text.contains("WRITE_FIRST") && !text.contains(".RAMB18.RAMB18_"), "got:\n{text}");
+    }
+
+    #[test]
+    fn emit_a5ff_both_mux_modes_and_init() {
+        let mut packed = Packed7::default();
+        packed.luts.push(PackedLut {
+            name: "u_dual".into(),
+            init: 0x0000_FFFF_5555_AAAA,
+            input_nets: [Some("i0".into()), None, None, None, None, Some("1".into())],
+            output_net: "o6".into(),
+        });
+        packed.dual_luts.insert("u_dual".into());
+        packed.lut62_o5.insert("u_dual".into(), "o5".into());
+        packed.ffs = vec![
+            PackedFf { name: "f_a6".into(), d_net: "o6".into(), q_net: "qa".into(), clk_net: "clk".into(), ce_net: None, sr_net: None, init: false, srval: false, sr_async: false },
+            PackedFf { name: "f_a5".into(), d_net: "o5".into(), q_net: "qa5".into(), clk_net: "clk".into(), ce_net: None, sr_net: None, init: true, srval: true, sr_async: false },
+            PackedFf { name: "f_b5".into(), d_net: "bx_in".into(), q_net: "qb5".into(), clk_net: "clk".into(), ce_net: None, sr_net: None, init: false, srval: false, sr_async: false },
+        ];
+        let placed = Placed7 {
+            packed,
+            luts: vec![PlacedLut { name: "u_dual".into(), init: 0x0000_FFFF_5555_AAAA, tile: "CLBLL_L_X0Y0".into(), site: "SLICE_X0Y0".into(), bel: "A6LUT".into() }],
+            ffs: vec![
+                PlacedFf { name: "f_a6".into(), tile: "CLBLL_L_X0Y0".into(), site: "SLICE_X0Y0".into(), bel: "AFF".into() },
+                PlacedFf { name: "f_a5".into(), tile: "CLBLL_L_X0Y0".into(), site: "SLICE_X0Y0".into(), bel: "A5FF".into() },
+                PlacedFf { name: "f_b5".into(), tile: "CLBLL_L_X0Y0".into(), site: "SLICE_X0Y0".into(), bel: "B5FF".into() },
+            ],
+            ..Default::default()
+        };
+        let routed = Routed7 {
+            placed,
+            nets: vec![
+                RoutedNet7 { net: "qa5".into(), kind: RouteKind::Pips(vec![]) },
+                RoutedNet7 { net: "qb5".into(), kind: RouteKind::Pips(vec![]) },
+            ],
+            ..Default::default()
+        };
+        let bs = emit_fasm(&routed, &FakeEmit).unwrap();
+        let text = bs.fasm.join("\n");
+        for feat in [
+            "CLBLL_L_X0Y0.SLICEL_X0.A5FFMUX.IN_A",
+            "CLBLL_L_X0Y0.SLICEL_X0.AOUTMUX.A5Q",
+            "CLBLL_L_X0Y0.SLICEL_X0.B5FFMUX.IN_B",
+            "CLBLL_L_X0Y0.SLICEL_X0.BOUTMUX.B5Q",
+            "CLBLL_L_X0Y0.SLICEL_X0.B5FF.ZINI",
+            "CLBLL_L_X0Y0.SLICEL_X0.B5FF.ZRST",
+        ] {
+            assert!(text.lines().any(|l| l == feat), "missing {feat} in:\n{text}");
+        }
+        assert!(!text.contains("A5FF.ZINI") && !text.contains("A5FF.ZRST"), "init=1/srval=1 clears ZINI/ZRST:\n{text}");
     }
 }
