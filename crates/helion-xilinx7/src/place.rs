@@ -434,7 +434,7 @@ pub struct Placed7 {
 }
 
 /// FF control set: CLK, CE, SR nets and SR mode. Slice-wide in 7-series.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct CtrlSet {
     pub clk: String,
     pub ce: Option<String>,
@@ -1348,7 +1348,7 @@ fn place_hinted(
             lone(pref, &mut used_sites, &mut site_bels, &mut site_tile)?
         } else {
             let at = alloc(&mut used_sites, &mut site_bels, &mut site_tile, &mut site_ctrl, Some(&ctrl), taken, device)
-                .map_err(|e| format!("{e} (flop {} of {}, {} slices in use)", fi + 1, packed.ffs.len(), site_bels.len()))?;
+                .map_err(|e| format!("{e} (flop {} of {}; {})", fi + 1, packed.ffs.len(), fill_report(&out, &site_bels, &site_ctrl)))?;
             if lut_idx.is_none() && !carry_sites.contains(&at.1) && !srl_sites.contains(&at.1) {
                 ff_only.push(at.clone());
             }
@@ -1407,7 +1407,7 @@ fn place_hinted(
                 Ok(at) => at,
                 Err(e) => match ff_only.iter().position(|(_, s, l)| !taken(s, *l)) {
                     Some(k) => ff_only.swap_remove(k),
-                    None => return Err(format!("{e} (LUT {} of {}, {} slices in use)", li + 1, packed.luts.len(), site_bels.len())),
+                    None => return Err(format!("{e} (LUT {} of {}; {})", li + 1, packed.luts.len(), fill_report(&out, &site_bels, &site_ctrl))),
                 },
             }
         };
@@ -1431,6 +1431,33 @@ fn place_hinted(
     reseat_hard_block_copies(&mut out, device);
     check_one_cell_per_bel(&out)?;
     Ok(out)
+}
+
+/// Where the slices went when none is left: the numbers that tell a design
+/// over the part from a placer that packs slices loosely (G196).
+fn fill_report(out: &Placed7, site_bels: &HashMap<String, HashSet<char>>, site_ctrl: &HashMap<String, CtrlSet>) -> String {
+    let carry: HashSet<&str> = out.carries.iter().map(|c| c.site.as_str()).collect();
+    let mut ffs: HashMap<&str, usize> = HashMap::new();
+    for f in &out.ffs {
+        *ffs.entry(f.site.as_str()).or_default() += 1;
+    }
+    let free_letters: usize = site_bels.values().map(|b| 4 - b.len().min(4)).sum();
+    let free_ffs: usize = site_bels.keys().map(|s| 4 - ffs.get(s.as_str()).copied().unwrap_or(0).min(4)).sum();
+    let free_ffs_carry: usize = carry.iter().map(|s| 4 - ffs.get(s).copied().unwrap_or(0).min(4)).sum();
+    let ctrl: HashSet<&CtrlSet> = site_ctrl.values().collect();
+    format!(
+        "{} slices in use ({} carry, {} SRL, {} LUT RAM); {} LUTs and {} flops placed; {} letters and {} flop positions free in slices in use ({} of them in carry slices); {} control sets",
+        site_bels.len() + out.lutrams.len(),
+        carry.len(),
+        out.srls.iter().map(|s| &s.site).collect::<HashSet<_>>().len(),
+        out.lutrams.len(),
+        out.luts.len(),
+        out.ffs.len(),
+        free_letters,
+        free_ffs,
+        free_ffs_carry,
+        ctrl.len()
+    )
 }
 
 /// Two LUTs or two flops on one slice position would drive one slice output
