@@ -482,7 +482,7 @@ fn what_cannot_be_built_is_an_error_with_a_line() {
         // A latch is built with a warning (G190); the old value inside an expression is not one.
         ("module t(input a, input en, output reg [1:0] q);\n always_comb begin\n  if (en) q = {a, a};\n  q = q + 2'd1;\n end\nendmodule", "latch"),
         ("module t(input a, output y);\n assign y = a;\n assign y = ~a;\nendmodule", "more than one driver"),
-        ("module t(input a, output y);\n wire w;\n assign w = ~w | a;\n assign y = w;\nendmodule", "combinational loop"),
+        // Combinational loops (G203) are built as kept LUTs (tested in v2_loops.rs) and checked at DRC/bitstream time.
         ("module t(input [3:0] a, output y);\n assign y = a[undefined_name];\nendmodule", "not declared"),
         ("module t(input a, output y);\n missing u (.x(a), .y(y));\nendmodule", "not defined"),
         ("module t(input [3:0] n, output reg [3:0] y);\n always_comb begin y = 0; for (int i = 0; i < n; i++) y = y + 1; end\nendmodule", "not constant"),
