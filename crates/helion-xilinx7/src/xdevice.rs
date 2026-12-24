@@ -65,6 +65,10 @@ pub struct XDevice<'a> {
     node_list: Vec<u32>,
     /// wire_id -> (tile_idx, wire_idx).
     wire_to_tile: Vec<(usize, u32)>,
+    /// Precomputed tile grid `(x, y)`, wire base id, and type id per tile index.
+    tile_xy: Vec<(i32, i32)>,
+    tile_wire_base: Vec<u32>,
+    tile_type_id: Vec<u32>,
     /// Router claims by wire id, rebuilt when the claim map grows.
     claim_cache: std::cell::RefCell<(usize, HashMap<u32, String>)>,
     /// Claim owner per wire id (0 free) and interned net ids.
@@ -168,6 +172,10 @@ struct SearchBuf {
     /// (the distance estimate is not exact on long wires, and reopening
     /// wires made failing searches visit each one many times).
     closed: Vec<u32>,
+    /// Wire ids whose stamp equals `generation` (current search targets).
+    target_stamp: Vec<u32>,
+    /// Node ids whose stamp equals `generation` (nodes of current targets).
+    target_node_stamp: Vec<u32>,
 }
 
 impl<'a> XDevice<'a> {
@@ -190,6 +198,17 @@ impl<'a> XDevice<'a> {
                 node_list[o..o + m.len()].copy_from_slice(m);
             }
         }
+        let tc = device.tile_count();
+        let mut tile_xy = vec![(0, 0); tc];
+        let mut tile_wire_base = vec![0u32; tc];
+        let mut tile_type_id = vec![0u32; tc];
+        for ti in 0..tc {
+            if let Some(t) = device.tile(ti) {
+                tile_xy[ti] = (t.grid_x, t.grid_y);
+                tile_type_id[ti] = t.type_id;
+            }
+            tile_wire_base[ti] = device.wire_id(ti, 0).unwrap_or(0);
+        }
         Self {
             device,
             clock_nets: HashSet::new(),
@@ -199,6 +218,9 @@ impl<'a> XDevice<'a> {
             node_off,
             node_list,
             wire_to_tile,
+            tile_xy,
+            tile_wire_base,
+            tile_type_id,
             claim_cache: std::cell::RefCell::new((usize::MAX, HashMap::new())),
             owner: std::cell::RefCell::new((Vec::new(), HashMap::new())),
             flags: std::cell::RefCell::new(Vec::new()),
@@ -341,11 +363,11 @@ impl<'a> XDevice<'a> {
         self.device.wires(ti)?.get(wi as usize).map(|s| s.as_str())
     }
 
+    #[inline]
     fn wire_xy(&self, wid: u32) -> (i32, i32) {
         self.wire_to_tile
             .get(wid as usize)
-            .and_then(|&(ti, _)| self.device.tile(ti))
-            .map(|t| (t.grid_x, t.grid_y))
+            .and_then(|&(ti, _)| self.tile_xy.get(ti).copied())
             .unwrap_or((0, 0))
     }
 
@@ -520,20 +542,51 @@ impl<'a> XDevice<'a> {
         net: &str,
         claimed: &HashMap<(String, String), String>,
     ) -> Option<Option<(Vec<RoutedPip>, Vec<(u32, u32)>)>> {
-        use std::cmp::Reverse;
-        let (allow_power, allow_byp, no_int, clock) = (opts.allow_power, opts.allow_byp, opts.no_int, opts.clock);
-        use std::collections::BinaryHeap;
         let start = self.wire_id_of(src.0, src.1)?;
         let targets: Vec<u32> = sinks.iter().filter_map(|(t, w)| self.wire_id_of(t, w)).collect();
         if targets.is_empty() {
             return None;
         }
+        let tree_wids: Vec<(u32, u32)> = tree
+            .iter()
+            .filter_map(|(t, w, d)| Some((self.wire_id_of(t, w)?, *d)))
+            .collect();
+        let lines: Vec<(usize, u8)> = if opts.clock {
+            tree.iter()
+                .filter_map(|(t, w, _)| Some((self.tile_idx(t)?, *w.strip_prefix("CLK_HROW_CK_MUX_OUT_")?.as_bytes().first()?)))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        self.astar_ids(start, &tree_wids, &targets, &lines, opts, net, claimed)
+    }
+
+    fn astar_ids(
+        &self,
+        start: u32,
+        tree_wids: &[(u32, u32)],
+        targets: &[u32],
+        lines: &[(usize, u8)],
+        opts: crate::route::RouteOpts,
+        net: &str,
+        claimed: &HashMap<(String, String), String>,
+    ) -> Option<Option<(Vec<RoutedPip>, Vec<(u32, u32)>)>> {
+        use std::cmp::Reverse;
+        use std::collections::BinaryHeap;
+        if targets.is_empty() {
+            return None;
+        }
+        let (allow_power, allow_byp, no_int, clock) = (opts.allow_power, opts.allow_byp, opts.no_int, opts.clock);
         let n = self.wire_to_tile.len();
         self.ensure_owner(claimed);
         let own = self.owner.borrow();
         let my = own.1.get(net).copied().unwrap_or(u32::MAX);
         // Clock nets keep their wires: they are never displaced.
-        let locked: Vec<u32> = self.clock_nets.iter().filter_map(|c| own.1.get(c).copied()).collect();
+        let locked: Vec<u32> = if opts.negotiate {
+            self.clock_nets.iter().filter_map(|c| own.1.get(c).copied()).collect()
+        } else {
+            Vec::new()
+        };
         let flags = self.wire_flags();
         let byp_closed = self.byp_closed.borrow();
         let allowed = |id: u32| -> bool {
@@ -593,18 +646,66 @@ impl<'a> XDevice<'a> {
             // A critical net pays down to a fifth of the congestion price.
             (c as u64 * (320 - opts.crit as u64) / 320) as u32
         };
-        let is_target = |id: u32| targets.contains(&id);
-        // A dead-end wire is worth visiting only on the way into a target:
-        // the target itself or a wire of the target's node.
-        let target_nodes: Vec<u32> = targets.iter().map(|&t| self.wire_to_node[t as usize]).filter(|&n| n != u32::MAX).collect();
-        let in_target = |w: u32| is_target(w) || target_nodes.contains(&self.wire_to_node[w as usize]);
+        let mut sb = self.search.borrow_mut();
+        if sb.stamp.len() != n {
+            sb.stamp = vec![0; n];
+            sb.best = vec![0; n];
+            sb.parent = vec![u32::MAX; n];
+            sb.closed = vec![0; n];
+            sb.target_stamp = vec![0; n];
+            sb.target_node_stamp = vec![0; self.node_off.len().max(n)];
+            sb.generation = 0;
+        }
+        sb.generation = sb.generation.wrapping_add(1);
+        if sb.generation == 0 {
+            sb.stamp.fill(0);
+            sb.closed.fill(0);
+            sb.target_stamp.fill(0);
+            sb.target_node_stamp.fill(0);
+            sb.generation = 1;
+        }
+        let stampv = sb.generation;
+        for &t in targets {
+            if (t as usize) < sb.target_stamp.len() {
+                sb.target_stamp[t as usize] = stampv;
+            }
+            let nid = self.wire_to_node[t as usize];
+            if nid != u32::MAX && (nid as usize) < sb.target_node_stamp.len() {
+                sb.target_node_stamp[nid as usize] = stampv;
+            }
+        }
+        let SearchBuf {
+            stamp,
+            best,
+            parent,
+            closed,
+            target_stamp,
+            target_node_stamp,
+            ..
+        } = &mut *sb;
         // Whether a dead-end wire's node leads into a target within a few
         // pips (memoized per node for this search).
-        fn reaches(x: &XDevice<'_>, w: u32, depth: u32, flags: &[u8], in_target: &dyn Fn(u32) -> bool) -> bool {
+        fn reaches(
+            x: &XDevice<'_>,
+            w: u32,
+            depth: u32,
+            flags: &[u8],
+            target_stamp: &[u32],
+            target_node_stamp: &[u32],
+            stampv: u32,
+        ) -> bool {
             let nid = x.wire_to_node[w as usize];
+            let in_t = |u: u32| -> bool {
+                target_stamp[u as usize] == stampv
+                    || {
+                        let un = x.wire_to_node[u as usize];
+                        un != u32::MAX
+                            && target_node_stamp.get(un as usize).copied().unwrap_or(0) == stampv
+                    }
+            };
             let one = [w];
             let members: &[u32] = if nid == u32::MAX { &one } else { x.node_wires(nid) };
-            if members.iter().any(|&m| in_target(m)) {
+            if members.iter().any(|&m| in_t(m)) {
                 return true;
             }
             if depth == 0 {
@@ -613,10 +714,10 @@ impl<'a> XDevice<'a> {
             members.iter().any(|&m| {
                 let (ti, wi) = x.wire_to_tile[m as usize];
                 let clb = flags[m as usize] & 4 != 0;
-                let base = x.device.wire_id(ti, 0).unwrap_or(0);
+                let base = x.tile_wire_base[ti];
                 x.device
                     .pips_from_idx(ti, wi)
-                    .any(|p| p.usable && !(p.is_pseudo && clb) && reaches(x, base + p.dst, depth - 1, flags, in_target))
+                    .any(|p| p.usable && !(p.is_pseudo && clb) && reaches(x, base + p.dst, depth - 1, flags, target_stamp, target_node_stamp, stampv))
             })
         }
         let tgt_xy: Vec<(i32, i32)> = targets.iter().map(|&t| self.wire_xy(t)).collect();
@@ -629,42 +730,25 @@ impl<'a> XDevice<'a> {
             .map(|&t| la.and_then(|_| self.device.tile_type_name(self.wire_to_tile[t as usize].0)).and_then(|n| LA_KINDS.iter().position(|k| *k == n)))
             .collect();
         let long = opts.crit >= LONG_LINE_CRIT;
-        let h = |id: u32| -> u32 {
-            let (ti, wi) = self.wire_to_tile[id as usize];
-            let Some(t) = self.device.tile(ti) else { return 0 };
-            let (x, y) = (t.grid_x, t.grid_y);
+        let h_xy = |ti: usize, wi: u32, x: i32, y: i32| -> u32 {
+            let ty = self.tile_type_id[ti];
             tgt_xy
                 .iter()
                 .zip(&tgt_kind)
-                .map(|(&(tx, ty), k)| {
-                    // Negotiating adds penalties near the sinks; a steeper
-                    // estimate keeps that search aimed at them instead of flooding
-                    // everything within the penalty's reach. Not for a critical
-                    // net: at 220 ps per tile the search was near greedy and took a
-                    // 10.3 ns chain of single hops around taken hexes (G95).
+                .map(|(&(tx, ty_g), k)| {
                     if opts.negotiate && !long {
-                        return ((x - tx).abs() + (y - ty).abs()) as u32 * 220;
+                        return ((x - tx).abs() + (y - ty_g).abs()) as u32 * 220;
                     }
-                    k.and_then(|k| la?.est(k, t.type_id, wi, tx - x, ty - y, long)).unwrap_or_else(|| flat_ps(tx - x, ty - y, long))
+                    k.and_then(|k| la?.est(k, ty, wi, tx - x, ty_g - y, long)).unwrap_or_else(|| flat_ps(tx - x, ty_g - y, long))
                 })
                 .min()
                 .unwrap_or(0)
         };
-        let mut sb = self.search.borrow_mut();
-        if sb.stamp.len() != n {
-            sb.stamp = vec![0; n];
-            sb.best = vec![0; n];
-            sb.parent = vec![u32::MAX; n];
-            sb.closed = vec![0; n];
-            sb.generation = 0;
-        }
-        sb.generation = sb.generation.wrapping_add(1);
-        if sb.generation == 0 {
-            sb.stamp.iter_mut().for_each(|x| *x = 0);
-            sb.closed.iter_mut().for_each(|x| *x = 0);
-            sb.generation = 1;
-        }
-        let stampv = sb.generation;
+        let h = |id: u32| -> u32 {
+            let (ti, wi) = self.wire_to_tile[id as usize];
+            let (x, y) = self.tile_xy[ti];
+            h_xy(ti, wi, x, y)
+        };
         // (The permissive search takes pips without bits too: no pruning.)
         let mut ap = self.approach.borrow_mut();
         if ap.0.len() != n || stampv == 1 {
@@ -681,7 +765,7 @@ impl<'a> XDevice<'a> {
             if ap.0[key] == stampv {
                 return ap.1[key] != 0;
             }
-            let b = reaches(self, id, 3, &flags, &in_target);
+            let b = reaches(self, id, 3, &flags, target_stamp, target_node_stamp, stampv);
             ap.0[key] = stampv;
             ap.1[key] = b as u8;
             b
@@ -701,7 +785,7 @@ impl<'a> XDevice<'a> {
                 for &m in if nid == u32::MAX { &one[..] } else { self.node_wires(nid) } {
                     rem.insert(m, r);
                     let (ti, wi) = self.wire_to_tile[m as usize];
-                    let base = self.device.wire_id(ti, 0).unwrap_or(0);
+                    let base = self.tile_wire_base[ti];
                     let Some(name) = self.device.wires(ti).and_then(|ws| ws.get(wi as usize)) else { continue };
                     for p in self.device.pips_into(ti, name) {
                         let s = base + p.src;
@@ -717,49 +801,46 @@ impl<'a> XDevice<'a> {
         // the one way out of the source.
         let early = |from: u32, g: u32, m: u32| flags[from as usize] & 8 != 0 && rem.get(&m).is_some_and(|r| g + r < opts.min_ps);
         let mut heap: BinaryHeap<Reverse<(u32, u32, u32)>> = BinaryHeap::new();
-        macro_rules! seen {
-            ($id:expr) => {
-                sb.stamp[$id as usize] == stampv
-            };
-        }
-        sb.stamp[start as usize] = stampv;
-        sb.best[start as usize] = 0;
-        sb.parent[start as usize] = u32::MAX;
-        heap.push(Reverse((h(start), 0, start)));
-        let mut near = (h(start), start);
-        for (t, w, d) in tree {
-            if let Some(id) = self.wire_id_of(t, w) {
-                // Branch only from general interconnect: wires past a site
-                // pin (IOI/OLOGIC route-throughs, CLB pins) are not fanout
-                // points.
-                if !clock && flags[id as usize] & 8 == 0 {
-                    continue;
+        stamp[start as usize] = stampv;
+        best[start as usize] = 0;
+        parent[start as usize] = u32::MAX;
+        let h_start = h(start);
+        heap.push(Reverse((h_start, 0, start)));
+        let mut near = (h_start, start);
+        for &(id, d) in tree_wids {
+            if d == u32::MAX {
+                // Guarded far tree wire in a focused search: block re-entry
+                // without pushing it onto the A* heap so later loads cannot
+                // double-drive an existing wire's mux.
+                if target_stamp[id as usize] != stampv && stamp[id as usize] != stampv {
+                    stamp[id as usize] = stampv;
+                    best[id as usize] = 0;
+                    parent[id as usize] = u32::MAX;
                 }
-                if clock && flags[id as usize] & 4 != 0 {
-                    continue;
-                }
-                if !seen!(id) || *d < sb.best[id as usize] {
-                    sb.stamp[id as usize] = stampv;
-                    sb.best[id as usize] = *d;
-                    sb.parent[id as usize] = u32::MAX;
-                    heap.push(Reverse((d + h(id), *d, id)));
-                }
-                let dist = h(id);
+                continue;
+            }
+            // Branch only from general interconnect: wires past a site
+            // pin (IOI/OLOGIC route-throughs, CLB pins) are not fanout
+            // points.
+            if !clock && flags[id as usize] & 8 == 0 {
+                continue;
+            }
+            if clock && flags[id as usize] & 4 != 0 {
+                continue;
+            }
+            if stamp[id as usize] != stampv || d < best[id as usize] {
+                stamp[id as usize] = stampv;
+                best[id as usize] = d;
+                parent[id as usize] = u32::MAX;
+                let (ti, wi) = self.wire_to_tile[id as usize];
+                let (x, y) = self.tile_xy[ti];
+                let dist = h_xy(ti, wi, x, y);
+                heap.push(Reverse((d.saturating_add(dist), d, id)));
                 if dist < near.0 {
                     near = (dist, id);
                 }
             }
         }
-        // The row-clock lines the clock already has, by HROW tile and side
-        // (`L`/`R`). A second one there is the last resort: Vivado credits
-        // clock delay back only as far as two clock paths are one, and
-        // between two lines of one buffer it charged 0.27 ns of skew where
-        // one line gives 0.04 (G181; line 0 and line 10 in every region).
-        let lines: Vec<(usize, u8)> = tree.iter().filter(|_| clock).filter_map(|(t, w, _)| Some((self.tile_idx(t)?, *w.strip_prefix("CLK_HROW_CK_MUX_OUT_")?.as_bytes().first()?))).collect();
-        // Search region: the box spanned by the sinks, the net's source and
-        // the nearest wire of its tree. Without the source a far load could
-        // only branch off the tree near it.
-        // PathFinder widens the box per net that keeps sharing (route::pf_margin).
         let bbox = opts.bbox;
         let region = (bbox > 0).then(|| {
             let (sx, sy) = self.wire_xy(near.1);
@@ -773,15 +854,6 @@ impl<'a> XDevice<'a> {
             }
             (x0 - bbox, x1 + bbox, y0 - bbox, y1 + bbox)
         });
-        let inside = |id: u32| -> bool {
-            match region {
-                None => true,
-                Some((x0, x1, y0, y1)) => {
-                    let (x, y) = self.wire_xy(id);
-                    x >= x0 && x <= x1 && y >= y0 && y <= y1
-                }
-            }
-        };
         let mut found = None;
         let mut expanded = 0usize;
         let limit = match (opts.cap_detour, heap.peek()) {
@@ -792,44 +864,47 @@ impl<'a> XDevice<'a> {
             if f > limit {
                 break;
             }
-            if g > sb.best[id as usize] || sb.closed[id as usize] == stampv {
+            if g > best[id as usize] || closed[id as usize] == stampv {
                 continue;
             }
-            sb.closed[id as usize] = stampv;
-            if is_target(id) {
+            closed[id as usize] = stampv;
+            if target_stamp[id as usize] == stampv {
                 found = Some(id);
                 break;
             }
             expanded += 1;
-            // The exact search closes each wire once, so it ends by itself
-            // after at most the device's wire count (any cap below that,
-            // on any part, would fail a net that has a path).
             if opts.negotiate && expanded > 6_000_000 {
                 break;
             }
             // Node siblings (tileconn stitching): free.
             let nid = self.wire_to_node[id as usize];
             if nid != u32::MAX {
-                {
-                    for &m in self.node_wires(nid) {
-                        if m == id || !allowed(m) || !inside(m) || !leads_to_target(m) {
+                for &m in self.node_wires(nid) {
+                    if m == id || !allowed(m) {
+                        continue;
+                    }
+                    let (mti, mwi) = self.wire_to_tile[m as usize];
+                    let (mx, my) = self.tile_xy[mti];
+                    if let Some((x0, x1, y0, y1)) = region {
+                        if mx < x0 || mx > x1 || my < y0 || my > y1 {
                             continue;
                         }
-                        // Tree wires (seeds) are fixed: a cheaper second
-                        // path into one would give that wire two drivers.
-                        if seen!(m) && sb.parent[m as usize] == u32::MAX {
-                            continue;
-                        }
-                        let gm = g.saturating_add(extra(m));
-                        if sb.closed[m as usize] == stampv || early(id, gm, m) {
-                            continue;
-                        }
-                        if !seen!(m) || gm < sb.best[m as usize] {
-                            sb.stamp[m as usize] = stampv;
-                            sb.best[m as usize] = gm;
-                            sb.parent[m as usize] = id;
-                            heap.push(Reverse((gm.saturating_add(h(m)), gm, m)));
-                        }
+                    }
+                    if !leads_to_target(m) {
+                        continue;
+                    }
+                    if stamp[m as usize] == stampv && parent[m as usize] == u32::MAX {
+                        continue;
+                    }
+                    let gm = g.saturating_add(extra(m));
+                    if closed[m as usize] == stampv || early(id, gm, m) {
+                        continue;
+                    }
+                    if stamp[m as usize] != stampv || gm < best[m as usize] {
+                        stamp[m as usize] = stampv;
+                        best[m as usize] = gm;
+                        parent[m as usize] = id;
+                        heap.push(Reverse((gm.saturating_add(h_xy(mti, mwi, mx, my)), gm, m)));
                     }
                 }
             }
@@ -839,40 +914,51 @@ impl<'a> XDevice<'a> {
             }
             let (ti, wi) = self.wire_to_tile[id as usize];
             let clb = flags[id as usize] & 4 != 0;
-            let base = self.device.wire_id(ti, 0).unwrap_or(0);
+            let base = self.tile_wire_base[ti];
+            let has_lines = clock && !lines.is_empty() && lines.iter().any(|l| l.0 == ti);
             for pip in self.device.pips_from_idx(ti, wi) {
                 if (!pip.usable && !opts.any_pip) || (pip.is_pseudo && clb) {
                     continue;
                 }
                 let dst = base + pip.dst;
-                if !allowed(dst) || !inside(dst) || !leads_to_target(dst) {
+                if !allowed(dst) {
+                    continue;
+                }
+                let (dti, dwi) = self.wire_to_tile[dst as usize];
+                let (dx, dy) = self.tile_xy[dti];
+                if let Some((x0, x1, y0, y1)) = region {
+                    if dx < x0 || dx > x1 || dy < y0 || dy > y1 {
+                        continue;
+                    }
+                }
+                if !leads_to_target(dst) {
                     continue;
                 }
                 let mut ng = g.saturating_add(pip.delay_ps as u32 + PIP_BASE).saturating_add(extra(dst));
-                if lines.iter().any(|l| l.0 == ti) {
+                if has_lines {
                     let side = self.device.wires(ti).and_then(|ws| ws.get(pip.dst as usize)).and_then(|w| w.strip_prefix("CLK_HROW_CK_MUX_OUT_")).and_then(|s| s.as_bytes().first().copied());
                     if side.is_some_and(|s| lines.contains(&(ti, s))) {
                         ng = ng.saturating_add(SECOND_LINE_PS);
                     }
                 }
-                if seen!(dst) && sb.parent[dst as usize] == u32::MAX {
+                if stamp[dst as usize] == stampv && parent[dst as usize] == u32::MAX {
                     continue;
                 }
-                if sb.closed[dst as usize] == stampv || early(id, ng, dst) {
+                if closed[dst as usize] == stampv || early(id, ng, dst) {
                     continue;
                 }
-                if !seen!(dst) || ng < sb.best[dst as usize] {
-                    sb.stamp[dst as usize] = stampv;
-                    sb.best[dst as usize] = ng;
-                    sb.parent[dst as usize] = id;
-                    heap.push(Reverse((ng.saturating_add(h(dst)), ng, dst)));
+                if stamp[dst as usize] != stampv || ng < best[dst as usize] {
+                    stamp[dst as usize] = stampv;
+                    best[dst as usize] = ng;
+                    parent[dst as usize] = id;
+                    heap.push(Reverse((ng.saturating_add(h_xy(dti, dwi, dx, dy)), ng, dst)));
                 }
             }
         }
         LAST_EXPANDED.with(|e| e.set(expanded));
         if debug_env("HELION_ROUTE_STATS") {
             let (cost, dist) = match found {
-                Some(e) => (sb.best[e as usize], h(start) / EST_TILE_PS),
+                Some(e) => (best[e as usize], h(start) / EST_TILE_PS),
                 None => (0, 0),
             };
             eprintln!("route_stat net={net} expanded={expanded} found={} negotiate={} bbox={} cost={cost} dist={dist}", found.is_some(), opts.negotiate, opts.bbox);
@@ -888,12 +974,12 @@ impl<'a> XDevice<'a> {
         // (search cost also carries congestion penalties).
         let mut chain = vec![end];
         let mut cur = end;
-        while sb.parent[cur as usize] != u32::MAX {
-            cur = sb.parent[cur as usize];
+        while parent[cur as usize] != u32::MAX {
+            cur = parent[cur as usize];
             chain.push(cur);
         }
         chain.reverse();
-        let mut delay = sb.best[chain[0] as usize];
+        let mut delay = best[chain[0] as usize];
         let mut pips = Vec::new();
         let mut arr = Vec::new();
         for pair in chain.windows(2) {
@@ -901,7 +987,6 @@ impl<'a> XDevice<'a> {
             let (pt, pw) = self.wire_to_tile[prev as usize];
             let (ct, cw) = self.wire_to_tile[cur as usize];
             if pt == ct {
-                // A pip inside the tile (else a node hop).
                 if let Some(pip) = self.device.pips_from_idx(pt, pw).find(|p| p.dst == cw) {
                     let wires = self.device.wires(pt)?;
                     pips.push(RoutedPip {
@@ -1385,6 +1470,54 @@ impl<'a> RouteQuery for XDevice<'a> {
                 *slot = (*slot as i32 + delta).clamp(0, u16::MAX as i32) as u16;
             }
         }
+    }
+
+    fn supports_fast_ids(&self) -> bool {
+        true
+    }
+
+    fn wire_id(&self, tile: &str, wire: &str) -> Option<u32> {
+        self.wire_id_of(tile, wire)
+    }
+
+    fn pf_occupy_ids(&self, wires: &[u32], delta: i32) {
+        let mut pf = self.pf.borrow_mut();
+        let Some((occ, _)) = pf.as_mut() else { return };
+        let mut keys: Vec<u64> = wires
+            .iter()
+            .filter_map(|&id| {
+                let nid = *self.wire_to_node.get(id as usize)?;
+                Some(if nid == u32::MAX { (1u64 << 32) | id as u64 } else { nid as u64 })
+            })
+            .collect();
+        keys.sort_unstable();
+        keys.dedup();
+        for k in keys {
+            let one = [k as u32];
+            let members: &[u32] = if k >> 32 != 0 { &one } else { self.node_wires(k as u32) };
+            for &m in members {
+                let slot = &mut occ[m as usize];
+                *slot = (*slot as i32 + delta).clamp(0, u16::MAX as i32) as u16;
+            }
+        }
+    }
+
+    fn pf_overused_ids(&self, wires: &[u32]) -> bool {
+        let pf = self.pf.borrow();
+        let Some((occ, _)) = pf.as_ref() else { return false };
+        wires.iter().any(|&id| occ[id as usize] > 1)
+    }
+
+    fn route_fast_ids(
+        &self,
+        src_id: u32,
+        tree_ids: &[(u32, u32)],
+        targets: &[u32],
+        opts: crate::route::RouteOpts,
+        net: &str,
+        claimed: &HashMap<(String, String), String>,
+    ) -> Option<Option<(Vec<RoutedPip>, Vec<(u32, u32)>)>> {
+        self.astar_ids(src_id, tree_ids, targets, &[], opts, net, claimed)
     }
 
     fn pf_overused(&self, wires: &[(String, String)]) -> bool {
@@ -2979,5 +3112,40 @@ mod tests {
         xdev.pf_occupy(&[b.clone()], -1);
         assert!(!xdev.pf_overused(&[a, b]));
         xdev.pf_present(None);
+    }
+
+    /// Guarded far tree wires (`d == u32::MAX` in `astar_ids`) must never be
+    /// re-entered by a later load search, so an existing wire's mux cannot be
+    /// double-driven even when searching past `FOCUS_TILES`.
+    #[test]
+    fn guarded_far_tree_wires_cannot_be_reentered() {
+        let (dev, maps) = test_z020();
+        let xdev = XDevice::new(dev, maps.clone());
+        let src = xdev.site_pin_wire("SLICE_X10Y10", "AQ").expect("src");
+        let dst = xdev.site_pin_wire("SLICE_X14Y12", "A1").expect("dst");
+        let start = xdev.wire_id_of(&src.0, &src.1).expect("start wid");
+        let target = xdev.wire_id_of(&dst.0, &dst.1).expect("dst wid");
+        let claimed = HashMap::new();
+        let opts = crate::route::RouteOpts { bbox: 16, ..Default::default() };
+        let (pips, _) = xdev
+            .astar_ids(start, &[], &[target], &[], opts, "n", &claimed)
+            .expect("supported")
+            .expect("base route");
+        // Pick an intermediate INT_ wire on the path and guard it with u32::MAX.
+        let mid_pip = pips
+            .iter()
+            .find(|p| p.tile.starts_with("INT_") && !p.dst_wire.starts_with("IMUX"))
+            .expect("intermediate INT pip");
+        let guard_wid = xdev.wire_id_of(&mid_pip.tile, &mid_pip.dst_wire).expect("guard wid");
+        let (detour, _) = xdev
+            .astar_ids(start, &[(guard_wid, u32::MAX)], &[target], &[], opts, "n", &claimed)
+            .expect("supported")
+            .expect("detour route");
+        assert!(
+            !detour.iter().any(|p| p.tile == mid_pip.tile && p.dst_wire == mid_pip.dst_wire),
+            "guarded far tree wire {}.{} was re-entered and double-driven",
+            mid_pip.tile,
+            mid_pip.dst_wire
+        );
     }
 }

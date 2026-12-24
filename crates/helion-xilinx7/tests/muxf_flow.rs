@@ -230,14 +230,14 @@ fn muxf_flow() {
         ("edge_cnt", "ip/h_edge_cnt/h_edge_cnt.v", "h_edge_cnt", (20, 4, 1, 0)),
         ("mmcm", "examples/zedboard_mmcm.sv", "zedboard_mmcm", (143, 27, 3, 0)),
         ("hamming", "ip/h_hamming/h_hamming.v", "h_hamming", (58, 58, 8, 0)),
-        ("iir", "ip/h_iir_biquad/h_iir_biquad.v", "h_iir_biquad", (139, 139, 1, 0)),
-        ("dsp_wide_regs", "tools/svcheck/tests_hard/dsp_wide_regs.sv", "dsp_wide_regs", (1190, 1190, 1, 0)),
+        ("iir", "ip/h_iir_biquad/h_iir_biquad.v", "h_iir_biquad", (120, 120, 1, 0)),
+        ("dsp_wide_regs", "tools/svcheck/tests_hard/dsp_wide_regs.sv", "dsp_wide_regs", (949, 762, 1, 0)),
         ("popcount", "ip/h_popcount/h_popcount.v", "h_popcount", (47, 47, 8, 0)),
         ("serv", "examples/serv/serv_aligner.v", "serv_aligner", (65, 34, 1, 0)),
-        ("dsp_comb", "tools/svcheck/tests_hard/dsp_comb.sv", "dsp_comb", (82, 70, 2, 0)),
+        ("dsp_comb", "tools/svcheck/tests_hard/dsp_comb.sv", "dsp_comb", (82, 69, 2, 0)),
         ("mask_gen", "ip/h_mask_gen/h_mask_gen.v", "h_mask_gen", (108, 108, 4, 0)),
-        ("pico", "examples/zedboard_pico_soc.sv,third_party/picorv32/picorv32.v", "zedboard_pico_soc", (1210, 1179, 6, 0)),
-        ("ibex", "examples/ysyx_ibex.sv,examples/ibex_obs_wrap.sv", "ibex_obs_wrap", (4342, 4090, 18, 201)),
+        ("pico", "examples/zedboard_pico_soc.sv,third_party/picorv32/picorv32.v", "zedboard_pico_soc", (1210, 1179, 5, 0)),
+        ("ibex", "examples/ysyx_ibex.sv,examples/ibex_obs_wrap.sv", "ibex_obs_wrap", (4342, 4090, 15, 233)),
     ];
     let mut bad = Vec::new();
     for (name, paths, top, expect) in cases {

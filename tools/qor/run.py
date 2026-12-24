@@ -34,6 +34,7 @@ DESIGNS = [
     # G75: 96 register banks, one clock enable each; routes only if the placer gathers each bank.
     ("lanes96", "quick", "examples/zedboard_fill_lanes96.sv,examples/zedboard_fill.sv", "examples/zedboard_bram_fill.xdc", "zedboard_fill_lanes96", {}),
     ("bram_fill_25mhz", "full", "examples/zedboard_bram_fill_25mhz.sv,examples/zedboard_bram_fill.sv", "examples/zedboard_bram_fill.xdc", "zedboard_bram_fill_25mhz", {}),
+    ("zedboard_fill", "full", "examples/zedboard_fill.sv,examples/zedboard_bram_fill.sv,examples/zedboard_dsp_fill_prims.sv", "examples/zedboard_bram_fill.xdc", "zedboard_fill", {}),
 ]
 # Built twice; the .bit must be byte-identical (G22: PicoRV32 is where the old
 # router differed, blinky never did).

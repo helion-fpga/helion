@@ -570,6 +570,8 @@ fn a_product_whose_operand_an_earlier_slice_narrows_maps_the_same_in_any_order()
     }
 }
 
+/// A product reading a product cycle maps the same in any order:
+/// - `x1` and `x2` read each other and `z` reads `x1`: `x1`/`x2` go first.
 #[test]
 fn a_product_reading_a_product_cycle_maps_the_same_in_any_order() {
     // x1 and x2 read each other, so neither is upstream of the other; z
@@ -605,4 +607,79 @@ fn a_product_reading_a_product_cycle_maps_the_same_in_any_order() {
         assert_eq!((shape.0.len(), shape.1), (4, 0), "{body}");
         assert_eq!(shape, &all[0].1, "{body} against {}", all[0].0);
     }
+}
+
+/// Regression guard (`dsp::absorb_c_port`): widening `M` (`w > wp`) is refused
+/// for truncating products, zero-extended signed products, and sign-extended
+/// full-width unsigned products; sound extensions still fold into `DSP48E1.C`.
+#[test]
+fn absorb_c_port_rejects_unsafe_m_widening_and_keeps_sound_cases() {
+    // 1. Truncating 16x16->16 unsigned + zext to 32 bits.
+    let d_trunc = v2(
+        "module t(input logic [15:0] a0, b0, a1, b1, output logic [31:0] s);
+            wire [15:0] p0 = a0 * b0;
+            wire [15:0] p1 = a1 * b1;
+            assign s = {16'd0, p0} + {16'd0, p1};
+        endmodule",
+    );
+    for (name, _) in dsps(&d_trunc) {
+        assert_eq!(opmode(&d_trunc, &name), 0b0000101, "{name}: truncating product must not absorb M");
+        assert!(net(&d_trunc, &name, "P16").is_none(), "{name}: P16 must stay unconnected");
+    }
+
+    // 2. Signed 16x16->16 + zero-extension to 32 bits.
+    let d_s_zext = v2(
+        "module t(input logic signed [15:0] a0, b0, a1, b1, output logic [31:0] s);
+            wire signed [15:0] p0 = a0 * b0;
+            wire signed [15:0] p1 = a1 * b1;
+            assign s = {16'd0, p0} + {16'd0, p1};
+        endmodule",
+    );
+    for (name, _) in dsps(&d_s_zext) {
+        assert_eq!(opmode(&d_s_zext, &name), 0b0000101, "{name}: zero-extended signed product must not widen M");
+        assert!(net(&d_s_zext, &name, "P16").is_none(), "{name}: P16 must stay unconnected");
+    }
+
+    // 3. Full-width 8x8->16 unsigned + sign-extension to 32 bits.
+    let d_u_sext = v2(
+        "module t(input logic [7:0] a0, b0, a1, b1, output logic signed [31:0] s);
+            wire [15:0] p0 = a0 * b0;
+            wire [15:0] p1 = a1 * b1;
+            assign s = $signed(p0) + $signed(p1);
+        endmodule",
+    );
+    for (name, _) in dsps(&d_u_sext) {
+        assert_eq!(opmode(&d_u_sext, &name), 0b0000101, "{name}: sign-extended unsigned product must not widen M");
+        assert!(net(&d_u_sext, &name, "P16").is_none(), "{name}: P16 must stay unconnected");
+    }
+
+    // 4. Sound full-width unsigned + zext absorbs into DSP48E1.C.
+    let d_u_zext = v2(
+        "module t(input logic [7:0] a0, b0, a1, b1, output logic [31:0] s);
+            wire [15:0] p0 = a0 * b0;
+            wire [15:0] p1 = a1 * b1;
+            assign s = {16'd0, p0} + {16'd0, p1};
+        endmodule",
+    );
+    let ds_u = dsps(&d_u_zext);
+    assert_eq!(ds_u.len(), 2);
+    assert!(
+        ds_u.iter().any(|(name, _)| opmode(&d_u_zext, name) == 0b0110101),
+        "sound unsigned zext pair should fold into DSP48E1.C"
+    );
+
+    // 5. Sound full-width signed add + subtract absorbs into DSP48E1.C.
+    let d_s_sext = v2(
+        "module t(input logic signed [7:0] b0, b1, input logic signed [15:0] x0, x1, output logic signed [24:0] s);
+            wire signed [23:0] p0 = b0 * x0;
+            wire signed [23:0] p1 = b1 * x1;
+            assign s = $signed({p0[23], p0}) - $signed({p1[23], p1});
+        endmodule",
+    );
+    let ds_s = dsps(&d_s_sext);
+    assert_eq!(ds_s.len(), 2);
+    assert!(
+        ds_s.iter().any(|(name, _)| opmode(&d_s_sext, name) == 0b0110101),
+        "sound signed sext subtraction should fold into DSP48E1.C"
+    );
 }

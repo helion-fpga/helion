@@ -655,6 +655,8 @@ pub fn infer(flat: &mut Flat) {
     let mut room = DSP_SITES.load(Ordering::Relaxed).saturating_sub(flat.hard.iter().filter(|h| h.module == "DSP48E1").count());
     // Partial products of a split one: combinational, as the sum reads them.
     let mut parts: HashSet<N> = HashSet::new();
+    // Combinational `Mul` nodes replaced by `DSP48E1` (`m -> CombDsp`).
+    let mut comb_dsp: HashMap<N, CombDsp> = HashMap::new();
     while !pending.is_empty() || !parts_pending.is_empty() {
         let (from_parts, at) = if pending.is_empty() {
             (true, pick_next(flat, &parts_pending, &done))
@@ -741,7 +743,13 @@ pub fn infer(flat: &mut Flat) {
             Some((k, _)) => flat.sigs[flat.regs[cands[k].ri as usize].sig as usize].w,
             None => w,
         };
-        let np = if acc { wp } else { wp.min(a.e + b.e) };
+        let a_nonneg = flat.dag.as_const(a.bits[a.e as usize - 1].0).is_some_and(|c| !c[a.bits[a.e as usize - 1].1 as usize]);
+        let b_nonneg = flat.dag.as_const(b.bits[b.e as usize - 1].0).is_some_and(|c| !c[b.bits[b.e as usize - 1].1 as usize]);
+        let ua = if a_nonneg { a.e - 1 } else { a.e };
+        let ub = if b_nonneg { b.e - 1 } else { b.e };
+        let prod_bits = (ua + ub).max(1);
+        let np = if acc { wp } else { wp.min(prod_bits) };
+        let prod_nonneg = !acc && a_nonneg && b_nonneg;
         let dag = &mut flat.dag;
         let (zero, one) = (dag.bit(false), dag.bit(true));
         let mut ins: Vec<(String, N, u32)> = Vec::new();
@@ -828,7 +836,7 @@ pub fn infer(flat: &mut Flat) {
         }
         flat.hard.push(Hard { name, module: "DSP48E1".into(), attrs, ins, outs });
         let pr = flat.dag.read(psig, np);
-        let v = flat.dag.sext(pr, wp);
+        let v = if prod_nonneg { flat.dag.zext(pr, wp) } else { flat.dag.sext(pr, wp) };
         match preg {
             Some((k, _)) => {
                 let s = flat.regs[cands[k].ri as usize].sig as usize;
@@ -836,8 +844,427 @@ pub fn infer(flat: &mut Flat) {
                     *d = Drv::Comb(v, i as u32);
                 }
             }
-            None => flat.dag.nodes[m as usize] = flat.dag.nodes[v as usize].clone(),
+            None => {
+                flat.dag.nodes[m as usize] = flat.dag.nodes[v as usize].clone();
+                if !acc {
+                    comb_dsp.insert(m, CombDsp {
+                        hi: hi as usize,
+                        psig,
+                        nonneg: prod_nonneg,
+                        wp,
+                        prod_bits,
+                    });
+                }
+            }
         }
+    }
+    if !comb_dsp.is_empty() {
+        absorb_c_port(flat, &comb_dsp);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CombDsp {
+    hi: usize,
+    psig: u32,
+    nonneg: bool,
+    wp: u32,
+    prod_bits: u32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExtKind {
+    Direct,
+    Zext,
+    Sext,
+}
+
+/// Absorb `t_a + t_b` / `t_a - t_b` additive trees of combinational `DSP48E1`
+/// products (`<= 48` bits) into the `DSP48E1.C` post-adder (`OPMODE = 7'b0110101`,
+/// `ALUMODE = 4'b0000` / `4'b0011`), keeping at most one `C -> P` hop per path
+/// so 100 MHz (`10 ns`) combinational budgets hold cleanly (`G202`: `h_iir_biquad`).
+fn absorb_c_port(flat: &mut Flat, comb_dsp: &HashMap<N, CombDsp>) {
+    let (live_refs, live_reads) = refs(flat);
+    // Unwrap a sign- or zero-extension (and optional single-reader `Read(sig)`)
+    // of a `comb_dsp` node `m`, returning
+    // `(base_m, signed_c, ref_check_node, expected_refs, ext_kind)`.
+    let peel_read = |dag: &Dag, sigs: &[SigInfo], u: N| -> Option<(N, N)> {
+        if comb_dsp.contains_key(&u) {
+            return Some((u, u));
+        }
+        if let Op::Read(s) = *dag.op(u) {
+            let sg = &sigs[s as usize];
+            if !sg.debug && !sg.drv.is_empty() {
+                if let Drv::Comb(m, 0) = sg.drv[0] {
+                    if comb_dsp.contains_key(&m)
+                        && dag.w(m) == sg.w
+                        && sg.drv.iter().enumerate().all(|(i, d)| *d == Drv::Comb(m, i as u32))
+                        && live_reads[s as usize] == live_refs.get(u as usize).copied().unwrap_or(0)
+                        && live_refs.get(m as usize).copied().unwrap_or(0) == 1
+                    {
+                        return Some((m, u));
+                    }
+                }
+            }
+        }
+        None
+    };
+    let unwrap_dsp = |dag: &Dag, sigs: &[SigInfo], n: N| -> Option<(N, bool, N, u32, ExtKind)> {
+        if let Some((base, holder)) = peel_read(dag, sigs, n) {
+            return Some((base, !comb_dsp[&base].nonneg, holder, 1, ExtKind::Direct));
+        }
+        if let Op::Slice(x, 0) = *dag.op(n) {
+            if let Some((base, holder)) = peel_read(dag, sigs, x) {
+                return Some((base, !comb_dsp[&base].nonneg, holder, 1, ExtKind::Direct));
+            }
+        }
+        if let Op::Concat(parts) = dag.op(n) {
+            let last = *parts.last()?;
+            let (base, holder) = match *dag.op(last) {
+                Op::Slice(x, 0) => peel_read(dag, sigs, x).filter(|&(b, _)| dag.w(last) == dag.w(b))?,
+                _ => peel_read(dag, sigs, last)?,
+            };
+            let bw = dag.w(base);
+            let is_sext = parts[..parts.len() - 1].iter().all(|&p| {
+                dag.w(p) == 1 && *dag.op(p) == Op::Slice(holder, bw - 1)
+            });
+            if is_sext {
+                return Some((base, true, holder, 2, ExtKind::Sext));
+            }
+            let is_zext = parts[..parts.len() - 1].iter().all(|&p| {
+                dag.as_const(p).is_some_and(|b| b.iter().all(|&bit| !bit))
+            });
+            if is_zext {
+                return Some((base, false, holder, 1, ExtKind::Zext));
+            }
+        }
+        None
+    };
+
+    // Match `Add(a, b)` / `Sub(a, b)` OR `carry_add_plus_one(a, Not(b))` (`Dag::sub` for w > 4),
+    // including when `Dag::not(Concat(..))` pushed `Not` inside `Concat` and flattened.
+    let as_add_sub = |dag: &mut Dag, u: N, w: u32, check_not_refs: bool| -> Option<(bool, N, N)> {
+        if dag.w(u) != w {
+            return None;
+        }
+        enum Kind {
+            Add(N, N),
+            Sub(N, N),
+            CarrySub { x_parts: Vec<N>, y_parts: Vec<N>, add_n: N },
+        }
+        let kind = match *dag.op(u) {
+            Op::Add(a, b) => Kind::Add(a, b),
+            Op::Sub(a, b) => Kind::Sub(a, b),
+            Op::Slice(add_n, 1) => {
+                let Op::Add(x, y) = *dag.op(add_n) else { return None };
+                if dag.w(add_n) != w + 2 {
+                    return None;
+                }
+                let unwrap_pad = |p: N| -> Option<Vec<N>> {
+                    let Op::Concat(parts) = dag.op(p) else { return None };
+                    if parts.len() < 3 { return None; }
+                    if dag.as_const(parts[0]) == Some(&[false]) && dag.as_const(*parts.last()?) == Some(&[true]) {
+                        let mid = &parts[1..parts.len() - 1];
+                        let mw: u32 = mid.iter().map(|&m| dag.w(m)).sum();
+                        if mw == w {
+                            return Some(mid.to_vec());
+                        }
+                    }
+                    None
+                };
+                Kind::CarrySub { x_parts: unwrap_pad(x)?, y_parts: unwrap_pad(y)?, add_n }
+            }
+            _ => return None,
+        };
+        match kind {
+            Kind::Add(a, b) => Some((false, a, b)),
+            Kind::Sub(a, b) => Some((true, a, b)),
+            Kind::CarrySub { x_parts, y_parts, add_n } => {
+                if check_not_refs && live_refs.get(add_n as usize).copied().unwrap_or(0) != 1 {
+                    return None;
+                }
+                let all_not = |ps: &[N]| -> bool {
+                    !ps.is_empty()
+                        && ps.iter().all(|&p| {
+                            matches!(dag.op(p), Op::Not(_))
+                                && (!check_not_refs || live_refs.get(p as usize).copied().unwrap_or(0) <= 1)
+                        })
+                };
+                let rebuild = |dag: &mut Dag, ps: &[N]| -> N {
+                    if ps.len() == 1 { ps[0] } else { dag.concat(ps.to_vec()) }
+                };
+                let rebuild_unnot = |dag: &mut Dag, ps: &[N]| -> N {
+                    let orig: Vec<N> = ps
+                        .iter()
+                        .map(|&p| match *dag.op(p) {
+                            Op::Not(o) => o,
+                            _ => unreachable!(),
+                        })
+                        .collect();
+                    if orig.len() == 1 { orig[0] } else { dag.concat(orig) }
+                };
+                if all_not(&y_parts) {
+                    let ax = rebuild(dag, &x_parts);
+                    let b = rebuild_unnot(dag, &y_parts);
+                    Some((true, ax, b))
+                } else if all_not(&x_parts) {
+                    let ay = rebuild(dag, &y_parts);
+                    let b = rebuild_unnot(dag, &x_parts);
+                    Some((true, ay, b))
+                } else {
+                    None
+                }
+            }
+        }
+    };
+
+    // Check whether `n`'s combinational cone depends on `target_psig`.
+    let depends_on = |flat: &Flat, start: N, target_psig: u32| -> bool {
+        let mut seen = HashSet::new();
+        let mut stack = vec![start];
+        while let Some(u) = stack.pop() {
+            if !seen.insert(u) {
+                continue;
+            }
+            match *flat.dag.op(u) {
+                Op::Read(s) if s == target_psig => return true,
+                Op::Read(s) => {
+                    for d in &flat.sigs[s as usize].drv {
+                        if let Drv::Comb(c, _) = *d {
+                            stack.push(c);
+                        }
+                    }
+                }
+                _ => stack.extend(flat.dag.kids(u)),
+            }
+        }
+        false
+    };
+
+    // Find top-level live `Add`/`Sub` nodes (`w <= 48`, not internal to a parent `Add`/`Sub`
+    // with `refs == 1`) and flatten single-user additive subtrees.
+    let n_nodes = flat.dag.nodes.len();
+    let mut is_child_add = vec![false; n_nodes];
+    for idx in 0..n_nodes {
+        if live_refs.get(idx).copied().unwrap_or(0) == 0 {
+            continue;
+        }
+        let w = flat.dag.w(idx as N);
+        if let Some((_, a, b)) = as_add_sub(&mut flat.dag, idx as N, w, false) {
+            for k in [a, b] {
+                if as_add_sub(&mut flat.dag, k, w, false).is_some()
+                    && live_refs.get(k as usize).copied().unwrap_or(0) == 1
+                {
+                    is_child_add[k as usize] = true;
+                }
+            }
+        }
+    }
+
+    let mut used_dsp: HashSet<usize> = HashSet::new();
+    for root_i in 0..n_nodes {
+        let w = flat.dag.w(root_i as N);
+        if w == 0 || w > 48 || live_refs.get(root_i).copied().unwrap_or(0) == 0 || is_child_add[root_i] {
+            continue;
+        }
+        if as_add_sub(&mut flat.dag, root_i as N, w, false).is_none() {
+            continue;
+        }
+        // Flatten single-user Add/Sub tree into `(neg, term_n)` of width `w`.
+        let mut terms: Vec<(bool, N)> = Vec::new();
+        let mut stack: Vec<(bool, N)> = vec![(false, root_i as N)];
+        while let Some((neg, u)) = stack.pop() {
+            let is_top = u == root_i as N;
+            let single = is_top || live_refs.get(u as usize).copied().unwrap_or(0) == 1;
+            if single {
+                if let Some((is_sub, a, b)) = as_add_sub(&mut flat.dag, u, w, true) {
+                    stack.push((if is_sub { !neg } else { neg }, b));
+                    stack.push((neg, a));
+                    continue;
+                }
+            }
+            terms.push((neg, u));
+        }
+        if terms.len() < 2 {
+            continue;
+        }
+
+        // Partition into eligible single-user combinational DSP terms and others.
+        let mut pos_dsps: Vec<(usize, N, usize, u32, bool, bool)> = Vec::new(); // (term_idx, base_m, hard_idx, psig, signed_c, can_be_m)
+        let mut neg_dsps: Vec<(usize, N, usize, u32)> = Vec::new();
+        let mut keep = vec![true; terms.len()];
+        for (ti, &(is_neg, tn)) in terms.iter().enumerate() {
+            let Some((base_m, signed_c, ref_node, exp_refs, ext_kind)) = unwrap_dsp(&flat.dag, &flat.sigs, tn) else { continue };
+            let cd = comb_dsp[&base_m];
+            let (hi, psig) = (cd.hi, cd.psig);
+            let tn_ok = tn == ref_node || live_refs.get(tn as usize).copied().unwrap_or(0) <= 1;
+            if used_dsp.contains(&hi) || !tn_ok || live_refs.get(ref_node as usize).copied().unwrap_or(0) != exp_refs {
+                continue;
+            }
+            // Widening `M` (`w > cd.wp`) is sound only when `base_m` did not
+            // truncate the product (`cd.wp >= cd.prod_bits`) and the extension
+            // matches `DSP48E1.M`'s sign (`is_zext => nonneg`,
+            // `is_sext => !nonneg || cd.wp > cd.prod_bits`).
+            let can_be_m = if w <= cd.wp {
+                true
+            } else {
+                cd.wp >= cd.prod_bits
+                    && match ext_kind {
+                        ExtKind::Direct => false,
+                        ExtKind::Zext => cd.nonneg,
+                        ExtKind::Sext => !cd.nonneg || cd.wp > cd.prod_bits,
+                    }
+            };
+            if is_neg {
+                if can_be_m {
+                    neg_dsps.push((ti, base_m, hi, psig));
+                }
+            } else {
+                pos_dsps.push((ti, base_m, hi, psig, signed_c, can_be_m));
+            }
+        }
+        if pos_dsps.is_empty() || (pos_dsps.len() + neg_dsps.len() < 2) {
+            continue;
+        }
+        // Prefer `!can_be_m` terms as `C` sources first so only sound terms land on `M`.
+        pos_dsps.sort_by_key(|p| (p.5, p.0));
+
+        // Pair each `C` source (`pos_dsp`) with a `M` target (`neg_dsp` first, then `pos_dsp`),
+        // forming balanced 1-hop `DSP(C ± A*B)` terms.
+        let mut combined: Vec<(bool, N)> = Vec::new();
+        let mut used_pos = vec![false; pos_dsps.len()];
+        let mut pi = 0usize;
+        let mut ni = 0usize;
+        // First pair `+c_src - m_dst` -> `DSP_dst(C = c_src, ALUMODE = 0011)` (`+` result!).
+        while pi < pos_dsps.len() && ni < neg_dsps.len() {
+            let (c_ti, c_base, c_hi, _, c_signed, _) = pos_dsps[pi];
+            let (m_ti, _, m_hi, m_psig) = neg_dsps[ni];
+            if depends_on(flat, c_base, m_psig) {
+                ni += 1;
+                continue;
+            }
+            used_pos[pi] = true;
+            pi += 1;
+            ni += 1;
+            keep[c_ti] = false;
+            keep[m_ti] = false;
+            used_dsp.insert(c_hi);
+            used_dsp.insert(m_hi);
+            let res = wire_c_add_sub(flat, m_hi, m_psig, terms[c_ti].1, c_signed, true, w);
+            combined.push((false, res));
+        }
+        // Then pair remaining `(+c_src) + (+m_dst)` -> `DSP_dst(C = c_src, ALUMODE = 0000)`.
+        for i in 0..pos_dsps.len() {
+            if used_pos[i] {
+                continue;
+            }
+            let (c_ti, c_base, c_hi, _, c_signed, _) = pos_dsps[i];
+            let partner = (0..pos_dsps.len())
+                .rev()
+                .find(|&j| j != i && !used_pos[j] && pos_dsps[j].5 && !depends_on(flat, c_base, pos_dsps[j].3));
+            if let Some(j) = partner {
+                let (m_ti, _, m_hi, m_psig, _, _) = pos_dsps[j];
+                used_pos[i] = true;
+                used_pos[j] = true;
+                keep[c_ti] = false;
+                keep[m_ti] = false;
+                used_dsp.insert(c_hi);
+                used_dsp.insert(m_hi);
+                let res = wire_c_add_sub(flat, m_hi, m_psig, terms[c_ti].1, c_signed, false, w);
+                combined.push((false, res));
+            }
+        }
+        if combined.is_empty() {
+            continue;
+        }
+
+        // Rebuild remaining terms (`keep` + `combined`) into a balanced add/sub tree.
+        let mut pos_terms: Vec<N> = Vec::new();
+        let mut neg_terms: Vec<N> = Vec::new();
+        for (ti, &(is_neg, tn)) in terms.iter().enumerate() {
+            if keep[ti] {
+                if is_neg { neg_terms.push(tn); } else { pos_terms.push(tn); }
+            }
+        }
+        for (is_neg, tn) in combined {
+            if is_neg { neg_terms.push(tn); } else { pos_terms.push(tn); }
+        }
+        let sum_tree = |dag: &mut Dag, mut xs: Vec<N>| -> Option<N> {
+            if xs.is_empty() { return None; }
+            while xs.len() > 1 {
+                let mut next = Vec::with_capacity(xs.len().div_ceil(2));
+                for pair in xs.chunks(2) {
+                    next.push(if pair.len() == 2 { dag.add(pair[0], pair[1]) } else { pair[0] });
+                }
+                xs = next;
+            }
+            xs.pop()
+        };
+        let p_sum = sum_tree(&mut flat.dag, pos_terms);
+        let n_sum = sum_tree(&mut flat.dag, neg_terms);
+        let final_n = match (p_sum, n_sum) {
+            (Some(p), Some(n)) => flat.dag.sub(p, n),
+            (Some(p), None) => p,
+            (None, Some(n)) => {
+                let z = flat.dag.zero(w);
+                flat.dag.sub(z, n)
+            }
+            (None, None) => flat.dag.zero(w),
+        };
+        flat.dag.nodes[root_i] = flat.dag.nodes[final_n as usize].clone();
+    }
+}
+
+/// Wire `c_val` (`w <= 48`) into `C0..C47` of combinational `DSP48E1` `flat.hard[hi]`,
+/// set `OPMODE = 7'b0110101`, `ALUMODE = 4'b0000` (`C + M`) or `4'b0011` (`C - M`),
+/// widen its `P` output signal to `w`, and return a `w`-bit `Read(psig, w)` node.
+fn wire_c_add_sub(
+    flat: &mut Flat,
+    hi: usize,
+    psig: u32,
+    c_val: N,
+    c_signed: bool,
+    sub_m: bool,
+    w: u32,
+) -> N {
+    let c48 = flat.dag.ext(c_val, 48, c_signed);
+    let (zero, one) = (flat.dag.bit(false), flat.dag.bit(true));
+    let opmode: u32 = 0b0110101;
+    let alumode: u32 = if sub_m { 0b0011 } else { 0b0000 };
+    let old_w = flat.sigs[psig as usize].w;
+    if w > old_w {
+        flat.sigs[psig as usize].w = w;
+        flat.sigs[psig as usize].drv.resize(w as usize, Drv::Hard(hi as u32));
+        flat.sigs[psig as usize].init.resize(w as usize, false);
+        for j in old_w..w {
+            flat.hard[hi].outs.push((format!("P{j}"), psig, j));
+        }
+    }
+    for (p, n, b) in &mut flat.hard[hi].ins {
+        if let Some(rest) = p.strip_prefix('C') {
+            if let Ok(j) = rest.parse::<u32>() {
+                if j < 48 {
+                    *n = c48;
+                    *b = j;
+                }
+            }
+        } else if let Some(rest) = p.strip_prefix("OPMODE") {
+            if let Ok(j) = rest.parse::<u32>() {
+                *n = if (opmode >> j) & 1 == 1 { one } else { zero };
+                *b = 0;
+            }
+        } else if let Some(rest) = p.strip_prefix("ALUMODE") {
+            if let Ok(j) = rest.parse::<u32>() {
+                *n = if (alumode >> j) & 1 == 1 { one } else { zero };
+                *b = 0;
+            }
+        }
+    }
+    let r = flat.dag.read(psig, old_w.max(w));
+    if w < old_w.max(w) {
+        flat.dag.bits(r, 0, w)
+    } else {
+        r
     }
 }
 

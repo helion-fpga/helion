@@ -5,6 +5,7 @@
 //! to LUTs. Anything outside the subset is an error naming the construct and
 //! its line; nothing is dropped or approximated.
 
+pub mod aig_opt;
 pub mod ast;
 pub mod dag;
 pub mod dsp;
