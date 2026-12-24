@@ -416,9 +416,13 @@ pub struct PackedSerdes {
     pub iobdelay: String,
     /// `TRISTATE_WIDTH` for `OSERDESE2` (`1` or `4`).
     pub tristate_width: u8,
-    /// High-speed bit clock (`CLK`) and divided parallel clock (`CLKDIV`).
+    /// High-speed bit clock (`CLK`, `CLKB`) and divided parallel clock (`CLKDIV`).
     pub clk_net: String,
+    pub clkb_net: Option<String>,
     pub clkdiv_net: String,
+    pub is_clk_inv: bool,
+    pub is_clkb_inv: bool,
+    pub is_clkdiv_inv: bool,
     pub rst_net: Option<String>,
     /// Serial data net (`D` / `DDLY` for `ISERDESE2`, `OQ` / `OFB` for `OSERDESE2`).
     pub serial_net: Option<String>,
@@ -3134,6 +3138,16 @@ fn pack_serdes(
         .unwrap_or("NETWORKING")
         .trim()
         .to_ascii_uppercase();
+    if is_input
+        && !matches!(
+            interface_type.as_str(),
+            "NETWORKING" | "MEMORY" | "MEMORY_DDR3" | "MEMORY_QDR" | "OVERSAMPLE"
+        )
+    {
+        return Err(format!(
+            "pack: {prim} {cell_name}: unsupported INTERFACE_TYPE `{interface_type}`"
+        ));
+    }
     let serdes_mode = attrs
         .get("SERDES_MODE")
         .unwrap_or("MASTER")
@@ -3187,6 +3201,14 @@ fn pack_serdes(
         .net_on(cell_name, "CLK")
         .map(|s| resolve(s).to_string())
         .ok_or_else(|| format!("pack: {prim} {cell_name} has no CLK net"))?;
+    let clkb_net = if is_input {
+        pins.net_on(cell_name, "CLKB").map(|s| resolve(s).to_string())
+    } else {
+        None
+    };
+    let is_clk_inv = parse_bool_attr(attrs, "IS_CLK_INVERTED", false)?;
+    let is_clkb_inv = parse_bool_attr(attrs, "IS_CLKB_INVERTED", false)?;
+    let is_clkdiv_inv = parse_bool_attr(attrs, "IS_CLKDIV_INVERTED", false)?;
     let clkdiv_net = pins
         .net_on(cell_name, "CLKDIV")
         .map(|s| resolve(s).to_string())
@@ -3224,7 +3246,11 @@ fn pack_serdes(
         iobdelay,
         tristate_width,
         clk_net,
+        clkb_net,
         clkdiv_net,
+        is_clk_inv,
+        is_clkb_inv,
+        is_clkdiv_inv,
         rst_net,
         serial_net,
         parallel_nets,
@@ -3290,14 +3316,19 @@ fn pack_diff_io(
     };
     let std = attrs
         .get("IOSTANDARD")
+        .or_else(|| p_def.and_then(|p| p.attrs.get("IOSTANDARD")))
         .filter(|v| !v.eq_ignore_ascii_case("DEFAULT"))
-        .or_else(|| {
-            p_def
-                .and_then(|p| p.attrs.get("IOSTANDARD"))
-                .filter(|v| matches!(v.to_ascii_uppercase().as_str(), "LVDS_25" | "LVDS" | "TMDS_33" | "DIFF_SSTL135" | "DIFF_SSTL15" | "DIFF_HSTL_I_18" | "PPDS_25" | "RSDS_25" | "MINI_LVDS_25"))
-        })
         .unwrap_or("LVDS_25")
         .to_ascii_uppercase();
+    let valid_std = match dir {
+        IobDir::In => matches!(std.as_str(), "LVDS_25" | "TMDS_33" | "DIFF_SSTL135" | "DIFF_SSTL15"),
+        IobDir::Out => matches!(std.as_str(), "LVDS_25" | "TMDS_33"),
+    };
+    if !valid_std {
+        return Err(format!(
+            "pack: {prim} {cell_name}: unsupported differential IOSTANDARD `{std}`"
+        ));
+    }
     let ibuf_low_pwr = parse_bool_attr(attrs, "IBUF_LOW_PWR", true)?;
     let diff_term = parse_bool_attr(attrs, "DIFF_TERM", false)?;
     // Suppress any auto-inferred IOBUF created for top-level inout/out ports on P/N.
@@ -4432,7 +4463,11 @@ fn insert_input_buffers(netlist: &Design, packed: &mut Packed7) -> Result<(), St
             rename.insert(net.clone(), ib.clone());
             continue;
         }
-        let port = netlist.ports.iter().filter(|p| p.dir == PortDir::In).find(|p| {
+        let port = netlist
+            .ports
+            .iter()
+            .filter(|p| p.dir == PortDir::In && p.attrs.get("PS7_DEDICATED").is_none())
+            .find(|p| {
             resolve(p.name) == net
                 || net
                     .strip_prefix(resolve(p.name))

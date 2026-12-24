@@ -103,15 +103,20 @@ pub fn xfft(name: &str, p: &HashMap<String, String>) -> Result<Ip, String> {
     let _ = writeln!(body, "  end");
 
     let w_in = dw.max(ow) + log2_n as u64 + 1;
+    let prod_w = w_in + tw_w + 1;
     let half_s = s_data_w / 2;
     let half_m = m_data_w / 2;
-    let _ = writeln!(body, "  reg signed [{}:0] buf_re [0:{}];", w_in - 1, n - 1);
-    let _ = writeln!(body, "  reg signed [{}:0] buf_im [0:{}];", w_in - 1, n - 1);
+    let _ = writeln!(body, "  (* ram_style = \"block\" *) reg signed [{}:0] buf_re [0:{}];", w_in - 1, n - 1);
+    let _ = writeln!(body, "  (* ram_style = \"block\" *) reg signed [{}:0] buf_im [0:{}];", w_in - 1, n - 1);
     let _ = writeln!(body, "  localparam ST_LOAD = 2'd0, ST_CALC = 2'd1, ST_OUT = 2'd2;");
     let _ = writeln!(body, "  reg [1:0] state = ST_LOAD;");
+    let _ = writeln!(body, "  reg [1:0] ph = 2'd0;");
+    let _ = writeln!(body, "  reg out_wait = 1'b1;");
     let _ = writeln!(body, "  reg [{}:0] idx = 0;", log2_n - 1);
     let _ = writeln!(body, "  reg [3:0] stg = 0;");
     let _ = writeln!(body, "  reg inv = 1'b0;");
+    let _ = writeln!(body, "  reg signed [{}:0] rd_re = 0, rd_im = 0, ar_q = 0, ai_q = 0, bwb_re = 0, bwb_im = 0;", w_in - 1);
+    let _ = writeln!(body, "  reg signed [{}:0] wr_q = 0, wi_q = 0;", tw_w - 1);
     let _ = writeln!(body, "  reg [{}:0] m_re = 0, m_im = 0;", ow - 1);
     let _ = writeln!(body, "  reg m_v = 1'b0, m_l = 1'b0;");
     let _ = writeln!(body, "  reg [{}:0] m_idx = 0;", log2_n - 1);
@@ -138,58 +143,79 @@ pub fn xfft(name: &str, p: &HashMap<String, String>) -> Result<Ip, String> {
          \x20 wire [{}:0] idx_a = bf_base + bf_j;\n\
          \x20 wire [{}:0] idx_b = idx_a + half_span;\n\
          \x20 wire [{}:0] tw_k = bf_j << ({log2_n} - 1 - stg);\n\
-         \x20 wire signed [{}:0] wr = tw_re[tw_k];\n\
-         \x20 wire signed [{}:0] wi = inv ? -tw_im[tw_k] : tw_im[tw_k];\n\
-         \x20 wire signed [{}:0] ar = buf_re[idx_a], ai = buf_im[idx_a];\n\
-         \x20 wire signed [{}:0] br = buf_re[idx_b], bi = buf_im[idx_b];\n\
-         \x20 wire signed [{}:0] tr = (br * wr - bi * wi) >>> {frac};\n\
-         \x20 wire signed [{}:0] ti = (br * wi + bi * wr) >>> {frac};\n\
+         \x20 wire signed [{}:0] pr_r = rd_re * wr_q - rd_im * wi_q;\n\
+         \x20 wire signed [{}:0] pr_i = rd_re * wi_q + rd_im * wr_q;\n\
+         \x20 wire signed [{}:0] tr = pr_r >>> {frac};\n\
+         \x20 wire signed [{}:0] ti = pr_i >>> {frac};\n\
          \x20 wire [{}:0] load_idx = bitrev(idx);\n\
          \x20 wire [{}:0] out_addr = {};",
         log2_n - 1, log2_n - 1, log2_n - 1, log2_n - 1, log2_n - 1, log2_n - 1, log2_n - 1,
-        tw_w - 1, tw_w - 1, w_in - 1, w_in - 1, w_in - 1, w_in - 1, log2_n - 1, log2_n - 1,
+        prod_w - 1, prod_w - 1, w_in - 1, w_in - 1, log2_n - 1, log2_n - 1,
         if bit_rev_out { "bitrev(idx)" } else { "idx" },
     );
 
     let _ = writeln!(
         body,
         "  wire signed [{}:0] in_re = s_axis_data_tdata[{}:0];\n\
-         \x20 wire signed [{}:0] in_im = s_axis_data_tdata[{}:{}];",
-        dw - 1, dw - 1, dw - 1, half_s + dw - 1, half_s
+         \x20 wire signed [{}:0] in_im = s_axis_data_tdata[{}:{}];\n\
+         \x20 wire mem_we = (state == ST_LOAD && s_axis_data_tvalid) || (state == ST_CALC && (ph == 2'd2 || ph == 2'd3));\n\
+         \x20 wire [{}:0] mem_waddr = (state == ST_LOAD) ? load_idx : ((ph == 2'd2) ? idx_a : idx_b);\n\
+         \x20 wire signed [{}:0] mem_wdata_re = (state == ST_LOAD) ? {{{{{} {{in_re[{}]}}}}, in_re}} : ((ph == 2'd2) ? (ar_q + tr) : bwb_re);\n\
+         \x20 wire signed [{}:0] mem_wdata_im = (state == ST_LOAD) ? {{{{{} {{in_im[{}]}}}}, in_im}} : ((ph == 2'd2) ? (ai_q + ti) : bwb_im);\n\
+         \x20 wire [{}:0] mem_raddr = (state == ST_CALC) ? ((ph == 2'd0) ? idx_a : idx_b) : out_addr;",
+        dw - 1, dw - 1, dw - 1, half_s + dw - 1, half_s,
+        log2_n - 1,
+        w_in - 1, w_in - dw, dw - 1,
+        w_in - 1, w_in - dw, dw - 1,
+        log2_n - 1,
+    );
+    let _ = writeln!(
+        body,
+        "  always @(posedge aclk) if ({en}) begin\n\
+         \x20   if (mem_we) begin buf_re[mem_waddr] <= mem_wdata_re; buf_im[mem_waddr] <= mem_wdata_im; end\n\
+         \x20   rd_re <= buf_re[mem_raddr];\n\
+         \x20   rd_im <= buf_im[mem_raddr];\n\
+         \x20   if (state == ST_CALC && ph == 2'd0) begin wr_q <= tw_re[tw_k]; wi_q <= inv ? -tw_im[tw_k] : tw_im[tw_k]; end\n\
+         \x20 end"
     );
     let _ = writeln!(
         body,
         "  always @(posedge aclk) if ({rst_cond}) begin\n\
-         \x20   state <= ST_LOAD; idx <= 0; stg <= 0; inv <= 1'b0; m_v <= 1'b0; m_l <= 1'b0; m_re <= 0; m_im <= 0; m_idx <= 0;\n\
+         \x20   state <= ST_LOAD; ph <= 2'd0; out_wait <= 1'b1; idx <= 0; stg <= 0; inv <= 1'b0; m_v <= 1'b0; m_l <= 1'b0; m_re <= 0; m_im <= 0; m_idx <= 0;\n\
+         \x20   ar_q <= 0; ai_q <= 0; bwb_re <= 0; bwb_im <= 0;\n\
          \x20 end else if ({en}) begin\n\
          \x20   if (s_axis_config_tvalid) inv <= ~s_axis_config_tdata[{fwd_inv_bit}];\n\
          \x20   case (state)\n\
          \x20     ST_LOAD: begin\n\
          \x20       if (m_v & {out_rdy}) m_v <= 1'b0;\n\
          \x20       if (s_axis_data_tvalid) begin\n\
-         \x20         buf_re[load_idx] <= in_re;\n\
-         \x20         buf_im[load_idx] <= in_im;\n\
-         \x20         if (idx == {n} - 1 || s_axis_data_tlast) begin idx <= 0; stg <= 0; state <= ST_CALC; end\n\
+         \x20         if (idx == {n} - 1 || s_axis_data_tlast) begin idx <= 0; stg <= 0; ph <= 2'd0; state <= ST_CALC; end\n\
          \x20         else idx <= idx + 1'b1;\n\
          \x20       end\n\
          \x20     end\n\
          \x20     ST_CALC: begin\n\
-         \x20       buf_re[idx_a] <= ar + tr; buf_im[idx_a] <= ai + ti;\n\
-         \x20       buf_re[idx_b] <= ar - tr; buf_im[idx_b] <= ai - ti;\n\
-         \x20       if (idx == {half_n} - 1) begin\n\
-         \x20         idx <= 0;\n\
-         \x20         if (stg == {log2_n} - 1) state <= ST_OUT; else stg <= stg + 1'b1;\n\
-         \x20       end else idx <= idx + 1'b1;\n\
+         \x20       case (ph)\n\
+         \x20         2'd0: ph <= 2'd1;\n\
+         \x20         2'd1: begin ar_q <= rd_re; ai_q <= rd_im; ph <= 2'd2; end\n\
+         \x20         2'd2: begin bwb_re <= ar_q - tr; bwb_im <= ai_q - ti; ph <= 2'd3; end\n\
+         \x20         2'd3: begin\n\
+         \x20           ph <= 2'd0;\n\
+         \x20           if (idx == {half_n} - 1) begin\n\
+         \x20             idx <= 0;\n\
+         \x20             if (stg == {log2_n} - 1) begin state <= ST_OUT; out_wait <= 1'b1; end\n\
+         \x20             else stg <= stg + 1'b1;\n\
+         \x20           end else idx <= idx + 1'b1;\n\
+         \x20         end\n\
+         \x20       endcase\n\
          \x20     end\n\
          \x20     ST_OUT: begin\n\
-         \x20       if (~m_v | {out_rdy}) begin\n\
-         \x20         m_v <= 1'b1;\n\
-         \x20         m_re <= buf_re[out_addr][{}:0];\n\
-         \x20         m_im <= buf_im[out_addr][{}:0];\n\
-         \x20         m_idx <= idx;\n\
-         \x20         m_l <= (idx == {n} - 1);\n\
+         \x20       if (m_v & {out_rdy}) m_v <= 1'b0;\n\
+         \x20       if (out_wait) begin\n\
+         \x20         out_wait <= 1'b0;\n\
+         \x20       end else if (~m_v | {out_rdy}) begin\n\
+         \x20         m_v <= 1'b1; m_re <= rd_re[{}:0]; m_im <= rd_im[{}:0]; m_idx <= idx; m_l <= (idx == {n} - 1);\n\
          \x20         if (idx == {n} - 1) begin idx <= 0; state <= ST_LOAD; end\n\
-         \x20         else idx <= idx + 1'b1;\n\
+         \x20         else begin idx <= idx + 1'b1; out_wait <= 1'b1; end\n\
          \x20       end\n\
          \x20     end\n\
          \x20   endcase\n\

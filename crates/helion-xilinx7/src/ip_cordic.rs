@@ -31,7 +31,11 @@ pub fn cordic(name: &str, p: &HashMap<String, String>) -> Result<Ip, String> {
     let has_cart_tlast = on("C_HAS_S_AXIS_CARTESIAN_TLAST");
     let has_phs_tlast = on("C_HAS_S_AXIS_PHASE_TLAST");
     let has_tlast = has_cart_tlast || has_phs_tlast;
-    let scale_comp = opt_int("C_SCALE_COMP", 0) != 0;
+    let scale_comp_val = opt_int("C_SCALE_COMP", 0);
+    if !(0..=3).contains(&scale_comp_val) {
+        return Err(format!("unsupported C_SCALE_COMP={scale_comp_val} for cordic (HELION_GAPS G188)"));
+    }
+    let scale_comp = scale_comp_val != 0;
 
     let ports = std::cell::RefCell::new(Vec::<String>::new());
     let mut inputs = Vec::new();
@@ -88,45 +92,63 @@ pub fn cordic(name: &str, p: &HashMap<String, String>) -> Result<Ip, String> {
     let scale = (1u64 << frac) as f64;
     let is_hyp = matches!(func, 4 | 5 | 6);
     let is_vec = matches!(func, 1 | 3 | 5 | 6);
+    let cordic_gain = if is_hyp {
+        (0..iters).fold(1.0_f64, |acc, s| acc * (1.0 - 2.0_f64.powi(-2 * ((s + 1) as i32))).sqrt())
+    } else {
+        (0..iters).fold(1.0_f64, |acc, s| acc * (1.0 + 2.0_f64.powi(-2 * (s as i32))).sqrt())
+    };
+    let inv_gain_q = ((1.0 / cordic_gain) * scale).round() as i64;
 
     let mut body = String::new();
-    let _ = writeln!(body, "  reg signed [{}:0] ang_lut [0:{}];", dw - 1, iters - 1);
-    let _ = writeln!(body, "  initial begin");
-    for i in 0..iters {
-        let ang = if is_hyp {
-            let step = i + 1;
-            2.0_f64.powi(-(step as i32)).atanh()
+    let sext = |expr: &str, msb: &str, from_w: u64, to_w: u64| -> String {
+        if from_w >= to_w {
+            format!("$signed({expr})")
         } else {
-            2.0_f64.powi(-(i as i32)).atan()
-        };
-        let q = (ang * scale).round() as i64;
-        let _ = writeln!(body, "    ang_lut[{i}] = {dw}'sd{q};");
-    }
-    let _ = writeln!(body, "  end");
+            format!("$signed({{{{{} {{{msb}}}}}, {expr}}})", to_w - from_w)
+        }
+    };
 
     let half_c = cart_w / 2;
     let x_in = if has_cart {
         if func == 6 {
-            format!("s_axis_cartesian_tdata[{}:0] + {}'sd{}", iw - 1, dw, (0.25 * scale).round() as i64)
+            format!("$signed({{{}'d0, s_axis_cartesian_tdata[{}:0]}}) + {dw}'sd{}", dw - iw, iw - 1, (0.25 * scale).round() as i64)
         } else {
-            format!("s_axis_cartesian_tdata[{}:0]", iw - 1)
+            sext(
+                &format!("s_axis_cartesian_tdata[{}:0]", iw - 1),
+                &format!("s_axis_cartesian_tdata[{}]", iw - 1),
+                iw,
+                dw,
+            )
         }
+    } else if scale_comp && matches!(func, 2 | 4) {
+        format!("{dw}'sd{inv_gain_q}")
     } else {
         format!("{dw}'sd{}", (1.0 * scale).round() as i64)
     };
     let y_in = if has_cart && cart_w >= 2 * iw {
         if func == 6 {
-            format!("s_axis_cartesian_tdata[{}:0] - {}'sd{}", iw - 1, dw, (0.25 * scale).round() as i64)
+            format!("$signed({{{}'d0, s_axis_cartesian_tdata[{}:0]}}) - {dw}'sd{}", dw - iw, iw - 1, (0.25 * scale).round() as i64)
         } else {
-            format!("s_axis_cartesian_tdata[{}:{}]", half_c + iw - 1, half_c)
+            sext(
+                &format!("s_axis_cartesian_tdata[{}:{}]", half_c + iw - 1, half_c),
+                &format!("s_axis_cartesian_tdata[{}]", half_c + iw - 1),
+                iw,
+                dw,
+            )
         }
     } else if has_cart && func == 6 {
-        format!("s_axis_cartesian_tdata[{}:0] - {}'sd{}", iw - 1, dw, (0.25 * scale).round() as i64)
+        format!("$signed({{{}'d0, s_axis_cartesian_tdata[{}:0]}}) - {dw}'sd{}", dw - iw, iw - 1, (0.25 * scale).round() as i64)
     } else {
         format!("{dw}'sd0")
     };
+    let z_w = iw.min(phs_w);
     let z_in = if has_phase {
-        format!("s_axis_phase_tdata[{}:0]", iw - 1)
+        sext(
+            &format!("s_axis_phase_tdata[{}:0]", z_w - 1),
+            &format!("s_axis_phase_tdata[{}]", z_w - 1),
+            z_w,
+            dw,
+        )
     } else {
         format!("{dw}'sd0")
     };
@@ -160,9 +182,7 @@ pub fn cordic(name: &str, p: &HashMap<String, String>) -> Result<Ip, String> {
     let _ = writeln!(body, "  reg signed [{}:0] yp [0:{iters}];", dw - 1);
     let _ = writeln!(body, "  reg signed [{}:0] zp [0:{iters}];", dw - 1);
     let _ = writeln!(body, "  reg [{iters}:0] vp = 0, lp = 0;");
-    let _ = writeln!(body, "  integer s;");
     let rst_cond = if has_aresetn { "!aresetn" } else { "1'b0" };
-    let dir_cond = if is_vec { "yp[s] < 0" } else { "zp[s] >= 0" };
     let (x_op_pos, x_op_neg) = if is_hyp { ("+", "-") } else { ("-", "+") };
 
     let _ = writeln!(
@@ -171,26 +191,52 @@ pub fn cordic(name: &str, p: &HashMap<String, String>) -> Result<Ip, String> {
          \x20   vp <= 0; lp <= 0;\n\
          \x20 end else if ({pipe_en}) begin\n\
          \x20   vp[0] <= {in_v}; lp[0] <= {in_l};\n\
-         \x20   xp[0] <= {x_in}; yp[0] <= {y_in}; zp[0] <= {z_in};\n\
-         \x20   for (s = 0; s < {iters}; s = s + 1) begin\n\
-         \x20     vp[s + 1] <= vp[s]; lp[s + 1] <= lp[s];\n\
-         \x20     if ({dir_cond}) begin\n\
-         \x20       xp[s + 1] <= xp[s] {x_op_pos} (yp[s] >>> {});\n\
-         \x20       yp[s + 1] <= yp[s] + (xp[s] >>> {});\n\
-         \x20       zp[s + 1] <= zp[s] - ang_lut[s];\n\
-         \x20     end else begin\n\
-         \x20       xp[s + 1] <= xp[s] {x_op_neg} (yp[s] >>> {});\n\
-         \x20       yp[s + 1] <= yp[s] - (xp[s] >>> {});\n\
-         \x20       zp[s + 1] <= zp[s] + ang_lut[s];\n\
-         \x20     end\n\
-         \x20   end\n\
-         \x20 end",
-        if is_hyp { "s + 1" } else { "s" },
-        if is_hyp { "s + 1" } else { "s" },
-        if is_hyp { "s + 1" } else { "s" },
-        if is_hyp { "s + 1" } else { "s" },
+         \x20   xp[0] <= {x_in}; yp[0] <= {y_in}; zp[0] <= {z_in};"
     );
+    for s in 0..iters {
+        let shift = if is_hyp { s + 1 } else { s };
+        let ang = if is_hyp {
+            2.0_f64.powi(-(shift as i32)).atanh()
+        } else {
+            2.0_f64.powi(-(shift as i32)).atan()
+        };
+        let q = (ang * scale).round() as i64;
+        let next = s + 1;
+        let dir_cond = if is_vec { format!("yp[{s}] < 0") } else { format!("zp[{s}] >= 0") };
+        let _ = writeln!(
+            body,
+            "    vp[{next}] <= vp[{s}]; lp[{next}] <= lp[{s}];\n\
+             \x20   if ({dir_cond}) begin\n\
+             \x20     xp[{next}] <= xp[{s}] {x_op_pos} (yp[{s}] >>> {shift});\n\
+             \x20     yp[{next}] <= yp[{s}] + (xp[{s}] >>> {shift});\n\
+             \x20     zp[{next}] <= zp[{s}] - {dw}'sd{q};\n\
+             \x20   end else begin\n\
+             \x20     xp[{next}] <= xp[{s}] {x_op_neg} (yp[{s}] >>> {shift});\n\
+             \x20     yp[{next}] <= yp[{s}] - (xp[{s}] >>> {shift});\n\
+             \x20     zp[{next}] <= zp[{s}] + {dw}'sd{q};\n\
+             \x20   end"
+        );
+    }
+    let _ = writeln!(body, "  end");
 
+    let need_post_scale = scale_comp && matches!(func, 0 | 1 | 6);
+    let (x_src, y_src) = if need_post_scale {
+        let sc_w = dw * 2 + 2;
+        let _ = writeln!(
+            body,
+            "  wire signed [{}:0] x_sc_p = xp[{iters}] * {dw}'sd{inv_gain_q};\n\
+             \x20 wire signed [{}:0] y_sc_p = yp[{iters}] * {dw}'sd{inv_gain_q};\n\
+             \x20 wire signed [{}:0] x_out_s = x_sc_p >>> {frac};\n\
+             \x20 wire signed [{}:0] y_out_s = y_sc_p >>> {frac};",
+            sc_w - 1, sc_w - 1, dw - 1, dw - 1
+        );
+        ("x_out_s", "y_out_s")
+    } else {
+        ("xp_out", "yp_out")
+    };
+    if !need_post_scale {
+        let _ = writeln!(body, "  wire signed [{}:0] xp_out = xp[{iters}], yp_out = yp[{iters}];", dw - 1);
+    }
     let _ = writeln!(body, "  assign m_axis_dout_tvalid = vp[{iters}];");
     if has_tlast {
         let _ = writeln!(body, "  assign m_axis_dout_tlast = lp[{iters}];");
@@ -198,24 +244,24 @@ pub fn cordic(name: &str, p: &HashMap<String, String>) -> Result<Ip, String> {
     let half_d = dout_w / 2;
     let out_expr = match func {
         3 | 5 => format!("zp[{iters}][{}:0]", ow - 1),
-        6 => format!("xp[{iters}][{}:0]", ow - 1),
+        6 => format!("{x_src}[{}:0]", ow - 1),
         1 => {
-            let p_x = if half_d > ow { format!("{{{{{} {{xp[{iters}][{}]}}}}, xp[{iters}][{}:0]}}", half_d - ow, ow - 1, ow - 1) } else { format!("xp[{iters}][{}:0]", ow - 1) };
+            let p_x = if half_d > ow { format!("{{{{{} {{{x_src}[{}]}}}}, {x_src}[{}:0]}}", half_d - ow, ow - 1, ow - 1) } else { format!("{x_src}[{}:0]", ow - 1) };
             let p_z = if half_d > ow { format!("{{{{{} {{zp[{iters}][{}]}}}}, zp[{iters}][{}:0]}}", half_d - ow, ow - 1, ow - 1) } else { format!("zp[{iters}][{}:0]", ow - 1) };
             format!("{{{p_z}, {p_x}}}")
         }
         _ => {
-            let p_x = if half_d > ow { format!("{{{{{} {{xp[{iters}][{}]}}}}, xp[{iters}][{}:0]}}", half_d - ow, ow - 1, ow - 1) } else { format!("xp[{iters}][{}:0]", ow - 1) };
-            let p_y = if half_d > ow { format!("{{{{{} {{yp[{iters}][{}]}}}}, yp[{iters}][{}:0]}}", half_d - ow, ow - 1, ow - 1) } else { format!("yp[{iters}][{}:0]", ow - 1) };
+            let p_x = if half_d > ow { format!("{{{{{} {{{x_src}[{}]}}}}, {x_src}[{}:0]}}", half_d - ow, ow - 1, ow - 1) } else { format!("{x_src}[{}:0]", ow - 1) };
+            let p_y = if half_d > ow { format!("{{{{{} {{{y_src}[{}]}}}}, {y_src}[{}:0]}}", half_d - ow, ow - 1, ow - 1) } else { format!("{y_src}[{}:0]", ow - 1) };
             format!("{{{p_y}, {p_x}}}")
         }
     };
     if matches!(func, 3 | 5 | 6) && dout_w > ow {
-        let _ = writeln!(body, "  assign m_axis_dout_tdata = {{{{{}{{1'b0}}}}, {out_expr}}};", dout_w - ow);
+        let pad_bit = if func == 6 { "1'b0".to_string() } else { format!("zp[{iters}][{}]", ow - 1) };
+        let _ = writeln!(body, "  assign m_axis_dout_tdata = {{{{{}{{{pad_bit}}}}}, {out_expr}}};", dout_w - ow);
     } else {
         let _ = writeln!(body, "  assign m_axis_dout_tdata = {out_expr};");
     }
-    let _ = scale_comp;
 
     Ok(Ip {
         module: name.to_string(),

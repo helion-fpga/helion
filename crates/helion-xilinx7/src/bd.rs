@@ -76,9 +76,23 @@ struct BdPort {
     dir: PortDir,
     left: Option<i32>,
     right: Option<i32>,
+    ps7_dedicated: bool,
 }
 
 impl BdPort {
+    fn new(dir: PortDir, left: Option<i32>, right: Option<i32>) -> Self {
+        Self {
+            dir,
+            left,
+            right,
+            ps7_dedicated: false,
+        }
+    }
+
+    fn sized(dir: PortDir, w: u32) -> Self {
+        Self::new(dir, (w > 1).then_some(w as i32 - 1), (w > 1).then_some(0))
+    }
+
     fn width(&self) -> u32 {
         match (self.left, self.right) {
             (Some(l), Some(r)) => (l - r).unsigned_abs() + 1,
@@ -92,9 +106,14 @@ impl BdPort {
             PortDir::Out => "output",
             PortDir::InOut => "inout",
         };
+        let attr = if self.ps7_dedicated {
+            "(* PS7_DEDICATED = \"TRUE\" *) "
+        } else {
+            ""
+        };
         match (self.left, self.right) {
-            (Some(l), Some(r)) if l != r => format!("{dir} [{l}:{r}] {name}"),
-            _ => format!("{dir} {name}"),
+            (Some(l), Some(r)) if l != r => format!("{attr}{dir} [{l}:{r}] {name}"),
+            _ => format!("{attr}{dir} {name}"),
         }
     }
 }
@@ -310,7 +329,7 @@ fn json_ports(v: &serde_json::Value) -> BTreeMap<String, BdPort> {
         let right = pv
             .get("right")
             .and_then(|x| x.as_str().and_then(|s| s.parse().ok()).or_else(|| x.as_i64().map(|n| n as i32)));
-        out.insert(name.clone(), BdPort { dir, left, right });
+        out.insert(name.clone(), BdPort::new(dir, left, right));
     }
     out
 }
@@ -664,7 +683,7 @@ fn parse_xml_bd(text: &str, fallback_name: &str) -> Result<BdDesign, String> {
             let vec_n = wire.and_then(|w| w.find("vector"));
             let left = vec_n.and_then(|v| v.child_text("left")).and_then(|s| s.parse().ok());
             let right = vec_n.and_then(|v| v.child_text("right")).and_then(|s| s.parse().ok());
-            ports.insert(pname.to_string(), BdPort { dir, left, right });
+            ports.insert(pname.to_string(), BdPort::new(dir, left, right));
         }
     }
 
@@ -923,6 +942,10 @@ impl AxiIfCfg {
         }
         s
     }
+
+    fn has_sig(&self, sig: &str) -> bool {
+        self.signals().iter().any(|(s, _, _)| *s == sig)
+    }
 }
 
 fn axi_cfg_for_endpoint(comp: &BdComp, if_name: &str) -> AxiIfCfg {
@@ -978,9 +1001,29 @@ fn axi_cfg_for_endpoint(comp: &BdComp, if_name: &str) -> AxiIfCfg {
                 upper: false,
             }
         }
-        "axi_gpio" | "axi_uartlite" | "axi_timer" => AxiIfCfg {
+        "axi_gpio" => AxiIfCfg {
             data_w: 32,
             addr_w: 9,
+            id_w: 0,
+            len_w: 8,
+            is_lite: true,
+            is_axi3: false,
+            prefix: if_name.to_ascii_lowercase(),
+            upper: false,
+        },
+        "axi_uartlite" => AxiIfCfg {
+            data_w: 32,
+            addr_w: 4,
+            id_w: 0,
+            len_w: 8,
+            is_lite: true,
+            is_axi3: false,
+            prefix: if_name.to_ascii_lowercase(),
+            upper: false,
+        },
+        "axi_timer" => AxiIfCfg {
+            data_w: 32,
+            addr_w: 5,
             id_w: 0,
             len_w: 8,
             is_lite: true,
@@ -1056,6 +1099,43 @@ fn axi_cfg_for_endpoint(comp: &BdComp, if_name: &str) -> AxiIfCfg {
             upper: false,
         },
     }
+}
+
+fn resolve_axi_port_cfg(parent: &BdDesign, comp: &BdComp, if_name: &str) -> AxiIfCfg {
+    let mut cfg = axi_cfg_for_endpoint(comp, if_name);
+    if !matches!(comp.ip_kind(), "axi_interconnect" | "smartconnect") {
+        return cfg;
+    }
+    let self_ep = format!("{}/{}", comp.name, if_name);
+    let peer = parent
+        .if_nets
+        .iter()
+        .filter(|n| n.endpoints.iter().any(|e| e == &self_ep))
+        .flat_map(|n| n.endpoints.iter())
+        .filter(|e| *e != &self_ep)
+        .find_map(|e| e.split_once('/'))
+        .and_then(|(pc, pf)| parent.components.get(pc).map(|c| axi_cfg_for_endpoint(c, pf)));
+    let Some(peer) = peer else { return cfg };
+    let ip = comp.if_ports.get(if_name);
+    let has_proto = ip.is_some_and(|p| p.params.contains_key("PROTOCOL"));
+    let has_id = ip.is_some_and(|p| p.params.contains_key("ID_WIDTH"));
+    let has_dw = ip.is_some_and(|p| p.params.contains_key("DATA_WIDTH"));
+    let has_aw = ip.is_some_and(|p| p.params.contains_key("ADDR_WIDTH"));
+    if !has_proto {
+        cfg.is_lite = peer.is_lite;
+        cfg.is_axi3 = peer.is_axi3;
+        cfg.len_w = peer.len_w;
+        if !has_id {
+            cfg.id_w = peer.id_w;
+        }
+    }
+    if !has_dw {
+        cfg.data_w = peer.data_w;
+    }
+    if !has_aw {
+        cfg.addr_w = peer.addr_w;
+    }
+    cfg
 }
 
 fn ddr_signals() -> Vec<BusSignalSpec> {
@@ -1221,6 +1301,7 @@ fn emit_bd_hierarchy(
                             dir: PortDir::InOut,
                             left: (s.width > 1).then_some(s.width as i32 - 1),
                             right: (s.width > 1).then_some(0),
+                            ps7_dedicated: true,
                         });
                     }
                 }
@@ -1250,11 +1331,7 @@ fn emit_bd_hierarchy(
                 if let Some(ext) = ext_eps.first() {
                     if all_out {
                         let op = format!("{ext}_tri_o");
-                        top_ports.entry(op.clone()).or_insert(BdPort {
-                            dir: PortDir::Out,
-                            left: (w > 1).then_some(w as i32 - 1),
-                            right: (w > 1).then_some(0),
-                        });
+                        top_ports.entry(op.clone()).or_insert(BdPort::sized(PortDir::Out, w));
                         extra_wires.push((tri_i.clone(), w));
                         extra_wires.push((tri_t.clone(), w));
                         for (c, _) in &comp_eps {
@@ -1265,11 +1342,7 @@ fn emit_bd_hierarchy(
                         top_assigns.push(format!("  assign {tri_i} = {op};"));
                     } else if all_in {
                         let ip = format!("{ext}_tri_i");
-                        top_ports.entry(ip.clone()).or_insert(BdPort {
-                            dir: PortDir::In,
-                            left: (w > 1).then_some(w as i32 - 1),
-                            right: (w > 1).then_some(0),
-                        });
+                        top_ports.entry(ip.clone()).or_insert(BdPort::sized(PortDir::In, w));
                         extra_wires.push((tri_o.clone(), w));
                         extra_wires.push((tri_t.clone(), w));
                         for (c, _) in &comp_eps {
@@ -1279,11 +1352,7 @@ fn emit_bd_hierarchy(
                         }
                     } else {
                         let iop = format!("{ext}_tri_io");
-                        top_ports.entry(iop.clone()).or_insert(BdPort {
-                            dir: PortDir::InOut,
-                            left: (w > 1).then_some(w as i32 - 1),
-                            right: (w > 1).then_some(0),
-                        });
+                        top_ports.entry(iop.clone()).or_insert(BdPort::sized(PortDir::InOut, w));
                         extra_wires.push((tri_i.clone(), w));
                         extra_wires.push((tri_o.clone(), w));
                         extra_wires.push((tri_t.clone(), w));
@@ -1310,8 +1379,8 @@ fn emit_bd_hierarchy(
                 if let Some(ext) = ext_eps.first() {
                     let pt = format!("{ext}_txd");
                     let pr = format!("{ext}_rxd");
-                    top_ports.entry(pt.clone()).or_insert(BdPort { dir: PortDir::Out, left: None, right: None });
-                    top_ports.entry(pr.clone()).or_insert(BdPort { dir: PortDir::In, left: None, right: None });
+                    top_ports.entry(pt.clone()).or_insert(BdPort::sized(PortDir::Out, 1));
+                    top_ports.entry(pr.clone()).or_insert(BdPort::sized(PortDir::In, 1));
                     for (c, _) in &comp_eps {
                         pin_conns.insert((c.name.clone(), "tx".into()), pt.clone());
                         pin_conns.insert((c.name.clone(), "rx".into()), pr.clone());
@@ -1330,7 +1399,7 @@ fn emit_bd_hierarchy(
                 let suf = if is_b { "b" } else { "a" };
                 let dw = comp_eps
                     .iter()
-                    .map(|(c, _)| c.param_u64("DATA_WIDTH", c.param_u64("C_S_AXI_DATA_WIDTH", 32)))
+                    .map(|(c, _)| c.param_u64("DATA_WIDTH", c.param_u64("C_S_AXI_DATA_WIDTH", c.param_u64("C_WRITE_WIDTH_A", c.param_u64("Write_Width_A", 32)))))
                     .max()
                     .unwrap_or(32) as u32;
                 let aw = comp_eps
@@ -1338,6 +1407,8 @@ fn emit_bd_hierarchy(
                     .map(|(c, _)| c.param_u64("C_S_AXI_ADDR_WIDTH", 16))
                     .max()
                     .unwrap_or(16) as u32;
+                let has_ctrl = comp_eps.iter().any(|(c, _)| c.ip_kind() == "axi_bram_ctrl");
+                let word_lsb = if has_ctrl { (dw / 8).max(1).trailing_zeros() } else { 0 };
                 let bspecs = [
                     ("rst", 1, true),
                     ("clk", 1, true),
@@ -1347,32 +1418,37 @@ fn emit_bd_hierarchy(
                     ("wrdata", dw, true),
                     ("rddata", dw, false),
                 ];
+                let bmg_pin = |sig: &str| match sig {
+                    "wrdata" => format!("din{suf}"),
+                    "rddata" => format!("dout{suf}"),
+                    _ => format!("{sig}{suf}"),
+                };
                 for (sig, w, m_out) in bspecs {
                     let wn = format!("{safe_inet}_{sig}");
                     if let Some(ext) = ext_eps.first() {
                         let pname = format!("{ext}_{sig}");
-                        top_ports.entry(pname.clone()).or_insert(BdPort {
-                            dir: if m_out { PortDir::Out } else { PortDir::In },
-                            left: (w > 1).then_some(w as i32 - 1),
-                            right: (w > 1).then_some(0),
-                        });
+                        top_ports.entry(pname.clone()).or_insert(BdPort::sized(if m_out { PortDir::Out } else { PortDir::In }, w));
                         for (c, _) in &comp_eps {
-                            let pin = if c.ip_kind() == "blk_mem_gen" {
-                                format!("{sig}{suf}")
+                            let is_bmg = c.ip_kind() == "blk_mem_gen";
+                            let pin = if is_bmg { bmg_pin(sig) } else { format!("bram_{sig}_{suf}") };
+                            let expr = if is_bmg && sig == "addr" && word_lsb > 0 && w > word_lsb {
+                                format!("{pname}[{}:{}]", w - 1, word_lsb)
                             } else {
-                                format!("bram_{sig}_{suf}")
+                                pname.clone()
                             };
-                            pin_conns.insert((c.name.clone(), pin), pname.clone());
+                            pin_conns.insert((c.name.clone(), pin), expr);
                         }
                     } else {
                         extra_wires.push((wn.clone(), w));
                         for (c, _) in &comp_eps {
-                            let pin = if c.ip_kind() == "blk_mem_gen" {
-                                format!("{sig}{suf}")
+                            let is_bmg = c.ip_kind() == "blk_mem_gen";
+                            let pin = if is_bmg { bmg_pin(sig) } else { format!("bram_{sig}_{suf}") };
+                            let expr = if is_bmg && sig == "addr" && word_lsb > 0 && w > word_lsb {
+                                format!("{wn}[{}:{}]", w - 1, word_lsb)
                             } else {
-                                format!("bram_{sig}_{suf}")
+                                wn.clone()
                             };
-                            pin_conns.insert((c.name.clone(), pin), wn.clone());
+                            pin_conns.insert((c.name.clone(), pin), expr);
                         }
                     }
                 }
@@ -1405,7 +1481,7 @@ fn emit_bd_hierarchy(
                 // Negotiate shared AXI bus widths across endpoints, preferring interconnect/master config.
                 let cfgs: Vec<(&BdComp, &str, AxiIfCfg)> = comp_eps
                     .iter()
-                    .map(|(c, f)| (*c, *f, axi_cfg_for_endpoint(c, f)))
+                    .map(|(c, f)| (*c, *f, resolve_axi_port_cfg(d, c, f)))
                     .collect();
                 let master_cfg = cfgs
                     .iter()
@@ -1440,24 +1516,35 @@ fn emit_bd_hierarchy(
                     prefix: master_cfg.prefix.clone(),
                     upper: false,
                 };
+                let has_slave_driver = |sig: &str| {
+                    cfgs.iter().any(|(c, f, g)| {
+                        let is_m = c.if_ports.get(*f).is_some_and(|p| p.mode == "Master")
+                            || f.to_ascii_uppercase().starts_with("M");
+                        !is_m && g.has_sig(sig)
+                    })
+                };
                 for (sig, w, m_out) in bus.signals() {
                     let wn = format!("{safe_inet}_{sig}");
                     if let Some(ext) = ext_eps.first() {
                         let pname = format!("{ext}_{sig}");
                         let is_ext_m = d.if_ports.get(*ext).is_some_and(|p| p.mode == "Master");
                         let dir = if is_ext_m ^ !m_out { PortDir::Out } else { PortDir::In };
-                        top_ports.entry(pname.clone()).or_insert(BdPort {
-                            dir,
-                            left: (w > 1).then_some(w as i32 - 1),
-                            right: (w > 1).then_some(0),
-                        });
+                        top_ports.entry(pname.clone()).or_insert(BdPort::sized(dir, w));
                         for (c, _, cfg) in &cfgs {
-                            pin_conns.insert((c.name.clone(), cfg.pin(sig)), pname.clone());
+                            if cfg.has_sig(sig) {
+                                pin_conns.insert((c.name.clone(), cfg.pin(sig)), pname.clone());
+                            }
                         }
                     } else {
                         extra_wires.push((wn.clone(), w));
                         for (c, _, cfg) in &cfgs {
-                            pin_conns.insert((c.name.clone(), cfg.pin(sig)), wn.clone());
+                            if cfg.has_sig(sig) {
+                                pin_conns.insert((c.name.clone(), cfg.pin(sig)), wn.clone());
+                            }
+                        }
+                        if !m_out && !has_slave_driver(sig) {
+                            let val = if sig == "rlast" { "1'b1".to_string() } else { format!("{w}'d0") };
+                            top_assigns.push(format!("  assign {wn} = {val};"));
                         }
                     }
                 }
@@ -1613,7 +1700,51 @@ fn build_delegated_ip(
     comp: &BdComp,
     part: Option<&str>,
 ) -> Result<Option<crate::ip::Ip>, String> {
-    match crate::ip::from_kind_params(kind, mod_name, &comp.params, &comp.params, &format!("{mod_name}.bd"), part) {
+    let mut params = comp.params.clone();
+    if kind == "blk_mem_gen" {
+        params.entry("C_INTERFACE_TYPE".into()).or_insert_with(|| "0".into());
+        let mt = match params.get("Memory_Type").map(|s| s.as_str()) {
+            Some("Simple_Dual_Port_RAM") => "1",
+            Some("True_Dual_Port_RAM") => "2",
+            Some("Single_Port_ROM") => "3",
+            Some("Dual_Port_ROM") => "4",
+            _ => "0",
+        };
+        params.entry("C_MEM_TYPE".into()).or_insert_with(|| mt.into());
+        let w = comp.param_u64("Write_Width_A", comp.param_u64("C_WRITE_WIDTH_A", 32));
+        let d = comp.param_u64("Write_Depth_A", comp.param_u64("C_WRITE_DEPTH_A", 1024)).max(2);
+        let aw = d.next_power_of_two().trailing_zeros().max(1);
+        for k in ["C_WRITE_WIDTH_A", "C_READ_WIDTH_A", "C_WRITE_WIDTH_B", "C_READ_WIDTH_B"] {
+            params.entry(k.into()).or_insert_with(|| w.to_string());
+        }
+        for k in ["C_WRITE_DEPTH_A", "C_READ_DEPTH_A"] {
+            params.entry(k.into()).or_insert_with(|| d.to_string());
+        }
+        for k in ["C_ADDRA_WIDTH", "C_ADDRB_WIDTH"] {
+            params.entry(k.into()).or_insert_with(|| aw.to_string());
+        }
+        params.entry("C_HAS_ENA".into()).or_insert_with(|| "1".into());
+        params.entry("C_HAS_ENB".into()).or_insert_with(|| "1".into());
+        let wea = (w / 8).max(1);
+        if wea > 1 {
+            params.entry("C_USE_BYTE_WEA".into()).or_insert_with(|| "1".into());
+            params.entry("C_WEA_WIDTH".into()).or_insert_with(|| wea.to_string());
+        } else {
+            params.entry("C_WEA_WIDTH".into()).or_insert_with(|| "1".into());
+        }
+        params.entry("C_WEB_WIDTH".into()).or_insert_with(|| wea.to_string());
+        for k in [
+            "C_HAS_MEM_OUTPUT_REGS_A",
+            "C_HAS_MEM_OUTPUT_REGS_B",
+            "C_HAS_MUX_OUTPUT_REGS_A",
+            "C_HAS_MUX_OUTPUT_REGS_B",
+        ] {
+            params.entry(k.into()).or_insert_with(|| "0".into());
+        }
+        params.entry("C_WRITE_MODE_A".into()).or_insert_with(|| "WRITE_FIRST".into());
+        params.entry("C_WRITE_MODE_B".into()).or_insert_with(|| "WRITE_FIRST".into());
+    }
+    match crate::ip::from_kind_params(kind, mod_name, &params, &params, &format!("{mod_name}.bd"), part) {
         Ok(ip) => Ok(Some(ip)),
         Err(e) if e.contains("not built by Helion yet") => Ok(None),
         Err(e) => Err(e),
@@ -1644,7 +1775,7 @@ fn parse_sv_module_ports(sv: &str, out: &mut BTreeMap<String, BdPort>) {
             }
         }
         if !name.is_empty() {
-            out.insert(name.to_string(), BdPort { dir, left, right });
+            out.insert(name.to_string(), BdPort::new(dir, left, right));
         }
     }
 }
@@ -1675,11 +1806,7 @@ fn emit_ps7_wrapper(
     let mut add_p = |n: String, dir: PortDir, w: u32| {
         ports.insert(
             n,
-            BdPort {
-                dir,
-                left: (w > 1).then_some(w as i32 - 1),
-                right: (w > 1).then_some(0),
-            },
+            BdPort::sized(dir, w),
         );
     };
 
@@ -1834,7 +1961,7 @@ fn emit_proc_sys_reset(comp: &BdComp, mod_name: &str) -> Result<(String, BTreeMa
         ("interconnect_aresetn", PortDir::Out, 1),
         ("peripheral_aresetn", PortDir::Out, 1),
     ] {
-        ports.insert(n.into(), BdPort { dir, left: (w > 1).then_some(w - 1), right: (w > 1).then_some(0) });
+        ports.insert(n.into(), BdPort::sized(dir, w));
     }
     let ext_act = if ext_hi { "ext_s2" } else { "~ext_s2" };
     let aux_act = if aux_hi { "aux_s2" } else { "~aux_s2" };
@@ -1879,30 +2006,23 @@ fn emit_axi_interconnect(
     let num_mi = (comp.param_u64("NUM_MI", 1) as usize).clamp(1, 16);
 
     let mut ports = BTreeMap::new();
-    ports.insert("ACLK".into(), BdPort { dir: PortDir::In, left: None, right: None });
-    ports.insert("ARESETN".into(), BdPort { dir: PortDir::In, left: None, right: None });
+    ports.insert("ACLK".into(), BdPort::sized(PortDir::In, 1));
+    ports.insert("ARESETN".into(), BdPort::sized(PortDir::In, 1));
     for i in 0..num_si {
-        ports.insert(format!("S{i:02}_ACLK"), BdPort { dir: PortDir::In, left: None, right: None });
-        ports.insert(format!("S{i:02}_ARESETN"), BdPort { dir: PortDir::In, left: None, right: None });
+        ports.insert(format!("S{i:02}_ACLK"), BdPort::sized(PortDir::In, 1));
+        ports.insert(format!("S{i:02}_ARESETN"), BdPort::sized(PortDir::In, 1));
     }
     for j in 0..num_mi {
-        ports.insert(format!("M{j:02}_ACLK"), BdPort { dir: PortDir::In, left: None, right: None });
-        ports.insert(format!("M{j:02}_ARESETN"), BdPort { dir: PortDir::In, left: None, right: None });
+        ports.insert(format!("M{j:02}_ACLK"), BdPort::sized(PortDir::In, 1));
+        ports.insert(format!("M{j:02}_ARESETN"), BdPort::sized(PortDir::In, 1));
     }
 
     let mut s_cfgs = Vec::with_capacity(num_si);
     for i in 0..num_si {
         let ifn = format!("S{i:02}_AXI");
-        let cfg = axi_cfg_for_endpoint(comp, &ifn);
+        let cfg = resolve_axi_port_cfg(parent, comp, &ifn);
         for (sig, w, m_out) in cfg.signals() {
-            ports.insert(
-                cfg.pin(sig),
-                BdPort {
-                    dir: if m_out { PortDir::In } else { PortDir::Out },
-                    left: (w > 1).then_some(w as i32 - 1),
-                    right: (w > 1).then_some(0),
-                },
-            );
+            ports.insert(cfg.pin(sig), BdPort::sized(if m_out { PortDir::In } else { PortDir::Out }, w));
         }
         s_cfgs.push(cfg);
     }
@@ -1910,16 +2030,9 @@ fn emit_axi_interconnect(
     let mut m_cfgs = Vec::with_capacity(num_mi);
     for j in 0..num_mi {
         let ifn = format!("M{j:02}_AXI");
-        let cfg = axi_cfg_for_endpoint(comp, &ifn);
+        let cfg = resolve_axi_port_cfg(parent, comp, &ifn);
         for (sig, w, m_out) in cfg.signals() {
-            ports.insert(
-                cfg.pin(sig),
-                BdPort {
-                    dir: if m_out { PortDir::Out } else { PortDir::In },
-                    left: (w > 1).then_some(w as i32 - 1),
-                    right: (w > 1).then_some(0),
-                },
-            );
+            ports.insert(cfg.pin(sig), BdPort::sized(if m_out { PortDir::Out } else { PortDir::In }, w));
         }
         m_cfgs.push(cfg);
     }
@@ -1954,38 +2067,138 @@ fn emit_axi_interconnect(
     let decls: Vec<String> = ports.iter().map(|(n, p)| p.decl(n)).collect();
     let mut sv = format!("module {mod_name} (\n  {}\n);\n", decls.join(",\n  "));
 
-    // For multi-SI designs, round-robin/fixed priority select active SI onto the crossbar bus;
-    // common 1-SI Zynq GP0->N slaves compiles cleanly without extra overhead.
-    let s0 = &s_cfgs[0];
-    let dw = s0.data_w.max(32);
-    let aw = s0.addr_w.max(32);
-    let idw = s0.id_w.max(1);
-    let _ = writeln!(sv, "  wire [{}:0] cb_awaddr = S00_AXI_awaddr;", aw - 1);
-    let _ = writeln!(sv, "  wire [{}:0] cb_araddr = S00_AXI_araddr;", aw - 1);
-    // Zero out unused SI slots (read/write stall safely if present).
-    for (si, sc) in s_cfgs.iter().enumerate().skip(1) {
-        let _ = writeln!(sv, "  assign {} = 1'b0;", sc.pin("awready"));
-        let _ = writeln!(sv, "  assign {} = 1'b0;", sc.pin("wready"));
-        let _ = writeln!(sv, "  assign {} = 1'b0;", sc.pin("bvalid"));
-        let _ = writeln!(sv, "  assign {} = 2'b00;", sc.pin("bresp"));
-        let _ = writeln!(sv, "  assign {} = 1'b0;", sc.pin("arready"));
-        let _ = writeln!(sv, "  assign {} = 1'b0;", sc.pin("rvalid"));
-        let _ = writeln!(sv, "  assign {} = {}'d0;", sc.pin("rdata"), sc.data_w);
-        let _ = writeln!(sv, "  assign {} = 2'b00;", sc.pin("rresp"));
-        if !sc.is_lite {
-            let _ = writeln!(sv, "  assign {} = 1'b0;", sc.pin("rlast"));
-            if sc.id_w > 0 {
-                let _ = writeln!(sv, "  assign {} = {}'d0;", sc.pin("bid"), sc.id_w);
-                let _ = writeln!(sv, "  assign {} = {}'d0;", sc.pin("rid"), sc.id_w);
-            }
+    let dw = s_cfgs.iter().chain(&m_cfgs).map(|c| c.data_w).max().unwrap_or(32).max(32);
+    let aw = s_cfgs.iter().map(|c| c.addr_w).max().unwrap_or(32).max(32);
+    let idw = s_cfgs.iter().map(|c| c.id_w).max().unwrap_or(0).max(1);
+    let lw = s_cfgs.iter().chain(&m_cfgs).map(|c| c.len_w).max().unwrap_or(8).max(4);
+    let pad_w = |expr: &str, from_w: u32, to_w: u32| -> String {
+        if from_w == to_w {
+            expr.to_string()
+        } else if from_w > to_w {
+            format!("{expr}[{}:0]", to_w - 1)
+        } else {
+            format!("{{{}'d0, {expr}}}", to_w - from_w)
         }
-        let _ = si;
-    }
+    };
 
-    // Write & Read address decode + slave response tracking registers (preserving AXI ID + RLAST).
+    // Round-robin multi-SI arbitration (independent write & read channels).
+    let _ = writeln!(sv, "  reg [1:0] wr_si = 2'd0, wr_rr = 2'd0, wr_gnt = 2'd0;");
+    let _ = writeln!(sv, "  reg [1:0] rd_si = 2'd0, rd_rr = 2'd0, rd_gnt = 2'd0;");
+    let _ = writeln!(sv, "  reg wr_gnt_v = 1'b0, rd_gnt_v = 1'b0;");
     let _ = writeln!(sv, "  reg [{}:0] wr_sel = 0, rd_sel = 0;", num_mi);
-    let _ = writeln!(sv, "  reg wr_act = 1'b0, rd_act = 1'b0, decerr_b = 1'b0, decerr_r = 1'b0;");
+    let _ = writeln!(sv, "  reg wr_act = 1'b0, rd_act = 1'b0, decerr_b = 1'b0, decerr_w_done = 1'b0, decerr_r = 1'b0;");
     let _ = writeln!(sv, "  reg [{}:0] wr_id = 0, rd_id = 0;", idw - 1);
+
+    let _ = writeln!(sv, "  always @* begin");
+    let _ = writeln!(sv, "    wr_gnt_v = 1'b0; wr_gnt = 2'd0;");
+    if num_si == 1 {
+        let _ = writeln!(sv, "    if ({}) begin wr_gnt_v = 1'b1; wr_gnt = 2'd0; end", s_cfgs[0].pin("awvalid"));
+    } else {
+        let _ = writeln!(sv, "    case (wr_rr)");
+        for r in 0..num_si {
+            let _ = write!(sv, "      2'd{r}: ");
+            for step in 0..num_si {
+                let idx = (r + step) % num_si;
+                if step > 0 {
+                    let _ = write!(sv, " else ");
+                }
+                let _ = write!(sv, "if ({}) begin wr_gnt_v = 1'b1; wr_gnt = 2'd{idx}; end", s_cfgs[idx].pin("awvalid"));
+            }
+            let _ = writeln!(sv);
+        }
+        let _ = writeln!(sv, "      default: ;");
+        let _ = writeln!(sv, "    endcase");
+    }
+    let _ = writeln!(sv, "    rd_gnt_v = 1'b0; rd_gnt = 2'd0;");
+    if num_si == 1 {
+        let _ = writeln!(sv, "    if ({}) begin rd_gnt_v = 1'b1; rd_gnt = 2'd0; end", s_cfgs[0].pin("arvalid"));
+    } else {
+        let _ = writeln!(sv, "    case (rd_rr)");
+        for r in 0..num_si {
+            let _ = write!(sv, "      2'd{r}: ");
+            for step in 0..num_si {
+                let idx = (r + step) % num_si;
+                if step > 0 {
+                    let _ = write!(sv, " else ");
+                }
+                let _ = write!(sv, "if ({}) begin rd_gnt_v = 1'b1; rd_gnt = 2'd{idx}; end", s_cfgs[idx].pin("arvalid"));
+            }
+            let _ = writeln!(sv);
+        }
+        let _ = writeln!(sv, "      default: ;");
+        let _ = writeln!(sv, "    endcase");
+    }
+    let _ = writeln!(sv, "  end");
+
+    let _ = writeln!(sv, "  wire [1:0] wr_cur_si = (wr_act | decerr_b) ? wr_si : wr_gnt;");
+    let _ = writeln!(sv, "  wire [1:0] rd_cur_si = (rd_act | decerr_r) ? rd_si : rd_gnt;");
+    let _ = writeln!(sv, "  reg cb_awvalid, cb_wvalid, cb_wlast, cb_bready, cb_arvalid, cb_rready;");
+    let _ = writeln!(sv, "  reg [{}:0] cb_awaddr, cb_araddr;", aw - 1);
+    let _ = writeln!(sv, "  reg [2:0] cb_awprot, cb_arprot, cb_awsize, cb_arsize;");
+    let _ = writeln!(sv, "  reg [1:0] cb_awburst, cb_arburst;");
+    let _ = writeln!(sv, "  reg [{}:0] cb_awlen, cb_arlen;", lw - 1);
+    let _ = writeln!(sv, "  reg [{}:0] cb_wdata; reg [{}:0] cb_wstrb;", dw - 1, (dw / 8) - 1);
+    let _ = writeln!(sv, "  reg [{}:0] cb_awid, cb_arid;", idw - 1);
+    let _ = writeln!(sv, "  always @* begin");
+    let _ = writeln!(sv, "    cb_awvalid = 1'b0; cb_awaddr = {aw}'d0; cb_awprot = 3'd0; cb_awlen = {lw}'d0; cb_awsize = 3'd2; cb_awburst = 2'b01; cb_awid = {idw}'d0;");
+    let _ = writeln!(sv, "    case (wr_gnt)");
+    for (i, sc) in s_cfgs.iter().enumerate() {
+        let awlen_e = if sc.is_lite { format!("{lw}'d0") } else { pad_w(&sc.pin("awlen"), sc.len_w, lw) };
+        let awsz_e = if sc.is_lite { "3'd2".into() } else { sc.pin("awsize") };
+        let awbu_e = if sc.is_lite { "2'b01".into() } else { sc.pin("awburst") };
+        let awid_e = if !sc.is_lite && sc.id_w > 0 { pad_w(&sc.pin("awid"), sc.id_w, idw) } else { format!("{idw}'d0") };
+        let _ = writeln!(
+            sv,
+            "      2'd{i}: begin cb_awvalid = {}; cb_awaddr = {}; cb_awprot = {}; cb_awlen = {awlen_e}; cb_awsize = {awsz_e}; cb_awburst = {awbu_e}; cb_awid = {awid_e}; end",
+            sc.pin("awvalid"),
+            pad_w(&sc.pin("awaddr"), sc.addr_w, aw),
+            sc.pin("awprot")
+        );
+    }
+    let _ = writeln!(sv, "      default: ;");
+    let _ = writeln!(sv, "    endcase");
+    let _ = writeln!(sv, "    cb_wvalid = 1'b0; cb_wdata = {dw}'d0; cb_wstrb = {}'d0; cb_wlast = 1'b1; cb_bready = 1'b0;", dw / 8);
+    let _ = writeln!(sv, "    case (wr_cur_si)");
+    for (i, sc) in s_cfgs.iter().enumerate() {
+        let wlast_e = if sc.is_lite { "1'b1".into() } else { sc.pin("wlast") };
+        let _ = writeln!(
+            sv,
+            "      2'd{i}: begin cb_wvalid = {}; cb_wdata = {}; cb_wstrb = {}; cb_wlast = {wlast_e}; cb_bready = {}; end",
+            sc.pin("wvalid"),
+            pad_w(&sc.pin("wdata"), sc.data_w, dw),
+            pad_w(&sc.pin("wstrb"), sc.data_w / 8, dw / 8),
+            sc.pin("bready")
+        );
+    }
+    let _ = writeln!(sv, "      default: ;");
+    let _ = writeln!(sv, "    endcase");
+    let _ = writeln!(sv, "    cb_arvalid = 1'b0; cb_araddr = {aw}'d0; cb_arprot = 3'd0; cb_arlen = {lw}'d0; cb_arsize = 3'd2; cb_arburst = 2'b01; cb_arid = {idw}'d0;");
+    let _ = writeln!(sv, "    case (rd_gnt)");
+    for (i, sc) in s_cfgs.iter().enumerate() {
+        let arlen_e = if sc.is_lite { format!("{lw}'d0") } else { pad_w(&sc.pin("arlen"), sc.len_w, lw) };
+        let arsz_e = if sc.is_lite { "3'd2".into() } else { sc.pin("arsize") };
+        let arbu_e = if sc.is_lite { "2'b01".into() } else { sc.pin("arburst") };
+        let arid_e = if !sc.is_lite && sc.id_w > 0 { pad_w(&sc.pin("arid"), sc.id_w, idw) } else { format!("{idw}'d0") };
+        let _ = writeln!(
+            sv,
+            "      2'd{i}: begin cb_arvalid = {}; cb_araddr = {}; cb_arprot = {}; cb_arlen = {arlen_e}; cb_arsize = {arsz_e}; cb_arburst = {arbu_e}; cb_arid = {arid_e}; end",
+            sc.pin("arvalid"),
+            pad_w(&sc.pin("araddr"), sc.addr_w, aw),
+            sc.pin("arprot")
+        );
+    }
+    let _ = writeln!(sv, "      default: ;");
+    let _ = writeln!(sv, "    endcase");
+    let _ = writeln!(sv, "    cb_rready = 1'b0;");
+    let _ = writeln!(sv, "    case (rd_cur_si)");
+    for (i, sc) in s_cfgs.iter().enumerate() {
+        let _ = writeln!(sv, "      2'd{i}: cb_rready = {};", sc.pin("rready"));
+    }
+    let _ = writeln!(sv, "      default: ;");
+    let _ = writeln!(sv, "    endcase");
+    let _ = writeln!(sv, "  end");
+
+    // Address decode + active windows.
     let mut wr_match_terms = Vec::new();
     let mut rd_match_terms = Vec::new();
     for (j, (base, mask)) in windows.iter().enumerate() {
@@ -2007,75 +2220,49 @@ fn emit_axi_interconnect(
     let _ = writeln!(sv, "  wire wr_any_hit = {};", wr_match_terms.join(" | "));
     let _ = writeln!(sv, "  wire rd_any_hit = {};", rd_match_terms.join(" | "));
 
-    // Forward master requests to decoded MI slave.
+    // Forward crossbar requests to decoded MI slave.
     for (j, mc) in m_cfgs.iter().enumerate() {
-        let w_en = format!("(wr_hit_{j} & ~wr_act)");
+        let w_en = format!("(wr_hit_{j} & ~wr_act & ~decerr_b & wr_gnt_v)");
         let d_en = format!("(wr_act && wr_sel == {j})");
-        let r_en = format!("(rd_hit_{j} & ~rd_act)");
-        let _ = writeln!(sv, "  assign {} = {} & {w_en};", mc.pin("awvalid"), s0.pin("awvalid"));
-        let _ = writeln!(
-            sv,
-            "  assign {} = {}[{}:0];",
-            mc.pin("awaddr"),
-            s0.pin("awaddr"),
-            mc.addr_w.min(aw) - 1
-        );
-        let _ = writeln!(sv, "  assign {} = {};", mc.pin("awprot"), s0.pin("awprot"));
-        let _ = writeln!(sv, "  assign {} = {} & ({w_en} | {d_en});", mc.pin("wvalid"), s0.pin("wvalid"));
-        if mc.data_w <= dw {
-            let _ = writeln!(sv, "  assign {} = {}[{}:0];", mc.pin("wdata"), s0.pin("wdata"), mc.data_w - 1);
-            let _ = writeln!(sv, "  assign {} = {}[{}:0];", mc.pin("wstrb"), s0.pin("wstrb"), (mc.data_w / 8) - 1);
-        } else {
-            let _ = writeln!(sv, "  assign {} = {{{{{}'d0}}, {}}};", mc.pin("wdata"), mc.data_w - dw, s0.pin("wdata"));
-            let _ = writeln!(sv, "  assign {} = {{{{{}'d0}}, {}}};", mc.pin("wstrb"), (mc.data_w - dw) / 8, s0.pin("wstrb"));
-        }
-        let _ = writeln!(sv, "  assign {} = {} & {d_en};", mc.pin("bready"), s0.pin("bready"));
-        let _ = writeln!(sv, "  assign {} = {} & {r_en};", mc.pin("arvalid"), s0.pin("arvalid"));
-        let _ = writeln!(
-            sv,
-            "  assign {} = {}[{}:0];",
-            mc.pin("araddr"),
-            s0.pin("araddr"),
-            mc.addr_w.min(aw) - 1
-        );
-        let _ = writeln!(sv, "  assign {} = {};", mc.pin("arprot"), s0.pin("arprot"));
-        let _ = writeln!(sv, "  assign {} = {} & (rd_act && rd_sel == {j});", mc.pin("rready"), s0.pin("rready"));
+        let r_en = format!("(rd_hit_{j} & ~rd_act & ~decerr_r & rd_gnt_v)");
+        let _ = writeln!(sv, "  assign {} = cb_awvalid & {w_en};", mc.pin("awvalid"));
+        let _ = writeln!(sv, "  assign {} = {};", mc.pin("awaddr"), pad_w("cb_awaddr", aw, mc.addr_w));
+        let _ = writeln!(sv, "  assign {} = cb_awprot;", mc.pin("awprot"));
+        let _ = writeln!(sv, "  assign {} = cb_wvalid & (({w_en} & cb_awvalid) | {d_en});", mc.pin("wvalid"));
+        let _ = writeln!(sv, "  assign {} = {};", mc.pin("wdata"), pad_w("cb_wdata", dw, mc.data_w));
+        let _ = writeln!(sv, "  assign {} = {};", mc.pin("wstrb"), pad_w("cb_wstrb", dw / 8, mc.data_w / 8));
+        let _ = writeln!(sv, "  assign {} = cb_bready & {d_en};", mc.pin("bready"));
+        let _ = writeln!(sv, "  assign {} = cb_arvalid & {r_en};", mc.pin("arvalid"));
+        let _ = writeln!(sv, "  assign {} = {};", mc.pin("araddr"), pad_w("cb_araddr", aw, mc.addr_w));
+        let _ = writeln!(sv, "  assign {} = cb_arprot;", mc.pin("arprot"));
+        let _ = writeln!(sv, "  assign {} = cb_rready & (rd_act && rd_sel == {j});", mc.pin("rready"));
         if !mc.is_lite {
-            let fmt_len = |pin: &str| {
-                if s0.is_lite {
-                    format!("{}'d0", mc.len_w)
-                } else if mc.len_w == s0.len_w {
-                    s0.pin(pin)
-                } else if mc.len_w < s0.len_w {
-                    format!("{}[{}:0]", s0.pin(pin), mc.len_w - 1)
-                } else {
-                    format!("{{{}'d0, {}}}", mc.len_w - s0.len_w, s0.pin(pin))
-                }
-            };
-            let _ = writeln!(sv, "  assign {} = {};", mc.pin("awlen"), fmt_len("awlen"));
-            let _ = writeln!(sv, "  assign {} = {};", mc.pin("awsize"), if s0.is_lite { "3'd2".into() } else { s0.pin("awsize") });
-            let _ = writeln!(sv, "  assign {} = {};", mc.pin("awburst"), if s0.is_lite { "2'b01".into() } else { s0.pin("awburst") });
+            let _ = writeln!(sv, "  assign {} = {};", mc.pin("awlen"), pad_w("cb_awlen", lw, mc.len_w));
+            let _ = writeln!(sv, "  assign {} = cb_awsize;", mc.pin("awsize"));
+            let _ = writeln!(sv, "  assign {} = cb_awburst;", mc.pin("awburst"));
             let _ = writeln!(sv, "  assign {} = 0;", mc.pin("awlock"));
             let _ = writeln!(sv, "  assign {} = 4'b0011;", mc.pin("awcache"));
             let _ = writeln!(sv, "  assign {} = 4'd0;", mc.pin("awqos"));
-            let _ = writeln!(sv, "  assign {} = {};", mc.pin("wlast"), if s0.is_lite { "1'b1".into() } else { s0.pin("wlast") });
-            let _ = writeln!(sv, "  assign {} = {};", mc.pin("arlen"), fmt_len("arlen"));
-            let _ = writeln!(sv, "  assign {} = {};", mc.pin("arsize"), if s0.is_lite { "3'd2".into() } else { s0.pin("arsize") });
-            let _ = writeln!(sv, "  assign {} = {};", mc.pin("arburst"), if s0.is_lite { "2'b01".into() } else { s0.pin("arburst") });
+            let _ = writeln!(sv, "  assign {} = cb_wlast;", mc.pin("wlast"));
+            let _ = writeln!(sv, "  assign {} = {};", mc.pin("arlen"), pad_w("cb_arlen", lw, mc.len_w));
+            let _ = writeln!(sv, "  assign {} = cb_arsize;", mc.pin("arsize"));
+            let _ = writeln!(sv, "  assign {} = cb_arburst;", mc.pin("arburst"));
             let _ = writeln!(sv, "  assign {} = 0;", mc.pin("arlock"));
             let _ = writeln!(sv, "  assign {} = 4'b0011;", mc.pin("arcache"));
             let _ = writeln!(sv, "  assign {} = 4'd0;", mc.pin("arqos"));
             if mc.id_w > 0 {
-                let _ = writeln!(sv, "  assign {} = 0;", mc.pin("awid"));
-                let _ = writeln!(sv, "  assign {} = 0;", mc.pin("arid"));
+                let awid_fwd = pad_w("cb_awid", idw, mc.id_w);
+                let arid_fwd = pad_w("cb_arid", idw, mc.id_w);
+                let _ = writeln!(sv, "  assign {} = {awid_fwd};", mc.pin("awid"));
+                let _ = writeln!(sv, "  assign {} = {arid_fwd};", mc.pin("arid"));
                 if mc.is_axi3 {
-                    let _ = writeln!(sv, "  assign {} = 0;", mc.pin("wid"));
+                    let _ = writeln!(sv, "  assign {} = {};", mc.pin("wid"), pad_w("wr_id", idw, mc.id_w));
                 }
             }
         }
     }
 
-    // Combinational response mux back to S00_AXI + DECERR when unmapped.
+    // Combinational response mux back to active SI + DECERR when unmapped.
     let mut awr_cases = Vec::new();
     let mut wrdy_cases = Vec::new();
     let mut bv_cases = Vec::new();
@@ -2092,7 +2279,7 @@ fn emit_axi_interconnect(
         bresp_cases.push(format!("    {j}: bresp_m = {};", mc.pin("bresp")));
         arr_cases.push(format!("    {j}: arr_m = {};", mc.pin("arready")));
         rv_cases.push(format!("    {j}: rv_m = {};", mc.pin("rvalid")));
-        rdata_cases.push(format!("    {j}: rdata_m = {}[{}:0];", mc.pin("rdata"), dw.min(mc.data_w) - 1));
+        rdata_cases.push(format!("    {j}: rdata_m = {};", pad_w(&mc.pin("rdata"), mc.data_w, dw)));
         rresp_cases.push(format!("    {j}: rresp_m = {};", mc.pin("rresp")));
         rlast_cases.push(format!("    {j}: rlast_m = {};", if mc.is_lite { "1'b1".into() } else { mc.pin("rlast") }));
     }
@@ -2108,7 +2295,7 @@ fn emit_axi_interconnect(
     }
     let _ = writeln!(sv, "    awr_m = ~wr_any_hit; wr_m = 1'b0; bv_m = 1'b0; bresp_m = 2'b11;");
     let _ = writeln!(sv, "    case (wr_act ? wr_sel : wr_next)\n{}\n    endcase", awr_cases.join("\n"));
-    let _ = writeln!(sv, "    case (wr_sel)\n{}\n    endcase", wrdy_cases.join("\n"));
+    let _ = writeln!(sv, "    case (wr_act ? wr_sel : wr_next)\n{}\n    endcase", wrdy_cases.join("\n"));
     let _ = writeln!(sv, "    case (wr_sel)\n{}\n    endcase", bv_cases.join("\n"));
     let _ = writeln!(sv, "    case (wr_sel)\n{}\n    endcase", bresp_cases.join("\n"));
     let _ = writeln!(sv, "    arr_m = ~rd_any_hit; rv_m = 1'b0; rdata_m = 0; rresp_m = 2'b11; rlast_m = 1'b1;");
@@ -2119,41 +2306,58 @@ fn emit_axi_interconnect(
     let _ = writeln!(sv, "    case (rd_sel)\n{}\n    endcase", rlast_cases.join("\n"));
     let _ = writeln!(sv, "  end");
 
-    let _ = writeln!(sv, "  assign {} = ~wr_act & awr_m;", s0.pin("awready"));
-    let _ = writeln!(sv, "  assign {} = wr_act ? (decerr_b ? 1'b1 : wr_m) : (wr_any_hit & {} & wr_m);", s0.pin("wready"), s0.pin("awvalid"));
-    let _ = writeln!(sv, "  assign {} = decerr_b ? 1'b1 : (wr_act & bv_m);", s0.pin("bvalid"));
-    let _ = writeln!(sv, "  assign {} = decerr_b ? 2'b11 : bresp_m;", s0.pin("bresp"));
-    let _ = writeln!(sv, "  assign {} = ~rd_act & arr_m;", s0.pin("arready"));
-    let _ = writeln!(sv, "  assign {} = decerr_r ? 1'b1 : (rd_act & rv_m);", s0.pin("rvalid"));
-    let _ = writeln!(sv, "  assign {} = rdata_m;", s0.pin("rdata"));
-    let _ = writeln!(sv, "  assign {} = decerr_r ? 2'b11 : rresp_m;", s0.pin("rresp"));
-    if !s0.is_lite {
-        let _ = writeln!(sv, "  assign {} = decerr_r ? 1'b1 : rlast_m;", s0.pin("rlast"));
-        if s0.id_w > 0 {
-            let _ = writeln!(sv, "  assign {} = wr_id;", s0.pin("bid"));
-            let _ = writeln!(sv, "  assign {} = rd_id;", s0.pin("rid"));
+    let _ = writeln!(sv, "  wire cb_awready = ~wr_act & ~decerr_b & wr_gnt_v & awr_m;");
+    let _ = writeln!(sv, "  wire cb_wready = decerr_b ? ~decerr_w_done : (wr_act ? wr_m : (wr_gnt_v & wr_any_hit & cb_awvalid & wr_m));");
+    let _ = writeln!(sv, "  wire cb_bvalid = decerr_b ? decerr_w_done : (wr_act & bv_m);");
+    let _ = writeln!(sv, "  wire [1:0] cb_bresp = decerr_b ? 2'b11 : bresp_m;");
+    let _ = writeln!(sv, "  wire cb_arready = ~rd_act & ~decerr_r & rd_gnt_v & arr_m;");
+    let _ = writeln!(sv, "  wire cb_rvalid = decerr_r ? 1'b1 : (rd_act & rv_m);");
+    let _ = writeln!(sv, "  wire [1:0] cb_rresp = decerr_r ? 2'b11 : rresp_m;");
+    let _ = writeln!(sv, "  wire cb_rlast = decerr_r ? 1'b1 : rlast_m;");
+
+    for (i, sc) in s_cfgs.iter().enumerate() {
+        let _ = writeln!(sv, "  assign {} = cb_awready & (wr_gnt == 2'd{i});", sc.pin("awready"));
+        let _ = writeln!(sv, "  assign {} = cb_wready & (wr_cur_si == 2'd{i});", sc.pin("wready"));
+        let _ = writeln!(sv, "  assign {} = cb_bvalid & ((wr_act | decerr_b) && wr_si == 2'd{i});", sc.pin("bvalid"));
+        let _ = writeln!(sv, "  assign {} = cb_bresp;", sc.pin("bresp"));
+        let _ = writeln!(sv, "  assign {} = cb_arready & (rd_gnt == 2'd{i});", sc.pin("arready"));
+        let _ = writeln!(sv, "  assign {} = cb_rvalid & ((rd_act | decerr_r) && rd_si == 2'd{i});", sc.pin("rvalid"));
+        let _ = writeln!(sv, "  assign {} = {};", sc.pin("rdata"), pad_w("rdata_m", dw, sc.data_w));
+        let _ = writeln!(sv, "  assign {} = cb_rresp;", sc.pin("rresp"));
+        if !sc.is_lite {
+            let _ = writeln!(sv, "  assign {} = cb_rlast;", sc.pin("rlast"));
+            if sc.id_w > 0 {
+                let _ = writeln!(sv, "  assign {} = {};", sc.pin("bid"), pad_w("wr_id", idw, sc.id_w));
+                let _ = writeln!(sv, "  assign {} = {};", sc.pin("rid"), pad_w("rd_id", idw, sc.id_w));
+            }
         }
     }
 
+    let next_rr_fn = |var: &str| {
+        if num_si <= 1 {
+            "2'd0".to_string()
+        } else {
+            format!("({var} == 2'd{}) ? 2'd0 : ({var} + 2'd1)", num_si - 1)
+        }
+    };
+    let wr_rr_next = next_rr_fn("wr_si");
+    let rd_rr_next = next_rr_fn("rd_si");
     let _ = writeln!(sv, "  always @(posedge ACLK) begin");
-    let _ = writeln!(sv, "    if (!ARESETN) begin wr_act <= 1'b0; rd_act <= 1'b0; decerr_b <= 1'b0; decerr_r <= 1'b0; wr_sel <= 0; rd_sel <= 0; wr_id <= 0; rd_id <= 0; end");
+    let _ = writeln!(sv, "    if (!ARESETN) begin wr_act <= 1'b0; rd_act <= 1'b0; decerr_b <= 1'b0; decerr_w_done <= 1'b0; decerr_r <= 1'b0; wr_sel <= 0; rd_sel <= 0; wr_id <= 0; rd_id <= 0; wr_si <= 2'd0; rd_si <= 2'd0; wr_rr <= 2'd0; rd_rr <= 2'd0; end");
     let _ = writeln!(sv, "    else begin");
-    let _ = writeln!(sv, "      if (~wr_act && {} && {}) begin", s0.pin("awvalid"), s0.pin("awready"));
-    if !s0.is_lite && s0.id_w > 0 {
-        let _ = writeln!(sv, "        wr_id <= {};", s0.pin("awid"));
-    }
-    let _ = writeln!(sv, "        if (wr_any_hit) begin wr_act <= 1'b1; wr_sel <= wr_next; end else decerr_b <= 1'b1;");
+    let _ = writeln!(sv, "      if (~wr_act && ~decerr_b && cb_awvalid && cb_awready) begin");
+    let _ = writeln!(sv, "        wr_si <= wr_gnt; wr_id <= cb_awid;");
+    let _ = writeln!(sv, "        if (wr_any_hit) begin wr_act <= 1'b1; wr_sel <= wr_next; end else begin decerr_b <= 1'b1; decerr_w_done <= 1'b0; end");
     let _ = writeln!(sv, "      end");
-    let _ = writeln!(sv, "      if (decerr_b && {}) decerr_b <= 1'b0;", s0.pin("bready"));
-    let _ = writeln!(sv, "      if (wr_act && {} && {}) wr_act <= 1'b0;", s0.pin("bvalid"), s0.pin("bready"));
-    let _ = writeln!(sv, "      if (~rd_act && {} && {}) begin", s0.pin("arvalid"), s0.pin("arready"));
-    if !s0.is_lite && s0.id_w > 0 {
-        let _ = writeln!(sv, "        rd_id <= {};", s0.pin("arid"));
-    }
+    let _ = writeln!(sv, "      if (decerr_b && ~decerr_w_done && cb_wvalid && cb_wready && cb_wlast) decerr_w_done <= 1'b1;");
+    let _ = writeln!(sv, "      if (decerr_b && decerr_w_done && cb_bready) begin decerr_b <= 1'b0; decerr_w_done <= 1'b0; wr_rr <= {wr_rr_next}; end");
+    let _ = writeln!(sv, "      if (wr_act && bv_m && cb_bready) begin wr_act <= 1'b0; wr_rr <= {wr_rr_next}; end");
+    let _ = writeln!(sv, "      if (~rd_act && ~decerr_r && cb_arvalid && cb_arready) begin");
+    let _ = writeln!(sv, "        rd_si <= rd_gnt; rd_id <= cb_arid;");
     let _ = writeln!(sv, "        if (rd_any_hit) begin rd_act <= 1'b1; rd_sel <= rd_next; end else decerr_r <= 1'b1;");
     let _ = writeln!(sv, "      end");
-    let _ = writeln!(sv, "      if (decerr_r && {}) decerr_r <= 1'b0;", s0.pin("rready"));
-    let _ = writeln!(sv, "      if (rd_act && {} && {} && {}) rd_act <= 1'b0;", s0.pin("rvalid"), s0.pin("rready"), if s0.is_lite { "1'b1".into() } else { s0.pin("rlast") });
+    let _ = writeln!(sv, "      if (decerr_r && cb_rready) begin decerr_r <= 1'b0; rd_rr <= {rd_rr_next}; end");
+    let _ = writeln!(sv, "      if (rd_act && rv_m && cb_rready && rlast_m) begin rd_act <= 1'b0; rd_rr <= {rd_rr_next}; end");
     let _ = writeln!(sv, "    end");
     let _ = writeln!(sv, "  end\nendmodule\n");
     Ok((sv, ports, String::new()))
@@ -2183,7 +2387,7 @@ fn add_axil_ports(ports: &mut BTreeMap<String, BdPort>, pfx: &str, aw: u32, dw: 
         (format!("{pfx}_rdata"), PortDir::Out, dw),
         (format!("{pfx}_rresp"), PortDir::Out, 2),
     ] {
-        ports.insert(n, BdPort { dir, left: (w > 1).then_some(w as i32 - 1), right: (w > 1).then_some(0) });
+        ports.insert(n, BdPort::sized(dir, w));
     }
 }
 
@@ -2196,24 +2400,16 @@ fn emit_axi_gpio(comp: &BdComp, mod_name: &str) -> Result<(String, BTreeMap<Stri
     let all_in2 = comp.param_bool("C_ALL_INPUTS_2", false);
     let mut ports = BTreeMap::new();
     add_axil_ports(&mut ports, "s_axi", 9, 32);
-    for (n, dir, w) in [
-        ("gpio_io_i", PortDir::In, w1),
-        ("gpio_io_o", PortDir::Out, w1),
-        ("gpio_io_t", PortDir::Out, w1),
-    ] {
-        ports.insert(n.into(), BdPort { dir, left: (w > 1).then_some(w as i32 - 1), right: (w > 1).then_some(0) });
-    }
+    ports.insert("gpio_io_i".into(), BdPort::sized(PortDir::In, w1));
+    ports.insert("gpio_io_o".into(), BdPort::sized(PortDir::Out, w1));
+    ports.insert("gpio_io_t".into(), BdPort::sized(PortDir::Out, w1));
     if dual {
-        for (n, dir, w) in [
-            ("gpio2_io_i", PortDir::In, w2),
-            ("gpio2_io_o", PortDir::Out, w2),
-            ("gpio2_io_t", PortDir::Out, w2),
-        ] {
-            ports.insert(n.into(), BdPort { dir, left: (w > 1).then_some(w as i32 - 1), right: (w > 1).then_some(0) });
-        }
+        ports.insert("gpio2_io_i".into(), BdPort::sized(PortDir::In, w2));
+        ports.insert("gpio2_io_o".into(), BdPort::sized(PortDir::Out, w2));
+        ports.insert("gpio2_io_t".into(), BdPort::sized(PortDir::Out, w2));
     }
     if irq {
-        ports.insert("ip2intc_irpt".into(), BdPort { dir: PortDir::Out, left: None, right: None });
+        ports.insert("ip2intc_irpt".into(), BdPort::sized(PortDir::Out, 1));
     }
     let decls: Vec<String> = ports.iter().map(|(n, p)| p.decl(n)).collect();
     let mut sv = format!("module {mod_name} (\n  {}\n);\n", decls.join(",\n  "));
@@ -2224,8 +2420,8 @@ fn emit_axi_gpio(comp: &BdComp, mod_name: &str) -> Result<(String, BTreeMap<Stri
         let _ = writeln!(sv, "  reg [{}:0] r_data2 = 0, r_tri2 = {w2}'h{:x};", w2 - 1, tri2_def);
     }
     let _ = writeln!(sv, "  reg [1:0] ier = 0, isr = 0; reg gier = 0;");
-    let _ = writeln!(sv, "  reg awr = 0, wr = 0, bv = 0, arr = 0, rv = 0; reg [8:0] aw_a = 0; reg [31:0] rd_d = 0;");
-    let _ = writeln!(sv, "  assign s_axi_awready = awr; assign s_axi_wready = wr; assign s_axi_bvalid = bv; assign s_axi_bresp = 2'b00;");
+    let _ = writeln!(sv, "  reg aw_seen = 0, w_seen = 0, bv = 0, arr = 0, rv = 0; reg [8:0] aw_a = 0; reg [31:0] w_d = 0, rd_d = 0;");
+    let _ = writeln!(sv, "  assign s_axi_awready = ~aw_seen & ~bv; assign s_axi_wready = ~w_seen & ~bv; assign s_axi_bvalid = bv; assign s_axi_bresp = 2'b00;");
     let _ = writeln!(sv, "  assign s_axi_arready = arr; assign s_axi_rvalid = rv; assign s_axi_rdata = rd_d; assign s_axi_rresp = 2'b00;");
     let _ = writeln!(sv, "  assign gpio_io_o = r_data1; assign gpio_io_t = r_tri1;");
     if dual {
@@ -2237,25 +2433,26 @@ fn emit_axi_gpio(comp: &BdComp, mod_name: &str) -> Result<(String, BTreeMap<Stri
     let _ = writeln!(sv, "  reg [{}:0] prev_in1 = 0;", w1 - 1);
     let _ = writeln!(sv, "  always @(posedge s_axi_aclk) begin");
     let _ = writeln!(sv, "    if (!s_axi_aresetn) begin");
-    let _ = writeln!(sv, "      awr <= 0; wr <= 0; bv <= 0; arr <= 0; rv <= 0; r_data1 <= 0; r_tri1 <= {w1}'h{tri1_def:x}; ier <= 0; isr <= 0; gier <= 0; rd_d <= 0; prev_in1 <= 0;");
+    let _ = writeln!(sv, "      aw_seen <= 0; w_seen <= 0; bv <= 0; arr <= 0; rv <= 0; aw_a <= 0; w_d <= 0; r_data1 <= 0; r_tri1 <= {w1}'h{tri1_def:x}; ier <= 0; isr <= 0; gier <= 0; rd_d <= 0; prev_in1 <= 0;");
     if dual {
         let _ = writeln!(sv, "      r_data2 <= 0; r_tri2 <= {w2}'h{tri2_def:x};");
     }
     let _ = writeln!(sv, "    end else begin");
     let _ = writeln!(sv, "      prev_in1 <= gpio_io_i; if (gpio_io_i != prev_in1) isr[0] <= 1'b1;");
-    let _ = writeln!(sv, "      if (~awr && s_axi_awvalid && s_axi_wvalid && ~bv) begin awr <= 1; wr <= 1; aw_a <= s_axi_awaddr; end else begin awr <= 0; wr <= 0; end");
-    let _ = writeln!(sv, "      if (awr && wr) begin");
-    let _ = writeln!(sv, "        bv <= 1'b1;");
+    let _ = writeln!(sv, "      if (s_axi_awvalid && s_axi_awready) begin aw_seen <= 1'b1; aw_a <= s_axi_awaddr; end");
+    let _ = writeln!(sv, "      if (s_axi_wvalid && s_axi_wready) begin w_seen <= 1'b1; w_d <= s_axi_wdata; end");
+    let _ = writeln!(sv, "      if (aw_seen && w_seen && ~bv) begin");
+    let _ = writeln!(sv, "        aw_seen <= 1'b0; w_seen <= 1'b0; bv <= 1'b1;");
     let _ = writeln!(sv, "        case (aw_a[8:2])");
-    let _ = writeln!(sv, "          7'h00: r_data1 <= s_axi_wdata[{}:0];", w1 - 1);
-    let _ = writeln!(sv, "          7'h01: r_tri1 <= s_axi_wdata[{}:0];", w1 - 1);
+    let _ = writeln!(sv, "          7'h00: r_data1 <= w_d[{}:0];", w1 - 1);
+    let _ = writeln!(sv, "          7'h01: r_tri1 <= w_d[{}:0];", w1 - 1);
     if dual {
-        let _ = writeln!(sv, "          7'h02: r_data2 <= s_axi_wdata[{}:0];", w2 - 1);
-        let _ = writeln!(sv, "          7'h03: r_tri2 <= s_axi_wdata[{}:0];", w2 - 1);
+        let _ = writeln!(sv, "          7'h02: r_data2 <= w_d[{}:0];", w2 - 1);
+        let _ = writeln!(sv, "          7'h03: r_tri2 <= w_d[{}:0];", w2 - 1);
     }
-    let _ = writeln!(sv, "          7'h47: gier <= s_axi_wdata[31];");
-    let _ = writeln!(sv, "          7'h48: isr <= isr ^ s_axi_wdata[1:0];");
-    let _ = writeln!(sv, "          7'h4A: ier <= s_axi_wdata[1:0];");
+    let _ = writeln!(sv, "          7'h47: gier <= w_d[31];");
+    let _ = writeln!(sv, "          7'h48: isr <= isr ^ w_d[1:0];");
+    let _ = writeln!(sv, "          7'h4A: ier <= w_d[1:0];");
     let _ = writeln!(sv, "          default: ;");
     let _ = writeln!(sv, "        endcase");
     let _ = writeln!(sv, "      end else if (bv && s_axi_bready) bv <= 1'b0;");
@@ -2287,23 +2484,23 @@ fn emit_axi_uartlite(comp: &BdComp, mod_name: &str) -> Result<(String, BTreeMap<
     let div = (clk_hz / (baud * 16)).max(1);
     let mut ports = BTreeMap::new();
     add_axil_ports(&mut ports, "s_axi", 4, 32);
-    ports.insert("rx".into(), BdPort { dir: PortDir::In, left: None, right: None });
-    ports.insert("tx".into(), BdPort { dir: PortDir::Out, left: None, right: None });
-    ports.insert("interrupt".into(), BdPort { dir: PortDir::Out, left: None, right: None });
+    ports.insert("rx".into(), BdPort::sized(PortDir::In, 1));
+    ports.insert("tx".into(), BdPort::sized(PortDir::Out, 1));
+    ports.insert("interrupt".into(), BdPort::sized(PortDir::Out, 1));
     let decls: Vec<String> = ports.iter().map(|(n, p)| p.decl(n)).collect();
     let sv = format!(
         "module {mod_name} (\n  {}\n);\n\
-         \x20 reg awr = 0, wr = 0, bv = 0, arr = 0, rv = 0; reg [3:0] aw_a = 0; reg [31:0] rd_d = 0;\n\
+         \x20 reg aw_seen = 0, w_seen = 0, bv = 0, arr = 0, rv = 0; reg [3:0] aw_a = 0; reg [31:0] w_d = 0, rd_d = 0;\n\
          \x20 reg [7:0] tx_fifo [0:15]; reg [7:0] rx_fifo [0:15];\n\
          \x20 reg [4:0] tx_cnt = 0, rx_cnt = 0; reg [3:0] tx_wp = 0, tx_rp = 0, rx_wp = 0, rx_rp = 0;\n\
          \x20 reg en_irq = 0; reg [15:0] baud_cnt = 0; reg [3:0] tx_bit = 0; reg [9:0] tx_sh = 10'h3FF; reg tx_busy = 0;\n\
-         \x20 assign s_axi_awready = awr; assign s_axi_wready = wr; assign s_axi_bvalid = bv; assign s_axi_bresp = 2'b00;\n\
+         \x20 assign s_axi_awready = ~aw_seen & ~bv; assign s_axi_wready = ~w_seen & ~bv; assign s_axi_bvalid = bv; assign s_axi_bresp = 2'b00;\n\
          \x20 assign s_axi_arready = arr; assign s_axi_rvalid = rv; assign s_axi_rdata = rd_d; assign s_axi_rresp = 2'b00;\n\
          \x20 assign tx = tx_sh[0]; assign interrupt = en_irq & ((rx_cnt != 0) | (tx_cnt == 0));\n\
          \x20 wire tx_full = tx_cnt == 5'd16, tx_empty = tx_cnt == 0, rx_full = rx_cnt == 5'd16, rx_valid = rx_cnt != 0;\n\
          \x20 always @(posedge s_axi_aclk) begin\n\
          \x20   if (!s_axi_aresetn) begin\n\
-         \x20     awr <= 0; wr <= 0; bv <= 0; arr <= 0; rv <= 0; tx_cnt <= 0; rx_cnt <= 0; tx_wp <= 0; tx_rp <= 0; rx_wp <= 0; rx_rp <= 0;\n\
+         \x20     aw_seen <= 0; w_seen <= 0; bv <= 0; arr <= 0; rv <= 0; aw_a <= 0; w_d <= 0; tx_cnt <= 0; rx_cnt <= 0; tx_wp <= 0; tx_rp <= 0; rx_wp <= 0; rx_rp <= 0;\n\
          \x20     en_irq <= 0; baud_cnt <= 0; tx_bit <= 0; tx_sh <= 10'h3FF; tx_busy <= 0; rd_d <= 0;\n\
          \x20   end else begin\n\
          \x20     if (~tx_busy && !tx_empty) begin tx_busy <= 1'b1; tx_sh <= {{1'b1, tx_fifo[tx_rp], 1'b0}}; tx_rp <= tx_rp + 1; tx_cnt <= tx_cnt - 1; tx_bit <= 4'd9; baud_cnt <= 0; end\n\
@@ -2311,14 +2508,15 @@ fn emit_axi_uartlite(comp: &BdComp, mod_name: &str) -> Result<(String, BTreeMap<
          \x20       if (baud_cnt >= {div_m1}) begin baud_cnt <= 0; tx_sh <= {{1'b1, tx_sh[9:1]}}; if (tx_bit == 0) tx_busy <= 0; else tx_bit <= tx_bit - 1; end\n\
          \x20       else baud_cnt <= baud_cnt + 1;\n\
          \x20     end\n\
-         \x20     if (~awr && s_axi_awvalid && s_axi_wvalid && ~bv) begin awr <= 1; wr <= 1; aw_a <= s_axi_awaddr; end else begin awr <= 0; wr <= 0; end\n\
-         \x20     if (awr && wr) begin\n\
-         \x20       bv <= 1'b1;\n\
-         \x20       if (aw_a[3:2] == 2'd1 && !tx_full) begin tx_fifo[tx_wp] <= s_axi_wdata[7:0]; tx_wp <= tx_wp + 1; tx_cnt <= tx_cnt + 1; end\n\
+         \x20     if (s_axi_awvalid && s_axi_awready) begin aw_seen <= 1'b1; aw_a <= s_axi_awaddr; end\n\
+         \x20     if (s_axi_wvalid && s_axi_wready) begin w_seen <= 1'b1; w_d <= s_axi_wdata; end\n\
+         \x20     if (aw_seen && w_seen && ~bv) begin\n\
+         \x20       aw_seen <= 1'b0; w_seen <= 1'b0; bv <= 1'b1;\n\
+         \x20       if (aw_a[3:2] == 2'd1 && !tx_full) begin tx_fifo[tx_wp] <= w_d[7:0]; tx_wp <= tx_wp + 1; tx_cnt <= tx_cnt + 1; end\n\
          \x20       else if (aw_a[3:2] == 2'd3) begin\n\
-         \x20         en_irq <= s_axi_wdata[4];\n\
-         \x20         if (s_axi_wdata[0]) begin tx_cnt <= 0; tx_wp <= 0; tx_rp <= 0; end\n\
-         \x20         if (s_axi_wdata[1]) begin rx_cnt <= 0; rx_wp <= 0; rx_rp <= 0; end\n\
+         \x20         en_irq <= w_d[4];\n\
+         \x20         if (w_d[0]) begin tx_cnt <= 0; tx_wp <= 0; tx_rp <= 0; end\n\
+         \x20         if (w_d[1]) begin rx_cnt <= 0; rx_wp <= 0; rx_rp <= 0; end\n\
          \x20       end\n\
          \x20     end else if (bv && s_axi_bready) bv <= 1'b0;\n\
          \x20     arr <= (~arr && s_axi_arvalid && ~rv);\n\
@@ -2358,17 +2556,10 @@ fn emit_axi_bram_ctrl(comp: &BdComp, mod_name: &str) -> Result<(String, BTreeMap
         upper: false,
     };
     let mut ports = BTreeMap::new();
-    ports.insert("s_axi_aclk".into(), BdPort { dir: PortDir::In, left: None, right: None });
-    ports.insert("s_axi_aresetn".into(), BdPort { dir: PortDir::In, left: None, right: None });
+    ports.insert("s_axi_aclk".into(), BdPort::sized(PortDir::In, 1));
+    ports.insert("s_axi_aresetn".into(), BdPort::sized(PortDir::In, 1));
     for (sig, w, m_out) in cfg.signals() {
-        ports.insert(
-            cfg.pin(sig),
-            BdPort {
-                dir: if m_out { PortDir::In } else { PortDir::Out },
-                left: (w > 1).then_some(w as i32 - 1),
-                right: (w > 1).then_some(0),
-            },
-        );
+        ports.insert(cfg.pin(sig), BdPort::sized(if m_out { PortDir::In } else { PortDir::Out }, w));
     }
     let we_w = (dw / 8).max(1);
     let ports_list = if single { vec!["a"] } else { vec!["a", "b"] };
@@ -2382,14 +2573,7 @@ fn emit_axi_bram_ctrl(comp: &BdComp, mod_name: &str) -> Result<(String, BTreeMap
             ("wrdata", PortDir::Out, dw),
             ("rddata", PortDir::In, dw),
         ] {
-            ports.insert(
-                format!("bram_{sig}_{ch}"),
-                BdPort {
-                    dir,
-                    left: (w > 1).then_some(w as i32 - 1),
-                    right: (w > 1).then_some(0),
-                },
-            );
+            ports.insert(format!("bram_{sig}_{ch}"), BdPort::sized(dir, w));
         }
     }
     let decls: Vec<String> = ports.iter().map(|(n, p)| p.decl(n)).collect();
@@ -2418,12 +2602,24 @@ fn emit_axi_bram_ctrl(comp: &BdComp, mod_name: &str) -> Result<(String, BTreeMap
     let _ = writeln!(sv, "  assign bram_addr_a = w_hs ? w_a : r_a;");
     let _ = writeln!(sv, "  assign bram_wrdata_a = s_axi_wdata;");
     let _ = writeln!(sv, "  always @(posedge s_axi_aclk) begin");
-    let _ = writeln!(sv, "    if (!s_axi_aresetn) begin w_act <= 0; bv <= 0; r_act <= 0; rv <= 0; rd_wait <= 0; w_a <= 0; r_a <= 0; w_len <= 0; r_len <= 0; end");
+    if !is_lite && cfg.id_w > 0 {
+        let _ = writeln!(sv, "    if (!s_axi_aresetn) begin w_act <= 0; bv <= 0; r_act <= 0; rv <= 0; rd_wait <= 0; w_a <= 0; r_a <= 0; w_len <= 0; r_len <= 0; bid_r <= 0; rid_r <= 0; end");
+    } else {
+        let _ = writeln!(sv, "    if (!s_axi_aresetn) begin w_act <= 0; bv <= 0; r_act <= 0; rv <= 0; rd_wait <= 0; w_a <= 0; r_a <= 0; w_len <= 0; r_len <= 0; end");
+    }
     let _ = writeln!(sv, "    else begin");
-    let _ = writeln!(sv, "      if (s_axi_awvalid && s_axi_awready) begin w_act <= 1'b1; w_a <= s_axi_awaddr; w_len <= {}; end", if is_lite { "8'd0" } else { "s_axi_awlen" });
+    if !is_lite && cfg.id_w > 0 {
+        let _ = writeln!(sv, "      if (s_axi_awvalid && s_axi_awready) begin w_act <= 1'b1; w_a <= s_axi_awaddr; w_len <= s_axi_awlen; bid_r <= s_axi_awid; end");
+    } else {
+        let _ = writeln!(sv, "      if (s_axi_awvalid && s_axi_awready) begin w_act <= 1'b1; w_a <= s_axi_awaddr; w_len <= {}; end", if is_lite { "8'd0" } else { "s_axi_awlen" });
+    }
     let _ = writeln!(sv, "      else if (w_hs) begin w_a <= w_a + {inc}; if (w_len == 0) begin w_act <= 0; bv <= 1'b1; end else w_len <= w_len - 1; end");
     let _ = writeln!(sv, "      if (bv && s_axi_bready) bv <= 1'b0;");
-    let _ = writeln!(sv, "      if (s_axi_arvalid && s_axi_arready) begin r_act <= 1'b1; r_a <= s_axi_araddr; r_len <= {}; rd_wait <= 1'b1; end", if is_lite { "8'd0" } else { "s_axi_arlen" });
+    if !is_lite && cfg.id_w > 0 {
+        let _ = writeln!(sv, "      if (s_axi_arvalid && s_axi_arready) begin r_act <= 1'b1; r_a <= s_axi_araddr; r_len <= s_axi_arlen; rid_r <= s_axi_arid; rd_wait <= 1'b1; end");
+    } else {
+        let _ = writeln!(sv, "      if (s_axi_arvalid && s_axi_arready) begin r_act <= 1'b1; r_a <= s_axi_araddr; r_len <= {}; rd_wait <= 1'b1; end", if is_lite { "8'd0" } else { "s_axi_arlen" });
+    }
     let _ = writeln!(sv, "      else if (rd_wait) begin rd_wait <= 0; rv <= 1'b1; end");
     let _ = writeln!(sv, "      else if (rv && s_axi_rready) begin rv <= 0; if (r_len == 0) r_act <= 0; else begin r_a <= r_a + {inc}; r_len <= r_len - 1; rd_wait <= 1'b1; end end");
     let _ = writeln!(sv, "    end\n  end\nendmodule\n");
@@ -2443,22 +2639,22 @@ fn emit_axi_timer(comp: &BdComp, mod_name: &str) -> Result<(String, BTreeMap<Str
         ("pwm0", PortDir::Out),
         ("interrupt", PortDir::Out),
     ] {
-        ports.insert(n.into(), BdPort { dir, left: None, right: None });
+        ports.insert(n.into(), BdPort::sized(dir, 1));
     }
     let decls: Vec<String> = ports.iter().map(|(n, p)| p.decl(n)).collect();
     let sv = format!(
         "module {mod_name} (\n  {}\n);\n\
-         \x20 reg awr = 0, wr = 0, bv = 0, arr = 0, rv = 0; reg [4:0] aw_a = 0; reg [31:0] rd_d = 0;\n\
+         \x20 reg aw_seen = 0, w_seen = 0, bv = 0, arr = 0, rv = 0; reg [4:0] aw_a = 0; reg [31:0] w_d = 0, rd_d = 0;\n\
          \x20 reg [11:0] tcsr0 = 0, tcsr1 = 0;\n\
          \x20 reg [{wm1}:0] tlr0 = 0, tlr1 = 0, tcr0 = 0, tcr1 = 0;\n\
          \x20 reg out0 = 0, out1 = 0, tint0 = 0, tint1 = 0;\n\
-         \x20 assign s_axi_awready = awr; assign s_axi_wready = wr; assign s_axi_bvalid = bv; assign s_axi_bresp = 2'b00;\n\
+         \x20 assign s_axi_awready = ~aw_seen & ~bv; assign s_axi_wready = ~w_seen & ~bv; assign s_axi_bvalid = bv; assign s_axi_bresp = 2'b00;\n\
          \x20 assign s_axi_arready = arr; assign s_axi_rvalid = rv; assign s_axi_rdata = rd_d; assign s_axi_rresp = 2'b00;\n\
          \x20 assign generateout0 = out0; assign generateout1 = out1; assign pwm0 = out0 & ~out1;\n\
          \x20 assign interrupt = (tcsr0[6] & tint0) | (tcsr1[6] & tint1);\n\
          \x20 always @(posedge s_axi_aclk) begin\n\
          \x20   if (!s_axi_aresetn) begin\n\
-         \x20     awr <= 0; wr <= 0; bv <= 0; arr <= 0; rv <= 0; tcsr0 <= 0; tcsr1 <= 0; tlr0 <= 0; tlr1 <= 0; tcr0 <= 0; tcr1 <= 0;\n\
+         \x20     aw_seen <= 0; w_seen <= 0; bv <= 0; arr <= 0; rv <= 0; aw_a <= 0; w_d <= 0; tcsr0 <= 0; tcsr1 <= 0; tlr0 <= 0; tlr1 <= 0; tcr0 <= 0; tcr1 <= 0;\n\
          \x20     out0 <= 0; out1 <= 0; tint0 <= 0; tint1 <= 0; rd_d <= 0;\n\
          \x20   end else begin\n\
          \x20     if (tcsr0[7] && !freeze) begin\n\
@@ -2469,14 +2665,15 @@ fn emit_axi_timer(comp: &BdComp, mod_name: &str) -> Result<(String, BTreeMap<Str
          \x20       if (tcsr1[1]) begin if (tcr1 == 0) begin tint1 <= 1; out1 <= ~out1; tcr1 <= tcsr1[4] ? tlr1 : tcr1; end else tcr1 <= tcr1 - 1; end\n\
          \x20       else begin if (&tcr1) begin tint1 <= 1; out1 <= ~out1; tcr1 <= tcsr1[4] ? tlr1 : tcr1; end else tcr1 <= tcr1 + 1; end\n\
          \x20     end\n\
-         \x20     if (~awr && s_axi_awvalid && s_axi_wvalid && ~bv) begin awr <= 1; wr <= 1; aw_a <= s_axi_awaddr; end else begin awr <= 0; wr <= 0; end\n\
-         \x20     if (awr && wr) begin\n\
-         \x20       bv <= 1'b1;\n\
+         \x20     if (s_axi_awvalid && s_axi_awready) begin aw_seen <= 1'b1; aw_a <= s_axi_awaddr; end\n\
+         \x20     if (s_axi_wvalid && s_axi_wready) begin w_seen <= 1'b1; w_d <= s_axi_wdata; end\n\
+         \x20     if (aw_seen && w_seen && ~bv) begin\n\
+         \x20       aw_seen <= 1'b0; w_seen <= 1'b0; bv <= 1'b1;\n\
          \x20       case (aw_a[4:2])\n\
-         \x20         3'd0: begin tcsr0 <= s_axi_wdata[11:0]; if (s_axi_wdata[5]) tcr0 <= tlr0; if (s_axi_wdata[8]) tint0 <= 0; end\n\
-         \x20         3'd1: tlr0 <= s_axi_wdata[{wm1}:0];\n\
-         \x20         3'd4: begin tcsr1 <= s_axi_wdata[11:0]; if (s_axi_wdata[5]) tcr1 <= tlr1; if (s_axi_wdata[8]) tint1 <= 0; end\n\
-         \x20         3'd5: tlr1 <= s_axi_wdata[{wm1}:0];\n\
+         \x20         3'd0: begin tcsr0 <= w_d[11:0]; if (w_d[5]) tcr0 <= tlr0; if (w_d[8]) tint0 <= 0; end\n\
+         \x20         3'd1: tlr0 <= w_d[{wm1}:0];\n\
+         \x20         3'd4: begin tcsr1 <= w_d[11:0]; if (w_d[5]) tcr1 <= tlr1; if (w_d[8]) tint1 <= 0; end\n\
+         \x20         3'd5: tlr1 <= w_d[{wm1}:0];\n\
          \x20         default: ;\n\
          \x20       endcase\n\
          \x20     end else if (bv && s_axi_bready) bv <= 1'b0;\n\
@@ -2512,21 +2709,14 @@ fn emit_axi_dma(comp: &BdComp, mod_name: &str) -> Result<(String, BTreeMap<Strin
 
     let mut ports = BTreeMap::new();
     add_axil_ports(&mut ports, "s_axi_lite", 10, 32);
-    ports.insert("axi_resetn".into(), BdPort { dir: PortDir::In, left: None, right: None });
+    ports.insert("axi_resetn".into(), BdPort::sized(PortDir::In, 1));
 
     if has_mm2s {
-        ports.insert("m_axi_mm2s_aclk".into(), BdPort { dir: PortDir::In, left: None, right: None });
-        ports.insert("mm2s_introut".into(), BdPort { dir: PortDir::Out, left: None, right: None });
+        ports.insert("m_axi_mm2s_aclk".into(), BdPort::sized(PortDir::In, 1));
+        ports.insert("mm2s_introut".into(), BdPort::sized(PortDir::Out, 1));
         let cfg = axi_cfg_for_endpoint(comp, "M_AXI_MM2S");
         for (sig, w, m_out) in cfg.signals() {
-            ports.insert(
-                cfg.pin(sig),
-                BdPort {
-                    dir: if m_out { PortDir::Out } else { PortDir::In },
-                    left: (w > 1).then_some(w as i32 - 1),
-                    right: (w > 1).then_some(0),
-                },
-            );
+            ports.insert(cfg.pin(sig), BdPort::sized(if m_out { PortDir::Out } else { PortDir::In }, w));
         }
         for (n, dir, w) in [
             ("m_axis_mm2s_tvalid", PortDir::Out, 1),
@@ -2535,22 +2725,15 @@ fn emit_axi_dma(comp: &BdComp, mod_name: &str) -> Result<(String, BTreeMap<Strin
             ("m_axis_mm2s_tkeep", PortDir::Out, (st_m / 8).max(1)),
             ("m_axis_mm2s_tlast", PortDir::Out, 1),
         ] {
-            ports.insert(n.into(), BdPort { dir, left: (w > 1).then_some(w as i32 - 1), right: (w > 1).then_some(0) });
+            ports.insert(n.into(), BdPort::sized(dir, w));
         }
     }
     if has_s2mm {
-        ports.insert("m_axi_s2mm_aclk".into(), BdPort { dir: PortDir::In, left: None, right: None });
-        ports.insert("s2mm_introut".into(), BdPort { dir: PortDir::Out, left: None, right: None });
+        ports.insert("m_axi_s2mm_aclk".into(), BdPort::sized(PortDir::In, 1));
+        ports.insert("s2mm_introut".into(), BdPort::sized(PortDir::Out, 1));
         let cfg = axi_cfg_for_endpoint(comp, "M_AXI_S2MM");
         for (sig, w, m_out) in cfg.signals() {
-            ports.insert(
-                cfg.pin(sig),
-                BdPort {
-                    dir: if m_out { PortDir::Out } else { PortDir::In },
-                    left: (w > 1).then_some(w as i32 - 1),
-                    right: (w > 1).then_some(0),
-                },
-            );
+            ports.insert(cfg.pin(sig), BdPort::sized(if m_out { PortDir::Out } else { PortDir::In }, w));
         }
         for (n, dir, w) in [
             ("s_axis_s2mm_tvalid", PortDir::In, 1),
@@ -2559,16 +2742,16 @@ fn emit_axi_dma(comp: &BdComp, mod_name: &str) -> Result<(String, BTreeMap<Strin
             ("s_axis_s2mm_tkeep", PortDir::In, (st_s / 8).max(1)),
             ("s_axis_s2mm_tlast", PortDir::In, 1),
         ] {
-            ports.insert(n.into(), BdPort { dir, left: (w > 1).then_some(w as i32 - 1), right: (w > 1).then_some(0) });
+            ports.insert(n.into(), BdPort::sized(dir, w));
         }
     }
 
     let decls: Vec<String> = ports.iter().map(|(n, p)| p.decl(n)).collect();
     let mut sv = format!("module {mod_name} (\n  {}\n);\n", decls.join(",\n  "));
-    let _ = writeln!(sv, "  reg awr = 0, wr = 0, bv = 0, arr = 0, rv = 0; reg [9:0] aw_a = 0; reg [31:0] rd_d = 0;");
+    let _ = writeln!(sv, "  reg aw_seen = 0, w_seen = 0, bv = 0, arr = 0, rv = 0; reg [9:0] aw_a = 0; reg [31:0] w_d = 0, rd_d = 0;");
     let _ = writeln!(sv, "  reg [31:0] mm_cr = 0, mm_sr = 32'h1, mm_sa = 0, mm_len = 0;");
     let _ = writeln!(sv, "  reg [31:0] sm_cr = 0, sm_sr = 32'h1, sm_da = 0, sm_len = 0;");
-    let _ = writeln!(sv, "  assign s_axi_lite_awready = awr; assign s_axi_lite_wready = wr; assign s_axi_lite_bvalid = bv; assign s_axi_lite_bresp = 2'b00;");
+    let _ = writeln!(sv, "  assign s_axi_lite_awready = ~aw_seen & ~bv; assign s_axi_lite_wready = ~w_seen & ~bv; assign s_axi_lite_bvalid = bv; assign s_axi_lite_bresp = 2'b00;");
     let _ = writeln!(sv, "  assign s_axi_lite_arready = arr; assign s_axi_lite_rvalid = rv; assign s_axi_lite_rdata = rd_d; assign s_axi_lite_rresp = 2'b00;");
 
     if has_mm2s {
@@ -2603,10 +2786,11 @@ fn emit_axi_dma(comp: &BdComp, mod_name: &str) -> Result<(String, BTreeMap<Strin
     }
 
     let _ = writeln!(sv, "  always @(posedge s_axi_lite_aclk) if (!axi_resetn) begin");
-    let _ = writeln!(sv, "    awr <= 0; wr <= 0; bv <= 0; arr <= 0; rv <= 0; mm_cr <= 0; mm_sr <= 32'h1; mm_sa <= 0; mm_len <= 0; sm_cr <= 0; sm_sr <= 32'h1; sm_da <= 0; sm_len <= 0; rd_d <= 0;");
+    let _ = writeln!(sv, "    aw_seen <= 0; w_seen <= 0; bv <= 0; arr <= 0; rv <= 0; aw_a <= 0; w_d <= 0; mm_cr <= 0; mm_sr <= 32'h1; mm_sa <= 0; mm_len <= 0; sm_cr <= 0; sm_sr <= 32'h1; sm_da <= 0; sm_len <= 0; rd_d <= 0;");
     let _ = writeln!(sv, "  end else begin");
-    let _ = writeln!(sv, "    if (~awr && s_axi_lite_awvalid && s_axi_lite_wvalid && ~bv) begin awr <= 1; wr <= 1; aw_a <= s_axi_lite_awaddr; end else begin awr <= 0; wr <= 0; end");
-    let _ = writeln!(sv, "    if (awr && wr) begin bv <= 1; case (aw_a[7:2]) 6'h00: mm_cr <= s_axi_lite_wdata; 6'h01: mm_sr <= mm_sr & ~s_axi_lite_wdata; 6'h06: mm_sa <= s_axi_lite_wdata; 6'h0A: begin mm_len <= s_axi_lite_wdata; mm_sr <= 32'h1002; end 6'h0C: sm_cr <= s_axi_lite_wdata; 6'h0D: sm_sr <= sm_sr & ~s_axi_lite_wdata; 6'h12: sm_da <= s_axi_lite_wdata; 6'h16: begin sm_len <= s_axi_lite_wdata; sm_sr <= 32'h1002; end default: ; endcase end else if (bv && s_axi_lite_bready) bv <= 0;");
+    let _ = writeln!(sv, "    if (s_axi_lite_awvalid && s_axi_lite_awready) begin aw_seen <= 1; aw_a <= s_axi_lite_awaddr; end");
+    let _ = writeln!(sv, "    if (s_axi_lite_wvalid && s_axi_lite_wready) begin w_seen <= 1; w_d <= s_axi_lite_wdata; end");
+    let _ = writeln!(sv, "    if (aw_seen && w_seen && ~bv) begin aw_seen <= 0; w_seen <= 0; bv <= 1; case (aw_a[7:2]) 6'h00: mm_cr <= w_d; 6'h01: mm_sr <= mm_sr & ~w_d; 6'h06: mm_sa <= w_d; 6'h0A: begin mm_len <= w_d; mm_sr <= 32'h1002; end 6'h0C: sm_cr <= w_d; 6'h0D: sm_sr <= sm_sr & ~w_d; 6'h12: sm_da <= w_d; 6'h16: begin sm_len <= w_d; sm_sr <= 32'h1002; end default: ; endcase end else if (bv && s_axi_lite_bready) bv <= 0;");
     let _ = writeln!(sv, "    arr <= (~arr && s_axi_lite_arvalid && ~rv);");
     let _ = writeln!(sv, "    if (~arr && s_axi_lite_arvalid && ~rv) begin rv <= 1; case (s_axi_lite_araddr[7:2]) 6'h00: rd_d <= mm_cr; 6'h01: rd_d <= mm_sr; 6'h06: rd_d <= mm_sa; 6'h0A: rd_d <= mm_len; 6'h0C: rd_d <= sm_cr; 6'h0D: rd_d <= sm_sr; 6'h12: rd_d <= sm_da; 6'h16: rd_d <= sm_len; default: rd_d <= 0; endcase end else if (rv && s_axi_lite_rready) rv <= 0;");
     let _ = writeln!(sv, "  end\nendmodule\n");
@@ -2618,11 +2802,11 @@ fn emit_util_vector_logic(comp: &BdComp, mod_name: &str) -> Result<(String, BTre
     let op = comp.param_str("C_OPERATION").unwrap_or("and").trim().to_ascii_lowercase();
     let is_not = op == "not";
     let mut ports: BTreeMap<String, BdPort> = BTreeMap::new();
-    ports.insert("Op1".into(), BdPort { dir: PortDir::In, left: (w > 1).then_some(w as i32 - 1), right: (w > 1).then_some(0) });
+    ports.insert("Op1".into(), BdPort::sized(PortDir::In, w));
     if !is_not {
-        ports.insert("Op2".into(), BdPort { dir: PortDir::In, left: (w > 1).then_some(w as i32 - 1), right: (w > 1).then_some(0) });
+        ports.insert("Op2".into(), BdPort::sized(PortDir::In, w));
     }
-    ports.insert("Res".into(), BdPort { dir: PortDir::Out, left: (w > 1).then_some(w as i32 - 1), right: (w > 1).then_some(0) });
+    ports.insert("Res".into(), BdPort::sized(PortDir::Out, w));
     let expr = match op.as_str() {
         "not" => "~Op1",
         "or" => "Op1 | Op2",
@@ -2641,8 +2825,8 @@ fn emit_util_reduced_logic(comp: &BdComp, mod_name: &str) -> Result<(String, BTr
     let w = comp.param_u64("C_SIZE", 8).max(1) as u32;
     let op = comp.param_str("C_OPERATION").unwrap_or("and").trim().to_ascii_lowercase();
     let mut ports: BTreeMap<String, BdPort> = BTreeMap::new();
-    ports.insert("Op1".into(), BdPort { dir: PortDir::In, left: (w > 1).then_some(w as i32 - 1), right: (w > 1).then_some(0) });
-    ports.insert("Res".into(), BdPort { dir: PortDir::Out, left: None, right: None });
+    ports.insert("Op1".into(), BdPort::sized(PortDir::In, w));
+    ports.insert("Res".into(), BdPort::sized(PortDir::Out, 1));
     let expr = match op.as_str() {
         "or" => "|Op1",
         "xor" => "^Op1",
@@ -2803,5 +2987,223 @@ mod tests {
         helion_sv::v2::set_hard(true);
         helion_sv::synth_sv_v2(&built.sv, "sys_top.sv", Some("sys_top"))
             .unwrap_or_else(|e| panic!("{e}\n{}", built.sv.lines().enumerate().map(|(i, l)| format!("{:3}: {l}", i + 1)).collect::<Vec<_>>().join("\n")));
+    }
+
+    #[test]
+    fn axi_interconnect_multi_si_mi_decerr_and_bram_sim() {
+        let bd = r#"{
+          "design": {
+            "design_info": { "name": "axi_sys", "device": "xc7z020clg484-1" },
+            "ports": {
+              "clk": { "direction": "I" },
+              "rstn": { "direction": "I" },
+              "leds": { "direction": "O", "left": "3", "right": "0" }
+            },
+            "interface_ports": {
+              "S00_AXI": { "mode": "Slave", "vlnv_bus_definition": "xilinx.com:interface:aximm:1.0", "parameters": { "PROTOCOL": { "value": "AXI3" }, "ID_WIDTH": { "value": "4" }, "DATA_WIDTH": { "value": "32" }, "ADDR_WIDTH": { "value": "32" } } },
+              "S01_AXI": { "mode": "Slave", "vlnv_bus_definition": "xilinx.com:interface:aximm:1.0", "parameters": { "PROTOCOL": { "value": "AXI4LITE" }, "DATA_WIDTH": { "value": "32" }, "ADDR_WIDTH": { "value": "32" } } }
+            },
+            "components": {
+              "ic": {
+                "vlnv": "xilinx.com:ip:axi_interconnect:2.1",
+                "parameters": { "NUM_SI": { "value": "2" }, "NUM_MI": { "value": "2" } },
+                "interface_ports": {
+                  "S00_AXI": { "mode": "Slave", "vlnv": "xilinx.com:interface:aximm:1.0", "parameters": { "PROTOCOL": { "value": "AXI3" }, "ID_WIDTH": { "value": "4" } } },
+                  "S01_AXI": { "mode": "Slave", "vlnv": "xilinx.com:interface:aximm:1.0", "parameters": { "PROTOCOL": { "value": "AXI4LITE" } } }
+                }
+              },
+              "gpio": {
+                "vlnv": "xilinx.com:ip:axi_gpio:2.0",
+                "parameters": { "C_GPIO_WIDTH": { "value": "4" }, "C_ALL_OUTPUTS": { "value": "1" } },
+                "interface_ports": { "S_AXI": { "mode": "Slave", "vlnv": "xilinx.com:interface:aximm:1.0" } }
+              },
+              "bram": {
+                "vlnv": "xilinx.com:ip:axi_bram_ctrl:4.1",
+                "parameters": { "PROTOCOL": { "value": "AXI4" }, "DATA_WIDTH": { "value": "32" }, "C_S_AXI_ADDR_WIDTH": { "value": "12" }, "ID_WIDTH": { "value": "4" } },
+                "interface_ports": { "S_AXI": { "mode": "Slave", "vlnv": "xilinx.com:interface:aximm:1.0" } }
+              },
+              "mem": {
+                "vlnv": "xilinx.com:ip:blk_mem_gen:8.4",
+                "parameters": { "Memory_Type": { "value": "Single_Port_RAM" }, "Write_Width_A": { "value": "32" }, "Write_Depth_A": { "value": "16" }, "C_HAS_RSTA": { "value": "1" } }
+              }
+            },
+            "nets": {
+              "c": { "ports": ["clk", "ic/ACLK", "ic/S00_ACLK", "ic/S01_ACLK", "ic/M00_ACLK", "ic/M01_ACLK", "gpio/s_axi_aclk", "bram/s_axi_aclk"] },
+              "r": { "ports": ["rstn", "ic/ARESETN", "ic/S00_ARESETN", "ic/S01_ARESETN", "ic/M00_ARESETN", "ic/M01_ARESETN", "gpio/s_axi_aresetn", "bram/s_axi_aresetn"] },
+              "lo": { "ports": ["gpio/gpio_io_o", "leds"] }
+            },
+            "interface_nets": {
+              "si0": { "interface_ports": ["S00_AXI", "ic/S00_AXI"] },
+              "si1": { "interface_ports": ["S01_AXI", "ic/S01_AXI"] },
+              "mi0": { "interface_ports": ["ic/M00_AXI", "gpio/S_AXI"] },
+              "mi1": { "interface_ports": ["ic/M01_AXI", "bram/S_AXI"] },
+              "br": { "interface_ports": ["bram/BRAM_PORTA", "mem/BRAM_PORTA"] }
+            },
+            "addressing": {
+              "/": { "address_spaces": { "Data": { "segments": {
+                "SEG_gpio": { "address_block": "/gpio/S_AXI/Reg", "offset": "0x41200000", "range": "64K" },
+                "SEG_bram": { "address_block": "/bram/S_AXI/Mem0", "offset": "0x42000000", "range": "4K" }
+              }}}}
+            }
+          }
+        }"#;
+        let built = from_bd(bd, "axi_sys.bd", None).unwrap();
+        helion_sv::v2::set_hard(false);
+        let mut d = helion_sv::synth_sv_v2(&built.sv, "axi_sys.sv", Some("axi_sys")).unwrap().design;
+        let out_iobs: Vec<(String, String, helion_ir::Spur)> = d
+            .cells
+            .iter()
+            .filter(|c| matches!(c.kind, helion_ir::CellKind::IobOut))
+            .filter_map(|c| {
+                Some((
+                    c.attrs.get("PORT")?.to_string(),
+                    c.attrs.get("BIT")?.to_string(),
+                    c.name,
+                ))
+            })
+            .collect();
+        let mut out_bits: HashMap<String, Vec<(String, helion_ir::Spur)>> = HashMap::new();
+        for (p, b, cname) in out_iobs {
+            out_bits.entry(p).or_default().push((b, cname));
+        }
+        let nets: HashSet<String> = d.nets.iter().map(|n| helion_ir::resolve(n.name).to_string()).collect();
+        let mut ports = Vec::new();
+        let orig_ports = std::mem::take(&mut d.ports);
+        for p in orig_ports {
+            let nm = helion_ir::resolve(p.name).to_string();
+            if p.dir == helion_ir::PortDir::Out {
+                if let Some(obs) = out_bits.get(&nm).filter(|v| v.len() > 1) {
+                    let pad_pin = helion_ir::intern("PAD");
+                    for (b, cname) in obs {
+                        for n in &mut d.nets {
+                            n.endpoints.retain(|e| !(e.cell == *cname && e.pin == pad_pin));
+                        }
+                        let bnm = format!("{nm}_{b}");
+                        d.connect(&bnm, helion_ir::resolve(*cname), "PAD");
+                        ports.push(helion_ir::Port { name: helion_ir::intern(&bnm), dir: p.dir, attrs: p.attrs.clone() });
+                    }
+                } else {
+                    ports.push(p);
+                }
+            } else {
+                let bits: Vec<String> = (0..64).map(|i| format!("{nm}_{i}")).filter(|b| nets.contains(b)).collect();
+                if bits.is_empty() {
+                    ports.push(p);
+                } else {
+                    for b in bits {
+                        ports.push(helion_ir::Port { name: helion_ir::intern(&b), dir: p.dir, attrs: p.attrs.clone() });
+                    }
+                }
+            }
+        }
+        d.ports = ports;
+        let mut sim = helion_sim::Sim::new(&d);
+        let set = |sim: &mut helion_sim::Sim, n: &str, w: u32, v: u64| {
+            if w == 1 {
+                let _ = sim.drive_input(n, (v & 1) == 1);
+            } else {
+                for i in 0..w {
+                    let _ = sim.drive_input(&format!("{n}_{i}"), ((v >> i) & 1) == 1);
+                }
+            }
+        };
+        let get = |sim: &helion_sim::Sim, n: &str, w: u32| -> u64 {
+            if w == 1 {
+                sim.sample(n).unwrap_or(0) & 1
+            } else {
+                (0..w).fold(0u64, |a, i| a | ((sim.sample(&format!("{n}_{i}")).unwrap_or(0) & 1) << i))
+            }
+        };
+        let tick = |sim: &mut helion_sim::Sim| {
+            sim.step_posedge(10);
+        };
+        // Reset
+        set(&mut sim, "rstn", 1, 0);
+        for _ in 0..3 { tick(&mut sim); }
+        set(&mut sim, "rstn", 1, 1);
+        set(&mut sim, "S00_AXI_bready", 1, 1);
+        set(&mut sim, "S00_AXI_rready", 1, 1);
+        set(&mut sim, "S01_AXI_bready", 1, 1);
+        set(&mut sim, "S01_AXI_rready", 1, 1);
+
+        // 1. Decoupled write via S00_AXI (AXI3) to GPIO (0x41200000): AW before W!
+        set(&mut sim, "S00_AXI_awvalid", 1, 1);
+        set(&mut sim, "S00_AXI_awaddr", 32, 0x4120_0000);
+        set(&mut sim, "S00_AXI_awid", 4, 0xA);
+        set(&mut sim, "S00_AXI_awlen", 4, 0);
+        set(&mut sim, "S00_AXI_wvalid", 1, 0);
+        assert_eq!(get(&mut sim, "S00_AXI_awready", 1), 1);
+        tick(&mut sim);
+        set(&mut sim, "S00_AXI_awvalid", 1, 0);
+        set(&mut sim, "S00_AXI_wvalid", 1, 1);
+        set(&mut sim, "S00_AXI_wdata", 32, 0x5);
+        set(&mut sim, "S00_AXI_wstrb", 4, 0xF);
+        set(&mut sim, "S00_AXI_wlast", 1, 1);
+        tick(&mut sim);
+        set(&mut sim, "S00_AXI_wvalid", 1, 0);
+        for _ in 0..6 {
+            if get(&mut sim, "S00_AXI_bvalid", 1) == 1 { break; }
+            tick(&mut sim);
+        }
+        assert_eq!(get(&mut sim, "S00_AXI_bvalid", 1), 1);
+        assert_eq!(get(&mut sim, "S00_AXI_bresp", 2), 0);
+        assert_eq!(get(&mut sim, "S00_AXI_bid", 4), 0xA);
+        assert_eq!(get(&mut sim, "leds", 4), 0x5);
+        tick(&mut sim);
+
+        // 2. Write & read via S01_AXI (AXI4-Lite) to BRAM (0x42000004), then read via S00_AXI verifying RID & RLAST!
+        set(&mut sim, "S01_AXI_awvalid", 1, 1);
+        set(&mut sim, "S01_AXI_awaddr", 32, 0x4200_0004);
+        set(&mut sim, "S01_AXI_wvalid", 1, 1);
+        set(&mut sim, "S01_AXI_wdata", 32, 0xCAFE_BABE);
+        set(&mut sim, "S01_AXI_wstrb", 4, 0xF);
+        tick(&mut sim);
+        set(&mut sim, "S01_AXI_awvalid", 1, 0);
+        for _ in 0..4 {
+            let wr = get(&mut sim, "S01_AXI_wready", 1);
+            tick(&mut sim);
+            if wr == 1 { break; }
+        }
+        set(&mut sim, "S01_AXI_wvalid", 1, 0);
+        for _ in 0..6 {
+            if get(&mut sim, "S01_AXI_bvalid", 1) == 1 { break; }
+            tick(&mut sim);
+        }
+        assert_eq!(get(&mut sim, "S01_AXI_bvalid", 1), 1);
+        tick(&mut sim);
+
+        set(&mut sim, "S00_AXI_arvalid", 1, 1);
+        set(&mut sim, "S00_AXI_araddr", 32, 0x4200_0004);
+        set(&mut sim, "S00_AXI_arid", 4, 0x5);
+        set(&mut sim, "S00_AXI_arlen", 4, 0);
+        tick(&mut sim);
+        set(&mut sim, "S00_AXI_arvalid", 1, 0);
+        for _ in 0..6 {
+            if get(&mut sim, "S00_AXI_rvalid", 1) == 1 { break; }
+            tick(&mut sim);
+        }
+        assert_eq!(get(&mut sim, "S00_AXI_rvalid", 1), 1);
+        assert_eq!(get(&mut sim, "S00_AXI_rlast", 1), 1);
+        assert_eq!(get(&mut sim, "S00_AXI_rid", 4), 0x5);
+        assert_eq!(get(&mut sim, "S00_AXI_rdata", 32), 0xCAFE_BABE);
+        tick(&mut sim);
+
+        // 3. Unmapped write (DECERR) must wait for WVALID+WLAST before raising BVALID!
+        set(&mut sim, "S00_AXI_awvalid", 1, 1);
+        set(&mut sim, "S00_AXI_awaddr", 32, 0x5000_0000);
+        set(&mut sim, "S00_AXI_awid", 4, 0x3);
+        set(&mut sim, "S00_AXI_wvalid", 1, 0);
+        set(&mut sim, "S00_AXI_wlast", 1, 0);
+        tick(&mut sim);
+        set(&mut sim, "S00_AXI_awvalid", 1, 0);
+        assert_eq!(get(&mut sim, "S00_AXI_bvalid", 1), 0, "DECERR bvalid must wait for W");
+        set(&mut sim, "S00_AXI_wvalid", 1, 1);
+        set(&mut sim, "S00_AXI_wlast", 1, 1);
+        tick(&mut sim);
+        set(&mut sim, "S00_AXI_wvalid", 1, 0);
+        set(&mut sim, "S00_AXI_wlast", 1, 0);
+        assert_eq!(get(&mut sim, "S00_AXI_bvalid", 1), 1);
+        assert_eq!(get(&mut sim, "S00_AXI_bresp", 2), 3);
+        assert_eq!(get(&mut sim, "S00_AXI_bid", 4), 0x3);
     }
 }

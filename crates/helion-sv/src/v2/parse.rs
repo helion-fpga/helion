@@ -1630,7 +1630,15 @@ impl P {
             let mut ty = DataType::Vec { signed: false, dims: vec![] };
             let mut ansi = false;
             while !self.is_op(")") {
-                while self.is_kw("$mark_debug") || self.is_kw("$full_case") || self.is_kw("$allow_comb_loop") {
+                let (mut dbg_p, mut loop_p, mut ps7_p) = (false, false, false);
+                while self.is_kw("$mark_debug") || self.is_kw("$full_case") || self.is_kw("$allow_comb_loop") || self.is_kw("$ps7_dedicated") {
+                    if self.is_kw("$mark_debug") {
+                        dbg_p = true;
+                    } else if self.is_kw("$allow_comb_loop") {
+                        loop_p = true;
+                    } else if self.is_kw("$ps7_dedicated") {
+                        ps7_p = true;
+                    }
                     self.bump();
                 }
                 let l = self.line();
@@ -1650,8 +1658,10 @@ impl P {
                 // `name ,|)|[|=` : a new declarator of the previous type (or a non-ANSI name).
                 let plain_name = matches!(self.peek(), T::Id(s) if !TYPE_KW.contains(&s.as_str()))
                     && matches!(self.peek_at(1), T::Op(",") | T::Op(")") | T::Op("[") | T::Op("="));
-                if plain_name && !explicit_dir && !ansi {
-                    port_names.push(self.ident()?);
+                let rec_name = if plain_name && !explicit_dir && !ansi {
+                    let n = self.ident()?;
+                    port_names.push(n.clone());
+                    n
                 } else {
                     if !plain_name {
                         if matches!(self.peek(), T::Id(_)) && self.op_at(1, ".") {
@@ -1663,7 +1673,18 @@ impl P {
                         ty = DataType::Vec { signed: false, dims: vec![] };
                     }
                     let decl = self.declarator()?;
+                    let n = decl.name.clone();
                     ports.push(PortDecl { dir, ty: ty.clone(), decl, line: l });
+                    n
+                };
+                if dbg_p {
+                    items.push(Item::Debug(vec![rec_name.clone()]));
+                }
+                if loop_p {
+                    items.push(Item::AllowCombLoop(vec![rec_name.clone()]));
+                }
+                if ps7_p {
+                    items.push(Item::Ps7Dedicated(vec![rec_name]));
                 }
                 if !self.eat_op(",") {
                     break;

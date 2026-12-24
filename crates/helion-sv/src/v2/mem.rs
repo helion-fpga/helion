@@ -182,7 +182,7 @@ impl Elab {
     }
 
     pub(super) fn hidden_sig(&mut self, name: String, w: u32) -> u32 {
-        self.sigs.push(Sig { debug: false, allow_comb_loop: false, hier: name.clone(), name, ty: Ty::bits(w, false), drv: vec![Drv::None; w as usize], init: vec![false; w as usize], line: self.line });
+        self.sigs.push(Sig { debug: false, allow_comb_loop: false, ps7_dedicated: false, hier: name.clone(), name, ty: Ty::bits(w, false), drv: vec![Drv::None; w as usize], init: vec![false; w as usize], line: self.line });
         let id = self.sigs.len() as u32 - 1;
         self.mem.hidden.insert(id);
         id

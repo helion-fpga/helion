@@ -195,6 +195,8 @@ pub enum Item {
     Debug(Vec<String>),
     /// Signals declared just before with `(* ALLOW_COMBINATORIAL_LOOPS = "TRUE" *)`.
     AllowCombLoop(Vec<String>),
+    /// Dedicated PS7 I/O pads (`DDR_*`, `FIXED_IO_*`) requiring no PL IOBUF.
+    Ps7Dedicated(Vec<String>),
     /// `initial` block: run once for power-up values (memory contents).
     Initial(Stmt, u32),
 }

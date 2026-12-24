@@ -1466,6 +1466,7 @@ impl<'a> RouteQuery for XDevice<'a> {
         self.device
             .pips_from(idx, wire)
             .iter()
+            .filter(|p| p.usable)
             .filter_map(|p| {
                 let dst = wires.get(p.dst as usize)?.clone();
                 let src = wires.get(p.src as usize)?.clone();

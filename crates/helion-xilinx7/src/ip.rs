@@ -430,9 +430,10 @@ mod tests {
         )
     }
 
+    static HARD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// The device cells (block RAM, DSP) Helion's synthesis makes of `ip`.
     fn hard_cells(ip: &Ip) -> Vec<String> {
-        static HARD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _g = HARD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         helion_sv::v2::set_hard(true);
         // As zedbit's v2 flow: word-level `+` and `*` reach carry chains and DSP48s.
@@ -562,8 +563,9 @@ mod tests {
     }
 
     /// G188: design 114's `fifo_before_ram`, a common-clock 32 x 32 FIFO
-    /// with a synchronous reset, has Vivado's ports and is one RAMB18E1; a
-    /// FIFO with independent clocks is refused by name.
+    /// with a synchronous reset, has Vivado's ports and packs into two
+    /// 18-bit TDP `RAMB18E1` cells in `mem.rs`; independent clocks, FWFT,
+    /// counts, almost flags, and asymmetric widths are also built.
     #[test]
     fn fifo_generator_common_clock_is_built_as_block_ram() {
         let mut p = vec![
@@ -673,5 +675,187 @@ mod tests {
                 Err(e) => eprintln!("dump: {e}"),
             }
         }
+    }
+
+    fn sim_for_ip(ip: &Ip) -> helion_sim::Sim {
+        let _g = HARD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        helion_sv::v2::set_hard(false);
+        let mut d = helion_sv::synth_sv_v2(&ip.sv, "ip_sim.sv", Some(&ip.module))
+            .unwrap_or_else(|e| panic!("{e}\n{}", ip.sv))
+            .design;
+        let out_iobs: Vec<(String, String, helion_ir::Spur)> = d
+            .cells
+            .iter()
+            .filter(|c| matches!(c.kind, helion_ir::CellKind::IobOut))
+            .filter_map(|c| {
+                Some((
+                    c.attrs.get("PORT")?.to_string(),
+                    c.attrs.get("BIT")?.to_string(),
+                    c.name,
+                ))
+            })
+            .collect();
+        let mut out_bits: HashMap<String, Vec<(String, helion_ir::Spur)>> = HashMap::new();
+        for (p, b, cname) in out_iobs {
+            out_bits.entry(p).or_default().push((b, cname));
+        }
+        let nets: std::collections::HashSet<String> = d.nets.iter().map(|n| helion_ir::resolve(n.name).to_string()).collect();
+        let mut ports = Vec::new();
+        let orig_ports = std::mem::take(&mut d.ports);
+        for p in orig_ports {
+            let nm = helion_ir::resolve(p.name).to_string();
+            if p.dir == helion_ir::PortDir::Out {
+                if let Some(obs) = out_bits.get(&nm).filter(|v| v.len() > 1) {
+                    let pad_pin = helion_ir::intern("PAD");
+                    for (b, cname) in obs {
+                        for n in &mut d.nets {
+                            n.endpoints.retain(|e| !(e.cell == *cname && e.pin == pad_pin));
+                        }
+                        let bnm = format!("{nm}_{b}");
+                        d.connect(&bnm, helion_ir::resolve(*cname), "PAD");
+                        ports.push(helion_ir::Port { name: helion_ir::intern(&bnm), dir: p.dir, attrs: p.attrs.clone() });
+                    }
+                } else {
+                    ports.push(p);
+                }
+            } else {
+                let bits: Vec<String> = (0..128).map(|i| format!("{nm}_{i}")).filter(|b| nets.contains(b)).collect();
+                if bits.is_empty() {
+                    ports.push(p);
+                } else {
+                    for b in bits {
+                        ports.push(helion_ir::Port { name: helion_ir::intern(&b), dir: p.dir, attrs: p.attrs.clone() });
+                    }
+                }
+            }
+        }
+        d.ports = ports;
+        helion_sim::Sim::new(&d)
+    }
+
+    #[test]
+    fn ip_cores_behavioral_simulation_and_fft_bram() {
+        let drive = |sim: &mut helion_sim::Sim, n: &str, w: u32, v: u64| {
+            if w == 1 {
+                let _ = sim.drive_input(n, (v & 1) == 1);
+            } else {
+                for i in 0..w {
+                    let _ = sim.drive_input(&format!("{n}_{i}"), ((v >> i) & 1) == 1);
+                }
+            }
+        };
+        let get = |sim: &helion_sim::Sim, n: &str, w: u32| -> u64 {
+            if w == 1 {
+                sim.sample(n).unwrap_or(0) & 1
+            } else {
+                (0..w).fold(0u64, |a, i| a | ((sim.sample(&format!("{n}_{i}")).unwrap_or(0) & 1) << i))
+            }
+        };
+        let tick = |sim: &mut helion_sim::Sim, _clk: &str| {
+            sim.step_posedge(10);
+        };
+
+        // 1. xfft: N=8 impulse response ([1,0..0] -> [1,1..1]) + N=1024 uses BRAMs (not >50k FFs).
+        let fft8 = from_xci(&json_xci("xfft", "fft8", &[("C_NFFT_MAX", "3"), ("C_INPUT_WIDTH", "16"), ("C_OUTPUT_WIDTH", "16"), ("C_TWIDDLE_WIDTH", "16"), ("C_HAS_NATURAL_OUTPUT", "1")], &[]), "f8.xci").unwrap();
+        let mut s = sim_for_ip(&fft8);
+        drive(&mut s, "m_axis_data_tready", 1, 1);
+        drive(&mut s, "s_axis_config_tvalid", 1, 1);
+        drive(&mut s, "s_axis_config_tdata", 16, 1);
+        for k in 0..8 {
+            drive(&mut s, "s_axis_data_tvalid", 1, 1);
+            drive(&mut s, "s_axis_data_tlast", 1, u64::from(k == 7));
+            drive(&mut s, "s_axis_data_tdata", 32, if k == 0 { 100 } else { 0 });
+            tick(&mut s, "aclk");
+        }
+        drive(&mut s, "s_axis_data_tvalid", 1, 0);
+        let mut bins = Vec::new();
+        for _ in 0..256 {
+            tick(&mut s, "aclk");
+            if get(&mut s, "m_axis_data_tvalid", 1) == 1 {
+                bins.push((get(&mut s, "m_axis_data_tdata", 32) & 0xFFFF) as i16);
+                if get(&mut s, "m_axis_data_tlast", 1) == 1 { break; }
+            }
+        }
+        assert_eq!(bins, vec![100; 8], "N=8 FFT impulse: {bins:?}");
+
+        let fft1k = from_xci(&json_xci("xfft", "fft1k", &[("C_NFFT_MAX", "10"), ("C_INPUT_WIDTH", "16"), ("C_OUTPUT_WIDTH", "16"), ("C_TWIDDLE_WIDTH", "16")], &[]), "f1k.xci").unwrap();
+        {
+            let _g = HARD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            helion_sv::v2::set_hard(true);
+            helion_sv::v2::dag::set_carry_arith(true);
+            let res = helion_sv::synth_sv_v2(&fft1k.sv, "fft1k.sv", Some("fft1k")).unwrap();
+            assert!(res.ffs < 2000, "N=1024 FFT leaked to {} FFs", res.ffs);
+        }
+        assert!(hard_cells(&fft1k).iter().any(|c| c.starts_with("RAMB")), "{}", fft1k.sv);
+
+        // 2. cordic: Rotate with negative phase & C_SCALE_COMP=1 preserves sign-extension and unit gain.
+        let cord = from_xci(&json_xci("cordic", "c_rot", &[("C_CORDIC_FUNCTION", "2"), ("C_INPUT_WIDTH", "16"), ("C_OUTPUT_WIDTH", "16"), ("C_ITERATIONS", "12"), ("C_SCALE_COMP", "1"), ("C_THROTTLE_SCHEME", "3")], &[]), "c.xci").unwrap();
+        let mut s = sim_for_ip(&cord);
+        let neg_pi_4 = ((-(std::f64::consts::PI / 4.0) * ((1u64 << 14) as f64)).round() as i16) as u16 as u64;
+        drive(&mut s, "s_axis_phase_tvalid", 1, 1);
+        drive(&mut s, "s_axis_phase_tdata", 16, neg_pi_4);
+        for _ in 0..16 { tick(&mut s, "aclk"); }
+        assert_eq!(get(&mut s, "m_axis_dout_tvalid", 1), 1);
+        let out = get(&mut s, "m_axis_dout_tdata", 32);
+        let cos_v = (out & 0xFFFF) as i16;
+        let sin_v = ((out >> 16) & 0xFFFF) as i16;
+        assert!((cos_v - 11585).abs() < 40 && (sin_v + 11585).abs() < 40, "cos={cos_v} sin={sin_v}");
+
+        // 3. floating_point: Div back-to-back blocking tready + FltToFix +2^31 overflow saturation.
+        let fdiv = from_xci(&json_xci("floating_point", "fdiv", &[("C_HAS_DIVIDE", "1"), ("C_A_WIDTH", "32"), ("C_A_FRACTION_WIDTH", "24"), ("C_B_WIDTH", "32"), ("C_B_FRACTION_WIDTH", "24"), ("C_RESULT_WIDTH", "32"), ("C_RESULT_FRACTION_WIDTH", "24"), ("C_LATENCY", "4"), ("C_THROTTLE_SCHEME", "1"), ("C_HAS_ACLKEN", "0"), ("C_HAS_ARESETN", "0")], &[]), "d.xci").unwrap();
+        let mut s = sim_for_ip(&fdiv);
+        drive(&mut s, "m_axis_result_tready", 1, 1);
+        drive(&mut s, "s_axis_a_tvalid", 1, 1);
+        drive(&mut s, "s_axis_b_tvalid", 1, 1);
+        drive(&mut s, "s_axis_a_tdata", 32, 0x40C0_0000); // 6.0
+        drive(&mut s, "s_axis_b_tdata", 32, 0x4000_0000); // 2.0
+        tick(&mut s, "aclk");
+        drive(&mut s, "s_axis_a_tdata", 32, 0x4120_0000); // 10.0 held during completion!
+        drive(&mut s, "s_axis_b_tdata", 32, 0x4000_0000); // 2.0
+        for _ in 0..35 {
+            if get(&mut s, "m_axis_result_tvalid", 1) == 1 { break; }
+            tick(&mut s, "aclk");
+        }
+        assert_eq!(get(&mut s, "m_axis_result_tdata", 32), 0x4040_0000); // 3.0
+        tick(&mut s, "aclk");
+        drive(&mut s, "s_axis_a_tvalid", 1, 0);
+        drive(&mut s, "s_axis_b_tvalid", 1, 0);
+        let mut op2 = None;
+        for _ in 0..40 {
+            if get(&mut s, "m_axis_result_tvalid", 1) == 1 {
+                op2 = Some(get(&mut s, "m_axis_result_tdata", 32));
+                break;
+            }
+            tick(&mut s, "aclk");
+        }
+        assert_eq!(op2, Some(0x40A0_0000), "back-to-back Op 2 (10/2=5.0) dropped!");
+
+        let f2i = from_xci(&json_xci("floating_point", "f2i", &[("C_HAS_FLT_TO_FIX", "1"), ("C_A_WIDTH", "32"), ("C_A_FRACTION_WIDTH", "24"), ("C_RESULT_WIDTH", "32"), ("C_RESULT_FRACTION_WIDTH", "0"), ("C_RESULT_SIGNED", "1"), ("C_LATENCY", "1"), ("C_THROTTLE_SCHEME", "3"), ("C_HAS_ACLKEN", "0"), ("C_HAS_ARESETN", "0")], &[]), "f2i.xci").unwrap();
+        let mut s = sim_for_ip(&f2i);
+        drive(&mut s, "s_axis_a_tvalid", 1, 1);
+        drive(&mut s, "s_axis_a_tdata", 32, 0x4F00_0000); // +2^31
+        tick(&mut s, "aclk");
+        assert_eq!(get(&mut s, "m_axis_result_tdata", 32), 0x7FFF_FFFF);
+
+        // 4. dds_compiler: negative 12-bit sine sign-extends into 16-bit half-word (`0xF...`).
+        let dds = from_xci(&json_xci("dds_compiler", "dds", &[("C_ACCUMULATOR_WIDTH", "8"), ("C_PHASE_ANGLE_WIDTH", "6"), ("C_OUTPUT_WIDTH", "12"), ("C_M_DATA_TDATA_WIDTH", "32"), ("C_PHASE_INCREMENT_VALUE", "11000000"), ("C_LATENCY", "1")], &[]), "dds.xci").unwrap();
+        let mut s = sim_for_ip(&dds);
+        tick(&mut s, "aclk");
+        tick(&mut s, "aclk");
+        let dout = get(&mut s, "m_axis_data_tdata", 32);
+        let sin_hi = (dout >> 16) as u16;
+        assert_eq!(sin_hi >> 12, 0xF, "expected negative sign extension: {sin_hi:#06x}");
+
+        // 5. fir_compiler: C_INTERP_RATE=2 + MSB scaling (`C_OUTPUT_WIDTH=16`).
+        let fir = from_xci(&json_xci("fir_compiler", "fir", &[("C_DATA_WIDTH", "16"), ("C_COEF_WIDTH", "16"), ("C_OUTPUT_WIDTH", "16"), ("C_NUM_TAPS", "4"), ("C_INTERP_RATE", "2"), ("C_FILTER_TYPE", "1"), ("C_COEF_VECTOR", "16384, 16384, 0, 0"), ("C_M_DATA_HAS_TREADY", "1")], &[]), "fir.xci").unwrap();
+        let mut s = sim_for_ip(&fir);
+        drive(&mut s, "m_axis_data_tready", 1, 1);
+        drive(&mut s, "s_axis_data_tvalid", 1, 1);
+        drive(&mut s, "s_axis_data_tdata", 16, 1024);
+        tick(&mut s, "aclk");
+        let y0 = get(&mut s, "m_axis_data_tdata", 16) as i16;
+        tick(&mut s, "aclk");
+        let y1 = get(&mut s, "m_axis_data_tdata", 16) as i16;
+        assert!(y0 > 200 && y1 > 200, "FIR interp=2 scaled outputs: y0={y0}, y1={y1}");
     }
 }

@@ -762,8 +762,18 @@ fn place_hinted(
                         ));
                     }
                 }
+                if used_sites.contains(&nsite) {
+                    return Err(format!(
+                        "place: differential N pin {npin} site {nsite} is already used"
+                    ));
+                }
                 used_sites.insert(nsite);
             } else if let Some((_, nsite)) = device.sibling_io_site(&tile, &site, "IOB") {
+                if used_sites.contains(&nsite) {
+                    return Err(format!(
+                        "place: differential N site {nsite} in {tile} is already used"
+                    ));
+                }
                 used_sites.insert(nsite);
             }
         }
@@ -818,10 +828,16 @@ fn place_hinted(
     };
     let bufg_candidates = device.bufg_sites();
     for (idx, bufg) in packed.bufgs.iter().enumerate() {
+        let cmt_xy = out
+            .cmts
+            .iter()
+            .zip(&packed.cmts)
+            .find(|(_, c)| c.clkout_nets.iter().chain([&c.clkfbout_net]).flatten().any(|n| *n == bufg.in_net))
+            .and_then(|(p, _)| device.tile_xy(&p.tile));
         match bufg.kind {
             crate::pack::ClockBufKind::Bufio => {
                 let _ = idx;
-                let (tile, site) = io_clkbuf_site(device, &used_sites, "BUFIO", iob_near)?;
+                let (tile, site) = io_clkbuf_site(device, &used_sites, "BUFIO", cmt_xy.or(iob_near))?;
                 used_sites.insert(site.clone());
                 out.bufgs.push(PlacedBufg {
                     name: bufg.name.clone(),
@@ -831,7 +847,7 @@ fn place_hinted(
             }
             crate::pack::ClockBufKind::Bufr => {
                 let _ = idx;
-                let (tile, site) = io_clkbuf_site(device, &used_sites, "BUFR", iob_near)?;
+                let (tile, site) = io_clkbuf_site(device, &used_sites, "BUFR", cmt_xy.or(iob_near))?;
                 used_sites.insert(site.clone());
                 out.bufgs.push(PlacedBufg {
                     name: bufg.name.clone(),
@@ -842,12 +858,6 @@ fn place_hinted(
             _ => {
                 // A buffer driven by a CMT goes in the CMT's half of the chip:
                 // a CMT output reaches only the buffers of its own half.
-                let cmt_xy = out
-                    .cmts
-                    .iter()
-                    .zip(&packed.cmts)
-                    .find(|(_, c)| c.clkout_nets.iter().chain([&c.clkfbout_net]).flatten().any(|n| *n == bufg.in_net))
-                    .and_then(|(p, _)| device.tile_xy(&p.tile));
                 let mut order: Vec<&(String, String)> = bufg_candidates.iter().collect();
                 if let Some((cx, cy)) = cmt_xy {
                     order.sort_by_key(|(t, _)| device.tile_xy(t).map_or(i32::MAX, |(x, y)| (x - cx).abs() + (y - cy).abs()));
@@ -1182,6 +1192,13 @@ fn place_hinted(
             latch: false,
         });
     }
+    let bufr_clk_xy: HashMap<&str, (i32, i32)> = packed
+        .bufgs
+        .iter()
+        .zip(&out.bufgs)
+        .filter(|(b, _)| b.kind == crate::pack::ClockBufKind::Bufr)
+        .filter_map(|(b, p)| device.tile_xy(&p.tile).map(|xy| (b.out_net.as_str(), xy)))
+        .collect();
     // `taken(site, letter)`: that letter's xMUX is in use and the cell
     // being placed needs it (a LUT6_2 whose O5 leaves the slice).
     let alloc = |used: &mut HashSet<String>,
@@ -1194,8 +1211,10 @@ fn place_hinted(
      -> Result<(String, String, char), String> {
         let mut sites: Vec<&String> = site_bels.keys().collect();
         sites.sort();
+        let bufr_xy = ctrl.and_then(|c| bufr_clk_xy.get(c.clk.as_str()).copied());
         let fits = |site: &str| match (ctrl, site_ctrl.get(site)) {
             (Some(c), Some(have)) => c == have,
+            (Some(_), None) if bufr_xy.is_some() => false,
             _ => true,
         };
         // Pass 1: open slices without carry cells, in sorted order.
@@ -1214,9 +1233,9 @@ fn place_hinted(
                 }
             }
         }
-        // Pass 2: a fresh slice near the search center, rather than
-        // spilling foreign logic into carry-slice gaps.
-        if let Some((tile, site)) = device.slice_near(fx, fy, used) {
+        // Pass 2: a fresh slice near the BUFR region (for BUFR clocks) or search center.
+        let (sx, sy) = bufr_xy.unwrap_or((fx, fy));
+        if let Some((tile, site)) = device.slice_near(sx, sy, used) {
             used.insert(site.clone());
             site_tile.insert(site.clone(), tile.clone());
             site_bels.entry(site.clone()).or_default();
@@ -2230,13 +2249,16 @@ fn place_io_primitives(
     }
 
     // 4. Place ISERDESE2 / OSERDESE2, enforcing Master/Slave pair co-location in the same IOI3 tile.
-    let mut shift_out_map: HashMap<&str, usize> = HashMap::new();
+    // Note: on ISERDESE2, MASTER drives SHIFTOUT -> SLAVE SHIFTIN; on OSERDESE2, SLAVE drives SHIFTOUT -> MASTER SHIFTIN.
+    let mut master_shift_map: HashMap<&str, usize> = HashMap::new();
     for (i, s) in packed.serdes.iter().enumerate() {
-        if let Some(n) = &s.shiftout1_net {
-            shift_out_map.insert(n.as_str(), i);
+        if s.serdes_mode == "SLAVE" {
+            continue;
         }
-        if let Some(n) = &s.shiftout2_net {
-            shift_out_map.insert(n.as_str(), i);
+        for net in [&s.shiftout1_net, &s.shiftout2_net, &s.shiftin1_net, &s.shiftin2_net] {
+            if let Some(n) = net {
+                master_shift_map.insert(n.as_str(), i);
+            }
         }
     }
     let mut master_coords: HashMap<usize, (String, String, String, i32, i32)> = HashMap::new();
@@ -2285,6 +2307,9 @@ fn place_io_primitives(
             let (sx, sy) = crate::xdevice::parse_site_xy_generic(&site).ok_or_else(|| {
                 format!("place: cannot read the coordinates of {prefix} site {site}")
             })?;
+            if used_sites.contains(&site) {
+                return Err(format!("place: SERDES {} site {site} is already used", s.name));
+            }
             used_sites.insert(site.clone());
             master_coords.insert(i, (bank.clone(), tile.clone(), site.clone(), sx, sy));
             placed_serdes.insert(
@@ -2333,15 +2358,10 @@ fn place_io_primitives(
         if s.serdes_mode != "SLAVE" {
             continue;
         }
-        let master_idx = s
-            .shiftin1_net
-            .as_deref()
-            .and_then(|n| shift_out_map.get(n).copied())
-            .or_else(|| {
-                s.shiftin2_net
-                    .as_deref()
-                    .and_then(|n| shift_out_map.get(n).copied())
-            });
+        let master_idx = [&s.shiftin1_net, &s.shiftin2_net, &s.shiftout1_net, &s.shiftout2_net]
+            .into_iter()
+            .flatten()
+            .find_map(|n| master_shift_map.get(n.as_str()).copied());
         let prefix = if s.is_input { "ILOGIC" } else { "OLOGIC" };
         let (bank, tile, site) = if let Some(mi) = master_idx {
             let (mbank, mtile, msite, mx, my) = master_coords.get(&mi).cloned().ok_or_else(|| {
@@ -2373,6 +2393,9 @@ fn place_io_primitives(
             let tile = io_site_tile(&site, "ISERDESE2/OSERDESE2 slave")?;
             (b, tile, site)
         };
+        if used_sites.contains(&site) {
+            return Err(format!("place: SLAVE SERDES {} site {site} is already used", s.name));
+        }
         used_sites.insert(site.clone());
         placed_serdes.insert(
             i,

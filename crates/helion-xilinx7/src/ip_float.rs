@@ -337,7 +337,7 @@ pub fn floating_point(name: &str, p: &HashMap<String, String>) -> Result<Ip, Str
                  \x20 wire f_ge = f_rem >= {{2'b00, f_mb}};\n\
                  \x20 always @(posedge aclk) {}if ({en_s}) begin\n\
                  \x20   if (fsm_v && m_axis_result_tready) fsm_v <= 1'b0;\n\
-                 \x20   if (!fsm_busy && !fsm_v && in_fire) begin\n\
+                 \x20   if (!fsm_busy && in_fire) begin\n\
                  \x20     fsm_busy <= 1'b1; f_cnt <= {qb1}; f_rem <= {{2'b00, ma}}; f_qm <= 0; f_mb <= mb; f_x <= x0; f_sr <= sr0; f_sp <= sp0;\n\
                  \x20   end else if (fsm_busy) begin\n\
                  \x20     f_rem <= (f_ge ? f_sub : f_rem) << 1;\n\
@@ -472,7 +472,7 @@ pub fn floating_point(name: &str, p: &HashMap<String, String>) -> Result<Ip, Str
                  \x20 wire f_ge = f_rem_nxt >= f_cand;\n\
                  \x20 always @(posedge aclk) {}if ({en_s}) begin\n\
                  \x20   if (fsm_v && m_axis_result_tready) fsm_v <= 1'b0;\n\
-                 \x20   if (!fsm_busy && !fsm_v && in_fire) begin\n\
+                 \x20   if (!fsm_busy && in_fire) begin\n\
                  \x20     fsm_busy <= 1'b1; f_cnt <= {qb1}; f_rad <= rad_init; f_rem <= 0; f_qm <= 0;\n\
                  \x20     f_x <= (e_unb >>> 1) + {bias}; f_sa <= sa; f_sp <= sp0;\n\
                  \x20   end else if (fsm_busy) begin\n\
@@ -706,12 +706,17 @@ pub fn floating_point(name: &str, p: &HashMap<String, String>) -> Result<Ip, Str
                  \x20       mag = mag + (g & (st | mag[0]));\n\
                  \x20     end\n\
                  \x20   end\n\
+                 \x20   if ({signed_b}) begin\n\
+                 \x20     if (!sa && |mag[{rw}:{rw1}]) ovf = 1'b1;\n\
+                 \x20     else if (sa && (mag[{rw}] || (mag[{rw1}] && {low_mag_nz}))) ovf = 1'b1;\n\
+                 \x20   end else if (mag[{rw}]) ovf = 1'b1;\n\
                  \x20   if (ovf) r = sa ? {min_neg} : {max_pos};\n\
                  \x20   else if (sa && !{signed_b}) r = {rw}'d0;\n\
                  \x20   else r = sa ? (~mag[{rw1}:0] + 1'b1) : mag[{rw1}:0];\n\
                  \x20 end",
                 w1 = aw - 1, w2 = aw - 2, e1 = e - 1, e1p = e + 1,
                 m1 = m - 1, m1p = m + 1, rw1 = rw - 1,
+                low_mag_nz = if rw > 1 { format!("|mag[{}:0]", rw - 2) } else { "1'b0".into() },
                 signed_b = if signed_out { "1'b1" } else { "1'b0" },
             );
         }

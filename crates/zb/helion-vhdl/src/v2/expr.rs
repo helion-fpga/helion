@@ -2961,6 +2961,10 @@ impl Elab {
         let lo = kl.min(kh);
         let (tlo, thi) = match iv.ty() {
             Ty::Int { lo, hi } => (lo, hi),
+            Ty::Arr(a) if matches!(a.elem, Ty::Logic) && a.idx.is_some() => {
+                let w = a.idx.unwrap().len().min(10);
+                (0, (1i64 << w) - 1)
+            }
             _ => return Ok(None),
         };
         let mut cands = Vec::new();

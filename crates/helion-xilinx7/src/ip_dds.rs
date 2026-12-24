@@ -96,18 +96,21 @@ pub fn dds_compiler(name: &str, p: &HashMap<String, String>) -> Result<Ip, Strin
 
     let mut body = String::new();
     let max_amp = ((1i64 << (ow - 1)) - 1) as f64;
-    let _ = writeln!(body, "  reg signed [{}:0] sin_lut [0:{}];", ow - 1, lut_len - 1);
-    let _ = writeln!(body, "  initial begin");
-    for k in 0..lut_len {
-        let theta = 2.0 * PI * (k as f64) / (lut_len as f64);
-        let v = (theta.sin() * max_amp).round() as i64;
-        if v >= 0 {
-            let _ = writeln!(body, "    sin_lut[{k}] = {ow}'sd{v};");
-        } else {
-            let _ = writeln!(body, "    sin_lut[{k}] = -{ow}'sd{};", -v);
+    let q_len = lut_len / 4;
+    let mask_ow = (1u64 << ow) - 1;
+    let emit_qsin = |body: &mut String, idx_sig: &str, out_sig: &str, pfx: &str| {
+        let _ = writeln!(body, "  wire [{}:0] {pfx}_qidx = {idx_sig}[{}] ? ({}'d{q_len} - {{1'b0, {idx_sig}[{}:0]}}) : {{1'b0, {idx_sig}[{}:0]}};", aw - 2, aw - 2, aw - 1, aw - 3, aw - 3);
+        let _ = writeln!(body, "  reg [{}:0] {pfx}_mag;", ow - 1);
+        let _ = writeln!(body, "  always @* case ({pfx}_qidx)");
+        for k in 0..=q_len {
+            let theta = 2.0 * PI * (k as f64) / (lut_len as f64);
+            let v = ((theta.sin() * max_amp).round() as u64) & mask_ow;
+            let _ = writeln!(body, "    {}'d{k}: {pfx}_mag = {ow}'h{v:x};", aw - 1);
         }
-    }
-    let _ = writeln!(body, "  end");
+        let _ = writeln!(body, "    default: {pfx}_mag = {ow}'d0;");
+        let _ = writeln!(body, "  endcase");
+        let _ = writeln!(body, "  wire signed [{}:0] {out_sig} = {idx_sig}[{}] ? -$signed({pfx}_mag) : $signed({pfx}_mag);", ow - 1, aw - 1);
+    };
 
     let _ = writeln!(body, "  reg [{}:0] phase_acc = 0;", pw - 1);
     let _ = writeln!(body, "  reg [{}:0] pinc_r = {pw}'d{default_pinc};", pw - 1);
@@ -160,19 +163,30 @@ pub fn dds_compiler(name: &str, p: &HashMap<String, String>) -> Result<Ip, Strin
     let idx_lo = pw - aw;
     let _ = writeln!(body, "  wire [{}:0] sin_idx = eff_phase[{idx_hi}:{idx_lo}];", aw - 1);
     let _ = writeln!(body, "  wire [{}:0] cos_idx = sin_idx + {}'d{};", aw - 1, aw, lut_len / 4);
-    let _ = writeln!(body, "  wire signed [{}:0] sin_raw = sin_lut[sin_idx];", ow - 1);
-    let _ = writeln!(body, "  wire signed [{}:0] cos_raw = sin_lut[cos_idx];", ow - 1);
+    emit_qsin(&mut body, "sin_idx", "sin_raw", "s");
+    emit_qsin(&mut body, "cos_idx", "cos_raw", "c");
     let _ = writeln!(body, "  wire [{}:0] sin_v = {};", ow - 1, if neg_sin { "-sin_raw" } else { "sin_raw" });
     let _ = writeln!(body, "  wire [{}:0] cos_v = {};", ow - 1, if neg_cos { "-cos_raw" } else { "cos_raw" });
 
     let packed_data = if outputs_req == 0 {
         let half = m_data_w / 2;
-        let pad = if half > ow { format!("{{{}'d0, sin_v}}, {{{}'d0, cos_v}}", half - ow, half - ow) } else { "sin_v, cos_v".to_string() };
+        let pad = if half > ow {
+            format!(
+                "{{{{{} {{sin_v[{}]}}}}, sin_v}}, {{{{{} {{cos_v[{}]}}}}, cos_v}}",
+                half - ow, ow - 1, half - ow, ow - 1
+            )
+        } else {
+            "sin_v, cos_v".to_string()
+        };
         format!("{{{pad}}}")
     } else if outputs_req == 1 {
-        if m_data_w > ow { format!("{{{}'d0, sin_v}}", m_data_w - ow) } else { "sin_v".to_string() }
+        if m_data_w > ow {
+            format!("{{{{{} {{sin_v[{}]}}}}, sin_v}}", m_data_w - ow, ow - 1)
+        } else {
+            "sin_v".to_string()
+        }
     } else if m_data_w > ow {
-        format!("{{{}'d0, cos_v}}", m_data_w - ow)
+        format!("{{{{{} {{cos_v[{}]}}}}, cos_v}}", m_data_w - ow, ow - 1)
     } else {
         "cos_v".to_string()
     };

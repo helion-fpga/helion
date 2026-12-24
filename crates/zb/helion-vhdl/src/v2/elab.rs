@@ -2506,7 +2506,18 @@ impl Elab {
         // into a temporary scope) so sliced/indexed formal associations handle
         // descending, ascending, and non-zero-based ranges accurately.
         let mut comp_port_tys: HashMap<String, Ty> = HashMap::new();
-        if let Some((c_gens, c_ports)) = comp {
+        let fallback_comp = if comp.is_none() {
+            match self.lookup(&module.to_ascii_lowercase()) {
+                Some(Sym::Comp(c)) => Some(c.clone()),
+                _ => self
+                    .entities
+                    .get(&module.to_ascii_lowercase())
+                    .map(|(e, _)| std::rc::Rc::new((e.generics.clone(), e.ports.clone()))),
+            }
+        } else {
+            None
+        };
+        if let Some((c_gens, c_ports)) = comp.or(fallback_comp.as_deref()) {
             let mut gen_vals: HashMap<String, Val> = HashMap::new();
             for (k, a) in gmap.iter().enumerate() {
                 let g = match (&a.formal, pins.gorder.get(k)) {

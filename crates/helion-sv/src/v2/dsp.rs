@@ -814,6 +814,7 @@ pub fn infer(flat: &mut Flat) {
             init: vec![false; np as usize],
             debug: false,
             allow_comb_loop: false,
+            ps7_dedicated: false,
         });
         let outs = (0..np).map(|i| (format!("P{i}"), psig, i)).collect();
         for (_, n, _) in &ins {

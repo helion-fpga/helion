@@ -100,6 +100,8 @@ pub struct Sig {
     pub debug: bool,
     /// Marked `(* ALLOW_COMBINATORIAL_LOOPS = "TRUE" *)` in RTL.
     pub allow_comb_loop: bool,
+    /// Dedicated PS7 pin (`(* PS7_DEDICATED = "TRUE" *)`).
+    pub ps7_dedicated: bool,
     pub name: String,
     /// Dotted hierarchical name.
     pub hier: String,
@@ -209,7 +211,16 @@ module LUT6 #(parameter [63:0] INIT = 0) (output O, input I0, I1, I2, I3, I4, I5
 
 /// Vendor cells the back end cannot build yet, refused by name with their
 /// gap rather than reported as an undefined module.
-const REFUSED: &[(&str, &str)] = &[];
+const REFUSED: &[(&str, &str)] = &[
+    (
+        "IBUFDS_DIFF_OUT IBUFGDS_DIFF_OUT IBUFDS_IBUFDISABLE IBUFDS_INTERMDISABLE IOBUFDS_DIFF_OUT IOBUFDS_INTERMDISABLE",
+        "this differential I/O variant is not supported yet (HELION_GAPS G193)",
+    ),
+    (
+        "axi_vip_if",
+        "Verification IP interface 'axi_vip_if' is simulation-only and not synthesizable (HELION_GAPS G195)",
+    ),
+];
 
 thread_local! {
     /// The built-in cells, parsed once per thread (vendor_cells.v is ~900 lines).
@@ -355,7 +366,7 @@ impl Elab {
         let w = ty.w() as usize;
         let full = format!("{}{}", self.prefix(sc), name);
         let hier = format!("{}{}", self.scopes[sc].hier, name);
-        self.sigs.push(Sig { debug: false, allow_comb_loop: false, name: full, hier, ty, drv: vec![Drv::None; w], init: vec![false; w], line: self.line });
+        self.sigs.push(Sig { debug: false, allow_comb_loop: false, ps7_dedicated: false, name: full, hier, ty, drv: vec![Drv::None; w], init: vec![false; w], line: self.line });
         let id = self.sigs.len() as u32 - 1;
         self.scopes[sc].syms.insert(name.to_string(), Sym::Sig(id));
         id
@@ -572,7 +583,7 @@ impl Elab {
         for phase in 0..3 {
             for (it, _) in flat.iter().zip(&early).filter(|(_, e)| !**e) {
                 let p = match it {
-                    Item::Decl { .. } | Item::Param(_) | Item::Typedef { .. } | Item::Func(_) | Item::Import { .. } | Item::Genvar(_) | Item::PortDir(_) | Item::Debug(_) | Item::AllowCombLoop(_) => 0,
+                    Item::Decl { .. } | Item::Param(_) | Item::Typedef { .. } | Item::Func(_) | Item::Import { .. } | Item::Genvar(_) | Item::PortDir(_) | Item::Debug(_) | Item::AllowCombLoop(_) | Item::Ps7Dedicated(_) => 0,
                     Item::Inst(_) | Item::GenFor { .. } | Item::GenIf { .. } | Item::GenCase { .. } | Item::Block(_) => 1,
                     Item::Assign { .. } | Item::Always { .. } | Item::Initial(..) => 2,
                 };
@@ -701,6 +712,14 @@ impl Elab {
                     if let Some(Sym::Sig(id)) = self.scopes[sc].syms.get(n) {
                         self.sigs[*id as usize].debug = true;
                         self.sigs[*id as usize].allow_comb_loop = true;
+                    }
+                }
+                Ok(())
+            }
+            Item::Ps7Dedicated(names) => {
+                for n in names {
+                    if let Some(Sym::Sig(id)) = self.scopes[sc].syms.get(n) {
+                        self.sigs[*id as usize].ps7_dedicated = true;
                     }
                 }
                 Ok(())
@@ -1451,7 +1470,7 @@ impl Elab {
                     Ty::Bits { w, lo, asc, .. } => Some((0..*w as i64).map(|b| if *asc { lo + *w as i64 - 1 - b } else { lo + b }).collect()),
                     _ => None,
                 };
-                SigInfo { name: s.name, hier: s.hier, index, w: s.drv.len() as u32, drv: s.drv, init: s.init, debug: s.debug, allow_comb_loop: s.allow_comb_loop }
+                SigInfo { name: s.name, hier: s.hier, index, w: s.drv.len() as u32, drv: s.drv, init: s.init, debug: s.debug, allow_comb_loop: s.allow_comb_loop, ps7_dedicated: s.ps7_dedicated }
             })
             .collect();
         Ok((Flat { top: m.name.clone(), dag: self.dag, sigs, ports: fp, regs: self.regs, latches: self.latches, instances: self.instances, hard: self.hard, multi: self.multi_live, pulls: self.pulls }, self.warnings))

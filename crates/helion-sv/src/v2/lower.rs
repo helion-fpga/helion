@@ -373,6 +373,8 @@ pub struct SigInfo {
     pub debug: bool,
     /// Marked `(* ALLOW_COMBINATORIAL_LOOPS = "TRUE" *)` in RTL.
     pub allow_comb_loop: bool,
+    /// Dedicated PS7 pin (`(* PS7_DEDICATED = "TRUE" *)`).
+    pub ps7_dedicated: bool,
 }
 
 /// The flops of one clocked process for one signal: bit `i` is a flop when
@@ -3261,8 +3263,13 @@ pub fn lower(flat: &Flat) -> Result<(Design, Stats, Vec<String>), String> {
     let mut d = Design::new(&flat.top);
     for p in &flat.ports {
         d.add_port(&p.name, p.dir);
-        if let (Some(q), Some(port)) = (flat.pulls.iter().find(|q| Some(q.0) == p.sig), d.ports.last_mut()) {
-            port.attrs.set("PULLTYPE", q.1);
+        if let Some(port) = d.ports.last_mut() {
+            if let Some(q) = flat.pulls.iter().find(|q| Some(q.0) == p.sig) {
+                port.attrs.set("PULLTYPE", q.1);
+            }
+            if p.sig.is_some_and(|s| flat.sigs[s as usize].ps7_dedicated) {
+                port.attrs.set("PS7_DEDICATED", "TRUE");
+            }
         }
     }
     // Net name of every literal that exists as a net.
@@ -3692,6 +3699,9 @@ pub fn lower(flat: &Flat) -> Result<(Design, Stats, Vec<String>), String> {
     let mut n_iob = 0usize;
     for &(pi, bit, l) in &out_bits {
         let p = &flat.ports[pi];
+        if p.sig.is_some_and(|s| flat.sigs[s as usize].ps7_dedicated) {
+            continue;
+        }
         depth = depth.max(map.depth[(l / 2) as usize]);
         let src = emit(l, &aig, &map, &mut d, &mut net_of, &hint, &mut taken, &mut n_lut);
         let cell = if n_iob == 0 { "u_iob".to_string() } else { format!("u_iob{n_iob}") };
@@ -3717,7 +3727,7 @@ pub fn lower(flat: &Flat) -> Result<(Design, Stats, Vec<String>), String> {
         .collect();
     let mut n_iobuf = 0usize;
     for (pi, p) in flat.ports.iter().enumerate() {
-        if p.dir != PortDir::Inout || p.sig.is_some_and(|s| hard_inout_sigs.contains(&s)) {
+        if p.dir != PortDir::Inout || p.sig.is_some_and(|s| hard_inout_sigs.contains(&s) || flat.sigs[s as usize].ps7_dedicated) {
             continue;
         }
         for bit in 0..p.w {
@@ -3815,8 +3825,8 @@ mod tests {
             top: "t".into(),
             dag,
             sigs: vec![
-                SigInfo { name: "a".into(), hier: "a".into(), index: None, w: 3, drv: vec![Drv::Input; 3], init: vec![false; 3], debug: false, allow_comb_loop: false },
-                SigInfo { name: "b".into(), hier: "b".into(), index: None, w: 3, drv: vec![Drv::Input; 3], init: vec![false; 3], debug: false, allow_comb_loop: false },
+                SigInfo { name: "a".into(), hier: "a".into(), index: None, w: 3, drv: vec![Drv::Input; 3], init: vec![false; 3], debug: false, allow_comb_loop: false, ps7_dedicated: false },
+                SigInfo { name: "b".into(), hier: "b".into(), index: None, w: 3, drv: vec![Drv::Input; 3], init: vec![false; 3], debug: false, allow_comb_loop: false, ps7_dedicated: false },
             ],
             ports: vec![
                 Port { name: "a".into(), dir: PortDir::In, w: 3, node: None, oe: None, sig: Some(0) },

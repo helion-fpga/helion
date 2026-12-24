@@ -355,6 +355,23 @@ pub fn refine(out: &mut Placed7, device: &dyn DeviceQuery) {
         let Some(&si) = site_idx.get(r.site.as_str()) else { return };
         runs.push(vec![si]);
     }
+    let bufr_clks: HashSet<&str> = out
+        .packed
+        .bufgs
+        .iter()
+        .filter(|b| b.kind == crate::pack::ClockBufKind::Bufr)
+        .map(|b| b.out_net.as_str())
+        .collect();
+    if !bufr_clks.is_empty() {
+        let ff_clk: HashMap<&str, &str> = out.packed.ffs.iter().map(|f| (f.name.as_str(), f.clk_net.as_str())).collect();
+        for f in &out.ffs {
+            if ff_clk.get(f.name.as_str()).is_some_and(|c| bufr_clks.contains(c)) {
+                if let Some(&si) = site_idx.get(f.site.as_str()) {
+                    blocked.insert(si);
+                }
+            }
+        }
+    }
     let mut seen: HashSet<(usize, usize, bool)> = HashSet::new();
     for (site, bel, is_ff) in out.luts.iter().map(|l| (&l.site, &l.bel, false)).chain(out.ffs.iter().map(|f| (&f.site, &f.bel, true))) {
         let Some(&si) = site_idx.get(site.as_str()) else { return };

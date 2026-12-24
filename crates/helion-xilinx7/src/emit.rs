@@ -448,6 +448,13 @@ pub fn emit_fasm(routed: &Routed7, device: &dyn EmitDevice) -> Result<Bitstream7
             .ok_or_else(|| format!("emit: packed IOB {} not found", iob.name))?;
         if let Some(diff) = packed.diff_pairs.get(&iob.name) {
             let std_up = p.iostandard.to_ascii_uppercase();
+            if iob.dir == IobDir::In {
+                if !matches!(std_up.as_str(), "LVDS_25" | "TMDS_33" | "DIFF_SSTL135" | "DIFF_SSTL15") {
+                    return Err(format!("emit: unsupported differential input IOSTANDARD `{std_up}` on {}", iob.name));
+                }
+            } else if !matches!(std_up.as_str(), "LVDS_25" | "TMDS_33") {
+                return Err(format!("emit: unsupported differential output IOSTANDARD `{std_up}` on {}", iob.name));
+            }
             diff_tiles.push((iob.tile.clone(), std_up.clone()));
             let is_tmds = std_up == "TMDS_33";
             let in_pfx = if is_tmds { "TMDS_33" } else { "LVDS_25_SSTL135_SSTL15" };
@@ -501,10 +508,17 @@ pub fn emit_fasm(routed: &Routed7, device: &dyn EmitDevice) -> Result<Bitstream7
                 }
             }
             let pull = packed.iob_pull.get(&iob.name).map(String::as_str).unwrap_or("NONE");
+            let has_in = iob.dir == IobDir::In
+                || packed.iob_tri.get(&iob.name).is_some_and(|(_, o)| o.is_some());
+            let in_term = if diff.diff_term && has_in {
+                "UNTUNED_SPLIT_50"
+            } else {
+                "NONE"
+            };
             lines.push(format!("{}.{site_rel}.PULLTYPE.{pull}", iob.tile));
-            lines.push(format!("{}.{site_rel}.IN_TERM.NONE", iob.tile));
+            lines.push(format!("{}.{site_rel}.IN_TERM.{in_term}", iob.tile));
             lines.push(format!("{}.IOB_Y1.PULLTYPE.{pull}", iob.tile));
-            lines.push(format!("{}.IOB_Y1.IN_TERM.NONE", iob.tile));
+            lines.push(format!("{}.IOB_Y1.IN_TERM.{in_term}", iob.tile));
             continue;
         }
         non_diff_tiles.push(iob.tile.clone());
@@ -1105,6 +1119,9 @@ pub fn emit_fasm(routed: &Routed7, device: &dyn EmitDevice) -> Result<Bitstream7
             let bel = format!("ILOGIC_{y_suffix}");
             lines.push(format!("{}.{}.IDDR_OR_ISERDES.IN_USE", ser.tile, bel));
             lines.push(format!("{}.{}.ISERDES.IN_USE", ser.tile, bel));
+            if !pser.is_clk_inv {
+                lines.push(format!("{}.{}.IFF.ZINV_C", ser.tile, bel));
+            }
             lines.push(format!(
                 "{}.{}.ISERDES.{}.{}.W{}",
                 ser.tile, bel, pser.interface_type, pser.data_rate, pser.data_width
@@ -1122,6 +1139,12 @@ pub fn emit_fasm(routed: &Routed7, device: &dyn EmitDevice) -> Result<Bitstream7
             let bel = format!("OLOGIC_{y_suffix}");
             lines.push(format!("{}.{}.OQUSED", ser.tile, bel));
             lines.push(format!("{}.{}.OSERDES.IN_USE", ser.tile, bel));
+            if !pser.is_clk_inv {
+                lines.push(format!("{}.{}.ZINV_CLK", ser.tile, bel));
+            }
+            if pser.is_clkdiv_inv {
+                lines.push(format!("{}.{}.IS_CLKDIV_INVERTED", ser.tile, bel));
+            }
             lines.push(format!(
                 "{}.{}.OSERDES.DATA_RATE_OQ.{}",
                 ser.tile, bel, pser.data_rate
@@ -1135,9 +1158,14 @@ pub fn emit_fasm(routed: &Routed7, device: &dyn EmitDevice) -> Result<Bitstream7
                 "{}.{}.OSERDES.DATA_RATE_TQ.{tq}",
                 ser.tile, bel
             ));
+            let ow_emit = if pser.data_rate == "DDR" && pser.data_width > 8 {
+                8
+            } else {
+                pser.data_width
+            };
             lines.push(format!(
-                "{}.{}.OSERDES.DATA_WIDTH.{}.W{}",
-                ser.tile, bel, pser.data_rate, pser.data_width
+                "{}.{}.OSERDES.DATA_WIDTH.{}.W{ow_emit}",
+                ser.tile, bel, pser.data_rate
             ));
             if pser.serdes_mode == "SLAVE" {
                 lines.push(format!("{}.{}.OSERDES.SERDES_MODE.SLAVE", ser.tile, bel));

@@ -171,6 +171,9 @@ pub fn lex(src: &str) -> Result<Vec<Tok>, String> {
                 if allow_loop {
                     out.push(Tok { t: T::Id("$allow_comb_loop".into()), line: at });
                 }
+                if flat.contains("ps7_dedicated=true") || flat.contains("ps7_dedicated=1") {
+                    out.push(Tok { t: T::Id("$ps7_dedicated".into()), line: at });
+                }
                 if text.contains("mark_debug") || text.contains("keep") || no_srl || allow_loop || flat.contains("dont_touch=true") || flat.contains("dont_touch=1") {
                     out.push(Tok { t: T::Id("$mark_debug".into()), line: at });
                 }

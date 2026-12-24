@@ -1136,7 +1136,9 @@ pub fn run_with_io(
         let name = resolve(port.name);
         if let Some(pin) = lookup(name, "PACKAGE_PIN") {
             port.attrs.set("LOC", &pin);
-            port.attrs.set("IOSTANDARD", &lookup(name, "IOSTANDARD").unwrap_or_else(|| "LVCMOS33".into()));
+            if let Some(std) = lookup(name, "IOSTANDARD") {
+                port.attrs.set("IOSTANDARD", &std);
+            }
         }
     }
     let port_names: Vec<String> = design.ports.iter().map(|p| resolve(p.name).to_string()).collect();
@@ -1198,7 +1200,20 @@ pub fn run_with_io(
                 iob.loc = Some(pin);
                 iob.iostandard = lookup(&key, "IOSTANDARD").unwrap_or_else(|| iob.iostandard.clone());
                 if let Some(dp) = packed.diff_pairs.get_mut(&iob.name) {
-                    dp.iostandard = iob.iostandard.clone();
+                    let std_up = iob.iostandard.to_ascii_uppercase();
+                    let ok = if iob.dir == crate::pack::IobDir::In {
+                        matches!(std_up.as_str(), "LVDS_25" | "TMDS_33" | "DIFF_SSTL135" | "DIFF_SSTL15")
+                    } else {
+                        matches!(std_up.as_str(), "LVDS_25" | "TMDS_33")
+                    };
+                    if !ok {
+                        return Err(format!(
+                            "xdc_flow: unsupported differential IOSTANDARD `{}` for `{key}`",
+                            iob.iostandard
+                        ));
+                    }
+                    iob.iostandard = std_up.clone();
+                    dp.iostandard = std_up;
                     let n_key = port_key(&dp.n_port, &dp.n_port);
                     if let Some(npin) = lookup(&n_key, "PACKAGE_PIN") {
                         dp.n_loc = Some(npin);
@@ -1220,7 +1235,16 @@ pub fn run_with_io(
                     packed.iob_pull.insert(iob.name.clone(), pull);
                 }
             }
-            None => missing.push(key),
+            None => {
+                let ps7_ded = design
+                    .ports
+                    .iter()
+                    .find(|p| resolve(p.name) == iob.port)
+                    .is_some_and(|p| p.attrs.get("PS7_DEDICATED").is_some());
+                if !ps7_ded {
+                    missing.push(key);
+                }
+            }
         }
     }
     match io {

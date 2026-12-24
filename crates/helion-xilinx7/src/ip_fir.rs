@@ -122,6 +122,12 @@ pub fn fir_compiler(name: &str, p: &HashMap<String, String>, c: &HashMap<String,
     let interp = opt_int("C_INTERP_RATE", 1).max(1);
     let decim = opt_int("C_DECIM_RATE", 1).max(1);
     let filter_type = opt_int("C_FILTER_TYPE", 0); // 0=single, 1=interp, 2=decim, 3=hilbert, 4=interpolated, 5=halfband
+    if interp > 1 && decim > 1 {
+        return Err(format!("fractional-rate FIR (C_INTERP_RATE={interp}, C_DECIM_RATE={decim}) is not supported yet (HELION_GAPS G188)"));
+    }
+    if interp > 16 {
+        return Err(format!("FIR interpolation rate C_INTERP_RATE={interp} > 16 is not supported yet (HELION_GAPS G188)"));
+    }
     let reload = on("C_COEF_RELOAD");
     let reload_w = opt_int("C_RELOAD_TDATA_WIDTH", ((cw + 7) / 8) * 8).max(cw);
     let has_cfg = on("C_HAS_CONFIG_CHANNEL");
@@ -184,23 +190,71 @@ pub fn fir_compiler(name: &str, p: &HashMap<String, String>, c: &HashMap<String,
     let mut body = String::new();
     let csig = if signed_coef { "signed " } else { "" };
     let dsig = if signed_data { "signed " } else { "" };
-    let _ = writeln!(body, "  reg {csig}[{}:0] coeffs [0:{}];", cw - 1, n_taps - 1);
-    let _ = writeln!(body, "  initial begin");
-    for (i, &val) in coeffs.iter().enumerate() {
-        let mask = if cw >= 64 { u64::MAX } else { (1u64 << cw) - 1 };
-        let _ = writeln!(body, "    coeffs[{i}] = {cw}'h{:x};", (val as u64) & mask);
+    let mask_cw = if cw >= 64 { u64::MAX } else { (1u64 << cw) - 1 };
+    let coef_lit = |val: i64| -> String {
+        if signed_coef {
+            format!("$signed({cw}'h{:x})", (val as u64) & mask_cw)
+        } else {
+            format!("{cw}'h{:x}", (val as u64) & mask_cw)
+        }
+    };
+    if reload {
+        let _ = writeln!(body, "  reg {csig}[{}:0] coeffs [0:{}];", cw - 1, n_taps - 1);
+        let _ = writeln!(body, "  initial begin");
+        for (i, &val) in coeffs.iter().enumerate() {
+            let _ = writeln!(body, "    coeffs[{i}] = {cw}'h{:x};", (val as u64) & mask_cw);
+        }
+        let _ = writeln!(body, "  end");
     }
-    let _ = writeln!(body, "  end");
 
-    let _ = writeln!(body, "  reg {dsig}[{}:0] delay_line [0:{}];", dw - 1, n_taps - 1);
+    let prod_w = dw + cw;
+    let sum_abs: u64 = if reload {
+        (n_taps as u64) * (1u64 << cw.saturating_sub(1).min(30))
+    } else if interp > 1 {
+        (0..interp as usize)
+            .map(|ph| (ph..n_taps).step_by(interp as usize).map(|i| coeffs[i].unsigned_abs()).sum::<u64>())
+            .max()
+            .unwrap_or(1)
+            .max(1)
+    } else {
+        coeffs.iter().map(|&v| v.unsigned_abs()).sum::<u64>().max(1)
+    };
+    let coef_bits = (64 - sum_abs.leading_zeros() as u64 + u64::from(signed_coef)).max(1).min(cw + 8);
+    let eff_full_w = dw + coef_bits;
+    let acc_w = ow.max(prod_w + 8).max(eff_full_w);
+    let out_shift = eff_full_w.saturating_sub(ow);
+    let rmode = opt_int("C_OUTPUT_ROUNDING_MODE", 1); // 0=full, 1=truncate, >=2=round
+    let round_bias = if out_shift > 0 && rmode >= 2 {
+        format!(" + ({acc_w}'d1 << {})", out_shift - 1)
+    } else {
+        String::new()
+    };
+    let acc_scaled = if out_shift > 0 {
+        format!("((acc{round_bias}) >>> {out_shift})[{}:0]", ow - 1)
+    } else {
+        format!("acc[{}:0]", ow - 1)
+    };
+
+    let n_phases = if interp > 1 { (n_taps + interp as usize - 1) / (interp as usize) } else { n_taps };
+    let _ = writeln!(body, "  reg {dsig}[{}:0] delay_line [0:{}];", dw - 1, n_phases - 1);
+    let _ = writeln!(body, "  integer k;");
+    let _ = writeln!(body, "  initial begin");
+    let _ = writeln!(body, "    for (k = 0; k < {n_phases}; k = k + 1) delay_line[k] = 0;");
+    let _ = writeln!(body, "  end");
     let aw_taps = (n_taps + 1).next_power_of_two().trailing_zeros().max(1);
     let _ = writeln!(body, "  reg [{}:0] reload_idx = 0;", aw_taps - 1);
     let en = if has_aclken { "aclken" } else { "1'b1" };
     let out_rdy = if has_m_tready { "m_axis_data_tready" } else { "1'b1" };
     let _ = writeln!(body, "  reg m_v = 1'b0, m_l = 1'b0;");
     let _ = writeln!(body, "  reg {dsig}[{}:0] m_d = 0;", ow - 1);
-    let _ = writeln!(body, "  wire pipe_en = {en} & (~m_v | {out_rdy});");
-    let _ = writeln!(body, "  assign s_axis_data_tready = pipe_en;");
+    if interp > 1 {
+        let _ = writeln!(body, "  reg [3:0] interp_ph = 0; reg {dsig}[{}:0] hold_din = 0; reg hold_last = 1'b0;", dw - 1);
+        let _ = writeln!(body, "  wire pipe_en = {en} & (~m_v | {out_rdy});");
+        let _ = writeln!(body, "  assign s_axis_data_tready = pipe_en & (interp_ph == 0);");
+    } else {
+        let _ = writeln!(body, "  wire pipe_en = {en} & (~m_v | {out_rdy});");
+        let _ = writeln!(body, "  assign s_axis_data_tready = pipe_en;");
+    }
     if has_cfg {
         let _ = writeln!(body, "  assign s_axis_config_tready = 1'b1;");
     }
@@ -208,15 +262,53 @@ pub fn fir_compiler(name: &str, p: &HashMap<String, String>, c: &HashMap<String,
         let _ = writeln!(body, "  assign s_axis_reload_tready = 1'b1;");
     }
 
-    let prod_w = dw + cw;
-    let acc_w = ow.max(prod_w + 4);
     let _ = writeln!(body, "  reg {dsig}[{}:0] acc;", acc_w - 1);
-    let _ = writeln!(body, "  integer k;");
     let _ = writeln!(body, "  wire {dsig}[{}:0] din_s = s_axis_data_tdata[{}:0];", dw - 1, dw - 1);
-    let _ = writeln!(body, "  always @* begin");
-    let _ = writeln!(body, "    acc = din_s * coeffs[0];");
-    let _ = writeln!(body, "    for (k = 1; k < {n_taps}; k = k + 1) acc = acc + delay_line[k - 1] * coeffs[k];");
-    let _ = writeln!(body, "  end");
+    if !reload {
+        let _ = writeln!(body, "  always @* begin");
+        if interp > 1 {
+            let _ = writeln!(body, "    acc = 0;");
+            let _ = writeln!(body, "    case (interp_ph)");
+            for ph in 0..interp as usize {
+                let mut terms = Vec::new();
+                for k in 0..n_phases {
+                    let ti = k * (interp as usize) + ph;
+                    if ti < n_taps && coeffs[ti] != 0 {
+                        let data = if k == 0 { "(interp_ph == 0 ? din_s : hold_din)".to_string() } else { format!("delay_line[{}]", k - 1) };
+                        terms.push(format!("({data} * {})", coef_lit(coeffs[ti])));
+                    }
+                }
+                let expr = if terms.is_empty() { format!("{acc_w}'d0") } else { terms.join(" + ") };
+                let _ = writeln!(body, "      4'd{ph}: acc = {expr};");
+            }
+            let _ = writeln!(body, "      default: acc = 0;");
+            let _ = writeln!(body, "    endcase");
+        } else {
+            let mut terms = Vec::new();
+            for k in 0..n_taps {
+                if coeffs[k] != 0 {
+                    let data = if k == 0 { "din_s".to_string() } else { format!("delay_line[{}]", k - 1) };
+                    terms.push(format!("({data} * {})", coef_lit(coeffs[k])));
+                }
+            }
+            let expr = if terms.is_empty() { format!("{acc_w}'d0") } else { terms.join(" + ") };
+            let _ = writeln!(body, "    acc = {expr};");
+        }
+        let _ = writeln!(body, "  end");
+    } else if interp > 1 {
+        let _ = writeln!(body, "  always @* begin");
+        let _ = writeln!(body, "    acc = (interp_ph == 0 ? din_s : hold_din) * coeffs[interp_ph];");
+        let _ = writeln!(
+            body,
+            "    for (k = 1; k < {n_phases}; k = k + 1) if (k * {interp} + interp_ph < {n_taps}) acc = acc + delay_line[k - 1] * coeffs[k * {interp} + interp_ph];"
+        );
+        let _ = writeln!(body, "  end");
+    } else {
+        let _ = writeln!(body, "  always @* begin");
+        let _ = writeln!(body, "    acc = din_s * coeffs[0];");
+        let _ = writeln!(body, "    for (k = 1; k < {n_taps}; k = k + 1) acc = acc + delay_line[k - 1] * coeffs[k];");
+        let _ = writeln!(body, "  end");
+    }
 
     let rst_cond = if has_aresetn { "!aresetn" } else { "1'b0" };
     if reload {
@@ -237,22 +329,41 @@ pub fn fir_compiler(name: &str, p: &HashMap<String, String>, c: &HashMap<String,
     }
     let _ = writeln!(body, "  always @(posedge aclk) if ({rst_cond}) begin");
     let _ = writeln!(body, "    m_v <= 1'b0; m_l <= 1'b0; m_d <= 0;");
-    let _ = writeln!(body, "    for (k = 0; k < {n_taps}; k = k + 1) delay_line[k] <= 0;");
+    let _ = writeln!(body, "    for (k = 0; k < {n_phases}; k = k + 1) delay_line[k] <= 0;");
     if decim_cnt > 1 {
         let _ = writeln!(body, "    dec_cnt <= 0;");
     }
-    let _ = writeln!(body, "  end else if ({en}) begin");
-    let _ = writeln!(body, "    if (s_axis_data_tvalid & s_axis_data_tready) begin");
-    let _ = writeln!(body, "      delay_line[0] <= din_s;");
-    let _ = writeln!(body, "      for (k = 1; k < {n_taps}; k = k + 1) delay_line[k] <= delay_line[k - 1];");
-    if decim_cnt > 1 {
-        let _ = writeln!(body, "      if (dec_cnt == {}) begin", decim_cnt - 1);
-        let _ = writeln!(body, "        dec_cnt <= 0; m_v <= 1'b1; m_d <= acc[{}:0]; m_l <= {};", ow - 1, if has_s_tlast { "s_axis_data_tlast" } else { "1'b0" });
-        let _ = writeln!(body, "      end else begin dec_cnt <= dec_cnt + 1'b1; if ({out_rdy}) m_v <= 1'b0; end");
-    } else {
-        let _ = writeln!(body, "      m_v <= 1'b1; m_d <= acc[{}:0]; m_l <= {};", ow - 1, if has_s_tlast { "s_axis_data_tlast" } else { "1'b0" });
+    if interp > 1 {
+        let _ = writeln!(body, "    interp_ph <= 0; hold_din <= 0; hold_last <= 1'b0;");
     }
-    let _ = writeln!(body, "    end else if ({out_rdy}) m_v <= 1'b0;");
+    let _ = writeln!(body, "  end else if ({en}) begin");
+    if interp > 1 {
+        let _ = writeln!(body, "    if (interp_ph != 0) begin");
+        let _ = writeln!(body, "      if (~m_v | {out_rdy}) begin");
+        let _ = writeln!(body, "        m_v <= 1'b1; m_d <= {acc_scaled}; m_l <= (interp_ph == {interp} - 1) ? hold_last : 1'b0;");
+        let _ = writeln!(body, "        if (interp_ph == {interp} - 1) begin");
+        let _ = writeln!(body, "          interp_ph <= 0;");
+        let _ = writeln!(body, "          delay_line[0] <= hold_din;");
+        let _ = writeln!(body, "          for (k = 1; k < {n_phases}; k = k + 1) delay_line[k] <= delay_line[k - 1];");
+        let _ = writeln!(body, "        end else interp_ph <= interp_ph + 1'b1;");
+        let _ = writeln!(body, "      end");
+        let _ = writeln!(body, "    end else if (s_axis_data_tvalid & s_axis_data_tready) begin");
+        let _ = writeln!(body, "      hold_din <= din_s; hold_last <= {};", if has_s_tlast { "s_axis_data_tlast" } else { "1'b0" });
+        let _ = writeln!(body, "      m_v <= 1'b1; m_d <= {acc_scaled}; m_l <= 1'b0; interp_ph <= 4'd1;");
+        let _ = writeln!(body, "    end else if ({out_rdy}) m_v <= 1'b0;");
+    } else {
+        let _ = writeln!(body, "    if (s_axis_data_tvalid & s_axis_data_tready) begin");
+        let _ = writeln!(body, "      delay_line[0] <= din_s;");
+        let _ = writeln!(body, "      for (k = 1; k < {n_phases}; k = k + 1) delay_line[k] <= delay_line[k - 1];");
+        if decim_cnt > 1 {
+            let _ = writeln!(body, "      if (dec_cnt == {}) begin", decim_cnt - 1);
+            let _ = writeln!(body, "        dec_cnt <= 0; m_v <= 1'b1; m_d <= {acc_scaled}; m_l <= {};", if has_s_tlast { "s_axis_data_tlast" } else { "1'b0" });
+            let _ = writeln!(body, "      end else begin dec_cnt <= dec_cnt + 1'b1; if ({out_rdy}) m_v <= 1'b0; end");
+        } else {
+            let _ = writeln!(body, "      m_v <= 1'b1; m_d <= {acc_scaled}; m_l <= {};", if has_s_tlast { "s_axis_data_tlast" } else { "1'b0" });
+        }
+        let _ = writeln!(body, "    end else if ({out_rdy}) m_v <= 1'b0;");
+    }
     let _ = writeln!(body, "  end");
 
     let _ = writeln!(body, "  assign m_axis_data_tvalid = m_v;");
@@ -264,7 +375,6 @@ pub fn fir_compiler(name: &str, p: &HashMap<String, String>, c: &HashMap<String,
     if has_m_tlast {
         let _ = writeln!(body, "  assign m_axis_data_tlast = m_l;");
     }
-    let _ = interp;
 
     Ok(Ip {
         module: name.to_string(),
