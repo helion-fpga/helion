@@ -25,9 +25,33 @@ use crate::ERR_CODE_USB_0;
 use crate::native_usb::enumerate_ftdi;
 #[cfg(feature = "usb-native")]
 use crate::native_usb::{FTDI_PID_FT2232H, FTDI_VID};
+/// Build an MPSSE opcode builder (`MpsseOpcodeBuilder`) + JTAG engine drivers.
+use crate::jtag_engine::{ChainDevice, JtagEngine, MpssePort};
+use crate::mpsse::{self, MpsseCmd};
 use crate::{
     ERR_CODE_EMPTY_BITSTREAM, HadUsbTransport, IR_CFG_W, IR_IDCODE, IR_STAT, NativeUsbError,
 };
+
+// --- Xilinx 7-series UG470 JTAG configuration constants -------------------------
+
+pub const X7_IR_BYPASS: u8 = 0x3F;
+pub const X7_IR_CFG_OUT: u8 = 0x04;
+pub const X7_IR_CFG_IN: u8 = 0x05;
+pub const X7_IR_IDCODE: u8 = 0x09;
+pub const X7_IR_JPROGRAM: u8 = 0x0B;
+pub const X7_IR_JSTART: u8 = 0x0C;
+pub const X7_IR_JSHUTDOWN: u8 = 0x0D;
+pub const ARM_DAP_IR_LEN: u8 = 4;
+pub const ARM_DAP_IR_BYPASS: u8 = 0x0F;
+
+pub const X7_STAT_CRC_ERR: u32 = 1 << 0;
+pub const X7_STAT_EOS: u32 = 1 << 4;
+pub const X7_STAT_GTS_CFG_B: u32 = 1 << 8;
+pub const X7_STAT_GWE: u32 = 1 << 9;
+pub const X7_STAT_INIT_COMPLETE: u32 = 1 << 12;
+pub const X7_STAT_INIT_B: u32 = 1 << 13;
+pub const X7_STAT_DONE: u32 = 1 << 14;
+pub const X7_STAT_ID_ERR: u32 = 1 << 15;
 
 // --- FTDI MPSSE opcodes (subset used for JTAG) --------------------------------
 // Bit flags (FTDI AN_108 / libftdi / OpenOCD):
@@ -898,6 +922,289 @@ pub fn try_native_mpsse_program_stat(path: &Path, flash: bool) -> Result<u32, Na
     })
 }
 
+/// Report returned by UG470 7-series JTAG programming (`MpsseSim` or `NativeUsb`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct X7ProgramReport {
+    pub part: String,
+    pub idcode: u32,
+    pub chain: Vec<ChainDevice>,
+    pub pl_index: usize,
+    pub stat_word: u32,
+    pub done: bool,
+    pub init_b: bool,
+    pub crc_err: bool,
+    pub id_err: bool,
+    pub payload_bytes: usize,
+    pub ir_scans: usize,
+    pub dr_scans: usize,
+    pub bytes_out: usize,
+    pub bytes_in: usize,
+    pub shutdown_added: bool,
+}
+
+/// Strip the `.bit` header and patch in the `G87` `CMD=SHUTDOWN` preamble,
+/// returning the raw configuration body starting at dummy/sync words.
+pub fn x7_bit_payload_with_shutdown(bit: &[u8]) -> Result<Vec<u8>, String> {
+    if bit.is_empty() {
+        return Err(format!("{ERR_CODE_EMPTY_BITSTREAM}: empty 7-series .bit stream"));
+    }
+    let patched = crate::x7_bit_with_shutdown(bit)?;
+    let mut i = 13usize;
+    let len_at = loop {
+        let Some(&key) = patched.get(i) else {
+            return Err("x7 payload: missing 'e' section in .bit header".into());
+        };
+        if key == b'e' {
+            break i + 1;
+        }
+        let Some(n) = patched.get(i + 1..i + 3) else {
+            return Err("x7 payload: truncated .bit header".into());
+        };
+        i += 3 + usize::from(u16::from_be_bytes([n[0], n[1]]));
+    };
+    let Some(n) = patched.get(len_at..len_at + 4) else {
+        return Err("x7 payload: missing 'e' payload length".into());
+    };
+    let body = len_at + 4;
+    let data_len = u32::from_be_bytes([n[0], n[1], n[2], n[3]]) as usize;
+    if patched.len().saturating_sub(body) != data_len || data_len == 0 {
+        return Err("x7 payload: invalid .bit payload length".into());
+    }
+    Ok(patched[body..].to_vec())
+}
+
+/// Swap bits within every byte (`MSB <-> LSB`) for UG470 JTAG `CFG_IN` / `CFG_OUT`.
+pub fn x7_bit_swap_bytes(data: &[u8]) -> Vec<u8> {
+    data.iter().map(|b| b.reverse_bits()).collect()
+}
+
+/// Encode UG470 bit-swapped packets that read the 7-series `STAT` register
+/// (`SYNC` -> `NOOP` -> `Type1 READ STAT 1 word` -> `NOOP` -> `NOOP` + flush byte).
+pub fn x7_encode_stat_read_packets() -> Vec<u8> {
+    let words: [u32; 5] = [
+        0xAA99_5566, // SYNC
+        0x2000_0000, // NOOP
+        0x2800_E001, // Type-1 READ STAT (reg 7, 1 word)
+        0x2000_0000, // NOOP
+        0x2000_0000, // NOOP
+    ];
+    let mut raw = Vec::with_capacity(words.len() * 4 + 1);
+    for w in words {
+        raw.extend_from_slice(&w.to_be_bytes());
+    }
+    raw.push(0xFF);
+    x7_bit_swap_bytes(&raw)
+}
+
+/// Decode 4 JTAG-captured `CFG_OUT` bytes into the 32-bit UG470 `STAT` register word.
+pub fn x7_decode_stat_word_bytes(captured: &[u8]) -> Result<u32, String> {
+    if captured.len() < 4 {
+        return Err(format!("x7 STAT decode: expected 4 bytes, got {}", captured.len()));
+    }
+    let unswapped = [
+        captured[0].reverse_bits(),
+        captured[1].reverse_bits(),
+        captured[2].reverse_bits(),
+        captured[3].reverse_bits(),
+    ];
+    Ok(u32::from_be_bytes(unswapped))
+}
+
+fn x7_read_stat_via_cfg<P: MpssePort>(eng: &mut JtagEngine<P>) -> Result<u32, String> {
+    let pkt = x7_encode_stat_read_packets();
+    eng.shift_ir(u64::from(X7_IR_CFG_IN))?;
+    eng.shift_dr(&pkt, pkt.len() * 8, false)?;
+    eng.shift_ir(u64::from(X7_IR_CFG_OUT))?;
+    let raw = eng.shift_dr(&[0u8; 4], 32, true)?;
+    x7_decode_stat_word_bytes(&raw)
+}
+
+/// Execute the full UG470 7-series JTAG configuration sequence over [`JtagEngine`]:
+/// 1. Select 7-series PL TAP (leaving ARM DAP / chain neighbours in BYPASS `0xF`).
+/// 2. Verify Xilinx `IDCODE` (`0x09`).
+/// 3. Issue `JPROGRAM` (`0x0B`) and clock `Run-Test/Idle` to clear configuration state (`G87`).
+/// 4. Poll `INIT_B` via Capture-IR (`bit 4`) and `STAT` (`CFG_IN`+`CFG_OUT`) until `INIT_B=1`.
+/// 5. Load bit-swapped `.bit` frames (with `CMD=SHUTDOWN` preamble) via `CFG_IN` (`0x05`).
+/// 6. Issue `JSTART` (`0x0C`) + `Run-Test/Idle` startup clocks.
+/// 7. Read back `STAT` via `CFG_IN`+`CFG_OUT` (`0x04`) and verify `DONE=1`, `INIT_B=1`, `CRC_ERR=0`.
+pub fn x7_program_engine<P: MpssePort>(
+    eng: &mut JtagEngine<P>,
+    part: &str,
+    bit: &[u8],
+) -> Result<X7ProgramReport, String> {
+    let payload = x7_bit_payload_with_shutdown(bit)?;
+    let mut swapped_payload = x7_bit_swap_bytes(&payload);
+    // Append trailing dummy word + pad so multi-device chains flush cleanly into PL.
+    swapped_payload.extend_from_slice(&x7_bit_swap_bytes(&0x2000_0000u32.to_be_bytes()));
+    swapped_payload.push(0xFF);
+
+    let pl_idx = eng
+        .x7_pl_target_index()
+        .ok_or_else(|| format!("x7 JTAG: no Xilinx 7-series 6-bit PL TAP found in chain {:?}", eng.chain()))?;
+    eng.select_target(pl_idx)?;
+
+    eng.shift_ir(u64::from(X7_IR_IDCODE))?;
+    let idcode = eng.shift_dr_u32(0)?;
+    if (idcode & 0x0FFF) != 0x093 {
+        return Err(format!(
+            "x7 JTAG: unexpected IDCODE {idcode:#010x} at chain index {pl_idx} (expected Xilinx 0x*093)"
+        ));
+    }
+
+    // G87: JPROGRAM clears existing PL state and pulses INIT_B low until memory clears.
+    eng.shift_ir(u64::from(X7_IR_JPROGRAM))?;
+    eng.run_test(if eng.port().is_mock() { 32 } else { 10_000 })?;
+
+    let mut init_ready = false;
+    for _ in 0..32 {
+        let ir_cap = eng.shift_ir(u64::from(X7_IR_CFG_IN))?;
+        let st = x7_read_stat_via_cfg(eng)?;
+        let ir_init_b = (ir_cap & (1 << 4)) != 0;
+        let stat_init_b = (st & X7_STAT_INIT_B) != 0;
+        if ir_init_b && stat_init_b {
+            init_ready = true;
+            break;
+        }
+        eng.run_test(64)?;
+    }
+    if !init_ready {
+        return Err("x7 JTAG: INIT_B failed to go high after JPROGRAM".into());
+    }
+
+    // CFG_IN: shift bit-swapped configuration frames.
+    eng.shift_ir(u64::from(X7_IR_CFG_IN))?;
+    eng.shift_dr(&swapped_payload, swapped_payload.len() * 8, false)?;
+    eng.flush()?;
+
+    // JSTART: run startup sequence in Run-Test/Idle.
+    eng.shift_ir(u64::from(X7_IR_JSTART))?;
+    eng.run_test(if eng.port().is_mock() { 32 } else { 2_000 })?;
+
+    // Readback STAT via CFG_IN + CFG_OUT and verify DONE / INIT_B / CRC_ERR / ID_ERR.
+    let stat_word = x7_read_stat_via_cfg(eng)?;
+    let _ = eng.bypass_all();
+
+    let done = (stat_word & X7_STAT_DONE) != 0;
+    let init_b = (stat_word & X7_STAT_INIT_B) != 0;
+    let crc_err = (stat_word & X7_STAT_CRC_ERR) != 0;
+    let id_err = (stat_word & X7_STAT_ID_ERR) != 0;
+
+    if crc_err {
+        return Err(format!("x7 JTAG: STAT {stat_word:#010x} reports CRC_ERROR"));
+    }
+    if id_err {
+        return Err(format!("x7 JTAG: STAT {stat_word:#010x} reports ID_ERROR"));
+    }
+    if !init_b {
+        return Err(format!("x7 JTAG: STAT {stat_word:#010x} reports INIT_B low"));
+    }
+    if !done {
+        return Err(format!(
+            "x7 JTAG: STAT {stat_word:#010x} after JSTART — DONE low"
+        ));
+    }
+
+    Ok(X7ProgramReport {
+        part: part.to_string(),
+        idcode,
+        chain: eng.chain().to_vec(),
+        pl_index: pl_idx,
+        stat_word,
+        done,
+        init_b,
+        crc_err,
+        id_err,
+        payload_bytes: payload.len(),
+        ir_scans: eng.stats.ir_scans,
+        dr_scans: eng.stats.dr_scans,
+        bytes_out: eng.stats.bytes_out,
+        bytes_in: eng.stats.bytes_in,
+        shutdown_added: true,
+    })
+}
+
+/// Pure encoder producing the exact UG470 7-series MPSSE byte stream
+/// (`JPROGRAM` + `CFG_IN` + `JSTART` + `CFG_OUT` `STAT`), with optional 4-bit `0xF`
+/// ARM DAP bypass upstream. Exposed for MPSSE stream inspection & unit tests.
+pub fn x7_encode_program_mpsse_stream(bit: &[u8], with_arm_dap: bool) -> Result<Vec<u8>, String> {
+    let payload = x7_bit_payload_with_shutdown(bit)?;
+    let swapped = x7_bit_swap_bytes(&payload);
+    let mut cmd = MpsseCmd::new();
+    cmd.jtag_init_with(mpsse::divisor_for_hz(15_000_000), mpsse::CablePins::GENERIC);
+    let shift_ir_6 = |cmd: &mut MpsseCmd, ir6: u8| {
+        // Test-Logic-Reset -> Idle -> Shift-IR
+        cmd.tms(0b01_1111, 6, false, false);
+        cmd.tms(0b0011, 4, false, false);
+        if with_arm_dap {
+            // 6-bit PL IR (5 bits + last bit if no DAP; with DAP send all 6 then 4-bit 0xF)
+            cmd.data_bits(ir6 & 0x3F, 6, false);
+            cmd.data_bits(ARM_DAP_IR_BYPASS, 3, false);
+            cmd.tms(0b011, 3, true, false);
+        } else {
+            cmd.data_bits(ir6 & 0x1F, 5, false);
+            cmd.tms(0b011, 3, (ir6 >> 5) & 1 == 1, false);
+        }
+    };
+    shift_ir_6(&mut cmd, X7_IR_JPROGRAM);
+    cmd.tms(0, 7, false, false);
+    shift_ir_6(&mut cmd, X7_IR_CFG_IN);
+    // Enter Shift-DR, write swapped .bit payload, exit to Idle.
+    cmd.tms(0b001, 3, false, false);
+    if swapped.len() > 1 {
+        cmd.data_bytes(&swapped[..swapped.len() - 1], false);
+    }
+    let last = *swapped.last().unwrap_or(&0);
+    cmd.data_bits(last, 7, false);
+    cmd.tms(0b011, 3, (last >> 7) & 1 == 1, false);
+    shift_ir_6(&mut cmd, X7_IR_JSTART);
+    cmd.tms(0, 7, false, false);
+    shift_ir_6(&mut cmd, X7_IR_CFG_OUT);
+    cmd.tms(0b001, 3, false, false);
+    cmd.data_bytes(&[0; 3], true);
+    cmd.data_bits(0, 7, true);
+    cmd.tms(0b011, 3, false, true);
+    cmd.send_immediate();
+    Ok(cmd.bytes().to_vec())
+}
+
+/// Program a 7-series `.bit` over the in-process `MockFtdi` MPSSE simulator
+/// (`--cable mpsse-sim`) executing the full UG470 JTAG sequence.
+pub fn program_x7_mpsse_sim(part: &str, bit: &[u8]) -> Result<X7ProgramReport, String> {
+    let port = crate::mock_ftdi::MockFtdi::x7_for_part(part);
+    let mut eng = JtagEngine::open(port, 15_000_000)?;
+    let report = x7_program_engine(&mut eng, part, bit)?;
+    let tap = eng
+        .port()
+        .x7_tap()
+        .ok_or("x7 mpsse-sim: missing simulated X7Tap")?;
+    if !tap.shutdown_cmd_seen || tap.jprogram_count == 0 || tap.jstart_count == 0 || !tap.done {
+        return Err(format!(
+            "x7 mpsse-sim verification incomplete: shutdown={} jprogram={} jstart={} done={}",
+            tap.shutdown_cmd_seen, tap.jprogram_count, tap.jstart_count, tap.done
+        ));
+    }
+    Ok(report)
+}
+
+/// Program a 7-series `.bit` over a native FTDI USB cable (`--cable native`)
+/// executing the full UG470 JTAG sequence. Never invents `DONE` without a live device.
+pub fn try_native_mpsse_program_x7(part: &str, bit: &[u8]) -> Result<X7ProgramReport, NativeUsbError> {
+    let _ = x7_bit_payload_with_shutdown(bit).map_err(NativeUsbError::Io)?;
+    #[cfg(not(feature = "usb-native"))]
+    {
+        let _ = part;
+        Err(NativeUsbError::NotImplemented(
+            "helion-hw built without usb-native feature",
+        ))
+    }
+    #[cfg(feature = "usb-native")]
+    {
+        let port = crate::usb_ftdi::open_usb_ftdi(None, 'A').map_err(NativeUsbError::Io)?;
+        let mut eng = JtagEngine::open(port, 15_000_000).map_err(NativeUsbError::Io)?;
+        x7_program_engine(&mut eng, part, bit).map_err(NativeUsbError::Io)
+    }
+}
+
 /// Human note for detect / HAD docs about native MPSSE vs OFL.
 pub fn native_mpsse_status_note() -> String {
     if cfg!(feature = "usb-native") {
@@ -1223,6 +1530,113 @@ mod tests {
             assert!(matches!(err, NativeUsbError::Io(_)), "{err:?}");
         } else {
             assert!(matches!(err, NativeUsbError::NotImplemented(_)), "{err:?}");
+        }
+    }
+
+    fn make_synthetic_x7_bit() -> Vec<u8> {
+        let mut body = Vec::new();
+        let push_u32 = |buf: &mut Vec<u8>, w: u32| buf.extend_from_slice(&w.to_be_bytes());
+        push_u32(&mut body, 0xFFFF_FFFF);
+        push_u32(&mut body, 0xAA99_5566); // SYNC
+        push_u32(&mut body, 0x2000_0000); // NOOP
+        push_u32(&mut body, 0x3000_8001); // WRITE CMD
+        push_u32(&mut body, 0x0000_0007); // RCRC
+        push_u32(&mut body, 0x2000_0000); // NOOP
+        push_u32(&mut body, 0x3000_8001); // WRITE CMD
+        push_u32(&mut body, 0x0000_0001); // WCFG
+        push_u32(&mut body, 0x3000_4004); // Type-1 WRITE FDRI (4 words)
+        for w in [0x1122_3344u32, 0x5566_7788, 0x99AA_BBCC, 0xDDEE_FF00] {
+            push_u32(&mut body, w);
+        }
+        push_u32(&mut body, 0x3000_8001); // WRITE CMD
+        push_u32(&mut body, 0x0000_000D); // DESYNC
+        push_u32(&mut body, 0x2000_0000);
+
+        let mut bit = vec![0u8; 13];
+        bit.push(b'a');
+        bit.extend_from_slice(&2u16.to_be_bytes());
+        bit.extend_from_slice(b"d\0");
+        bit.push(b'e');
+        bit.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        bit.extend_from_slice(&body);
+        bit
+    }
+
+    #[test]
+    fn x7_mpsse_sim_programs_zynq_chain_with_dap_bypass_jprogram_shutdown_and_stat() {
+        let bit = make_synthetic_x7_bit();
+        // Verify pure MPSSE byte-stream encoding contains expected opcodes and bit-swapped SYNC.
+        let raw_stream = x7_encode_program_mpsse_stream(&bit, true).expect("encode stream");
+        assert!(raw_stream.contains(&MPSSE_CLK_TMS_OUT_NEG_LSB));
+        assert!(raw_stream.contains(&MPSSE_CLK_BYTES_OUT_NEG_LSB));
+        assert!(raw_stream.contains(&MPSSE_CLK_BYTES_INOUT_LSB));
+        assert!(raw_stream.contains(&MPSSE_SEND_IMMEDIATE));
+        // 0xAA.reverse_bits() = 0x55, 0x99.reverse_bits() = 0x99, 0x55.reverse_bits() = 0xAA, 0x66.reverse_bits() = 0x66
+        let swapped_sync = [0x55u8, 0x99, 0xAA, 0x66];
+        assert!(
+            raw_stream.windows(4).any(|w| w == swapped_sync),
+            "MPSSE stream must carry bit-swapped 0xAA995566 sync word"
+        );
+
+        // Simulate a running ZedBoard PL with preloaded flops before reload (G87).
+        let mut mock = crate::mock_ftdi::MockFtdi::zynq7();
+        {
+            let tap = mock.x7_tap_mut().unwrap();
+            tap.preloaded_flops = true;
+            tap.done = true;
+            tap.gwe = true;
+        }
+        let mut eng = JtagEngine::open(mock, 15_000_000).expect("open zynq7 mock");
+        assert_eq!(eng.chain().len(), 2, "PL + ARM DAP chain");
+        assert_eq!(eng.chain()[0].ir_len, 6);
+        assert_eq!(eng.chain()[1].ir_len, 4);
+
+        let report = x7_program_engine(&mut eng, "xc7z020clg484-1", &bit).expect("x7 program");
+        assert_eq!(report.idcode, 0x2372_7093);
+        assert!(report.done && report.init_b && !report.crc_err && !report.id_err);
+        assert!(report.stat_word & X7_STAT_DONE != 0);
+        assert!(report.stat_word & X7_STAT_INIT_B != 0);
+        assert!(report.shutdown_added);
+
+        let tap = eng.port().x7_tap().unwrap();
+        assert_eq!(tap.jprogram_count, 1, "JPROGRAM must issue to clear PL");
+        assert_eq!(tap.jstart_count, 1, "JSTART must issue for startup");
+        assert!(tap.shutdown_cmd_seen, "G87 SHUTDOWN packet must reach PL");
+        assert!(tap.prev_state_cleared && !tap.preloaded_flops, "previous flops cleared");
+        assert!(tap.cfg_words_received >= 12);
+        assert!(tap.stat_reads >= 2);
+
+        // Verify reverse chain ordering ([ARM DAP, PL]) also works cleanly.
+        let mut rev_mock = crate::mock_ftdi::MockFtdi::with_chain(vec![
+            crate::mock_ftdi::MockChainDevice::Generic(crate::mock_ftdi::GenericTap::new(
+                Some(0x4BA0_0477),
+                4,
+            )),
+            crate::mock_ftdi::MockChainDevice::Xilinx7(Box::new(
+                crate::mock_ftdi::X7Tap::new(0x2372_7093),
+            )),
+        ]);
+        rev_mock.x7_tap_mut().unwrap().preloaded_flops = true;
+        let mut rev_eng = JtagEngine::open(rev_mock, 15_000_000).expect("open reverse chain");
+        let rev_rep = x7_program_engine(&mut rev_eng, "xc7z020clg484-1", &bit).expect("reverse chain");
+        assert!(rev_rep.done && rev_rep.init_b && !rev_rep.crc_err);
+        assert!(!rev_eng.port().x7_tap().unwrap().preloaded_flops);
+    }
+
+    #[test]
+    fn x7_native_program_without_hardware_fails_honestly_and_validates_empty() {
+        let dir = std::env::temp_dir().join("helion-x7-native-honesty");
+        let _ = std::fs::create_dir_all(&dir);
+        let err = try_native_mpsse_program_x7("xc7z020clg484-1", b"").unwrap_err();
+        assert!(matches!(err, NativeUsbError::Io(_)), "{err:?}");
+        assert!(err.to_string().contains(ERR_CODE_EMPTY_BITSTREAM), "{err}");
+
+        let bit = make_synthetic_x7_bit();
+        let err2 = try_native_mpsse_program_x7("xc7z020clg484-1", &bit).unwrap_err();
+        if cfg!(feature = "usb-native") {
+            assert!(matches!(err2, NativeUsbError::Io(_)), "{err2:?}");
+        } else {
+            assert!(matches!(err2, NativeUsbError::NotImplemented(_)), "{err2:?}");
         }
     }
 }

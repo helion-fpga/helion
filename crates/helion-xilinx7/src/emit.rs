@@ -1229,10 +1229,7 @@ pub fn emit_fasm(routed: &Routed7, device: &dyn EmitDevice) -> Result<Bitstream7
         if let Some(pc) = packed.cfg_prims.iter().find(|x| x.name == cfg.name) {
             match cfg.kind {
                 crate::pack::CfgPrimKind::Bscane2 => {
-                    lines.push(format!(
-                        "{}.BSCAN.JTAG_CHAIN_{}.IN_USE",
-                        cfg.tile, pc.jtag_chain
-                    ));
+                    lines.push(format!("{}.BSCAN.JTAG_CHAIN_{}", cfg.tile, pc.jtag_chain));
                     if pc.disable_jtag {
                         lines.push(format!("{}.BSCAN.DISABLE_JTAG", cfg.tile));
                     }

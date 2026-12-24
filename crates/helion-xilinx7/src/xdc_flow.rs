@@ -1363,25 +1363,38 @@ pub fn run_with_io(
         fclk.values_mut().for_each(|p| *p /= 2);
     }
     let (periods, untimed_domains) = clock_periods_with_untimed(&packed, period, &fclk, &untimed_fclk_nets)?;
+    let xdc_constraints = crate::timing::parse_xdc_constraints(&xdc);
     let groups = async_groups(&xdc, &packed)?;
     let group_of = |c: &str| groups.iter().position(|g| g.iter().any(|d| d == c));
     if !groups.is_empty() {
         say!(log, "zedbit timing: asynchronous clock groups {groups:?}: flop-to-flop crossings between them allowed (timed against the capturing clock)");
     }
-    let mut ta = match crate::timing::analyze_clocks_async_with_untimed(
+    let mut ta = match crate::timing::analyze_clocks_with_xdc(
         &routed,
         &|c| periods.get(c).copied(),
         &|a, b| matches!((group_of(a), group_of(b)), (Some(x), Some(y)) if x != y),
         &untimed_domains,
+        true,
+        &xdc_constraints,
     ) {
         // Vivado writes a bitstream whatever its timing says; Helion does
         // only when told to, and then says what it could not check (G198).
         Err(e) if ignore_timing && e.contains("paths between clock domains") => {
             say!(log, "zedbit: warning: {e}. --ignore-timing: the build goes on and PATHS BETWEEN CLOCK DOMAINS ARE NOT CHECKED");
-            crate::timing::analyze_clocks_unchecked_with_untimed(&routed, &|c| periods.get(c).copied(), &untimed_domains)?
+            crate::timing::analyze_clocks_with_xdc(
+                &routed,
+                &|c| periods.get(c).copied(),
+                &|_, _| true,
+                &untimed_domains,
+                false,
+                &xdc_constraints,
+            )?
         }
         r => r?,
     };
+    for msg in &ta.timing_18 {
+        say!(log, "zedbit timing: {msg}");
+    }
     for w in &ta.untimed_crossings {
         say!(log, "zedbit: warning: {w}");
     }

@@ -20,6 +20,7 @@ pub mod ltx;
 pub mod target;
 pub mod trigger;
 pub mod vio_axi;
+pub mod xilinx7;
 
 pub use bscan::{
     BSCAN_HUB_BROADCAST_SLOT, BSCAN_HUB_MAGIC, BscanCoreSlot, BscanDebugHub, BscanFrame,
@@ -46,6 +47,9 @@ pub use target::{
 pub use vio_axi::{
     AxiRegion, AxiResp, AxiTxnKind, HwAxiTxn, JtagAxiMaster, VioActivityKind, VioCore, VioProbeIn,
     VioProbeOut, create_hw_axi_txn,
+};
+pub use xilinx7::{
+    X7DebugBuild, build_x7_debug_bitstream, lower_debug_cores_for_xilinx7,
 };
 
 #[derive(Clone, Debug)]

@@ -98,11 +98,305 @@ impl GenericTap {
     }
 }
 
+/// Simulated Xilinx 7-series PL TAP implementing UG470 JTAG configuration
+/// instructions (`IDCODE=0x09`, `JPROGRAM=0x0B`, `CFG_IN=0x05`, `CFG_OUT=0x04`,
+/// `JSTART=0x0C`, `JSHUTDOWN=0x0D`, `BYPASS=0x3F`) and Type-1/Type-2 packet framing.
+#[derive(Clone, Debug)]
+pub struct X7Tap {
+    pub idcode: u32,
+    pub state: JtagState,
+    pub ir: u8,
+    ir_shift: u64,
+    dr_shift: u64,
+    pub jprogram_count: u32,
+    pub jstart_count: u32,
+    pub jshutdown_count: u32,
+    pub shutdown_cmd_seen: bool,
+    pub prev_state_cleared: bool,
+    pub preloaded_flops: bool,
+    pub rcrc_count: u32,
+    pub wcfg_seen: bool,
+    pub desync_seen: bool,
+    pub cfg_words_received: usize,
+    pub stat_reads: u32,
+    pub init_b: bool,
+    pub init_complete: bool,
+    pub done: bool,
+    pub gwe: bool,
+    pub gts: bool,
+    pub eos: bool,
+    pub crc_err: bool,
+    pub id_err: bool,
+    loaded: bool,
+    jprogram_clocks: u32,
+    jstart_clocks: u32,
+    cfg_bit_shift: u32,
+    cfg_synced: bool,
+    cfg_bit_count: u8,
+    cfg_type2_expect_fdri: bool,
+    cfg_fdri_words_rem: usize,
+    cfg_cmd_pending: bool,
+    cfg_other_words_rem: usize,
+    cfg_out_word: u32,
+}
+
+impl X7Tap {
+    pub const IR_LEN: u8 = 6;
+    pub const IR_CFG_OUT: u8 = 0x04;
+    pub const IR_CFG_IN: u8 = 0x05;
+    pub const IR_IDCODE: u8 = 0x09;
+    pub const IR_JPROGRAM: u8 = 0x0B;
+    pub const IR_JSTART: u8 = 0x0C;
+    pub const IR_JSHUTDOWN: u8 = 0x0D;
+    pub const IR_BYPASS: u8 = 0x3F;
+
+    pub fn new(idcode: u32) -> Self {
+        Self {
+            idcode,
+            state: JtagState::Reset,
+            ir: Self::IR_IDCODE,
+            ir_shift: 0,
+            dr_shift: 0,
+            jprogram_count: 0,
+            jstart_count: 0,
+            jshutdown_count: 0,
+            shutdown_cmd_seen: false,
+            prev_state_cleared: false,
+            preloaded_flops: false,
+            rcrc_count: 0,
+            wcfg_seen: false,
+            desync_seen: false,
+            cfg_words_received: 0,
+            stat_reads: 0,
+            init_b: true,
+            init_complete: true,
+            done: false,
+            gwe: false,
+            gts: false,
+            eos: false,
+            crc_err: false,
+            id_err: false,
+            loaded: false,
+            jprogram_clocks: 0,
+            jstart_clocks: 0,
+            cfg_bit_shift: 0,
+            cfg_synced: false,
+            cfg_bit_count: 0,
+            cfg_type2_expect_fdri: false,
+            cfg_fdri_words_rem: 0,
+            cfg_cmd_pending: false,
+            cfg_other_words_rem: 0,
+            cfg_out_word: 0,
+        }
+    }
+
+    pub fn stat_word(&self) -> u32 {
+        (u32::from(self.crc_err))
+            | (u32::from(self.eos) << 4)
+            | (u32::from(self.gts) << 8)
+            | (u32::from(self.gwe) << 9)
+            | (u32::from(self.init_complete) << 12)
+            | (u32::from(self.init_b) << 13)
+            | (u32::from(self.done) << 14)
+            | (u32::from(self.id_err) << 15)
+    }
+
+    fn on_cfg_word(&mut self, word: u32) {
+        self.cfg_words_received += 1;
+        if self.cfg_fdri_words_rem > 0 {
+            self.cfg_fdri_words_rem -= 1;
+            self.loaded = true;
+            return;
+        }
+        if self.cfg_cmd_pending {
+            self.cfg_cmd_pending = false;
+            match word {
+                0x0000_0001 => self.wcfg_seen = true, // WCFG
+                0x0000_0007 => {
+                    self.rcrc_count += 1;
+                    self.crc_err = false;
+                }
+                0x0000_000B => {
+                    // SHUTDOWN (G87)
+                    self.shutdown_cmd_seen = true;
+                    self.prev_state_cleared = true;
+                    self.preloaded_flops = false;
+                    self.done = false;
+                    self.gwe = false;
+                    self.gts = false;
+                }
+                0x0000_000D => {
+                    self.desync_seen = true;
+                    self.cfg_synced = false;
+                }
+                _ => {}
+            }
+            return;
+        }
+        if self.cfg_other_words_rem > 0 {
+            self.cfg_other_words_rem -= 1;
+            return;
+        }
+        let hdr_type = (word >> 29) & 0x7;
+        if hdr_type == 1 {
+            let op = (word >> 27) & 0x3;
+            let reg = (word >> 13) & 0x1F;
+            let wc = (word & 0x7FF) as usize;
+            if op == 1 && reg == 7 {
+                self.stat_reads += 1;
+                self.cfg_out_word = self.stat_word();
+            } else if op == 2 {
+                if reg == 2 {
+                    if wc == 0 {
+                        self.cfg_type2_expect_fdri = true;
+                    } else {
+                        self.cfg_fdri_words_rem = wc;
+                    }
+                } else if reg == 4 && wc == 1 {
+                    self.cfg_cmd_pending = true;
+                } else if wc > 0 {
+                    self.cfg_other_words_rem = wc;
+                }
+            }
+        } else if hdr_type == 2 && self.cfg_type2_expect_fdri {
+            self.cfg_type2_expect_fdri = false;
+            self.cfg_fdri_words_rem = (word & 0x07FF_FFFF) as usize;
+            if self.cfg_fdri_words_rem > 0 {
+                self.loaded = true;
+            }
+        } else {
+            self.cfg_type2_expect_fdri = false;
+        }
+    }
+
+    pub fn tick(&mut self, tms: bool, tdi: bool) -> bool {
+        let tdo = match self.state {
+            JtagState::ShiftIr => self.ir_shift & 1 == 1,
+            JtagState::ShiftDr => self.dr_shift & 1 == 1,
+            _ => false,
+        };
+        let dr_len = match self.ir {
+            Self::IR_IDCODE | Self::IR_CFG_OUT => 32,
+            _ => 1,
+        };
+        match self.state {
+            JtagState::ShiftIr => {
+                self.ir_shift = (self.ir_shift >> 1) | (u64::from(tdi) << (Self::IR_LEN - 1));
+            }
+            JtagState::ShiftDr => {
+                if self.ir == Self::IR_CFG_IN {
+                    self.cfg_bit_shift = (self.cfg_bit_shift << 1) | u32::from(tdi);
+                    if !self.cfg_synced {
+                        if self.cfg_bit_shift == 0xAA99_5566 {
+                            self.cfg_synced = true;
+                            self.cfg_bit_count = 0;
+                        }
+                    } else {
+                        self.cfg_bit_count += 1;
+                        if self.cfg_bit_count == 32 {
+                            self.cfg_bit_count = 0;
+                            let word = self.cfg_bit_shift;
+                            self.on_cfg_word(word);
+                        }
+                    }
+                    self.dr_shift = u64::from(tdi);
+                } else {
+                    self.dr_shift = (self.dr_shift >> 1) | (u64::from(tdi) << (dr_len - 1));
+                }
+            }
+            _ => {}
+        }
+        let next = self.state.next(tms);
+        match next {
+            JtagState::Reset => {
+                self.ir = Self::IR_IDCODE;
+                self.cfg_synced = false;
+                self.cfg_bit_count = 0;
+            }
+            JtagState::CaptureIr if self.state != next => {
+                // UG470 Table 10-4: [5:0] bits -> bit0=1, bit1=0, bit2=DONE, bit4=INIT_B
+                self.ir_shift =
+                    0b01 | (u64::from(self.done) << 2) | (u64::from(self.init_b) << 4);
+            }
+            JtagState::CaptureDr if self.state != next => {
+                if self.ir == Self::IR_CFG_IN {
+                    self.cfg_synced = false;
+                    self.cfg_bit_count = 0;
+                    self.cfg_bit_shift = 0;
+                    self.cfg_type2_expect_fdri = false;
+                    self.cfg_fdri_words_rem = 0;
+                    self.cfg_cmd_pending = false;
+                    self.cfg_other_words_rem = 0;
+                }
+                self.dr_shift = match self.ir {
+                    Self::IR_IDCODE => u64::from(self.idcode),
+                    Self::IR_CFG_OUT => {
+                        let swapped = self.cfg_out_word.to_be_bytes().map(u8::reverse_bits);
+                        u64::from(u32::from_le_bytes(swapped))
+                    }
+                    _ => 0,
+                };
+            }
+            JtagState::UpdateIr if self.state != next => {
+                self.ir = (self.ir_shift & 0x3F) as u8;
+                match self.ir {
+                    Self::IR_JPROGRAM => {
+                        self.jprogram_count += 1;
+                        self.jprogram_clocks = 0;
+                        self.init_b = false;
+                        self.init_complete = false;
+                        self.done = false;
+                        self.gwe = false;
+                        self.gts = false;
+                        self.eos = false;
+                        self.preloaded_flops = false;
+                        self.prev_state_cleared = true;
+                        self.loaded = false;
+                        self.cfg_words_received = 0;
+                    }
+                    Self::IR_JSTART => {
+                        self.jstart_count += 1;
+                        self.jstart_clocks = 0;
+                    }
+                    Self::IR_JSHUTDOWN => {
+                        self.jshutdown_count += 1;
+                        self.done = false;
+                        self.gwe = false;
+                        self.gts = false;
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        if next == JtagState::Idle {
+            if self.ir == Self::IR_JPROGRAM {
+                self.jprogram_clocks = self.jprogram_clocks.saturating_add(1);
+                if self.jprogram_clocks >= 8 {
+                    self.init_b = true;
+                    self.init_complete = true;
+                }
+            } else if self.ir == Self::IR_JSTART {
+                self.jstart_clocks = self.jstart_clocks.saturating_add(1);
+                if self.jstart_clocks >= 8 && self.loaded && self.init_b && !self.crc_err && !self.id_err {
+                    self.done = true;
+                    self.gwe = true;
+                    self.gts = true;
+                    self.eos = true;
+                }
+            }
+        }
+        self.state = next;
+        tdo
+    }
+}
+
 /// One device on the mock board's scan chain.
 #[derive(Clone, Debug)]
 pub enum MockChainDevice {
     Helion(Box<Tap>),
     Generic(GenericTap),
+    Xilinx7(Box<X7Tap>),
 }
 
 impl MockChainDevice {
@@ -110,6 +404,7 @@ impl MockChainDevice {
         match self {
             MockChainDevice::Helion(t) => t.tick(tms, tdi),
             MockChainDevice::Generic(g) => g.tick(tms, tdi),
+            MockChainDevice::Xilinx7(x) => x.tick(tms, tdi),
         }
     }
 }
@@ -184,6 +479,52 @@ impl MockFtdi {
     pub fn helion_tap_mut(&mut self) -> Option<&mut Tap> {
         self.chain.iter_mut().find_map(|d| match d {
             MockChainDevice::Helion(t) => Some(t.as_mut()),
+            _ => None,
+        })
+    }
+
+    /// Zynq-7000 (`xc7z020` PL + ARM CoreSight DAP) simulated scan chain.
+    pub fn zynq7() -> Self {
+        Self::with_chain(vec![
+            MockChainDevice::Xilinx7(Box::new(X7Tap::new(0x2372_7093))),
+            MockChainDevice::Generic(GenericTap::new(Some(0x4BA0_0477), 4)),
+        ])
+    }
+
+    /// Simulated Xilinx 7-series scan chain matching `part`.
+    pub fn x7_for_part(part: &str) -> Self {
+        let p = part.trim().to_ascii_lowercase();
+        if p.starts_with("xc7z010") {
+            Self::with_chain(vec![
+                MockChainDevice::Xilinx7(Box::new(X7Tap::new(0x0372_2093))),
+                MockChainDevice::Generic(GenericTap::new(Some(0x4BA0_0477), 4)),
+            ])
+        } else if p.starts_with("xc7z") {
+            Self::zynq7()
+        } else if p.starts_with("xc7a100") {
+            Self::with_chain(vec![MockChainDevice::Xilinx7(Box::new(X7Tap::new(0x0363_1093)))])
+        } else if p.starts_with("xc7a200") {
+            Self::with_chain(vec![MockChainDevice::Xilinx7(Box::new(X7Tap::new(0x0363_6093)))])
+        } else if p.starts_with("xc7k70") {
+            Self::with_chain(vec![MockChainDevice::Xilinx7(Box::new(X7Tap::new(0x0364_7093)))])
+        } else if p.starts_with("xc7s25") {
+            Self::with_chain(vec![MockChainDevice::Xilinx7(Box::new(X7Tap::new(0x0362_2093)))])
+        } else {
+            Self::with_chain(vec![MockChainDevice::Xilinx7(Box::new(X7Tap::new(0x0362_D093)))])
+        }
+    }
+
+    /// The first 7-series TAP on the chain.
+    pub fn x7_tap(&self) -> Option<&X7Tap> {
+        self.chain.iter().find_map(|d| match d {
+            MockChainDevice::Xilinx7(x) => Some(x.as_ref()),
+            _ => None,
+        })
+    }
+
+    pub fn x7_tap_mut(&mut self) -> Option<&mut X7Tap> {
+        self.chain.iter_mut().find_map(|d| match d {
+            MockChainDevice::Xilinx7(x) => Some(x.as_mut()),
             _ => None,
         })
     }

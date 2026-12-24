@@ -86,8 +86,25 @@ pub fn check(cell: &str, pin: &str) -> Option<(i64, i64)> {
 /// names): a span or local track mux, an output driver onto a span, or a
 /// pin's input mux. `None` for a hard-wired connection with no delay in
 /// the database (carry, global network inputs).
-// shortcut: spans use the full-length Span4Mux_h4/v4 and Span12Mux_h12/v12 (icetime's slowest segment variants); upgrade to the per-segment variant if a correlation shows the spread matters.
-pub fn mux(src: &str, dst: &str) -> Option<&'static str> {
+const SPAN4_MUX_H: [&str; 5] = ["Span4Mux_h0", "Span4Mux_h1", "Span4Mux_h2", "Span4Mux_h3", "Span4Mux_h4"];
+const SPAN4_MUX_V: [&str; 5] = ["Span4Mux_v0", "Span4Mux_v1", "Span4Mux_v2", "Span4Mux_v3", "Span4Mux_v4"];
+const SPAN12_MUX_H: [&str; 13] = [
+    "Span12Mux_h0", "Span12Mux_h1", "Span12Mux_h2", "Span12Mux_h3",
+    "Span12Mux_h4", "Span12Mux_h5", "Span12Mux_h6", "Span12Mux_h7",
+    "Span12Mux_h8", "Span12Mux_h9", "Span12Mux_h10", "Span12Mux_h11",
+    "Span12Mux_h12",
+];
+const SPAN12_MUX_V: [&str; 13] = [
+    "Span12Mux_v0", "Span12Mux_v1", "Span12Mux_v2", "Span12Mux_v3",
+    "Span12Mux_v4", "Span12Mux_v5", "Span12Mux_v6", "Span12Mux_v7",
+    "Span12Mux_v8", "Span12Mux_v9", "Span12Mux_v10", "Span12Mux_v11",
+    "Span12Mux_v12",
+];
+
+/// icetime's buffer for a routed connection `src -> dst` at an exact tile
+/// distance (`Some(k)` for `Span4Mux_h{0..4}` / `v{0..4}` and
+/// `Span12Mux_h{0..12}` / `v{0..12}`, or `None` for worst-case full-length).
+pub fn mux_at(src: &str, dst: &str, span_len: Option<u8>) -> Option<&'static str> {
     let from_out = src.ends_with("/out") || src.starts_with("neigh_op") || src.starts_with("logic_op") || src.contains("/D_IN") || src.starts_with("ram/RDATA");
     let span12 = |n: &str| n.starts_with("sp12") || n.starts_with("span12");
     let span4 = |n: &str| n.starts_with("sp4") || n.starts_with("span4");
@@ -107,10 +124,11 @@ pub fn mux(src: &str, dst: &str) -> Option<&'static str> {
     } else if dst.starts_with("io_") {
         "IoInMux"
     } else if span12(dst) {
-        match (from_out, horz(dst)) {
-            (true, _) => "Odrv12",
-            (false, true) => "Span12Mux_h12",
-            (false, false) => "Span12Mux_v12",
+        if from_out {
+            "Odrv12"
+        } else {
+            let k = usize::from(span_len.unwrap_or(12).min(12));
+            if horz(dst) { SPAN12_MUX_H[k] } else { SPAN12_MUX_V[k] }
         }
     } else if span4(dst) {
         if from_out {
@@ -119,14 +137,23 @@ pub fn mux(src: &str, dst: &str) -> Option<&'static str> {
             "Sp12to4"
         } else if dst.starts_with("span4") {
             "IoSpan4Mux"
-        } else if horz(dst) {
-            "Span4Mux_h4"
         } else {
-            "Span4Mux_v4"
+            let k = usize::from(span_len.unwrap_or(4).min(4));
+            if horz(dst) { SPAN4_MUX_H[k] } else { SPAN4_MUX_V[k] }
         }
     } else {
         return None;
     })
+}
+
+/// icetime's worst-case buffer for a routed connection `src -> dst` (see [`mux_at`]).
+pub fn mux(src: &str, dst: &str) -> Option<&'static str> {
+    mux_at(src, dst, None)
+}
+
+/// The delay of a routed connection at exact `span_len`, from its buffer's `I -> O` arc.
+pub fn mux_delay_at(src: &str, dst: &str, span_len: Option<u8>) -> Option<Delay> {
+    arc(mux_at(src, dst, span_len)?, "I", "O")
 }
 
 /// The delay of a routed connection, from its buffer's `I -> O` arc.

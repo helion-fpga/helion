@@ -239,30 +239,216 @@ fn dsp48e1_multiply_builds_as_a_mult18x18d_with_its_operands_routed() {
 }
 
 #[test]
+fn xilinx_blocks_map_macc_wide_mult_byte_we_sdp_and_blackbox_to_ecp5() {
+    let b = Ecp5Backend::open("LFE5U-85F").unwrap();
+
+    // 1. MACC (OPMODE=0110101): MULT18X18D + ALU54B
+    let mut d = Design::new("macc");
+    d.add_cell("u_dsp", CellKind::Dsp48e1 { opmode: 0b011_0101, alumode: 0 });
+    d.connect("a0", "u_dsp", "A0");
+    d.connect("b0", "u_dsp", "B0");
+    d.connect("c0", "u_dsp", "C0");
+    d.connect("p0", "u_dsp", "P0");
+    let p = b.pack(&d).expect("MACC packs to MULT18X18D + ALU54B");
+    assert_eq!(p.dsps.len(), 1);
+    assert_eq!(p.alu54s.len(), 1);
+    assert!(p.alu54s[0].pins.iter().any(|(pin, _)| pin == "MA0"));
+    assert!(p.alu54s[0].pins.iter().any(|(pin, n)| pin == "R0" && n == "p0"));
+
+    // 2. >18-bit multiplier (A20): splits across 2 MULT18X18D + ALU54B
+    let mut d = Design::new("wide_mult");
+    d.add_cell("u_dsp", CellKind::Dsp48e1 { opmode: 0b000_0101, alumode: 0 });
+    d.connect("a0", "u_dsp", "A0");
+    d.connect("a20", "u_dsp", "A20");
+    d.connect("b0", "u_dsp", "B0");
+    d.connect("p0", "u_dsp", "P0");
+    d.connect("p20", "u_dsp", "P20");
+    let p = b.pack(&d).expect(">18-bit multiplier splits cleanly");
+    assert_eq!(p.dsps.len(), 2);
+    assert_eq!(p.alu54s.len(), 1);
+
+    // 3. Byte-WE (WEA0 / WEA1 distinct nets): DP16KD ADA0=we0, ADA1=we1, WEA=we0|we1
+    let mut d = Design::new("be");
+    d.add_cell(
+        "u_ram",
+        CellKind::Bram18e1 {
+            read_width_a: 18,
+            read_width_b: 18,
+            write_width_a: 18,
+            write_width_b: 18,
+        },
+    );
+    d.connect("we0", "u_ram", "WEA0");
+    d.connect("we1", "u_ram", "WEA1");
+    let p = b.pack(&d).expect("byte-WE DP16KD");
+    assert_eq!(p.rams.len(), 1);
+    assert_eq!(p.rams[0].mode, "DP16KD");
+    assert!(p.rams[0].pins.iter().any(|(pin, n)| pin == "ADA0" && n == "we0"));
+    assert!(p.rams[0].pins.iter().any(|(pin, n)| pin == "ADA1" && n == "we1"));
+    assert!(p.luts.iter().any(|l| l.init == 0xEEEE));
+
+    // 4. 36-bit SDP (RAM_MODE=SDP): PDPW16KD width 36
+    let mut d = Design::new("sdp");
+    d.add_cell(
+        "u_ram",
+        CellKind::Bram18e1 {
+            read_width_a: 36,
+            read_width_b: 0,
+            write_width_a: 0,
+            write_width_b: 36,
+        },
+    );
+    d.set_cell_attr("u_ram", "RAM_MODE", "SDP").unwrap();
+    d.connect("a5", "u_ram", "ADDRARDADDR5");
+    d.connect("b5", "u_ram", "ADDRBWRADDR5");
+    d.connect("di0", "u_ram", "DIADI0");
+    d.connect("do0", "u_ram", "DOADO0");
+    let p = b.pack(&d).expect("36-bit SDP maps to PDPW16KD");
+    assert_eq!(p.rams.len(), 1);
+    assert_eq!(p.rams[0].mode, "PDPW16KD");
+    assert_eq!(p.rams[0].data_width_a, 36);
+
+    // 5. Black-box RAMB18E1 & DSP48E1 pack cleanly
+    let mut d = Design::new("bb");
+    d.add_cell("u_bb_ram", CellKind::BlackBox { module: helion_ir::intern("RAMB18E1") });
+    d.set_cell_attr("u_bb_ram", "READ_WIDTH_A", "9").unwrap();
+    d.set_cell_attr("u_bb_ram", "WRITE_WIDTH_A", "9").unwrap();
+    d.connect("clk", "u_bb_ram", "CLKARDCLK");
+    d.connect("a3", "u_bb_ram", "ADDRARDADDR3");
+    d.add_cell("u_bb_dsp", CellKind::BlackBox { module: helion_ir::intern("DSP48E1") });
+    d.set_cell_attr("u_bb_dsp", "OPMODE", "0b0110101").unwrap();
+    d.connect("a0", "u_bb_dsp", "A0");
+    d.connect("b0", "u_bb_dsp", "B0");
+    d.connect("p0", "u_bb_dsp", "P0");
+    let p = b.pack(&d).expect("black-box RAMB18E1 and DSP48E1 map");
+    assert_eq!(p.rams.len(), 1);
+    assert_eq!(p.dsps.len(), 1);
+    assert_eq!(p.alu54s.len(), 1);
+}
+
+#[test]
 fn xilinx_blocks_without_an_ecp5_equivalent_are_refused_by_name() {
     let b = Ecp5Backend::open("LFE5U-85F").unwrap();
     let err = |d: &Design| b.pack(d).err().expect("refused");
     let mut d = Design::new("c");
-    d.add_cell("u_dsp", CellKind::Dsp48e1 { opmode: 0b011_0101, alumode: 0 });
+    d.add_cell("u_dsp", CellKind::Dsp48e1 { opmode: 0b111_1111, alumode: 0b1111 });
     d.connect("a", "u_dsp", "A0");
     let e = err(&d);
-    assert!(e.contains("u_dsp") && e.contains("OPMODE 0110101"), "{e}");
-    let mut d = Design::new("w");
+    assert!(e.contains("u_dsp") && e.contains("OPMODE 1111111"), "{e}");
+    let mut d = Design::new("dp");
     d.add_cell("u_dsp", CellKind::Dsp48e1 { opmode: 0b000_0101, alumode: 0 });
+    d.set_cell_attr("u_dsp", "USE_DPORT", "TRUE").unwrap();
     d.connect("a", "u_dsp", "A0");
-    d.connect("a20", "u_dsp", "A20");
     let e = err(&d);
-    assert!(e.contains("u_dsp") && e.contains("wider than 18 bits"), "{e}");
-    let mut d = Design::new("be");
-    d.add_cell("u_ram", CellKind::Bram18e1 { read_width_a: 18, read_width_b: 18, write_width_a: 18, write_width_b: 18 });
-    d.connect("we0", "u_ram", "WEA0");
-    d.connect("we1", "u_ram", "WEA1");
+    assert!(e.contains("u_dsp") && e.contains("USE_DPORT"), "{e}");
+    let mut d = Design::new("asym");
+    d.add_cell(
+        "u_ram",
+        CellKind::Bram18e1 {
+            read_width_a: 18,
+            read_width_b: 9,
+            write_width_a: 9,
+            write_width_b: 9,
+        },
+    );
+    d.connect("a5", "u_ram", "ADDRARDADDR5");
     let e = err(&d);
-    assert!(e.contains("u_ram") && e.contains("byte write enables"), "{e}");
-    let mut d = Design::new("sdp");
-    d.add_cell("u_ram", CellKind::Bram18e1 { read_width_a: 36, read_width_b: 0, write_width_a: 0, write_width_b: 36 });
-    d.set_cell_attr("u_ram", "RAM_MODE", "SDP").unwrap();
-    d.connect("a", "u_ram", "ADDRARDADDR5");
-    let e = err(&d);
-    assert!(e.contains("u_ram") && e.contains("RAM_MODE SDP"), "{e}");
+    assert!(e.contains("u_ram") && e.contains("reading 18 bits and writing 9"), "{e}");
+}
+
+#[test]
+fn xilinx_blocks_macc_byte_we_and_sdp_emit_valid_ecp5_textcfg() {
+    let b = Ecp5Backend::open("LFE5U-85F").unwrap();
+    let mut d = Design::new("xil_ecp5_e2e");
+
+    for net in ["a0", "b0", "we0", "we1", "addr5", "di0"] {
+        d.add_cell(&format!("u_src_{net}"), CellKind::Lut6 { init: 0 });
+        d.connect(net, &format!("u_src_{net}"), "O");
+    }
+
+    // 1. MACC DSP48E1 (MULT18X18D + ALU54B)
+    d.add_cell("u_macc", CellKind::Dsp48e1 { opmode: 0b010_0101, alumode: 0 });
+    d.connect("a0", "u_macc", "A0");
+    d.connect("b0", "u_macc", "B0");
+    d.connect("p0", "u_macc", "P0");
+    d.add_cell("u_sink_p", CellKind::Lut6 { init: 0xAAAA_AAAA_AAAA_AAAA });
+    d.connect("p0", "u_sink_p", "I0");
+    d.connect("p_out", "u_sink_p", "O");
+
+    // 2. Byte-WE 18-bit DP16KD
+    d.add_cell(
+        "u_ram_be",
+        CellKind::Bram18e1 {
+            read_width_a: 18,
+            read_width_b: 18,
+            write_width_a: 18,
+            write_width_b: 18,
+        },
+    );
+    d.connect("we0", "u_ram_be", "WEA0");
+    d.connect("we1", "u_ram_be", "WEA1");
+    d.connect("addr5", "u_ram_be", "ADDRARDADDR5");
+    d.connect("di0", "u_ram_be", "DIADI0");
+    d.connect("do_be0", "u_ram_be", "DOADO0");
+
+    // 3. 36-bit SDP BRAM18E1 (PDPW16KD)
+    d.add_cell(
+        "u_ram_sdp",
+        CellKind::Bram18e1 {
+            read_width_a: 36,
+            read_width_b: 0,
+            write_width_a: 0,
+            write_width_b: 36,
+        },
+    );
+    d.set_cell_attr("u_ram_sdp", "RAM_MODE", "SDP").unwrap();
+    d.connect("addr5", "u_ram_sdp", "ADDRARDADDR5");
+    d.connect("addr5", "u_ram_sdp", "ADDRBWRADDR5");
+    d.connect("di0", "u_ram_sdp", "DIADI0");
+    d.connect("do_sdp0", "u_ram_sdp", "DOADO0");
+
+    let packed = b.pack(&d).expect("pack succeeds");
+    assert_eq!(packed.dsps.len(), 1);
+    assert_eq!(packed.alu54s.len(), 1);
+    assert_eq!(packed.rams.len(), 2);
+
+    let placed = b.place(&packed).expect("place succeeds");
+    let routed = b.route(&placed).expect("route succeeds");
+    let bs = b.bitstream(&routed).expect("bitstream succeeds");
+    let cfg = bs.textcfg;
+
+    assert!(cfg.contains("MULT18"), "textcfg missing MULT18:\n{cfg}");
+    assert!(cfg.contains("ALU54"), "textcfg missing ALU54:\n{cfg}");
+    assert!(cfg.contains("DP16KD"), "textcfg missing DP16KD:\n{cfg}");
+    assert!(cfg.contains("PDPW16KD") || cfg.contains("DATA_WIDTH_R.36"), "textcfg missing 36-bit SDP:\n{cfg}");
+
+    // Optional external cross-check when `ecppack` + `ecpunpack` are installed.
+    let find_bin = |name: &str| -> Option<std::path::PathBuf> {
+        std::env::var_os("PATH")
+            .into_iter()
+            .flat_map(|p| std::env::split_paths(&p).collect::<Vec<_>>())
+            .map(|d| d.join(name))
+            .find(|p| p.is_file())
+    };
+    if let (Some(ecppack), Some(ecpunpack)) = (find_bin("ecppack"), find_bin("ecpunpack")) {
+        let dir = std::env::temp_dir().join("helion_ecp5_xil_guard");
+        let _ = std::fs::create_dir_all(&dir);
+        let cfg_p = dir.join("design.config");
+        let bit_p = dir.join("design.bit");
+        let unpack_p = dir.join("unpacked.config");
+        std::fs::write(&cfg_p, &cfg).unwrap();
+        let st = std::process::Command::new(ecppack)
+            .args([cfg_p.to_str().unwrap(), bit_p.to_str().unwrap()])
+            .status()
+            .unwrap();
+        assert!(st.success(), "ecppack failed on emitted textcfg");
+        let st2 = std::process::Command::new(ecpunpack)
+            .args([bit_p.to_str().unwrap(), unpack_p.to_str().unwrap()])
+            .status()
+            .unwrap();
+        assert!(st2.success(), "ecpunpack failed");
+        let _ = std::fs::remove_dir_all(&dir);
+    } else {
+        eprintln!("SKIP ecppack/ecpunpack cross-check: binaries not installed on PATH");
+    }
 }

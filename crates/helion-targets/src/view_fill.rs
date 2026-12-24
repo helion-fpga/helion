@@ -291,6 +291,17 @@ pub fn routed_timing(cells: &[TCell], wire: &dyn Fn(&str, usize, usize) -> Delay
         worst_hold_path: worst_hold.map(|h| path(h, "hold")),
         fmax_mhz: (worst.4 - worst.0 > 0).then(|| 1.0e6 / (worst.4 - worst.0) as f64),
         endpoints,
+        hold_endpoints: hold
+            .into_iter()
+            .map(|h| EndpointSlack {
+                endpoint: h.1,
+                slack_ps: h.0,
+                clock: h.3,
+                site: None,
+                x: None,
+                y: None,
+            })
+            .collect(),
     })
 }
 

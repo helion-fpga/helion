@@ -281,31 +281,73 @@ pub fn from_routed(design: &Design, routed: &Routed, dev: &Device, rep: &Hl10Rep
                     Some(EndpointSlack { endpoint: e.cell.clone(), slack_ps: s, clock: clock.clone(), site: site_of.get(e.cell.as_str()).map(|s| s.to_string()), x: Some(e.x), y: Some(e.y) })
                 })
                 .collect();
+            let tm = helion_backend::TimingModel::hl10t();
+            let hold_slack = |arrival: i64, pad: bool| -> Option<i64> {
+                let Some(x) = rep.xdc else { return Some(arrival - tm.hold_req_ps) };
+                if pad && (!x.false_paths.is_empty() || x.clock_groups_false_path() || x.arcs_disabled()) {
+                    return None;
+                }
+                let mut r = t.clone();
+                r.hold_ps = arrival;
+                r.hold_slack_ps = arrival - tm.hold_req_ps;
+                helion_sta::apply_xdc_delays(&mut r, x, period);
+                Some(r.hold_slack_ps)
+            };
+            let hold_endpoints: Vec<EndpointSlack> = graph
+                .iter()
+                .flat_map(|g| &g.endpoint_hold_arrivals)
+                .filter_map(|e| {
+                    let s = hold_slack(e.arrival_ps, pads.contains(e.cell.as_str()))?;
+                    Some(EndpointSlack { endpoint: e.cell.clone(), slack_ps: s, clock: clock.clone(), site: site_of.get(e.cell.as_str()).map(|s| s.to_string()), x: Some(e.x), y: Some(e.y) })
+                })
+                .collect();
+            let has_hold_endpoints = !hold_endpoints.is_empty();
             if graph.is_none() {
                 v.mark_missing("endpoint-slack", "this design was not routed from its full connection list, so only the worst register and pad paths were timed");
             }
             let worst_path = graph.as_ref().and_then(|g| Some((g.worst_path.first()?, g.worst_path.last()?))).map(|(f, l)| TimingPath { from: f.0.clone(), to: l.0.clone(), clock: clock.clone(), slack_ps: t.wns_ps, requirement_ps: req, kind: "setup" });
+            let (whs_ps, ths_ps, worst_hold_path) = if has_hold_endpoints {
+                let whs = hold_endpoints.iter().map(|e| e.slack_ps).min().unwrap_or(t.hold_slack_ps);
+                let ths = hold_endpoints.iter().map(|e| e.slack_ps.min(0)).sum();
+                let whp = graph
+                    .as_ref()
+                    .and_then(|g| Some((g.worst_hold_path.first()?, g.worst_hold_path.last()?)))
+                    .map(|(f, l)| TimingPath {
+                        from: f.0.clone(),
+                        to: l.0.clone(),
+                        clock: clock.clone(),
+                        slack_ps: whs,
+                        requirement_ps: tm.hold_req_ps,
+                        kind: "hold",
+                    });
+                (Some(whs), Some(ths), whp)
+            } else {
+                (Some(t.hold_slack_ps), Some(t.hold_slack_ps.min(0)), None)
+            };
             v.timing = Some(TimingSummary {
                 wns_ps: t.wns_ps,
                 tns_ps: t.tns_ps,
-                whs_ps: Some(t.hold_slack_ps),
-                ths_ps: Some(t.hold_slack_ps.min(0)),
+                whs_ps,
+                ths_ps,
                 failing_endpoints: if graph.is_some() { endpoints.iter().filter(|e| e.slack_ps < 0).count() } else { usize::from(t.wns_ps < 0) },
                 total_endpoints: if graph.is_some() { endpoints.len() } else { t.endpoints },
                 worst_path,
-                worst_hold_path: None,
+                worst_hold_path,
                 endpoints,
+                hold_endpoints,
                 fmax_mhz: (req - t.wns_ps > 0).then(|| 1.0e6 / (req - t.wns_ps) as f64),
             });
             v.set_provenance(
                 "timing",
                 Provenance::new(
                     "helion-sta",
-                    "routed analysis with the HL10T model: every path of the packed connection list, each connection as it was routed; WNS, TNS and every endpoint's slack carry the run's XDC adjustments (IO delays, uncertainty, jitter, latency, derates, exceptions), applied to each endpoint's arrival as the run applies them to its worst path; hold is the shortest clock-to-Q plus route against the hold requirement, one figure for the design",
+                    "routed analysis with the HL10T model: every path of the packed connection list, each connection as it was routed; setup and hold (WNS, TNS, WHS, THS and every endpoint's slack) carry the run's XDC adjustments (IO delays, uncertainty, jitter, latency, derates, exceptions), applied to each endpoint's arrival as the run applies them to its worst path",
                     SCOPE,
                 ),
             );
-            v.mark_missing("hold-endpoints", HOLD_ONE_FIGURE);
+            if !has_hold_endpoints {
+                v.mark_missing("hold-endpoints", HOLD_ONE_FIGURE);
+            }
         }
         None => v.mark_missing("timing", if rep.clocks.is_empty() { "no clock is constrained (no create_clock)" } else { "the design has no flop, so no timed endpoint" }),
     }

@@ -541,7 +541,9 @@ pub fn pack(netlist: &NetlistIr) -> Result<PackedEcp5, String> {
                 let p = hard_pins(cell.name);
                 let xilinx = !p.is_empty() || cell.attrs.map.keys().any(|k| k.starts_with("INIT_") || k.starts_with("INITP_") || k.ends_with("_WIDTH_A"));
                 if xilinx {
-                    out.rams.push(ramb18e1_to_dp16kd(resolve(cell.name), &cell.kind, &cell.attrs, p)?);
+                    let (ram, mut aux_luts) = ramb18e1_to_dp16kd(resolve(cell.name), &cell.kind, &cell.attrs, p)?;
+                    out.rams.push(ram);
+                    out.luts.append(&mut aux_luts);
                 } else {
                     // Helion's own ROM form: a comma list of 9-bit words.
                     out.rams.push(pack_ram(resolve(cell.name), &cell.attrs)?);
@@ -549,10 +551,9 @@ pub fn pack(netlist: &NetlistIr) -> Result<PackedEcp5, String> {
             }
             CellKind::Mac27 | CellKind::Dsp48e1 { .. } => {
                 let name = resolve(cell.name);
-                let (mapped, regs, mut sx) = dsp48e1_to_mult18(name, &cell.kind, &cell.attrs, hard_pins(cell.name))?;
-                let mut dsp = pack_dsp(name, mapped, &cell.attrs)?;
-                dsp.regs = regs;
-                out.dsps.push(dsp);
+                let (mut dsps, mut alus, mut sx) = dsp48e1_to_ecp5(name, &cell.kind, &cell.attrs, hard_pins(cell.name))?;
+                out.dsps.append(&mut dsps);
+                out.alu54s.append(&mut alus);
                 out.luts.append(&mut sx);
             }
             CellKind::Carry4 => {
@@ -807,21 +808,108 @@ fn pack_io(
 /// layout both blocks use at every width. Anything else (SDP mode, a port
 /// reading and writing at different widths, byte-wise write enables, a
 /// nonzero `SRVAL`/`INIT_A/B`, cascade pins) is refused by name.
-fn ramb18e1_to_dp16kd(name: &str, kind: &CellKind, attrs: &Attrs, pins: Vec<(String, String)>) -> Result<PackedEcp5Ram, String> {
+fn ramb18e1_to_dp16kd(name: &str, kind: &CellKind, attrs: &Attrs, pins: Vec<(String, String)>) -> Result<(PackedEcp5Ram, Vec<PackedEcp5Lut>), String> {
     let bad = |what: String| format!("ecp5 pack: RAMB18E1 {name}: {what} has no DP16KD equivalent");
     let attr_u8 = |k: &str| attrs.get(k).and_then(|v| v.trim().trim_matches('"').parse::<u8>().ok()).unwrap_or(0);
     let widths = match kind {
         CellKind::Bram18e1 { read_width_a, read_width_b, write_width_a, write_width_b } => [(*read_width_a, *write_width_a), (*read_width_b, *write_width_b)],
         _ => [(attr_u8("READ_WIDTH_A"), attr_u8("WRITE_WIDTH_A")), (attr_u8("READ_WIDTH_B"), attr_u8("WRITE_WIDTH_B"))],
     };
-    if let Some(m) = attrs.get("RAM_MODE").map(|v| v.trim().trim_matches('"').to_ascii_uppercase()).filter(|m| m != "TDP") {
-        return Err(bad(format!("RAM_MODE {m}")));
-    }
     let net = |pin: &str| pins.iter().find(|(p, _)| p == pin).map(|(_, n)| n.clone());
     let zero = |n: &Option<String>| n.as_deref().is_none_or(|n| const_value(n) == Some(false) || n == "const0");
+    let ram_mode = attrs
+        .get("RAM_MODE")
+        .map(|v| v.trim().trim_matches('"').to_ascii_uppercase())
+        .unwrap_or_else(|| "TDP".to_string());
+
+    // G155: 36-bit Simple Dual Port (`RAM_MODE=SDP`) maps to ECP5 `PDPW16KD`.
+    if ram_mode == "SDP" {
+        let rw = widths[0].0.max(widths[1].0);
+        let ww = widths[0].1.max(widths[1].1);
+        let w = match (rw, ww) {
+            (0, w) | (w, 0) => w,
+            (r, w) if r == w => w,
+            (r, w) => return Err(bad(format!("SDP reading {r} bits and writing {w}"))),
+        };
+        if !matches!(w, 1 | 2 | 4 | 9 | 18 | 36) {
+            return Err(bad(format!("SDP width {w}")));
+        }
+        let mut ram = PackedEcp5Ram {
+            name: name.to_string(),
+            mode: "PDPW16KD".to_string(),
+            data_width_a: w,
+            data_width_b: w,
+            ..Default::default()
+        };
+        let mut raw_pins: Vec<(String, String)> = Vec::new();
+        for (xpin, pdp_pin) in [
+            ("CLKARDCLK", "CLKR"),
+            ("CLKBWRCLK", "CLKW"),
+            ("ENARDEN", "CER"),
+            ("ENBWREN", "CEW"),
+            ("REGCEAREGCE", "OCER"),
+            ("RSTRAMARSTRAM", "RST"),
+        ] {
+            if let Some(n) = net(xpin) {
+                raw_pins.push((pdp_pin.to_string(), n));
+            }
+        }
+        for k in 5..14 {
+            if let Some(n) = net(&format!("ADDRARDADDR{k}")) {
+                raw_pins.push((format!("ADR{k}"), n));
+            }
+            if let Some(n) = net(&format!("ADDRBWRADDR{k}")) {
+                raw_pins.push((format!("ADW{k}"), n));
+            }
+        }
+        // 36-bit SDP merges A+B 18-bit data & parity into DI0..35 / DO0..35.
+        for k in 0..16 {
+            if let Some(n) = net(&format!("DIADI{k}")) {
+                raw_pins.push((format!("DI{k}"), n));
+            }
+            if let Some(n) = net(&format!("DIBDI{k}")) {
+                raw_pins.push((format!("DI{}", k + 18), n));
+            }
+            if let Some(n) = net(&format!("DOADO{k}")) {
+                raw_pins.push((format!("DO{k}"), n));
+            }
+            if let Some(n) = net(&format!("DOBDO{k}")) {
+                raw_pins.push((format!("DO{}", k + 18), n));
+            }
+        }
+        for (xpin, idx) in [("DIPADIP0", 16), ("DIPADIP1", 17), ("DIPBDIP0", 34), ("DIPBDIP1", 35)] {
+            if let Some(n) = net(xpin) {
+                raw_pins.push((format!("DI{idx}"), n));
+            }
+        }
+        for (xpin, idx) in [("DOPADOP0", 16), ("DOPADOP1", 17), ("DOPBDOP0", 34), ("DOPBDOP1", 35)] {
+            if let Some(n) = net(xpin) {
+                raw_pins.push((format!("DO{idx}"), n));
+            }
+        }
+        for k in 0..4 {
+            if let Some(n) = net(&format!("WEBWE{k}")).or_else(|| net(&format!("WEA{k}"))) {
+                raw_pins.push((format!("BE{k}"), n));
+            }
+        }
+        if attrs.get("DOA_REG").is_some_and(|v| v.trim().trim_matches('"') == "1") {
+            ram.regmode_a = "OUTREG".into();
+            ram.regmode_b = "OUTREG".into();
+        }
+        ram.pins = raw_pins
+            .into_iter()
+            .flat_map(|(p, n)| pdpw16kd_pins(&p).into_iter().map(move |q| (q, n.clone())))
+            .collect();
+        ram.init = ramb18e1_init(name, attrs)?;
+        return Ok((ram, Vec::new()));
+    }
+    if ram_mode != "TDP" {
+        return Err(bad(format!("RAM_MODE {ram_mode}")));
+    }
     let mut ram = PackedEcp5Ram { name: name.to_string(), ..Default::default() };
     let mut used: HashSet<String> = HashSet::new();
     let mut out: Vec<(String, String)> = Vec::new();
+    let mut aux_luts: Vec<PackedEcp5Lut> = Vec::new();
     for (side, (rw, ww)) in ["A", "B"].into_iter().zip(widths) {
         let (addr, di, dip, dout, dop, clk, en, we, rstram, rstreg, regce) = if side == "A" {
             ("ADDRARDADDR", "DIADI", "DIPADIP", "DOADO", "DOPADOP", "CLKARDCLK", "ENARDEN", "WEA", "RSTRAMARSTRAM", "RSTREGARSTREG", "REGCEAREGCE")
@@ -873,24 +961,58 @@ fn ramb18e1_to_dp16kd(name: &str, kind: &CellKind, attrs: &Attrs, pins: Vec<(Str
         }
         take!(clk.into(), format!("CLK{side}"));
         take!(en.into(), format!("CE{side}"));
-        // Write enables: one per byte at 18 bits, all one net below.
+        // Write enables: one per 9-bit byte on 18-bit ports (`AD*0`/`AD*1`
+        // byte-enable + `WE = WE0 | WE1` in ECP5 DP16KD); all one net below 18.
         let wes: Vec<Option<String>> = (0..4).map(|k| net(&format!("{we}{k}"))).collect();
         for k in 0..4 {
             used.insert(format!("{we}{k}"));
         }
-        // Every write enable bit must be the first one's net: the DP16KD
-        // byte enables are not driven per byte here. WE2/WE3 may be unused.
         let same = |n: &Option<String>| *n == wes[0] || (zero(n) && zero(&wes[0]));
-        if wes[..2].iter().any(|n| !same(n)) || wes[2..].iter().any(|n| !zero(n) && !same(n)) {
-            return Err(bad(format!("port {side}: separate byte write enables ({we}0..{we}3 on different nets)")));
-        }
-        if let Some(n) = &wes[0] {
-            out.push((format!("WE{side}"), n.clone()));
-        }
-        if w == 18 {
-            // DP16KD byte enables, both on: the whole word is written.
-            out.push((format!("AD{side}0"), "vcc".into()));
-            out.push((format!("AD{side}1"), "vcc".into()));
+        if w == 18 && (!same(&wes[1])) {
+            let we0 = wes[0].clone().filter(|n| !zero(&Some(n.clone())));
+            let we1 = wes[1].clone().filter(|n| !zero(&Some(n.clone())));
+            match (we0, we1) {
+                (Some(w0), Some(w1)) => {
+                    let we_any = format!("{name}$we{side}_or");
+                    aux_luts.push(PackedEcp5Lut {
+                        name: format!("{name}$we{side}_lut"),
+                        init: 0xEEEE, // I0 | I1
+                        input_nets: [Some(w0.clone()), Some(w1.clone()), None, None],
+                        output_net: we_any.clone(),
+                        paired_ff: None,
+                        alu: None,
+                    });
+                    out.push((format!("WE{side}"), we_any));
+                    out.push((format!("AD{side}0"), w0));
+                    out.push((format!("AD{side}1"), w1));
+                }
+                (Some(w0), None) => {
+                    out.push((format!("WE{side}"), w0.clone()));
+                    out.push((format!("AD{side}0"), w0));
+                    out.push((format!("AD{side}1"), "gnd".into()));
+                }
+                (None, Some(w1)) => {
+                    out.push((format!("WE{side}"), w1.clone()));
+                    out.push((format!("AD{side}0"), "gnd".into()));
+                    out.push((format!("AD{side}1"), w1));
+                }
+                (None, None) => {
+                    out.push((format!("AD{side}0"), "gnd".into()));
+                    out.push((format!("AD{side}1"), "gnd".into()));
+                }
+            }
+        } else {
+            if wes[..2].iter().any(|n| !same(n)) || wes[2..].iter().any(|n| !zero(n) && !same(n)) {
+                return Err(bad(format!("port {side}: separate byte write enables ({we}0..{we}3 on different nets)")));
+            }
+            if let Some(n) = &wes[0] {
+                out.push((format!("WE{side}"), n.clone()));
+            }
+            if w == 18 {
+                // DP16KD byte enables, both on: the whole word is written.
+                out.push((format!("AD{side}0"), "vcc".into()));
+                out.push((format!("AD{side}1"), "vcc".into()));
+            }
         }
         // Output reset and register.
         let reg = attrs.get(&format!("DO{side}_REG")).is_some_and(|v| v.trim().trim_matches('"') == "1");
@@ -932,6 +1054,12 @@ fn ramb18e1_to_dp16kd(name: &str, kind: &CellKind, attrs: &Attrs, pins: Vec<(Str
     if let Some((pin, _)) = pins.iter().find(|(p, _)| !used.contains(p)) {
         return Err(bad(format!("pin {pin}")));
     }
+    ram.init = ramb18e1_init(name, attrs)?;
+    ram.pins = out;
+    Ok((ram, aux_luts))
+}
+
+fn ramb18e1_init(name: &str, attrs: &Attrs) -> Result<Vec<u64>, String> {
     // INIT_00..3F (16384 data bits) and INITP_00..07 (2048 parity bits).
     let mut words = vec![0u64; EBR_BITS / 9];
     for (prefix, n, parity) in [("INIT_", 0x40usize, false), ("INITP_", 0x08, true)] {
@@ -953,10 +1081,10 @@ fn ramb18e1_to_dp16kd(name: &str, kind: &CellKind, attrs: &Attrs, pins: Vec<(Str
         }
     }
     if words.iter().any(|&w| w != 0) {
-        ram.init = words;
+        Ok(words)
+    } else {
+        Ok(Vec::new())
     }
-    ram.pins = out;
-    Ok(ram)
 }
 
 /// An `INITVAL_xx` value as up to 320 bits, least significant first: hex
@@ -1148,6 +1276,186 @@ fn pack_dsp(name: &str, pins: Vec<(String, String)>, attrs: &Attrs) -> Result<Pa
 /// enabled), as must their resets. A bare `A`, `B` or `P` pin is bit 0.
 /// Anything else (an adder, cascades, the pre-adder, a non-constant
 /// OPMODE/ALUMODE/INMODE pin, two-stage input registers) is refused by name.
+fn dsp48e1_to_ecp5(
+    name: &str,
+    kind: &CellKind,
+    attrs: &Attrs,
+    pins: Vec<(String, String)>,
+) -> Result<(Vec<PackedEcp5Dsp>, Vec<PackedEcp5Alu54>, Vec<PackedEcp5Lut>), String> {
+    let (opmode, alumode) = match kind {
+        CellKind::Dsp48e1 { opmode, alumode } => (*opmode & 0x7f, *alumode & 0xf),
+        _ => (0b000_0101, 0),
+    };
+    let is_plain_mult = opmode == 0b000_0101 && alumode == 0;
+    let is_macc_or_add = matches!(
+        opmode,
+        0b011_0101 | 0b010_0101 | 0b011_0000 | 0b010_0000 | 0b011_0011 | 0b010_0011 | 0b000_0101
+    ) && matches!(alumode, 0 | 1 | 3);
+
+    if !is_plain_mult && !is_macc_or_add {
+        return Err(format!(
+            "ecp5 pack: DSP48E1 {name}: OPMODE {opmode:07b} with ALUMODE {alumode:04b} has no MULT18X18D/ALU54B equivalent"
+        ));
+    }
+
+    let net = |pin: &str| pins.iter().find(|(p, _)| p == pin).map(|(_, n)| n.clone());
+    let zero = |n: &Option<String>| {
+        n.as_deref()
+            .is_none_or(|n| const_value(n) == Some(false) || n == "const0")
+    };
+    let upper_a: Vec<Option<String>> = (18..30).map(|k| net(&format!("A{k}"))).collect();
+    let wide_a = !upper_a.iter().all(&zero)
+        && !upper_a.iter().all(|n| n.is_some() && *n == net("A17"));
+
+    if is_plain_mult && !wide_a {
+        let (mapped, regs, sx) = dsp48e1_to_mult18(name, kind, attrs, pins)?;
+        let mut dsp = pack_dsp(name, mapped, attrs)?;
+        dsp.regs = regs;
+        return Ok((vec![dsp], Vec::new(), sx));
+    }
+
+    // Check shared attributes supported by MULT18X18D + ALU54B.
+    let attr = |k: &str, def: &str| {
+        attrs
+            .get(k)
+            .map(|v| v.trim().trim_matches('"').to_ascii_uppercase())
+            .unwrap_or_else(|| def.to_string())
+    };
+    let bad = |what: String| format!("ecp5 pack: DSP48E1 {name}: {what} has no MULT18X18D equivalent");
+    for (k, def, ok) in [
+        ("USE_MULT", "MULTIPLY", "MULTIPLY"),
+        ("USE_DPORT", "FALSE", "FALSE"),
+        ("A_INPUT", "DIRECT", "DIRECT"),
+        ("B_INPUT", "DIRECT", "DIRECT"),
+        ("USE_SIMD", "ONE48", "ONE48"),
+    ] {
+        let v = attr(k, def);
+        if v != ok {
+            return Err(bad(format!("{k} {v}")));
+        }
+    }
+
+    let bit = |bus: &str, k: u32| {
+        net(&format!("{bus}{k}")).or_else(|| if k == 0 { net(bus) } else { None })
+    };
+    let mut regs = Vec::new();
+    let mut ces = Vec::new();
+    let mut rsts = Vec::new();
+    for (k, reg, ce, rst) in [
+        ("AREG", "REG_INPUTA_CLK", "CEA2", "RSTA"),
+        ("BREG", "REG_INPUTB_CLK", "CEB2", "RSTB"),
+        ("MREG", "REG_PIPELINE_CLK", "CEM", "RSTM"),
+        ("PREG", "REG_OUTPUT_CLK", "CEP", "RSTP"),
+    ] {
+        match attr(k, "0").as_str() {
+            "0" => {}
+            "1" => {
+                regs.push((reg.to_string(), "CLK0".to_string()));
+                ces.push(net(ce));
+                rsts.push(net(rst));
+            }
+            v => return Err(bad(format!("{k}={v}"))),
+        }
+    }
+    let mut ctrl_pins = Vec::new();
+    if !regs.is_empty() {
+        let clk = net("CLK").ok_or_else(|| bad("a register with no CLK".to_string()))?;
+        ctrl_pins.push(("CLK0".to_string(), clk));
+        let ce = ces.iter().find(|n| n.is_some()).cloned().flatten();
+        ctrl_pins.push(("CE0".to_string(), ce.unwrap_or_else(|| "vcc".into())));
+        if let Some(r) = rsts.iter().find(|n| !zero(n)).cloned().flatten() {
+            ctrl_pins.push(("RST0".to_string(), r));
+        }
+    }
+
+    // Wide multiplier (>18-bit A): two MULT18X18D tiles + ALU54B partial-product summer.
+    if wide_a {
+        let mut lo_pins = Vec::new();
+        let mut hi_pins = Vec::new();
+        let mut alu_pins = Vec::new();
+        for k in 0..18 {
+            if let Some(n) = bit("A", k) {
+                lo_pins.push((format!("A{k}"), n));
+            }
+            if let Some(n) = bit("B", k) {
+                lo_pins.push((format!("B{k}"), n.clone()));
+                hi_pins.push((format!("B{k}"), n));
+            }
+        }
+        for k in 0..12 {
+            if let Some(n) = bit("A", k + 18) {
+                hi_pins.push((format!("A{k}"), n));
+            }
+        }
+        lo_pins.push(("SIGNEDA".into(), "gnd".into()));
+        lo_pins.push(("SIGNEDB".into(), "vcc".into()));
+        hi_pins.push(("SIGNEDA".into(), "vcc".into()));
+        hi_pins.push(("SIGNEDB".into(), "vcc".into()));
+        lo_pins.extend(ctrl_pins.clone());
+        hi_pins.extend(ctrl_pins.clone());
+        alu_pins.extend(ctrl_pins);
+
+        for k in 0..36 {
+            let plo = format!("{name}$plo{k}");
+            lo_pins.push((format!("P{k}"), plo.clone()));
+            alu_pins.push((format!("MA{k}"), plo));
+        }
+        for k in 0..30 {
+            let phi = format!("{name}$phi{k}");
+            hi_pins.push((format!("P{k}"), phi.clone()));
+            if k + 18 < 36 {
+                alu_pins.push((format!("MB{}", k + 18), phi));
+            } else {
+                alu_pins.push((format!("C{}", k + 18), phi));
+            }
+        }
+        for k in 0..48 {
+            if let Some(n) = bit("P", k) {
+                alu_pins.push((format!("R{k}"), n));
+            }
+        }
+        let mut d_lo = pack_dsp(&format!("{name}$lo"), lo_pins, attrs)?;
+        d_lo.regs = regs.clone();
+        let mut d_hi = pack_dsp(&format!("{name}$hi"), hi_pins, attrs)?;
+        d_hi.regs = regs;
+        let alu = pack_alu54(&format!("{name}$alu"), alu_pins, attrs)?;
+        return Ok((vec![d_lo, d_hi], vec![alu], Vec::new()));
+    }
+
+    // MACC / Post-add: one MULT18X18D + one ALU54B accumulator/adder in the same sysDSP slice.
+    let mut mult_pins = Vec::new();
+    for bus in ["A", "B"] {
+        for k in 0..18 {
+            if let Some(n) = bit(bus, k) {
+                mult_pins.push((format!("{bus}{k}"), n));
+            }
+        }
+    }
+    mult_pins.push(("SIGNEDA".into(), "vcc".into()));
+    mult_pins.push(("SIGNEDB".into(), "vcc".into()));
+    mult_pins.extend(ctrl_pins.clone());
+
+    let mut alu_pins = Vec::new();
+    alu_pins.extend(ctrl_pins);
+    for k in 0..36 {
+        let mp = format!("{name}$mp{k}");
+        mult_pins.push((format!("P{k}"), mp.clone()));
+        alu_pins.push((format!("MA{k}"), mp));
+    }
+    for k in 0..48 {
+        if let Some(n) = bit("C", k) {
+            alu_pins.push((format!("C{k}"), n));
+        }
+        if let Some(n) = bit("P", k) {
+            alu_pins.push((format!("R{k}"), n));
+        }
+    }
+    let mut dsp = pack_dsp(name, mult_pins, attrs)?;
+    dsp.regs = regs;
+    let alu = pack_alu54(&format!("{name}$alu"), alu_pins, attrs)?;
+    Ok((vec![dsp], vec![alu], Vec::new()))
+}
+
 fn dsp48e1_to_mult18(name: &str, kind: &CellKind, attrs: &Attrs, pins: Vec<(String, String)>) -> Result<(Vec<(String, String)>, Vec<(String, String)>, Vec<PackedEcp5Lut>), String> {
     let bad = |what: String| format!("ecp5 pack: DSP48E1 {name}: {what} has no MULT18X18D equivalent");
     if let CellKind::Dsp48e1 { opmode, alumode } = kind {
@@ -1440,6 +1748,44 @@ fn pack_ecp5_blackbox(
                 cell_pins
             };
             out.rams.push(ram);
+        }
+        "RAMB18E1" => {
+            let (ram, mut aux_luts) = ramb18e1_to_dp16kd(
+                name,
+                &CellKind::BlackBox {
+                    module: intern("RAMB18E1"),
+                },
+                attrs,
+                cell_pins,
+            )?;
+            out.rams.push(ram);
+            out.luts.append(&mut aux_luts);
+        }
+        "DSP48E1" => {
+            let parse_u8 = |k: &str, def: u8| -> u8 {
+                attrs
+                    .get(k)
+                    .and_then(|v| {
+                        let t = v.trim().trim_matches('"');
+                        t.strip_prefix("0b")
+                            .or_else(|| t.strip_prefix("7'b"))
+                            .or_else(|| t.strip_prefix("4'b"))
+                            .and_then(|b| u8::from_str_radix(b, 2).ok())
+                            .or_else(|| t.parse::<u8>().ok())
+                    })
+                    .unwrap_or(def)
+            };
+            let opmode = parse_u8("OPMODE", 0b000_0101);
+            let alumode = parse_u8("ALUMODE", 0);
+            let (mut dsps, mut alus, mut sx) = dsp48e1_to_ecp5(
+                name,
+                &CellKind::Dsp48e1 { opmode, alumode },
+                attrs,
+                cell_pins,
+            )?;
+            out.dsps.append(&mut dsps);
+            out.alu54s.append(&mut alus);
+            out.luts.append(&mut sx);
         }
         "MULT18X18D" => {
             out.dsps.push(pack_dsp(name, cell_pins, attrs)?);

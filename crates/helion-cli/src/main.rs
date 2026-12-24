@@ -2062,7 +2062,7 @@ fn hw(args: Vec<String>) {
     let sub = it.next().unwrap_or_default();
     if sub.is_empty() || sub == "-h" || sub == "--help" || sub == "help" {
         eprintln!(
-            "usage:\n  helion hw list\n  helion hw detect\n  helion hw program|flash --cable auto|sim|usb|ofl|native [--bitstream FILE.hbits] [--part P]"
+            "usage:\n  helion hw list\n  helion hw detect\n  helion hw program|flash --cable auto|sim|mpsse-sim|usb|ofl|native [--bitstream FILE.hbits] [--part P]"
         );
         std::process::exit(2);
     }
@@ -2180,35 +2180,86 @@ fn hw(args: Vec<String>) {
     }
 }
 
-/// Load a 7-series `.bit` into SRAM with openFPGALoader, with the SHUTDOWN
-/// preamble the IDE adds (`x7_bit_with_shutdown`), so a reload over a
-/// running design starts clean (G87). The file on disk is not changed.
-fn hw_program_x7(part: &str, bitstream: Option<&str>, cable: &helion_hw::CableInfo, flash: bool, ignore_timing: bool) -> Result<String, String> {
+/// Load a 7-series `.bit` into SRAM via `openFPGALoader`, native FTDI MPSSE
+/// (`--cable native`), or the in-process MPSSE simulator (`--cable mpsse-sim`).
+/// Every backend adds the SHUTDOWN preamble (`x7_bit_with_shutdown`), so a
+/// reload over a running design starts clean (G87). The file on disk is not changed.
+fn hw_program_x7(
+    part: &str,
+    bitstream: Option<&str>,
+    cable: &helion_hw::CableInfo,
+    flash: bool,
+    ignore_timing: bool,
+) -> Result<String, String> {
     // The short name projects use, as helion_targets::canonical_part maps it for the IDE.
-    let part = if part.eq_ignore_ascii_case("xc7z020") { "xc7z020clg484-1" } else { part };
+    let part = if part.eq_ignore_ascii_case("xc7z020") {
+        "xc7z020clg484-1"
+    } else {
+        part
+    };
     if flash {
-        return Err(format!("{part}: configuration memory isn't supported for 7-series/Zynq yet; `helion hw program` loads SRAM (lost at power-off)"));
+        return Err(format!(
+            "{part}: configuration memory isn't supported for 7-series/Zynq yet; `helion hw program` loads SRAM (lost at power-off)"
+        ));
     }
-    if cable.backend != CableBackend::OpenFpgaLoader {
-        return Err(format!("{part}: 7-series parts load through openFPGALoader; use --cable auto or usb (not {})", cable.backend.as_str()));
-    }
-    let path = bitstream.ok_or_else(|| format!("{part}: give the .bit to load (the IDE run or zedbit writes it)"))?;
+    let path = bitstream
+        .ok_or_else(|| format!("{part}: give the .bit to load (the IDE run or zedbit writes it)"))?;
     if ignore_timing {
         eprintln!("helion hw: --ignore-timing: not checking the build's slack");
     } else {
         helion_hw::x7_timing_gate(Path::new(path))?;
     }
     let bit = std::fs::read(path).map_err(|e| format!("read {path}: {e}"))?;
-    let patched = helion_hw::x7_bit_with_shutdown(&bit).map_err(|e| format!("{path}: {e}"))?;
-    let tmp = std::env::temp_dir().join(format!("helion-hw-program-{}.bit", std::process::id()));
-    std::fs::write(&tmp, &patched).map_err(|e| format!("write {}: {e}", tmp.display()))?;
-    if !helion_hw::x7_board_hardware_tested(part) {
-        eprintln!("helion hw: warning: {part} is not hardware-tested (only the ZedBoard has run a Helion bitstream)");
+    match cable.backend {
+        CableBackend::MpsseSim => {
+            let rep = helion_hw::program_x7_mpsse_sim(part, &bit)?;
+            Ok(format!(
+                "{part} backend=mpsse-sim idcode={:#010x} STAT={:#010x} DONE={} INIT_B={} CRC_ERR={} bytes={} (SHUTDOWN preamble + UG470 JPROGRAM/CFG_IN/JSTART; sim chain)",
+                rep.idcode,
+                rep.stat_word,
+                rep.done as u8,
+                rep.init_b as u8,
+                rep.crc_err as u8,
+                rep.payload_bytes,
+            ))
+        }
+        CableBackend::NativeUsb => {
+            let rep = helion_hw::try_native_mpsse_program_x7(part, &bit)
+                .map_err(|e| format!("{part} native MPSSE failed (no invented DONE): {e}"))?;
+            Ok(format!(
+                "{part} backend=native-mpsse idcode={:#010x} STAT={:#010x} DONE={} INIT_B={} CRC_ERR={} bytes={} (live TDO)",
+                rep.idcode,
+                rep.stat_word,
+                rep.done as u8,
+                rep.init_b as u8,
+                rep.crc_err as u8,
+                rep.payload_bytes,
+            ))
+        }
+        CableBackend::OpenFpgaLoader => {
+            let patched =
+                helion_hw::x7_bit_with_shutdown(&bit).map_err(|e| format!("{path}: {e}"))?;
+            let tmp =
+                std::env::temp_dir().join(format!("helion-hw-program-{}.bit", std::process::id()));
+            std::fs::write(&tmp, &patched).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+            if !helion_hw::x7_board_hardware_tested(part) {
+                eprintln!(
+                    "helion hw: warning: {part} is not hardware-tested (only the ZedBoard has run a Helion bitstream)"
+                );
+            }
+            let r = helion_hw::program_via_openfpgaloader_for_part(&tmp, false, Some(part));
+            let _ = std::fs::remove_file(&tmp);
+            let r = r?;
+            Ok(format!(
+                "{part} backend=openfpgaloader (SHUTDOWN preamble added): {}",
+                r.command
+            ))
+        }
+        other => Err(format!(
+            "{part}: 7-series parts load through openFPGALoader, native, or mpsse-sim; use --cable auto|usb|native|mpsse-sim (not {})",
+            other.as_str()
+        )),
     }
-    let r = helion_hw::program_via_openfpgaloader_for_part(&tmp, false, Some(part));
-    let _ = std::fs::remove_file(&tmp);
-    let r = r?;
-    Ok(format!("{part} backend=openfpgaloader (SHUTDOWN preamble added): {}", r.command))
 }
 
 fn cmd_ip(args: &[String]) {
@@ -2637,5 +2688,54 @@ mod multiseed_tests {
         assert_eq!(route_opts_for(2000).max_iters, 8);
         assert_eq!(route_opts_for(2001).max_iters, 24);
         assert_eq!(route_opts_for(2001).extra_hops, 0);
+    }
+
+    #[test]
+    fn hw_program_x7_wires_mpsse_sim_and_native_cables() {
+        let dir = std::env::temp_dir().join(format!("helion-cli-x7-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let bit_path = dir.join("test_x7.bit");
+        let mut body = Vec::new();
+        for w in [
+            0xFFFF_FFFFu32,
+            0xAA99_5566,
+            0x2000_0000,
+            0x3000_8001,
+            0x0000_0007,
+            0x3000_8001,
+            0x0000_0001,
+            0x3000_4002,
+            0x1234_5678,
+            0x9ABC_DEF0,
+            0x3000_8001,
+            0x0000_000D,
+            0x2000_0000,
+        ] {
+            body.extend_from_slice(&w.to_be_bytes());
+        }
+        let mut bit = vec![0u8; 13];
+        bit.push(b'a');
+        bit.extend_from_slice(&2u16.to_be_bytes());
+        bit.extend_from_slice(b"d\0");
+        bit.push(b'e');
+        bit.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        bit.extend_from_slice(&body);
+        std::fs::write(&bit_path, &bit).unwrap();
+        let bit_str = bit_path.to_str().unwrap();
+
+        let sim_cable = resolve_cable("mpsse-sim").expect("resolve mpsse-sim");
+        let ok = hw_program_x7("xc7z020", Some(bit_str), &sim_cable, false, false).expect("mpsse-sim program");
+        assert!(ok.contains("backend=mpsse-sim"), "{ok}");
+        assert!(ok.contains("DONE=1") && ok.contains("INIT_B=1") && ok.contains("CRC_ERR=0"), "{ok}");
+
+        let native_cable = resolve_cable("native").expect("resolve native");
+        let err = hw_program_x7("xc7z020", Some(bit_str), &native_cable, false, false).unwrap_err();
+        assert!(err.contains("native MPSSE failed"), "{err}");
+
+        let bad_cable = resolve_cable("sim").expect("resolve sim");
+        let err_sim = hw_program_x7("xc7z020", Some(bit_str), &bad_cable, false, false).unwrap_err();
+        assert!(err_sim.contains("mpsse-sim"), "{err_sim}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

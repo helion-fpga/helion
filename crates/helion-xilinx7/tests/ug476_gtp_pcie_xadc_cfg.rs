@@ -153,7 +153,7 @@ fn ug476_gtp_pcie_xadc_and_ug470_cfg_primitives_e2e() {
         "got:\n{text}"
     );
     assert!(
-        text.contains("CFG_CENTER_MID_X51Y76.BSCAN.JTAG_CHAIN_2.IN_USE"),
+        text.contains("CFG_CENTER_MID_X46Y32.BSCAN.JTAG_CHAIN_2"),
         "got:\n{text}"
     );
     assert!(

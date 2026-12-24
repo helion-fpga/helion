@@ -489,12 +489,31 @@ fn busy_block(s: &AppState) -> Option<String> {
         .map(|k| format!("Busy: {}", k.busy_label()))
 }
 
+pub fn part_debug_block(s: &AppState) -> Option<String> {
+    let part = crate::live::active_part(s);
+    if part.is_empty() {
+        return None;
+    }
+    if helion_device::Device::load_part(part).is_ok() {
+        return None;
+    }
+    let fam = helion_targets::family_of(part)
+        .map(|f| f.label())
+        .unwrap_or("unknown");
+    Some(format!(
+        "Hardware Debug targets active part '{part}' ({fam}); live BSCAN/ILA debug core insertion is not wired for '{part}' (refusing fallback to HL10T-C32-1)."
+    ))
+}
+
 pub fn implement_block(s: &AppState) -> Option<String> {
     if let Some(b) = busy_block(s) {
         return Some(b);
     }
     if crate::live::live_design(s).is_none() {
         return Some("No design yet. Run Synthesis first.".into());
+    }
+    if let Some(why) = part_debug_block(s) {
+        return Some(why);
     }
     if s.program.debug.ila_nets.is_empty() {
         return Some("Pick at least one ILA probe net.".into());
@@ -610,7 +629,8 @@ pub fn implement(s: &mut AppState) -> Result<String, String> {
         return Err(format!("implement_debug_core: {why}"));
     }
     let design = crate::live::live_design(s).cloned().expect("checked");
-    let (dev, part) = crate::live::live_device(s);
+    let (dev, part) = crate::live::try_live_device(s)
+        .map_err(|e| format!("implement_debug_core: {e}"))?;
     let cfg = insert_config(s);
     let dir = debug_dir(s);
     let msg = format!(
@@ -1136,7 +1156,7 @@ fn seed_debug_fixture_on(
     use std::time::Duration;
     crate::live::seed_live_fixture(s)?;
     if native {
-        let (_, part) = crate::live::live_device(s);
+        let (_, part) = crate::live::try_live_device(s)?;
         crate::views::hw_native::use_mock_board(
             s,
             crate::views::hw_native::MockBoard::Helion { part, flash: None },
@@ -1372,5 +1392,30 @@ mod tests {
         let row = &s.program.debug.axi_log[0];
         assert_eq!(row.resp, Ok(AxiResp::Okay));
         assert_eq!(row.data, vec![0x1234, 0x5678]);
+    }
+
+    #[test]
+    fn non_hl10_part_refuses_debug_naming_active_part_without_hl10_fallback() {
+        for part in ["xc7z020clg484-1", "ice40hx8k-cb132", "LFE5U-85F-6BG381C"] {
+            let mut s = debug_state();
+            let nets = q_nets(&s);
+            s.program.debug.toggle(&nets[0]);
+            s.runs.live_part.clear();
+            s.project.part = part.to_string();
+
+            let err = crate::live::try_live_device(&s).unwrap_err();
+            assert!(err.contains(part), "try_live_device error must name {part}: {err}");
+            assert!(!err.contains("HL10T-C32-1"), "must not fall back: {err}");
+
+            let block = implement_block(&s).expect("non-HL10 part must block debug");
+            assert!(block.contains(part), "implement_block must name {part}: {block}");
+
+            let err = implement(&mut s).unwrap_err();
+            assert!(err.contains(part), "implement must refuse naming {part}: {err}");
+            assert!(
+                s.program.debug.busy().is_none(),
+                "must not spawn worker targeting HL10T-C32-1"
+            );
+        }
     }
 }

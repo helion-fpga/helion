@@ -722,6 +722,9 @@ pub struct Analysis {
     pub loops: Vec<Vec<String>>,
     /// Crossings involving an unconstrained PS7 FCLK domain (G205), warned and left untimed.
     pub untimed_crossings: Vec<String>,
+    /// Vivado `TIMING-18` warnings: sequential top-level I/O ports missing
+    /// `set_input_delay` / `set_output_delay` (or `set_false_path`).
+    pub timing_18: Vec<String>,
 }
 
 /// Every combinational loop of the netlist, each as its nets (sorted): the
@@ -1022,7 +1025,7 @@ fn analyze_impl(
             worst = Some(a);
         }
     }
-    let mut w = worst.unwrap_or(Analysis { period_ps: 0, wns_ps: 0, failing_endpoints: 0, endpoints: 0, worst_path: Vec::new(), clocks: Vec::new(), endpoint_slacks: Vec::new(), hold: Hold::default(), loops: Vec::new(), untimed_crossings: Vec::new() });
+    let mut w = worst.unwrap_or(Analysis { period_ps: 0, wns_ps: 0, failing_endpoints: 0, endpoints: 0, worst_path: Vec::new(), clocks: Vec::new(), endpoint_slacks: Vec::new(), hold: Hold::default(), loops: Vec::new(), untimed_crossings: Vec::new(), timing_18: Vec::new() });
     w.loops = comb_loops(&routed.placed.packed);
     if domains.is_empty() {
         w.period_ps = period_of("").unwrap_or(0);
@@ -1511,7 +1514,7 @@ fn analyze_domain(routed: &Routed7, domain: &str, period_ps: u32, untimed: &Hash
     if endpoints == 0 {
         wns = period_ps as i64;
     }
-    Ok(Analysis { period_ps, wns_ps: wns, failing_endpoints: failing, endpoints, worst_path, clocks: vec![(domain.to_string(), wns)], endpoint_slacks: slacks, hold, loops: Vec::new(), untimed_crossings: Vec::new() })
+    Ok(Analysis { period_ps, wns_ps: wns, failing_endpoints: failing, endpoints, worst_path, clocks: vec![(domain.to_string(), wns)], endpoint_slacks: slacks, hold, loops: Vec::new(), untimed_crossings: Vec::new(), timing_18: Vec::new() })
 }
 
 /// The hold analysis of one domain: every input the clock ends at, walked
@@ -2003,6 +2006,959 @@ fn min_arrival(net: &str, memo: &mut HashMap<String, Vec<HoldCand>>, c: &HoldCtx
     };
     memo.insert(net.to_string(), r.clone());
     r
+}
+
+// --- Full XDC constraint support (M6-COVERAGE / G186) + TIMING-18 -----------
+
+/// Selector parsed from `[get_ports ...]`, `[get_clocks ...]`, `[get_cells ...]`, `[get_pins ...]`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct XdcSelector {
+    pub kind: String,
+    pub patterns: Vec<String>,
+}
+
+impl XdcSelector {
+    fn matches_any(&self, names: &[&str]) -> bool {
+        if self.patterns.is_empty() {
+            return true;
+        }
+        for pat in &self.patterns {
+            if pat == "*" || names.iter().any(|n| xdc_glob(pat, n)) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct XdcClockDef {
+    pub name: String,
+    pub period_ps: u32,
+    pub target_kind: String,
+    pub targets: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct XdcGenClockDef {
+    pub name: String,
+    pub source_kind: String,
+    pub source: String,
+    pub divide_by: u32,
+    pub multiply_by: u32,
+    pub invert: bool,
+    pub target_kind: String,
+    pub targets: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct XdcFalsePath {
+    pub from: Option<XdcSelector>,
+    pub through: Vec<XdcSelector>,
+    pub to: Option<XdcSelector>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct XdcMulticyclePath {
+    pub multiplier: i32,
+    pub is_hold: bool,
+    pub is_start: bool,
+    pub from: Option<XdcSelector>,
+    pub through: Vec<XdcSelector>,
+    pub to: Option<XdcSelector>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct XdcMaxDelay {
+    pub delay_ps: u32,
+    pub datapath_only: bool,
+    pub from: Option<XdcSelector>,
+    pub through: Vec<XdcSelector>,
+    pub to: Option<XdcSelector>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct XdcIoDelay {
+    pub clock: String,
+    pub delay_ps: i64,
+    pub is_max: bool,
+    pub is_min: bool,
+    pub is_output: bool,
+    pub ports: Vec<String>,
+}
+
+/// Complete XDC timing constraint set for 7-series flow (`create_clock`,
+/// `create_generated_clock`, `set_false_path`, `set_multicycle_path`,
+/// `set_max_delay`, `set_input_delay`, `set_output_delay`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct XdcConstraints {
+    pub clocks: Vec<XdcClockDef>,
+    pub generated_clocks: Vec<XdcGenClockDef>,
+    pub false_paths: Vec<XdcFalsePath>,
+    pub multicycle_paths: Vec<XdcMulticyclePath>,
+    pub max_delays: Vec<XdcMaxDelay>,
+    pub input_delays: Vec<XdcIoDelay>,
+    pub output_delays: Vec<XdcIoDelay>,
+}
+
+fn xdc_glob(pat: &str, text: &str) -> bool {
+    if pat == "*" || pat == text {
+        return true;
+    }
+    if let Some((pre, suf)) = pat.split_once('*') {
+        return text.starts_with(pre) && text.ends_with(suf) && text.len() >= pre.len() + suf.len();
+    }
+    // Strip `[...]` bit slice if pattern names bare bus `led` matching `led[0]`.
+    if let Some(base) = text.split('[').next()
+        && pat == base
+    {
+        return true;
+    }
+    false
+}
+
+/// Tokenize one XDC statement preserving `[...]` and `{...}` groups.
+fn tokenize_xdc_stmt(stmt: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let chars: Vec<char> = stmt.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        while i < chars.len() && chars[i].is_whitespace() {
+            i += 1;
+        }
+        if i >= chars.len() {
+            break;
+        }
+        match chars[i] {
+            '[' => {
+                let mut depth = 1usize;
+                let start = i;
+                i += 1;
+                while i < chars.len() && depth > 0 {
+                    if chars[i] == '[' {
+                        depth += 1;
+                    } else if chars[i] == ']' {
+                        depth -= 1;
+                    }
+                    i += 1;
+                }
+                out.push(chars[start..i].iter().collect());
+            }
+            '{' => {
+                let mut depth = 1usize;
+                let start = i + 1;
+                i += 1;
+                while i < chars.len() && depth > 0 {
+                    if chars[i] == '{' {
+                        depth += 1;
+                    } else if chars[i] == '}' {
+                        depth -= 1;
+                    }
+                    i += 1;
+                }
+                let end = if depth == 0 { i - 1 } else { i };
+                out.push(chars[start..end].iter().collect());
+            }
+            '"' => {
+                let start = i + 1;
+                i += 1;
+                while i < chars.len() && chars[i] != '"' {
+                    i += 1;
+                }
+                out.push(chars[start..i].iter().collect());
+                if i < chars.len() {
+                    i += 1;
+                }
+            }
+            _ => {
+                let start = i;
+                while i < chars.len() && !chars[i].is_whitespace() {
+                    i += 1;
+                }
+                out.push(chars[start..i].iter().collect());
+            }
+        }
+    }
+    out
+}
+
+fn parse_xdc_selector(tok: &str) -> XdcSelector {
+    let t = tok.trim();
+    if let Some(inner) = t.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        let sub = tokenize_xdc_stmt(inner.trim());
+        let kind = sub.first().cloned().unwrap_or_default();
+        let mut patterns = Vec::new();
+        for item in sub.iter().skip(1) {
+            if item.starts_with('-') {
+                continue;
+            }
+            if item.starts_with('[') {
+                patterns.extend(parse_xdc_selector(item).patterns);
+            } else {
+                for w in item.split_whitespace() {
+                    patterns.push(w.trim_matches(|c| c == '{' || c == '}').to_string());
+                }
+            }
+        }
+        return XdcSelector { kind, patterns };
+    }
+    let patterns = t
+        .split_whitespace()
+        .map(|w| w.trim_matches(|c| c == '{' || c == '}').to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    XdcSelector {
+        kind: String::new(),
+        patterns,
+    }
+}
+
+/// Parse all timing XDC constraints (`create_clock`, `create_generated_clock`,
+/// `set_false_path`, `set_multicycle_path`, `set_max_delay`, `set_input_delay`,
+/// `set_output_delay`).
+pub fn parse_xdc_constraints(text: &str) -> XdcConstraints {
+    let mut out = XdcConstraints::default();
+    let mut stmt = String::new();
+    let mut stmts = Vec::new();
+    for raw in text.lines() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        stmt.push_str(line);
+        if stmt.ends_with('\\') {
+            stmt.pop();
+            stmt.push(' ');
+            continue;
+        }
+        for part in std::mem::take(&mut stmt).split(';') {
+            let p = part.trim();
+            if !p.is_empty() {
+                stmts.push(p.to_string());
+            }
+        }
+    }
+    if !stmt.trim().is_empty() {
+        stmts.push(stmt.trim().to_string());
+    }
+
+    for s in stmts {
+        let toks = tokenize_xdc_stmt(&s);
+        let Some(cmd) = toks.first().map(String::as_str) else { continue };
+        match cmd {
+            "create_clock" => {
+                let mut period_ps = 0u32;
+                let mut name = String::new();
+                let mut target_kind = String::new();
+                let mut targets = Vec::new();
+                let mut i = 1usize;
+                while i < toks.len() {
+                    match toks[i].as_str() {
+                        "-period" => {
+                            if let Some(ns) = toks.get(i + 1).and_then(|v| v.parse::<f64>().ok()) {
+                                period_ps = (ns * 1000.0).round() as u32;
+                            }
+                            i += 2;
+                        }
+                        "-name" => {
+                            if let Some(v) = toks.get(i + 1) {
+                                name = v.clone();
+                            }
+                            i += 2;
+                        }
+                        "-waveform" | "-add" => {
+                            i += if toks[i] == "-waveform" { 2 } else { 1 };
+                        }
+                        other => {
+                            let sel = parse_xdc_selector(other);
+                            target_kind = sel.kind;
+                            targets.extend(sel.patterns);
+                            i += 1;
+                        }
+                    }
+                }
+                if name.is_empty() {
+                    name = targets.first().cloned().unwrap_or_else(|| "clk".into());
+                }
+                if period_ps > 0 {
+                    out.clocks.push(XdcClockDef {
+                        name,
+                        period_ps,
+                        target_kind,
+                        targets,
+                    });
+                }
+            }
+            "create_generated_clock" => {
+                let mut name = String::new();
+                let mut source_kind = String::new();
+                let mut source = String::new();
+                let mut divide_by = 1u32;
+                let mut multiply_by = 1u32;
+                let mut invert = false;
+                let mut target_kind = String::new();
+                let mut targets = Vec::new();
+                let mut i = 1usize;
+                while i < toks.len() {
+                    match toks[i].as_str() {
+                        "-name" => {
+                            if let Some(v) = toks.get(i + 1) {
+                                name = v.clone();
+                            }
+                            i += 2;
+                        }
+                        "-source" => {
+                            if let Some(v) = toks.get(i + 1) {
+                                let sel = parse_xdc_selector(v);
+                                source_kind = sel.kind;
+                                source = sel.patterns.into_iter().next().unwrap_or_default();
+                            }
+                            i += 2;
+                        }
+                        "-divide_by" => {
+                            divide_by = toks
+                                .get(i + 1)
+                                .and_then(|v| v.parse::<u32>().ok())
+                                .unwrap_or(1)
+                                .max(1);
+                            i += 2;
+                        }
+                        "-multiply_by" => {
+                            multiply_by = toks
+                                .get(i + 1)
+                                .and_then(|v| v.parse::<u32>().ok())
+                                .unwrap_or(1)
+                                .max(1);
+                            i += 2;
+                        }
+                        "-invert" => {
+                            invert = true;
+                            i += 1;
+                        }
+                        "-edges" | "-duty_cycle" | "-edge_shift" | "-phase" => {
+                            i += 2;
+                        }
+                        "-combinational" | "-add" | "-master_clock" => {
+                            i += if toks[i] == "-master_clock" { 2 } else { 1 };
+                        }
+                        other => {
+                            let sel = parse_xdc_selector(other);
+                            target_kind = sel.kind;
+                            targets.extend(sel.patterns);
+                            i += 1;
+                        }
+                    }
+                }
+                if name.is_empty() {
+                    name = targets.first().cloned().unwrap_or_else(|| "gen_clk".into());
+                }
+                if !targets.is_empty() || !name.is_empty() {
+                    out.generated_clocks.push(XdcGenClockDef {
+                        name,
+                        source_kind,
+                        source,
+                        divide_by,
+                        multiply_by,
+                        invert,
+                        target_kind,
+                        targets,
+                    });
+                }
+            }
+            "set_false_path" => {
+                let mut from = None;
+                let mut through = Vec::new();
+                let mut to = None;
+                let mut i = 1usize;
+                while i < toks.len() {
+                    match toks[i].as_str() {
+                        "-from" => {
+                            if let Some(v) = toks.get(i + 1) {
+                                from = Some(parse_xdc_selector(v));
+                            }
+                            i += 2;
+                        }
+                        "-through" => {
+                            if let Some(v) = toks.get(i + 1) {
+                                through.push(parse_xdc_selector(v));
+                            }
+                            i += 2;
+                        }
+                        "-to" => {
+                            if let Some(v) = toks.get(i + 1) {
+                                to = Some(parse_xdc_selector(v));
+                            }
+                            i += 2;
+                        }
+                        "-setup" | "-hold" | "-rise" | "-fall" | "-reset_path" => i += 1,
+                        _ => i += 1,
+                    }
+                }
+                if from.is_some() || !through.is_empty() || to.is_some() {
+                    out.false_paths.push(XdcFalsePath { from, through, to });
+                }
+            }
+            "set_multicycle_path" => {
+                let mut multiplier = 1i32;
+                let mut is_hold = false;
+                let mut is_start = false;
+                let mut from = None;
+                let mut through = Vec::new();
+                let mut to = None;
+                let mut i = 1usize;
+                while i < toks.len() {
+                    match toks[i].as_str() {
+                        "-setup" => i += 1,
+                        "-hold" => {
+                            is_hold = true;
+                            i += 1;
+                        }
+                        "-start" => {
+                            is_start = true;
+                            i += 1;
+                        }
+                        "-end" => {
+                            is_start = false;
+                            i += 1;
+                        }
+                        "-from" => {
+                            if let Some(v) = toks.get(i + 1) {
+                                from = Some(parse_xdc_selector(v));
+                            }
+                            i += 2;
+                        }
+                        "-through" => {
+                            if let Some(v) = toks.get(i + 1) {
+                                through.push(parse_xdc_selector(v));
+                            }
+                            i += 2;
+                        }
+                        "-to" => {
+                            if let Some(v) = toks.get(i + 1) {
+                                to = Some(parse_xdc_selector(v));
+                            }
+                            i += 2;
+                        }
+                        other => {
+                            if let Ok(n) = other.parse::<i32>() {
+                                multiplier = n;
+                            }
+                            i += 1;
+                        }
+                    }
+                }
+                out.multicycle_paths.push(XdcMulticyclePath {
+                    multiplier,
+                    is_hold,
+                    is_start,
+                    from,
+                    through,
+                    to,
+                });
+            }
+            "set_max_delay" => {
+                let mut delay_ps = 0u32;
+                let mut datapath_only = false;
+                let mut from = None;
+                let mut through = Vec::new();
+                let mut to = None;
+                let mut i = 1usize;
+                while i < toks.len() {
+                    match toks[i].as_str() {
+                        "-datapath_only" => {
+                            datapath_only = true;
+                            i += 1;
+                        }
+                        "-from" => {
+                            if let Some(v) = toks.get(i + 1) {
+                                from = Some(parse_xdc_selector(v));
+                            }
+                            i += 2;
+                        }
+                        "-through" => {
+                            if let Some(v) = toks.get(i + 1) {
+                                through.push(parse_xdc_selector(v));
+                            }
+                            i += 2;
+                        }
+                        "-to" => {
+                            if let Some(v) = toks.get(i + 1) {
+                                to = Some(parse_xdc_selector(v));
+                            }
+                            i += 2;
+                        }
+                        "-rise" | "-fall" | "-reset_path" => i += 1,
+                        other => {
+                            if let Ok(ns) = other.parse::<f64>() {
+                                delay_ps = (ns.max(0.0) * 1000.0).round() as u32;
+                            }
+                            i += 1;
+                        }
+                    }
+                }
+                out.max_delays.push(XdcMaxDelay {
+                    delay_ps,
+                    datapath_only,
+                    from,
+                    through,
+                    to,
+                });
+            }
+            "set_input_delay" | "set_output_delay" => {
+                let is_output = cmd == "set_output_delay";
+                let mut clock = String::new();
+                let mut delay_ps = 0i64;
+                let mut is_max = false;
+                let mut is_min = false;
+                let mut ports = Vec::new();
+                let mut i = 1usize;
+                while i < toks.len() {
+                    match toks[i].as_str() {
+                        "-clock" => {
+                            if let Some(v) = toks.get(i + 1) {
+                                let sel = parse_xdc_selector(v);
+                                clock = sel.patterns.into_iter().next().unwrap_or_default();
+                            }
+                            i += 2;
+                        }
+                        "-max" => {
+                            is_max = true;
+                            i += 1;
+                        }
+                        "-min" => {
+                            is_min = true;
+                            i += 1;
+                        }
+                        "-clock_fall" | "-add_delay" | "-rise" | "-fall" | "-network_latency_included"
+                        | "-source_latency_included" => i += 1,
+                        other => {
+                            if let Ok(ns) = other.parse::<f64>() {
+                                delay_ps = (ns * 1000.0).round() as i64;
+                            } else {
+                                ports.extend(parse_xdc_selector(other).patterns);
+                            }
+                            i += 1;
+                        }
+                    }
+                }
+                if !is_max && !is_min {
+                    is_max = true;
+                    is_min = true;
+                }
+                let entry = XdcIoDelay {
+                    clock,
+                    delay_ps,
+                    is_max,
+                    is_min,
+                    is_output,
+                    ports,
+                };
+                if is_output {
+                    out.output_delays.push(entry);
+                } else {
+                    out.input_delays.push(entry);
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+impl XdcConstraints {
+    pub fn parse(text: &str) -> Self {
+        parse_xdc_constraints(text)
+    }
+
+    /// Resolve derived periods for any `create_generated_clock` whose target or
+    /// name resolves onto a design net/domain.
+    pub fn resolve_generated_periods(
+        &self,
+        packed: &Packed7,
+        periods: &mut HashMap<String, u32>,
+    ) {
+        let mut clock_periods: HashMap<String, u32> = HashMap::new();
+        for c in &self.clocks {
+            clock_periods.insert(c.name.clone(), c.period_ps);
+        }
+        // Map port -> bufg net -> clock period when already resolved.
+        let bufg_of = |net: &str| -> Option<String> {
+            packed
+                .bufgs
+                .iter()
+                .find(|b| b.in_net == net || b.out_net == net)
+                .map(|b| b.out_net.clone())
+        };
+        for c in &self.clocks {
+            for t in &c.targets {
+                if let Some(iob) = packed.iobs.iter().find(|i| xdc_glob(t, &i.port)) {
+                    if let Some(b) = bufg_of(&iob.net)
+                        && let Some(&p) = periods.get(&b)
+                    {
+                        clock_periods.insert(c.name.clone(), p);
+                    } else if let Some(&p) = periods.get(&iob.net) {
+                        clock_periods.insert(c.name.clone(), p);
+                    }
+                }
+            }
+        }
+        for _ in 0..4 {
+            for g in &self.generated_clocks {
+                let master_ps = clock_periods
+                    .get(&g.source)
+                    .copied()
+                    .or_else(|| {
+                        let cell = g.source.split('/').next().unwrap_or(&g.source);
+                        packed
+                            .ffs
+                            .iter()
+                            .find(|f| f.name == cell || f.q_net == g.source)
+                            .and_then(|f| periods.get(&f.clk_net).copied())
+                    })
+                    .or_else(|| {
+                        packed
+                            .iobs
+                            .iter()
+                            .find(|i| xdc_glob(&g.source, &i.port))
+                            .and_then(|i| {
+                                bufg_of(&i.net)
+                                    .and_then(|b| periods.get(&b).copied())
+                                    .or_else(|| periods.get(&i.net).copied())
+                            })
+                    })
+                    .or_else(|| periods.values().copied().min());
+                let Some(m_ps) = master_ps else { continue };
+                let derived = ((m_ps as u64 * u64::from(g.divide_by)) / u64::from(g.multiply_by.max(1))) as u32;
+                clock_periods.insert(g.name.clone(), derived);
+                for tgt in &g.targets {
+                    let cell = tgt.split('/').next().unwrap_or(tgt);
+                    if let Some(ff) = packed.ffs.iter().find(|f| f.name == cell || f.q_net == *tgt) {
+                        periods.insert(ff.q_net.clone(), derived);
+                        if let Some(b) = bufg_of(&ff.q_net) {
+                            periods.insert(b, derived);
+                        }
+                    }
+                    if let Some(b) = bufg_of(tgt) {
+                        periods.insert(b, derived);
+                    }
+                    if periods.contains_key(tgt) || packed.ffs.iter().any(|f| f.clk_net == *tgt) {
+                        periods.insert(tgt.clone(), derived);
+                    }
+                }
+            }
+        }
+    }
+
+    /// True if `set_false_path` matches a clock pair `(src_clk, dst_clk)` or
+    /// endpoint names.
+    pub fn matches_false_path(
+        &self,
+        from_names: &[&str],
+        through_names: &[&str],
+        to_names: &[&str],
+    ) -> bool {
+        self.false_paths.iter().any(|fp| {
+            let ok_from = fp.from.as_ref().is_none_or(|s| s.matches_any(from_names));
+            let ok_to = fp.to.as_ref().is_none_or(|s| s.matches_any(to_names));
+            let ok_thr = fp
+                .through
+                .iter()
+                .all(|s| !through_names.is_empty() && s.matches_any(through_names));
+            ok_from && ok_to && ok_thr
+        })
+    }
+
+    /// Highest matching `set_multicycle_path` setup multiplier (`1` if none).
+    pub fn setup_multicycle(
+        &self,
+        from_names: &[&str],
+        through_names: &[&str],
+        to_names: &[&str],
+    ) -> i32 {
+        let mut best = 1i32;
+        for mc in &self.multicycle_paths {
+            if mc.is_hold {
+                continue;
+            }
+            let ok_from = mc.from.as_ref().is_none_or(|s| s.matches_any(from_names));
+            let ok_to = mc.to.as_ref().is_none_or(|s| s.matches_any(to_names));
+            let ok_thr = mc
+                .through
+                .iter()
+                .all(|s| !through_names.is_empty() && s.matches_any(through_names));
+            if ok_from && ok_to && ok_thr {
+                best = best.max(mc.multiplier.max(1));
+            }
+        }
+        best
+    }
+
+    /// Matching `set_max_delay` constraint if any (tightest bound wins).
+    pub fn max_delay_for(
+        &self,
+        from_names: &[&str],
+        through_names: &[&str],
+        to_names: &[&str],
+    ) -> Option<(u32, bool)> {
+        let mut best: Option<(u32, bool)> = None;
+        for md in &self.max_delays {
+            let ok_from = md.from.as_ref().is_none_or(|s| s.matches_any(from_names));
+            let ok_to = md.to.as_ref().is_none_or(|s| s.matches_any(to_names));
+            let ok_thr = md
+                .through
+                .iter()
+                .all(|s| !through_names.is_empty() && s.matches_any(through_names));
+            if ok_from && ok_to && ok_thr {
+                match best {
+                    Some((d, _)) if d <= md.delay_ps => {}
+                    _ => best = Some((md.delay_ps, md.datapath_only)),
+                }
+            }
+        }
+        best
+    }
+
+    pub fn has_input_delay_for(&self, port: &str) -> Option<&XdcIoDelay> {
+        self.input_delays
+            .iter()
+            .rev()
+            .find(|d| d.is_max && d.ports.iter().any(|p| xdc_glob(p, port)))
+    }
+
+    pub fn has_output_delay_for(&self, port: &str) -> Option<&XdcIoDelay> {
+        self.output_delays
+            .iter()
+            .rev()
+            .find(|d| d.is_max && d.ports.iter().any(|p| xdc_glob(p, port)))
+    }
+}
+
+/// Evaluate `TIMING-18` ("Missing input or output delay") for every sequential
+/// primary input/output port that lacks `set_input_delay`/`set_output_delay`
+/// (or `set_false_path`).
+pub fn check_timing_18(
+    packed: &Packed7,
+    xdc: &XdcConstraints,
+    clocks: &[String],
+) -> Vec<String> {
+    let clk_nets: HashSet<&str> = packed
+        .bufgs
+        .iter()
+        .flat_map(|b| [b.in_net.as_str(), b.out_net.as_str()])
+        .chain(packed.ffs.iter().map(|f| f.clk_net.as_str()))
+        .chain(packed.cmts.iter().filter_map(|c| c.clkin1_net.as_deref()))
+        .collect();
+    let clk_str = if clocks.is_empty() {
+        "sys_clk".to_string()
+    } else {
+        clocks.join(", ")
+    };
+    let mut warnings = Vec::new();
+    for iob in &packed.iobs {
+        if clk_nets.contains(iob.net.as_str()) {
+            continue;
+        }
+        match iob.dir {
+            crate::pack::IobDir::In => {
+                let fp = xdc.matches_false_path(&[&iob.port, &iob.net], &[], &["*"]);
+                if !fp && xdc.has_input_delay_for(&iob.port).is_none() {
+                    warnings.push(format!(
+                        "[Timing 38-18] [TIMING-18] Missing input delay on port '{}' relative to clock(s) {}",
+                        iob.port, clk_str
+                    ));
+                }
+            }
+            crate::pack::IobDir::Out => {
+                let fp = xdc.matches_false_path(&["*"], &[], &[&iob.port, &iob.net]);
+                if !fp && xdc.has_output_delay_for(&iob.port).is_none() {
+                    warnings.push(format!(
+                        "[Timing 38-18] [TIMING-18] Missing output delay on port '{}' relative to clock(s) {}",
+                        iob.port, clk_str
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+    warnings
+}
+
+/// Full XDC-aware static timing analysis: enforces `set_false_path`,
+/// `set_multicycle_path`, `create_generated_clock`, `set_max_delay`,
+/// `set_input_delay`, `set_output_delay`, and runs `TIMING-18` checks.
+pub fn analyze_clocks_with_xdc(
+    routed: &Routed7,
+    period_of: &dyn Fn(&str) -> Option<u32>,
+    is_async: &dyn Fn(&str, &str) -> bool,
+    untimed: &HashSet<String>,
+    refuse_crossings: bool,
+    xdc: &XdcConstraints,
+) -> Result<Analysis, String> {
+    let mut periods_map: HashMap<String, u32> = HashMap::new();
+    let domains = clock_domains(&routed.placed.packed)?;
+    for &dom in &domains {
+        if let Some(p) = period_of(dom) {
+            periods_map.insert(dom.to_string(), p);
+        }
+    }
+    xdc.resolve_generated_periods(&routed.placed.packed, &mut periods_map);
+
+    let effective_async = |a: &str, b: &str| -> bool {
+        if is_async(a, b) {
+            return true;
+        }
+        // Check clock names & net names against `set_false_path`
+        let clk_names_for = |net: &str| -> Vec<String> {
+            let mut v = vec![net.to_string()];
+            for c in &xdc.clocks {
+                v.push(c.name.clone());
+            }
+            for g in &xdc.generated_clocks {
+                v.push(g.name.clone());
+            }
+            v
+        };
+        let _ = clk_names_for;
+        xdc.matches_false_path(&[a], &[], &[b])
+    };
+
+    let mut base = analyze_impl(
+        routed,
+        &|dom| periods_map.get(dom).copied().or_else(|| period_of(dom)),
+        &effective_async,
+        untimed,
+        refuse_crossings,
+    )?;
+
+    // Apply set_false_path, set_multicycle_path, and set_max_delay over endpoints.
+    let packed = &routed.placed.packed;
+    let domain_period = |dom: &str| -> u32 {
+        periods_map
+            .get(dom)
+            .copied()
+            .or_else(|| period_of(dom))
+            .unwrap_or(base.period_ps)
+    };
+    let mut retained = Vec::with_capacity(base.endpoint_slacks.len());
+    for mut ep in base.endpoint_slacks.drain(..) {
+        let ep_cell = ep.endpoint.split_whitespace().next().unwrap_or(&ep.endpoint);
+        let dom_p = domain_period(&ep.clock);
+        let from_tags = [ep.clock.as_str()];
+        let to_tags = [ep.clock.as_str(), ep_cell, ep.endpoint.as_str(), ep.site.as_str()];
+        if xdc.matches_false_path(&from_tags, &[], &to_tags) {
+            continue;
+        }
+        let mc = xdc.setup_multicycle(&from_tags, &[], &to_tags);
+        if mc > 1 {
+            ep.slack_ps += i64::from(mc - 1) * i64::from(dom_p);
+        }
+        if let Some((max_ps, datapath_only)) = xdc.max_delay_for(&from_tags, &[], &to_tags) {
+            let delta = i64::from(max_ps) - i64::from(dom_p);
+            let extra = if datapath_only { i64::from(clock_terms_ps(&ep.clock)) } else { 0 };
+            ep.slack_ps += delta + extra;
+        }
+        retained.push(ep);
+    }
+
+    // Evaluate set_input_delay and set_output_delay for constrained primary I/O ports.
+    let default_dom = domains.first().copied().unwrap_or("clk").to_string();
+    let default_period = domain_period(&default_dom);
+    let mut fanout_io: HashMap<&str, u32> = HashMap::new();
+    for (net, _, _) in routed.load_delays.keys() {
+        *fanout_io.entry(net.as_str()).or_default() += 1;
+    }
+    let io_route_ps = |net: &str, site_opt: Option<&str>| -> u32 {
+        if let Some(site) = site_opt
+            && let Some(((_, _, pin), &d)) = routed
+                .load_delays
+                .iter()
+                .find(|((n, s, _), _)| n == net && s == site)
+        {
+            return net_ps(d, site_pin_ps(site, pin), fanout_io.get(net).copied().unwrap_or(1));
+        }
+        routed
+            .load_delays
+            .iter()
+            .filter(|((n, _, _), _)| n == net)
+            .map(|((_, s, p), &d)| net_ps(d, site_pin_ps(s, p), fanout_io.get(net).copied().unwrap_or(1)))
+            .max()
+            .unwrap_or(500)
+    };
+    let placed_iob_site: HashMap<&str, &str> = routed
+        .placed
+        .iobs
+        .iter()
+        .map(|pi| (pi.name.as_str(), pi.site.as_str()))
+        .collect();
+    for iob in &packed.iobs {
+        let iob_site = placed_iob_site.get(iob.name.as_str()).copied();
+        match iob.dir {
+            crate::pack::IobDir::In => {
+                if let Some(idly) = xdc.has_input_delay_for(&iob.port) {
+                    let clk_dom = if !idly.clock.is_empty()
+                        && periods_map.contains_key(&idly.clock)
+                    {
+                        idly.clock.clone()
+                    } else {
+                        default_dom.clone()
+                    };
+                    let p = domain_period(&clk_dom);
+                    if !xdc.matches_false_path(&[&iob.port, &iob.net, &clk_dom], &[], &["*"]) {
+                        let arrival = idly.delay_ps + i64::from(io_route_ps(&iob.net, None)) + i64::from(FF_SETUP_LOCAL_LUT_PS);
+                        let slack = i64::from(p) - arrival;
+                        retained.push(EndpointSlack {
+                            clock: clk_dom,
+                            endpoint: format!("input port {}", iob.port),
+                            site: iob.port.clone(),
+                            slack_ps: slack,
+                        });
+                    }
+                }
+            }
+            crate::pack::IobDir::Out => {
+                if let Some(odly) = xdc.has_output_delay_for(&iob.port) {
+                    let clk_dom = if !odly.clock.is_empty()
+                        && periods_map.contains_key(&odly.clock)
+                    {
+                        odly.clock.clone()
+                    } else {
+                        default_dom.clone()
+                    };
+                    let p = domain_period(&clk_dom);
+                    if !xdc.matches_false_path(&["*"], &[], &[&iob.port, &iob.net, &clk_dom]) {
+                        let arrival = i64::from(FF_CKQ_PS) + i64::from(io_route_ps(&iob.net, iob_site)) + odly.delay_ps;
+                        let slack = i64::from(p) - arrival;
+                        retained.push(EndpointSlack {
+                            clock: clk_dom,
+                            endpoint: format!("output port {}", iob.port),
+                            site: iob.port.clone(),
+                            slack_ps: slack,
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    base.endpoint_slacks = retained;
+    if !base.endpoint_slacks.is_empty() {
+        base.endpoints = base.endpoint_slacks.len();
+        base.failing_endpoints = base.endpoint_slacks.iter().filter(|e| e.slack_ps < 0).count();
+        base.wns_ps = base.endpoint_slacks.iter().map(|e| e.slack_ps).min().unwrap_or(default_period as i64);
+    } else if base.period_ps > 0 {
+        base.endpoints = 0;
+        base.failing_endpoints = 0;
+        base.wns_ps = i64::from(base.period_ps);
+    }
+
+    let clk_names: Vec<String> = if xdc.clocks.is_empty() {
+        domains.iter().map(|d| (*d).to_string()).collect()
+    } else {
+        xdc.clocks.iter().map(|c| c.name.clone()).collect()
+    };
+    base.timing_18 = check_timing_18(packed, xdc, &clk_names);
+    Ok(base)
 }
 
 #[cfg(test)]

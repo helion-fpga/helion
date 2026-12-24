@@ -39,7 +39,7 @@ use tap_ports::user_index;
 pub mod usb_ftdi;
 pub use jtag_cable::{CableKind, JtagCable, usr1_upload_rle_via};
 pub use jtag_engine::{ChainDevice, JtagEngine, JtagState, MpssePort, known_ir_len};
-pub use mock_ftdi::{GenericTap, MockChainDevice, MockFtdi};
+pub use mock_ftdi::{GenericTap, MockChainDevice, MockFtdi, X7Tap};
 pub use native_cfgmem::SpiOverJtag;
 pub use tap_ports::{is_user_chain, user_chain_ir};
 pub use usb_ftdi::{UsbFtdiPort, open_usb_ftdi, strip_modem_status};
@@ -47,7 +47,9 @@ pub mod native_usb;
 pub use mpsse_sim::{FtdiBitbangSim, MpsseSimError};
 pub use native_mpsse::{
     MPSSE_CLK_TMS_OUT_NEG_LSB, MPSSE_SET_CLK_DIVISOR, MpsseOpcodeBuilder, NativeFtdiMpsse,
-    native_mpsse_status_note, try_native_mpsse_program, try_native_mpsse_program_stat,
+    X7ProgramReport, native_mpsse_status_note, program_x7_mpsse_sim, try_native_mpsse_program,
+    try_native_mpsse_program_stat, try_native_mpsse_program_x7, x7_bit_payload_with_shutdown,
+    x7_bit_swap_bytes, x7_encode_program_mpsse_stream, x7_program_engine,
 };
 pub use native_usb::{
     FTDI_VID, FtdiDeviceInfo, NativeUsbScan, enumerate_ftdi,

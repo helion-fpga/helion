@@ -1080,10 +1080,18 @@ fn place_hinted(
                 cfg.name
             ));
         }
+        let tile = if cfg.kind == crate::pack::CfgPrimKind::Bscane2 {
+            device
+                .site_tile(&site)
+                .map(|(t, _)| t)
+                .unwrap_or_else(|| "CFG_CENTER_MID_X51Y76".to_string())
+        } else {
+            "CFG_CENTER_MID_X51Y76".to_string()
+        };
         out.cfg_prims.push(PlacedCfgPrim {
             name: cfg.name.clone(),
             kind: cfg.kind,
-            tile: "CFG_CENTER_MID_X51Y76".to_string(),
+            tile,
             site,
         });
     }

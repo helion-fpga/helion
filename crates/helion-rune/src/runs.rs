@@ -333,6 +333,9 @@ pub struct RunsState {
     pub checkpoint_root: Option<PathBuf>,
     /// Design Runs table UI state ([`crate::views::runs_table`]).
     pub ui: crate::views::runs_table::RunsUi,
+    /// Monotonic swap generation incremented on every `apply_artifacts` /
+    /// `reset` so netlist/placed caches never collide across run swaps.
+    pub generation: u64,
     active: Option<ActiveRun>,
 }
 
@@ -926,15 +929,27 @@ pub fn apply_artifacts(s: &mut AppState, art: RunArtifacts) {
     if let Some(b) = art.bit_file {
         s.program.file = Some(b);
     }
-    // A run with its own netlist stages opens the schematic on them; a run
-    // without shows its session design.
-    // An HL10 run keeps opening on its session design (the live view its
-    // device canvas cross-probes); its stages are a click away.
-    s.schematic.stage = match (&art.view, &art.design) {
-        (Some(v), _) if !v.schematic.is_empty() && v.family != helion_targets::Family::Helion => Some(helion_targets::view::NetlistStage::Synthesized),
+    // Prepare geometry and target stage before swapping live slots so
+    // views never observe a cleared/half-updated run state.
+    let next_geom = if !art.part.is_empty() {
+        helion_device::Device::load_part(&art.part)
+            .ok()
+            .map(|dev| crate::live::LiveDieGeom::from_device(&dev))
+    } else {
+        None
+    };
+    let next_stage = match (&art.view, &art.design) {
+        (Some(v), _) if !v.schematic.is_empty() && v.family != helion_targets::Family::Helion => {
+            v.netlist(helion_targets::view::NetlistStage::Synthesized)
+                .map(|n| n.stage)
+                .or_else(|| v.schematic.last().map(|n| n.stage))
+        }
         (_, Some(_)) => None,
         _ => s.schematic.stage,
     };
+
+    s.runs.generation = s.runs.generation.wrapping_add(1);
+    s.schematic.stage = next_stage;
     if let Some(d) = art.design {
         s.runs.live_design = Some(d);
     }
@@ -944,18 +959,20 @@ pub fn apply_artifacts(s: &mut AppState, art: RunArtifacts) {
     if let Some(f) = art.family_die {
         s.runs.family_die = Some(f);
     }
+    if !art.part.is_empty() {
+        if let Some(g) = next_geom {
+            s.runs.live_geom = Some(g);
+        }
+        s.runs.live_part = art.part;
+    }
     if let Some(v) = art.view {
         s.runs.impl_view = Some(v);
-        if let Some(live) = s.schematic.stage.and(crate::live::schematic_netlist(s)) {
+        if s.schematic.stage.is_some()
+            && let Some(live) = crate::live::schematic_netlist(s)
+        {
             s.schematic.set_all(&live, false);
             crate::views::schematic::refit(s);
         }
-    }
-    if !art.part.is_empty() {
-        if let Ok(dev) = helion_device::Device::load_part(&art.part) {
-            s.runs.live_geom = Some(crate::live::LiveDieGeom::from_device(&dev));
-        }
-        s.runs.live_part = art.part;
     }
 }
 
