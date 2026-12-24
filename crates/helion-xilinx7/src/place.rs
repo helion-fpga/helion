@@ -484,25 +484,30 @@ pub enum FfDSource {
 /// the routed pin and the programmed FF mux always agree.
 pub fn ff_d_source(ff: &PlacedFf, placed: &Placed7) -> FfDSource {
     let letter = ff.bel.chars().next().unwrap_or('A');
+    let is_5ff = ff.bel.contains('5');
     let Some(pff) = placed.packed.ffs.iter().find(|f| f.name == ff.name) else {
         return FfDSource::Bypass;
     };
     let li = BEL_LETTERS.iter().position(|c| *c == letter).unwrap_or(0);
-    for pc in &placed.carries {
-        if pc.site != ff.site {
-            continue;
-        }
-        if let Some(c) = placed.packed.carries.iter().find(|c| c.name == pc.name) {
-            if c.o_nets[li].as_deref() == Some(pff.d_net.as_str()) {
-                return FfDSource::CarryXor;
+    if !is_5ff {
+        for pc in &placed.carries {
+            if pc.site != ff.site {
+                continue;
+            }
+            if let Some(c) = placed.packed.carries.iter().find(|c| c.name == pc.name) {
+                if c.o_nets[li].as_deref() == Some(pff.d_net.as_str()) {
+                    return FfDSource::CarryXor;
+                }
             }
         }
     }
     for lut in &placed.luts {
         if lut.site == ff.site && lut.bel.starts_with(letter) {
-            if let Some(pl) = placed.packed.luts.iter().find(|l| l.name == lut.name) {
-                if pl.output_net == pff.d_net {
-                    return FfDSource::LutO6;
+            if !is_5ff {
+                if let Some(pl) = placed.packed.luts.iter().find(|l| l.name == lut.name) {
+                    if pl.output_net == pff.d_net {
+                        return FfDSource::LutO6;
+                    }
                 }
             }
             if placed.packed.lut62_o5.get(&lut.name) == Some(&pff.d_net) {
@@ -510,14 +515,125 @@ pub fn ff_d_source(ff: &PlacedFf, placed: &Placed7) -> FfDSource {
             }
         }
     }
+    if let Some((_, site, lr_letter, is_o5)) = crate::lutram::read_output_slot(placed, &pff.d_net) {
+        if site == ff.site && lr_letter == letter {
+            if is_o5 {
+                return FfDSource::LutO5;
+            } else if !is_5ff {
+                return FfDSource::LutO6;
+            }
+        }
+    }
     FfDSource::Bypass
 }
 
+/// Batch version of [`ff_d_source`] computed in `O(N)` over the whole design.
+pub fn ff_d_sources(placed: &Placed7) -> HashMap<&str, FfDSource> {
+    let pff_by_name: HashMap<&str, &crate::pack::PackedFf> = placed
+        .packed
+        .ffs
+        .iter()
+        .map(|f| (f.name.as_str(), f))
+        .collect();
+    let pcarry_by_name: HashMap<&str, &PackedCarry> = placed
+        .packed
+        .carries
+        .iter()
+        .map(|c| (c.name.as_str(), c))
+        .collect();
+    let plut_by_name: HashMap<&str, &crate::pack::PackedLut> = placed
+        .packed
+        .luts
+        .iter()
+        .map(|l| (l.name.as_str(), l))
+        .collect();
+    let mut carry_o: HashMap<(&str, usize), &str> = HashMap::new();
+    for pc in &placed.carries {
+        if let Some(c) = pcarry_by_name.get(pc.name.as_str()) {
+            for (li, on) in c.o_nets.iter().enumerate() {
+                if let Some(net) = on.as_deref() {
+                    carry_o.insert((pc.site.as_str(), li), net);
+                }
+            }
+        }
+    }
+    let mut lut_slot: HashMap<(&str, char), Vec<(&str, Option<&str>, Option<&str>)>> = HashMap::new();
+    for lut in &placed.luts {
+        if let Some(ch) = lut.bel.chars().next() {
+            let o6 = plut_by_name.get(lut.name.as_str()).map(|l| l.output_net.as_str());
+            let o5 = placed.packed.lut62_o5.get(&lut.name).map(String::as_str);
+            lut_slot.entry((lut.site.as_str(), ch)).or_default().push((lut.name.as_str(), o6, o5));
+        }
+    }
+    let lr_by_net: HashMap<&str, (&str, char, bool)> = placed
+        .packed
+        .lutrams
+        .iter()
+        .filter_map(|r| {
+            let pr = placed.lutrams.iter().find(|p| p.name == r.name)?;
+            Some((r, pr.site.as_str()))
+        })
+        .flat_map(|(r, site)| {
+            r.outs.iter().map(move |(pin, net, _, _)| {
+                let is_o5 = pin.ends_with('5') || (r.module == "RAM32M" && matches!(pin.as_str(), "DOA" | "DOB" | "DOC" | "DOD"));
+                let ch = pin.chars().next().unwrap_or('A');
+                (net.as_str(), (site, ch, is_o5))
+            })
+        })
+        .collect();
+
+    let mut out = HashMap::with_capacity(placed.ffs.len());
+    for ff in &placed.ffs {
+        let letter = ff.bel.chars().next().unwrap_or('A');
+        let is_5ff = ff.bel.contains('5');
+        let Some(pff) = pff_by_name.get(ff.name.as_str()) else {
+            out.insert(ff.name.as_str(), FfDSource::Bypass);
+            continue;
+        };
+        let li = BEL_LETTERS.iter().position(|c| *c == letter).unwrap_or(0);
+        if !is_5ff && carry_o.get(&(ff.site.as_str(), li)).copied() == Some(pff.d_net.as_str()) {
+            out.insert(ff.name.as_str(), FfDSource::CarryXor);
+            continue;
+        }
+        let mut hit = None;
+        if let Some(ls) = lut_slot.get(&(ff.site.as_str(), letter)) {
+            for &(_, o6, o5) in ls {
+                if !is_5ff && o6 == Some(pff.d_net.as_str()) {
+                    hit = Some(FfDSource::LutO6);
+                    break;
+                }
+                if o5 == Some(pff.d_net.as_str()) {
+                    hit = Some(FfDSource::LutO5);
+                    break;
+                }
+            }
+        }
+        if let Some(src) = hit {
+            out.insert(ff.name.as_str(), src);
+            continue;
+        }
+        if let Some(&(site, lr_letter, is_o5)) = lr_by_net.get(pff.d_net.as_str()) {
+            if site == ff.site && lr_letter == letter {
+                if is_o5 {
+                    out.insert(ff.name.as_str(), FfDSource::LutO5);
+                    continue;
+                } else if !is_5ff {
+                    out.insert(ff.name.as_str(), FfDSource::LutO6);
+                    continue;
+                }
+            }
+        }
+        out.insert(ff.name.as_str(), FfDSource::Bypass);
+    }
+    out
+}
+
 /// Slice outputs `AMUX`..`DMUX` taken by a carry sum or tap, a MUXF7/F8
-/// output or an SRL's MC31, as (site, letter) -> cell. A LUT6_2 whose O5
-/// leaves the slice needs its own letter's xMUX (G72): the placer keeps
-/// paired LUTs off these letters and the router refuses a clash. A carry
-/// letter counts whenever it has a sum or tap (the conservative side).
+/// output, a LUT RAM's `xOUTMUX` or an SRL's MC31, as (site, letter) -> cell.
+/// A LUT6_2 whose O5 leaves the slice or a 5FF needs its own letter's xMUX
+/// (G72, G200): the placer keeps them off these letters and the router
+/// refuses a clash. A carry letter counts whenever it has a sum or tap (the
+/// conservative side).
 pub fn xmux_users(placed: &Placed7) -> HashMap<(String, char), String> {
     let mut m = HashMap::new();
     let packed = &placed.packed;
@@ -540,6 +656,14 @@ pub fn xmux_users(placed: &Placed7) -> HashMap<(String, char), String> {
     for ps in &placed.srls {
         if packed.srls.iter().any(|s| s.name == ps.name && s.q31_net.is_some()) {
             m.insert((ps.site.clone(), 'D'), ps.name.clone());
+        }
+    }
+    for pr in &placed.lutrams {
+        let xm = crate::lutram::site_xmux_used(packed, pr);
+        for (j, l) in BEL_LETTERS.iter().enumerate() {
+            if xm[j] {
+                m.insert((pr.site.clone(), *l), pr.name.clone());
+            }
         }
     }
     m
@@ -909,10 +1033,9 @@ fn place_hinted(
         .filter_map(|(n, s)| parse_site_xy(s).map(|xy| (n.clone(), xy)))
         .collect();
     let mut replicated = packed.clone();
-    // G42: a control flop with wide fabric fanout is first split into copies
-    // with bounded load counts, before the hard-block grouping runs (which
-    // only moves sinks belonging to a block group).
-    crate::pack::replicate_wide_fabric_fanout(&mut replicated);
+    // G42 fabric fanout replication runs after SA placement so drivers
+    // replicate per spatial cluster of their sinks; hard-block driver
+    // replication runs here using the placed BRAM/DSP column sites.
     crate::pack::replicate_hard_block_drivers(&mut replicated, &|n| site_xy.get(n).copied());
     out.packed = replicated.clone();
     let packed = &replicated;
@@ -1199,91 +1322,6 @@ fn place_hinted(
         .filter(|(b, _)| b.kind == crate::pack::ClockBufKind::Bufr)
         .filter_map(|(b, p)| device.tile_xy(&p.tile).map(|xy| (b.out_net.as_str(), xy)))
         .collect();
-    // `taken(site, letter)`: that letter's xMUX is in use and the cell
-    // being placed needs it (a LUT6_2 whose O5 leaves the slice).
-    let alloc = |used: &mut HashSet<String>,
-                     site_bels: &mut HashMap<String, HashSet<char>>,
-                     site_tile: &mut HashMap<String, String>,
-                     site_ctrl: &mut HashMap<String, CtrlSet>,
-                     ctrl: Option<&CtrlSet>,
-                     taken: &dyn Fn(&str, char) -> bool,
-                     device: &dyn DeviceQuery|
-     -> Result<(String, String, char), String> {
-        let mut sites: Vec<&String> = site_bels.keys().collect();
-        sites.sort();
-        let bufr_xy = ctrl.and_then(|c| bufr_clk_xy.get(c.clk.as_str()).copied());
-        let fits = |site: &str| match (ctrl, site_ctrl.get(site)) {
-            (Some(c), Some(have)) => c == have,
-            (Some(_), None) if bufr_xy.is_some() => false,
-            _ => true,
-        };
-        // Pass 1: open slices without carry cells, in sorted order.
-        for site in sites.iter() {
-            if carry_sites.contains(*site) || !fits(site) {
-                continue;
-            }
-            let bels = &site_bels[*site];
-            if bels.len() < 4 {
-                if let Some(letter) = BEL_LETTERS.iter().find(|c| !bels.contains(c) && !taken(site, **c)) {
-                    let tile = site_tile.get(*site).cloned().unwrap_or_default();
-                    if let Some(c) = ctrl {
-                        site_ctrl.insert((*site).clone(), c.clone());
-                    }
-                    return Ok((tile, (*site).clone(), *letter));
-                }
-            }
-        }
-        // Pass 2: a fresh slice near the BUFR region (for BUFR clocks) or search center.
-        let (sx, sy) = bufr_xy.unwrap_or((fx, fy));
-        if let Some((tile, site)) = device.slice_near(sx, sy, used) {
-            used.insert(site.clone());
-            site_tile.insert(site.clone(), tile.clone());
-            site_bels.entry(site.clone()).or_default();
-            if let Some(c) = ctrl {
-                site_ctrl.insert(site.clone(), c.clone());
-            }
-            return Ok((tile, site, 'A'));
-        }
-        // Pass 3 (last resort, dense packing with no fresh slice): reuse
-        // a carry-slice gap in sorted order.
-        for site in sites.iter() {
-            if !fits(site) {
-                continue;
-            }
-            let bels = &site_bels[*site];
-            if bels.len() < 4 {
-                if let Some(letter) = BEL_LETTERS.iter().find(|c| !bels.contains(c) && !taken(site, **c)) {
-                    let tile = site_tile.get(*site).cloned().unwrap_or_default();
-                    if let Some(c) = ctrl {
-                        site_ctrl.insert((*site).clone(), c.clone());
-                    }
-                    return Ok((tile, (*site).clone(), *letter));
-                }
-            }
-        }
-        Err("place: no free SLICEL site".to_string())
-    };
-
-    // A fresh slice that nothing else joins (all its BEL letters taken).
-    //
-    // `pref` is the point to search from. Replicated hard-block drivers
-    // (`*_rep{g}`, from `pack::replicate_hard_block_drivers`) pass the
-    // centroid of the RAMs/DSPs their group feeds, so a copy lands next to the
-    // blocks it drives rather than at the global fresh-slice anchor (G60: a
-    // copy 128 tiles from its RAMs). Everything else keeps the old anchor.
-    let lone = |pref: Option<(i32, i32)>,
-                used: &mut HashSet<String>,
-                site_bels: &mut HashMap<String, HashSet<char>>,
-                site_tile: &mut HashMap<String, String>|
-     -> Result<(String, String, char), String> {
-        let (px, py) = pref.unwrap_or((fx, fy));
-        let (tile, site) = device.slice_near(px, py, used).ok_or("place: no free SLICEL site")?;
-        used.insert(site.clone());
-        site_tile.insert(site.clone(), tile.clone());
-        site_bels.insert(site.clone(), BEL_LETTERS.iter().copied().collect());
-        Ok((tile, site, 'A'))
-    };
-
     // Where to put a replicated driver copy: next to the blocks of its group.
     //
     // A group is the RAMs/DSPs sharing one column that a single copy drives,
@@ -1340,10 +1378,144 @@ fn place_hinted(
         &mut out.muxfs,
     )?;
 
-    // G72: xMUX outputs already taken, and the host LUT of each O5 net a
-    // flop may pull into its letter (`xFFMUX.O5`) when no flop takes the
-    // host's O6.
-    let xmux_busy = xmux_users(&out);
+    // G72 / G200 / G103 / G61: dense slice co-packing with separate
+    // per-letter LUT, FF (`AFF..DFF`), 5FF (`A5FF..D5FF`), bypass (`AX..DX`),
+    // and xMUX (`AMUX..DMUX`) occupancy.
+    #[derive(Clone, Default)]
+    struct SliceOcc {
+        tile: String,
+        lut: [bool; 4],
+        ff: [Option<usize>; 4],
+        ff5: [Option<usize>; 4],
+        byp: [bool; 4],
+        xmux: [bool; 4],
+        reserved_ff5: [bool; 4],
+        ctrl: Option<CtrlSet>,
+        lutram_ctrl: Option<(String, Option<String>)>,
+        is_carry: bool,
+        is_srl: bool,
+        is_lone: bool,
+        lut_thru: bool,
+    }
+    let _ = &site_bels;
+    let mut occ: std::collections::BTreeMap<String, SliceOcc> = std::collections::BTreeMap::new();
+    for (site, bels) in &site_bels {
+        let e = occ.entry(site.clone()).or_default();
+        e.tile = site_tile.get(site).cloned().unwrap_or_default();
+        for &ch in bels {
+            if let Some(k) = BEL_LETTERS.iter().position(|&c| c == ch) {
+                e.lut[k] = true;
+            }
+        }
+    }
+    for pc in &out.carries {
+        let e = occ.entry(pc.site.clone()).or_default();
+        e.tile = pc.tile.clone();
+        e.is_carry = true;
+        if let Some(c) = packed_carry_by_name.get(pc.name.as_str()) {
+            let is_prim = prim.contains(c.name.as_str());
+            for j in 0..4 {
+                if c.o_nets[j].is_some() || c.co_nets[j].is_some() || (j == 3 && c.co_net.is_some()) {
+                    e.xmux[j] = true;
+                }
+                if is_prim && c.di_nets[j].as_deref().is_some_and(|n| !matches!(n, "0" | "1" | "const0" | "const1" | "GND" | "VCC" | "gnd" | "vcc" | "$false" | "$true")) {
+                    e.byp[j] = true;
+                }
+            }
+            if c.cyinit.is_none() && !c.ci_net.is_empty() && !packed.carries.iter().any(|p| p.co_net.as_deref() == Some(c.ci_net.as_str())) {
+                e.byp[0] = true;
+            }
+        }
+    }
+    for ps in &out.srls {
+        let e = occ.entry(ps.site.clone()).or_default();
+        e.tile = ps.tile.clone();
+        e.is_srl = true;
+        if let Some(s) = packed.srls.iter().find(|s| s.name == ps.name) {
+            let k = BEL_LETTERS.iter().position(|&c| ps.bel.starts_with(c)).unwrap_or(3);
+            e.lut[k] = true;
+            if s.kind == SrlKind::Srl16e {
+                e.byp[k] = true;
+            }
+            if s.q31_net.is_some() {
+                e.xmux[3] = true;
+            }
+            e.ctrl = Some(CtrlSet {
+                clk: s.clk_net.clone(),
+                ce: s.ce_net.clone().filter(|n| crate::srl::const_value(n) != Some(true)),
+                sr: None,
+                sr_async: false,
+                clk_inv: s.is_clk_inverted,
+                latch: false,
+            });
+        }
+    }
+    for pr in &out.lutrams {
+        let e = occ.entry(pr.site.clone()).or_default();
+        e.tile = pr.tile.clone();
+        e.lut = crate::lutram::site_used_letters(packed, pr);
+        e.xmux = crate::lutram::site_xmux_used(packed, pr);
+        e.byp = crate::lutram::site_bypass_used(packed, pr);
+        e.lutram_ctrl = crate::lutram::site_clk_ce(packed, pr).map(|(c, w)| (c.to_string(), w.map(str::to_string)));
+    }
+    for mx in &out.muxfs {
+        let e = occ.entry(mx.site.clone()).or_default();
+        e.tile = mx.tile.clone();
+        let k = match mx.bel.as_str() {
+            "F7BMUX" => 2,
+            "F8MUX" => 1,
+            _ => 0,
+        };
+        e.xmux[k] = true;
+        e.byp[k] = true;
+    }
+    for lut in &out.luts {
+        let e = occ.entry(lut.site.clone()).or_default();
+        e.tile = lut.tile.clone();
+        if let Some(k) = BEL_LETTERS.iter().position(|&c| lut.bel.starts_with(c)) {
+            e.lut[k] = true;
+        }
+    }
+    // Check which `paired_o5` nets have readers other than a single FF (so O5
+    // must leave the slice via xMUX rather than staying internal to x5FF/xFF).
+    let non_ff_o5_readers = crate::pack::non_ff_input_nets(packed);
+    let mut ff_d_counts: HashMap<&str, usize> = HashMap::new();
+    for f in &packed.ffs {
+        *ff_d_counts.entry(f.d_net.as_str()).or_default() += 1;
+    }
+    let o5_leaves_slice = |o5: &str| -> bool {
+        non_ff_o5_readers.contains(o5) || ff_d_counts.get(o5).copied().unwrap_or(0) != 1
+    };
+    let paired_o5_map: HashMap<&str, &str> = crate::pack::paired_o5(packed).collect();
+    let lut_needs_xmux = |lut: &crate::pack::PackedLut| -> bool {
+        paired_o5_map.get(lut.name.as_str()).is_some_and(|o5| o5_leaves_slice(o5))
+    };
+
+    let ctrl_fits = |s: &SliceOcc, ctrl: &CtrlSet| -> bool {
+        if bufr_clk_xy.contains_key(ctrl.clk.as_str()) && s.ctrl.is_none() {
+            return false;
+        }
+        if let Some(have) = &s.ctrl {
+            if have != ctrl {
+                return false;
+            }
+        }
+        if let Some((clk, we)) = &s.lutram_ctrl {
+            if ctrl.latch || ctrl.clk_inv || ctrl.clk != *clk {
+                return false;
+            }
+            if let Some(ce) = &ctrl.ce {
+                if we.as_deref() != Some(ce.as_str()) {
+                    return false;
+                }
+            }
+        }
+        true
+    };
+
+    // Map of `o5_net -> (tile, site, letter_idx)` for LUT6_2 hosts already placed
+    // whose O5 stays inside the slice for a 5FF.
+    let mut lut62_o5_at: HashMap<String, (String, String, usize)> = HashMap::new();
     let o6_d: HashSet<&str> = packed.ffs.iter().map(|f| f.d_net.as_str()).collect();
     let o5_host: HashMap<&str, usize> = crate::pack::paired_o5(packed)
         .filter_map(|(h, o5)| {
@@ -1351,100 +1523,492 @@ fn place_hinted(
             (!o6_d.contains(packed.luts[i].output_net.as_str())).then_some((o5, i))
         })
         .collect();
-    let paired: HashSet<&str> = crate::pack::paired_o5(packed).map(|(h, _)| h).collect();
-    let no_xmux = |_: &str, _: char| false;
-    let xmux_taken = |site: &str, l: char| xmux_busy.contains_key(&(site.to_string(), l));
-    // Letters of plain slices holding a flop and no LUT (the flop's D comes
-    // in on the bypass pin). When no slice is left, a lone LUT takes one, as
-    // Vivado fills a slice: without this a design with many unpaired flops
-    // and LUTs ran out of slices at 70 % of the part's LUTs.
-    let srl_sites: HashSet<String> = out.srls.iter().map(|s| s.site.clone()).collect();
-    let mut ff_only: Vec<(String, String, char)> = Vec::new();
-    for (fi, ff) in packed.ffs.iter().enumerate() {
-        let _ = fi;
-        // Carry-driven FF: same slice and letter as its carry bit, so the
-        // O-to-D path stays site-internal. A double-booked slot fails loud.
+    // Pre-register any MUXF-placed LUT6_2s (unlikely, but consistent).
+    for lut in &out.luts {
+        if let Some(&o5) = paired_o5_map.get(lut.name.as_str()) {
+            if !o5_leaves_slice(o5) {
+                if let Some(k) = BEL_LETTERS.iter().position(|&c| lut.bel.starts_with(c)) {
+                    if let Some(e) = occ.get_mut(&lut.site) {
+                        e.xmux[k] = true;
+                        e.reserved_ff5[k] = true;
+                    }
+                    lut62_o5_at.insert(o5.to_string(), (lut.tile.clone(), lut.site.clone(), k));
+                }
+            }
+        }
+    }
+
+    // Group-shared slices for replicated hard-block copies (`rep_group(name)`).
+    let mut group_slices: HashMap<usize, Vec<String>> = HashMap::new();
+    let mut extra_luts: Vec<crate::pack::PackedLut> = Vec::new();
+    let mut ff_uses_bypass: Vec<bool> = vec![false; packed.ffs.len()];
+    let mut placed_ffs_buf: Vec<PlacedFf> = Vec::new();
+    let mut placed_ff_packed_idx: Vec<usize> = Vec::new();
+
+    // O(1)-amortized index structures over `occ` so >53,200-flop placement does not scan quadratically.
+    let mut fresh_slices: Vec<(String, String)> = {
+        let mut all = device.all_slices();
+        all.sort_by_key(|(_, s, x, y)| (std::cmp::Reverse((*x - fx).abs() + (*y - fy).abs()), std::cmp::Reverse(s.clone())));
+        all.into_iter().filter(|(_, s, _, _)| !used_sites.contains(s)).map(|(t, s, _, _)| (t, s)).collect()
+    };
+    let mut fresh_exhausted = false;
+    let mut next_fresh_anchor = |used: &mut HashSet<String>| -> Option<(String, String)> {
+        while let Some((t, s)) = fresh_slices.pop() {
+            if used.insert(s.clone()) {
+                return Some((t, s));
+            }
+        }
+        if fresh_exhausted {
+            return None;
+        }
+        let res = device.slice_near(fx, fy, used);
+        if let Some((_, ref s)) = res {
+            used.insert(s.clone());
+        } else {
+            fresh_exhausted = true;
+        }
+        res
+    };
+
+    let mut open_ff_sites: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut open_lut_sites: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut promo_sites: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut carry_open_sites: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let sync_site = |site: &str,
+                     e: &SliceOcc,
+                     open_ff: &mut std::collections::BTreeSet<String>,
+                     open_lut: &mut std::collections::BTreeSet<String>,
+                     promo: &mut std::collections::BTreeSet<String>,
+                     carry_open: &mut std::collections::BTreeSet<String>,
+                     ff_byp: &[bool]| {
+        if e.is_lone {
+            open_ff.remove(site);
+            open_lut.remove(site);
+            promo.remove(site);
+            carry_open.remove(site);
+            return;
+        }
+        if e.is_carry {
+            open_ff.remove(site);
+            open_lut.remove(site);
+            promo.remove(site);
+            if !e.is_srl && (0..4).any(|k| !e.lut[k] || (e.ff[k].is_none() && !e.byp[k]) || (e.ff5[k].is_none() && !e.xmux[k] && !e.byp[k])) {
+                carry_open.insert(site.to_string());
+            } else {
+                carry_open.remove(site);
+            }
+            return;
+        }
+        if (0..4).any(|k| (e.ff[k].is_none() && !e.byp[k]) || (e.ff5[k].is_none() && !e.xmux[k] && !e.byp[k])) {
+            open_ff.insert(site.to_string());
+        } else {
+            open_ff.remove(site);
+        }
+        if (0..4).any(|k| !e.lut[k]) {
+            open_lut.insert(site.to_string());
+        } else {
+            open_lut.remove(site);
+        }
+        if !e.is_srl
+            && (0..4).any(|k| {
+                e.ff[k].is_some_and(|oi| ff_byp[oi]) && !e.lut[k] && e.ff5[k].is_none() && !e.xmux[k] && e.byp[k]
+            })
+        {
+            promo.insert(site.to_string());
+        } else {
+            promo.remove(site);
+        }
+    };
+    for (site, e) in &occ {
+        sync_site(site, e, &mut open_ff_sites, &mut open_lut_sites, &mut promo_sites, &mut carry_open_sites, &ff_uses_bypass);
+    }
+
+    // Place O6-LUT/carry/LUTRAM FFs before O5-driven FFs so any LUT6_2 host
+    // driven by an O6 FF is already in `lut62_o5_at` when its O5 FF arrives.
+    let paired_o5_nets: HashSet<&str> = paired_o5_map.values().copied().collect();
+    let mut ff_order: Vec<usize> = (0..packed.ffs.len()).collect();
+    ff_order.sort_by_key(|&fi| paired_o5_nets.contains(packed.ffs[fi].d_net.as_str()));
+
+    for fi in ff_order {
+        let ff = &packed.ffs[fi];
         let ctrl = CtrlSet::of(ff, packed);
-        // A sum bit of an adder may also be registered by a flop that
-        // cannot share the slice (another control set, or a second flop on
-        // the same bit): that flop is placed like any other and takes the
-        // sum through the fabric.
         let adder_clash = o_slot.get(ff.d_net.as_str()).is_some_and(|(_, site, letter)| {
+            let k = BEL_LETTERS.iter().position(|&c| c == *letter).unwrap_or(0);
             adder_sites.contains(site.as_str())
-                && (carry_ff_slots.contains(&(site.clone(), *letter)) || site_ctrl.get(site).is_some_and(|have| *have != ctrl))
+                && (carry_ff_slots.contains(&(site.clone(), *letter))
+                    || occ.get(site).is_some_and(|s| s.ff[k].is_some() || !ctrl_fits(s, &ctrl)))
         });
         if let Some((tile, site, letter)) = o_slot.get(ff.d_net.as_str()).filter(|_| !adder_clash) {
+            let k = BEL_LETTERS.iter().position(|&c| c == *letter).unwrap_or(0);
             if !carry_ff_slots.insert((site.clone(), *letter)) {
-                return Err(format!(
-                    "place: FF {} collides on {site}.{letter}FF in carry slice",
-                    ff.name
-                ));
+                return Err(format!("place: FF {} collides on {site}.{letter}FF in carry slice", ff.name));
             }
-            match site_ctrl.get(site) {
-                Some(have) if *have != ctrl => {
+            let e = occ.entry(site.clone()).or_default();
+            if let Some(have) = &e.ctrl {
+                if *have != ctrl {
                     return Err(format!("place: FF {} needs a different clock/CE/SR than the other FFs of carry slice {site}", ff.name));
                 }
-                _ => {
-                    site_ctrl.insert(site.clone(), ctrl.clone());
-                }
+            } else {
+                e.ctrl = Some(ctrl.clone());
             }
-            out.ffs.push(PlacedFf {
+            let ff_idx = placed_ffs_buf.len();
+            e.ff[k] = Some(ff_idx);
+            sync_site(site, e, &mut open_ff_sites, &mut open_lut_sites, &mut promo_sites, &mut carry_open_sites, &ff_uses_bypass);
+            placed_ffs_buf.push(PlacedFf {
                 name: ff.name.clone(),
                 tile: tile.clone(),
                 site: site.clone(),
                 bel: format!("{letter}FF"),
             });
+            placed_ff_packed_idx.push(fi);
             continue;
         }
-        // Find driving LUT (O6, or a host's O5), if any, and not yet placed.
+
+        // G61: registered-read FF of a LUTRAM co-places in that SLICEM on xFF.
+        if let Some((lr_tile, lr_site, lr_letter, is_o5)) = crate::lutram::read_output_slot(&out, &ff.d_net).map(|(t, s, l, o5)| (t.to_string(), s.to_string(), l, o5)) {
+            let k = BEL_LETTERS.iter().position(|&c| c == lr_letter).unwrap_or(0);
+            if let Some(e) = occ.get_mut(&lr_site) {
+                if ctrl_fits(e, &ctrl) && e.ff[k].is_none() && (!is_o5 || !e.is_srl) {
+                    e.ctrl = Some(ctrl.clone());
+                    let ff_idx = placed_ffs_buf.len();
+                    e.ff[k] = Some(ff_idx);
+                    sync_site(&lr_site, e, &mut open_ff_sites, &mut open_lut_sites, &mut promo_sites, &mut carry_open_sites, &ff_uses_bypass);
+                    placed_ffs_buf.push(PlacedFf {
+                        name: ff.name.clone(),
+                        tile: lr_tile,
+                        site: lr_site,
+                        bel: format!("{lr_letter}FF"),
+                    });
+                    placed_ff_packed_idx.push(fi);
+                    continue;
+                }
+            }
+        }
+
+        // G200: FF fed by O5 of an already-placed LUT6_2 host goes onto x5FF of that same letter.
+        if !ctrl.latch {
+            if let Some((tile, site, k)) = lut62_o5_at.get(&ff.d_net).cloned() {
+                if let Some(e) = occ.get_mut(&site) {
+                    if !e.is_srl && ctrl_fits(e, &ctrl) && e.ff5[k].is_none() && (e.reserved_ff5[k] || !e.xmux[k]) {
+                        e.ctrl = Some(ctrl.clone());
+                        e.xmux[k] = true;
+                        e.reserved_ff5[k] = false;
+                        let ff_idx = placed_ffs_buf.len();
+                        e.ff5[k] = Some(ff_idx);
+                        sync_site(&site, e, &mut open_ff_sites, &mut open_lut_sites, &mut promo_sites, &mut carry_open_sites, &ff_uses_bypass);
+                        placed_ffs_buf.push(PlacedFf {
+                            name: ff.name.clone(),
+                            tile,
+                            site,
+                            bel: format!("{}5FF", BEL_LETTERS[k]),
+                        });
+                        placed_ff_packed_idx.push(fi);
+                        continue;
+                    }
+                }
+            }
+        }
+
+        // Find driving LUT (O6, or a host's O5 when O6 has no flop), if any, and not yet placed.
         let lut_idx = lut_by_output
             .get(ff.d_net.as_str())
             .or_else(|| o5_host.get(ff.d_net.as_str()))
             .copied()
             .filter(|i| !lut_placed.contains(i));
-        let taken: &dyn Fn(&str, char) -> bool = match lut_idx {
-            Some(li) if paired.contains(packed.luts[li].name.as_str()) => &xmux_taken,
-            _ => &no_xmux,
-        };
-        let (tile, site, letter) = if packed.lone_cells.contains(&ff.name) {
-            let pref = crate::xdevice::rep_group(&ff.name).and_then(|g| group_centre.get(&g).copied());
-            lone(pref, &mut used_sites, &mut site_bels, &mut site_tile)?
-        } else {
-            let at = alloc(&mut used_sites, &mut site_bels, &mut site_tile, &mut site_ctrl, Some(&ctrl), taken, device)
-                .map_err(|e| format!("{e} (flop {} of {}; {})", fi + 1, packed.ffs.len(), fill_report(&out, &site_bels, &site_ctrl)))?;
-            if lut_idx.is_none() && !carry_sites.contains(&at.1) && !srl_sites.contains(&at.1) {
-                ff_only.push(at.clone());
+
+        if packed.lone_cells.contains(&ff.name) {
+            let g = crate::xdevice::rep_group(&ff.name);
+            let pref = g.and_then(|g| group_centre.get(&g).copied());
+            let mut placed_at: Option<(String, String, usize, bool)> = None;
+            if let (Some(g), None) = (g, lut_idx) {
+                if let Some(gs) = group_slices.get(&g) {
+                    for s in gs {
+                        let e = &occ[s];
+                        if ctrl_fits(e, &ctrl) {
+                            if let Some(k) = (0..4).find(|&k| e.ff[k].is_none() && !e.byp[k]) {
+                                placed_at = Some((e.tile.clone(), s.clone(), k, false));
+                                break;
+                            }
+                        }
+                    }
+                }
             }
-            at
-        };
-        site_bels.get_mut(&site).unwrap().insert(letter);
+            let (tile, site, k, is_5ff) = match placed_at {
+                Some(at) => at,
+                None => {
+                    let (px, py) = pref.unwrap_or((fx, fy));
+                    let (tile, site) = device.slice_near(px, py, &used_sites).ok_or("place: no free SLICEL site")?;
+                    used_sites.insert(site.clone());
+                    let e = occ.entry(site.clone()).or_default();
+                    e.tile = tile.clone();
+                    e.is_lone = true;
+                    if let (Some(g), None) = (g, lut_idx) {
+                        group_slices.entry(g).or_default().push(site.clone());
+                    }
+                    (tile, site, 0, false)
+                }
+            };
+            let e = occ.get_mut(&site).unwrap();
+            e.ctrl = Some(ctrl.clone());
+            if let Some(li) = lut_idx {
+                lut_placed.insert(li);
+                let lut = &packed.luts[li];
+                e.lut[k] = true;
+                if lut_needs_xmux(lut) {
+                    e.xmux[k] = true;
+                }
+                if let Some(&o5) = paired_o5_map.get(lut.name.as_str()) {
+                    if !o5_leaves_slice(o5) && lut_by_output.contains_key(ff.d_net.as_str()) {
+                        e.xmux[k] = true;
+                        e.reserved_ff5[k] = true;
+                        lut62_o5_at.insert(o5.to_string(), (tile.clone(), site.clone(), k));
+                    }
+                }
+                out.luts.push(PlacedLut {
+                    name: lut.name.clone(),
+                    init: lut.init,
+                    tile: tile.clone(),
+                    site: site.clone(),
+                    bel: format!("{}6LUT", BEL_LETTERS[k]),
+                });
+            } else {
+                e.byp[k] = true;
+                ff_uses_bypass[placed_ffs_buf.len()] = true;
+            }
+            let ff_idx = placed_ffs_buf.len();
+            if is_5ff {
+                e.ff5[k] = Some(ff_idx);
+                e.xmux[k] = true;
+            } else {
+                e.ff[k] = Some(ff_idx);
+            }
+            placed_ffs_buf.push(PlacedFf {
+                name: ff.name.clone(),
+                tile,
+                site,
+                bel: format!("{}{}", BEL_LETTERS[k], if is_5ff { "5FF" } else { "FF" }),
+            });
+            placed_ff_packed_idx.push(fi);
+            continue;
+        }
+
         if let Some(li) = lut_idx {
-            lut_placed.insert(li);
             let lut = &packed.luts[li];
+            let needs_xm = lut_needs_xmux(lut);
+            let mut found = None;
+            // Pass 1: open non-carry, non-lone slices (including compatible SRL slots).
+            for site in open_lut_sites.iter().chain(open_ff_sites.iter()) {
+                let e = &occ[site];
+                if !ctrl_fits(e, &ctrl) {
+                    continue;
+                }
+                if let Some(k) = (0..4).find(|&k| !e.lut[k] && e.ff[k].is_none() && (!needs_xm || !e.xmux[k])) {
+                    found = Some((e.tile.clone(), site.clone(), k));
+                    break;
+                }
+            }
+            // Pass 2: fresh slice near BUFR region (for BUFR clocks) or (fx, fy).
+            if found.is_none() {
+                let fresh = if let Some(&(sx, sy)) = bufr_clk_xy.get(ctrl.clk.as_str()) {
+                    device.slice_near(sx, sy, &used_sites).map(|(t, s)| {
+                        used_sites.insert(s.clone());
+                        (t, s)
+                    })
+                } else {
+                    next_fresh_anchor(&mut used_sites)
+                };
+                if let Some((tile, site)) = fresh {
+                    let e = occ.entry(site.clone()).or_default();
+                    e.tile = tile.clone();
+                    found = Some((tile, site, 0));
+                }
+            }
+            // Pass 3: carry-slice gap.
+            if found.is_none() {
+                for site in &carry_open_sites {
+                    let e = &occ[site];
+                    if !ctrl_fits(e, &ctrl) {
+                        continue;
+                    }
+                    if let Some(k) = (0..4).find(|&k| !e.lut[k] && e.ff[k].is_none() && (!needs_xm || !e.xmux[k])) {
+                        found = Some((e.tile.clone(), site.clone(), k));
+                        break;
+                    }
+                }
+            }
+            let (tile, site, k) = found.ok_or_else(|| {
+                format!("place: no free SLICEL site (flop {} of {}; {} LUTs, {} FFs)", fi + 1, packed.ffs.len(), out.luts.len(), placed_ffs_buf.len())
+            })?;
+            let e = occ.get_mut(&site).unwrap();
+            e.ctrl = Some(ctrl.clone());
+            e.lut[k] = true;
+            if needs_xm {
+                e.xmux[k] = true;
+            }
+            if let Some(&o5) = paired_o5_map.get(lut.name.as_str()) {
+                if !o5_leaves_slice(o5) && lut_by_output.contains_key(ff.d_net.as_str()) {
+                    e.xmux[k] = true;
+                    e.reserved_ff5[k] = true;
+                    lut62_o5_at.insert(o5.to_string(), (tile.clone(), site.clone(), k));
+                }
+            }
+            lut_placed.insert(li);
             out.luts.push(PlacedLut {
                 name: lut.name.clone(),
                 init: lut.init,
                 tile: tile.clone(),
                 site: site.clone(),
-                bel: format!("{letter}6LUT"),
+                bel: format!("{}6LUT", BEL_LETTERS[k]),
             });
+            let ff_idx = placed_ffs_buf.len();
+            e.ff[k] = Some(ff_idx);
+            sync_site(&site, e, &mut open_ff_sites, &mut open_lut_sites, &mut promo_sites, &mut carry_open_sites, &ff_uses_bypass);
+            placed_ffs_buf.push(PlacedFf {
+                name: ff.name.clone(),
+                tile,
+                site,
+                bel: format!("{}FF", BEL_LETTERS[k]),
+            });
+            placed_ff_packed_idx.push(fi);
+            continue;
         }
-        out.ffs.push(PlacedFf {
+
+        // Unpaired FF (uses bypass xX). Try xFF, then x5FF on already-open
+        // compatible slices, then a fresh slice, then carry-slice gaps, and
+        // finally passthrough LUT promotion when >53,200 flops saturate AFF..DFF.
+        let mut found: Option<(String, String, usize, bool)> = None;
+        for site in &open_ff_sites {
+            let e = &occ[site];
+            if !ctrl_fits(e, &ctrl) {
+                continue;
+            }
+            if let Some(k) = (0..4).find(|&k| e.ff[k].is_none() && !e.byp[k]) {
+                found = Some((e.tile.clone(), site.clone(), k, false));
+                break;
+            }
+            if !ctrl.latch {
+                if let Some(k) = (0..4).find(|&k| e.ff5[k].is_none() && !e.xmux[k] && !e.byp[k]) {
+                    found = Some((e.tile.clone(), site.clone(), k, true));
+                    break;
+                }
+            }
+        }
+        if found.is_none() {
+            let fresh = if let Some(&(sx, sy)) = bufr_clk_xy.get(ctrl.clk.as_str()) {
+                device.slice_near(sx, sy, &used_sites).map(|(t, s)| {
+                    used_sites.insert(s.clone());
+                    (t, s)
+                })
+            } else {
+                next_fresh_anchor(&mut used_sites)
+            };
+            if let Some((tile, site)) = fresh {
+                let e = occ.entry(site.clone()).or_default();
+                e.tile = tile.clone();
+                found = Some((tile, site, 0, false));
+            }
+        }
+        if found.is_none() {
+            for site in &carry_open_sites {
+                let e = &occ[site];
+                if !ctrl_fits(e, &ctrl) {
+                    continue;
+                }
+                if let Some(k) = (0..4).find(|&k| e.ff[k].is_none() && !e.byp[k]) {
+                    found = Some((e.tile.clone(), site.clone(), k, false));
+                    break;
+                }
+                if !ctrl.latch {
+                    if let Some(k) = (0..4).find(|&k| e.ff5[k].is_none() && !e.xmux[k] && !e.byp[k]) {
+                        found = Some((e.tile.clone(), site.clone(), k, true));
+                        break;
+                    }
+                }
+            }
+        }
+        // >53,200-flop capacity: when every slice is open and bypass pins are
+        // claimed by AFF..DFF, promote an existing bypass xFF to read via a
+        // passthrough x6LUT (O6 = I0), freeing xX for x5FF (G200).
+        if found.is_none() && !ctrl.latch {
+            let candidate = promo_sites.iter().find_map(|site| {
+                let e = &occ[site];
+                if !ctrl_fits(e, &ctrl) {
+                    return None;
+                }
+                (0..4).find_map(|k| {
+                    let old_idx = e.ff[k]?;
+                    if !e.lut[k] && e.ff5[k].is_none() && !e.xmux[k] && e.byp[k] && ff_uses_bypass[old_idx] {
+                        Some((e.tile.clone(), site.clone(), k, old_idx))
+                    } else {
+                        None
+                    }
+                })
+            });
+            if let Some((tile, site, k, old_idx)) = candidate {
+                let old_packed_idx = placed_ff_packed_idx[old_idx];
+                let old_d = out.packed.ffs[old_packed_idx].d_net.clone();
+                let thru_name = format!("__ff_thru_{}", extra_luts.len());
+                let thru_net = format!("__ff_thru_net_{}", extra_luts.len());
+                // 1-input identity on I5 (A6, 22 ps): 0xFFFF_FFFF_0000_0000.
+                let init = 0xFFFF_FFFF_0000_0000u64;
+                let mut input_nets: [Option<String>; 6] = Default::default();
+                input_nets[5] = Some(old_d);
+                extra_luts.push(crate::pack::PackedLut {
+                    name: thru_name.clone(),
+                    init,
+                    input_nets,
+                    output_net: thru_net.clone(),
+                });
+                out.packed.ffs[old_packed_idx].d_net = thru_net;
+                out.luts.push(PlacedLut {
+                    name: thru_name,
+                    init,
+                    tile: tile.clone(),
+                    site: site.clone(),
+                    bel: format!("{}6LUT", BEL_LETTERS[k]),
+                });
+                let e = occ.get_mut(&site).unwrap();
+                e.lut[k] = true;
+                e.byp[k] = false;
+                ff_uses_bypass[old_idx] = false;
+                found = Some((tile, site, k, true));
+            }
+        }
+        let (tile, site, k, is_5ff) = found.ok_or_else(|| {
+            format!("place: no free SLICEL site (flop {} of {}; {} LUTs, {} FFs)", fi + 1, packed.ffs.len(), out.luts.len(), placed_ffs_buf.len())
+        })?;
+        let e = occ.get_mut(&site).unwrap();
+        e.ctrl = Some(ctrl.clone());
+        e.byp[k] = true;
+        let ff_idx = placed_ffs_buf.len();
+        if !is_5ff {
+            ff_uses_bypass[ff_idx] = true;
+            e.ff[k] = Some(ff_idx);
+        } else {
+            e.ff5[k] = Some(ff_idx);
+            e.xmux[k] = true;
+        }
+        sync_site(&site, e, &mut open_ff_sites, &mut open_lut_sites, &mut promo_sites, &mut carry_open_sites, &ff_uses_bypass);
+        placed_ffs_buf.push(PlacedFf {
             name: ff.name.clone(),
             tile,
             site,
-            bel: format!("{letter}FF"),
+            bel: format!("{}{}", BEL_LETTERS[k], if is_5ff { "5FF" } else { "FF" }),
         });
+        placed_ff_packed_idx.push(fi);
+    }
+    out.ffs = placed_ffs_buf;
+    if !extra_luts.is_empty() {
+        out.packed.luts.extend(extra_luts);
     }
 
-    // Remaining unpaired LUTs.
+    // Remaining unpaired LUTs: co-pack into free LUT slots of existing slices
+    // (including ff-only slices and unused LUTRAM SLICEM slots, G103/G61)
+    // before opening fresh slices.
     for (li, lut) in packed.luts.iter().enumerate() {
         if lut_placed.contains(&li) {
             continue;
         }
-        // S-driving LUT: same slice and letter as its carry bit, so the
-        // LUT-O-to-S path stays site-internal. Shares the letter with the
-        // bit FF (LUT and FF BELs are distinct); two LUTs on one slot fail.
         if let Some((tile, site, letter)) = s_slot.get(lut.output_net.as_str()) {
             if !carry_lut_slots.insert((site.clone(), *letter)) {
                 return Err(format!(
@@ -1461,20 +2025,62 @@ fn place_hinted(
             });
             continue;
         }
-        let taken: &dyn Fn(&str, char) -> bool = if paired.contains(lut.name.as_str()) { &xmux_taken } else { &no_xmux };
+        let needs_xm = lut_needs_xmux(lut);
         let (tile, site, letter) = if packed.lone_cells.contains(&lut.name) {
             let pref = crate::xdevice::rep_group(&lut.name).and_then(|g| group_centre.get(&g).copied());
-            lone(pref, &mut used_sites, &mut site_bels, &mut site_tile)?
+            let (px, py) = pref.unwrap_or((fx, fy));
+            let (tile, site) = device.slice_near(px, py, &used_sites).ok_or("place: no free SLICEL site")?;
+            used_sites.insert(site.clone());
+            let e = occ.entry(site.clone()).or_default();
+            e.tile = tile.clone();
+            e.is_lone = true;
+            (tile, site, 'A')
         } else {
-            match alloc(&mut used_sites, &mut site_bels, &mut site_tile, &mut site_ctrl, None, taken, device) {
-                Ok(at) => at,
-                Err(e) => match ff_only.iter().position(|(_, s, l)| !taken(s, *l)) {
-                    Some(k) => ff_only.swap_remove(k),
-                    None => return Err(format!("{e} (LUT {} of {}; {})", li + 1, packed.luts.len(), fill_report(&out, &site_bels, &site_ctrl))),
-                },
+            let mut found = None;
+            // Prefer non-LUTRAM open slices (including free LUT slots on SRL
+            // slices), then unused slots of LUTRAM SLICEMs (G61).
+            for allow_lutram in [false, true] {
+                if found.is_some() {
+                    break;
+                }
+                for site in &open_lut_sites {
+                    let e = &occ[site];
+                    if !allow_lutram && e.lutram_ctrl.is_some() {
+                        continue;
+                    }
+                    if let Some(k) = (0..4).find(|&k| !e.lut[k] && (!needs_xm || !e.xmux[k])) {
+                        found = Some((e.tile.clone(), site.clone(), BEL_LETTERS[k]));
+                        break;
+                    }
+                }
             }
+            if found.is_none() {
+                if let Some((tile, site)) = next_fresh_anchor(&mut used_sites) {
+                    let e = occ.entry(site.clone()).or_default();
+                    e.tile = tile.clone();
+                    found = Some((tile, site, 'A'));
+                }
+            }
+            if found.is_none() {
+                for site in &carry_open_sites {
+                    let e = &occ[site];
+                    if let Some(k) = (0..4).find(|&k| !e.lut[k] && (!needs_xm || !e.xmux[k])) {
+                        found = Some((e.tile.clone(), site.clone(), BEL_LETTERS[k]));
+                        break;
+                    }
+                }
+            }
+            found.ok_or_else(|| {
+                format!("place: no free SLICEL site (LUT {} of {}; {} LUTs, {} FFs)", li + 1, packed.luts.len(), out.luts.len(), out.ffs.len())
+            })?
         };
-        site_bels.get_mut(&site).unwrap().insert(letter);
+        let e = occ.get_mut(&site).unwrap();
+        let k = BEL_LETTERS.iter().position(|&c| c == letter).unwrap_or(0);
+        e.lut[k] = true;
+        if needs_xm {
+            e.xmux[k] = true;
+        }
+        sync_site(&site, e, &mut open_ff_sites, &mut open_lut_sites, &mut promo_sites, &mut carry_open_sites, &ff_uses_bypass);
         out.luts.push(PlacedLut {
             name: lut.name.clone(),
             init: lut.init,
@@ -1485,6 +2091,11 @@ fn place_hinted(
     }
 
     crate::place_sa::refine(&mut out, device);
+    // G42: placement-aware fanout replication (LUT and FF drivers) per spatial
+    // sink cluster, followed by a downhill-only local settle.
+    if replicate_spatial_fanout(&mut out, device) {
+        crate::place_sa::downhill_settle(&mut out, device);
+    }
     repin_by_criticality(&mut out);
     // Seat replicated hard-block driver copies back inside their own group's
     // column. The annealer's cost is a per-net bounding box, and a copy plus a
@@ -1713,11 +2324,14 @@ fn reseat_hard_block_copies(out: &mut Placed7, device: &dyn DeviceQuery) {
     // empty got a second copy on a flop that was already there, and the two
     // nets fought over one slice output for ever).
     let lone: HashSet<String> = out.packed.lone_cells.clone();
-    let mut occupants: HashMap<String, usize> = HashMap::new();
-    for site in out.luts.iter().map(|l| &l.site).chain(out.ffs.iter().map(|f| &f.site)) {
-        *occupants.entry(site.clone()).or_insert(0) += 1;
+    let mut site_cells: HashMap<String, Vec<(bool, usize, Option<usize>)>> = HashMap::new();
+    for (i, l) in out.luts.iter().enumerate() {
+        site_cells.entry(l.site.clone()).or_default().push((false, i, crate::xdevice::rep_group(&l.name)));
     }
-    let mut taken: HashSet<String> = occupants
+    for (i, f) in out.ffs.iter().enumerate() {
+        site_cells.entry(f.site.clone()).or_default().push((true, i, crate::xdevice::rep_group(&f.name)));
+    }
+    let mut taken: HashSet<String> = site_cells
         .keys()
         .cloned()
         .chain(out.brams.iter().map(|b| b.site.clone()))
@@ -1727,32 +2341,432 @@ fn reseat_hard_block_copies(out: &mut Placed7, device: &dyn DeviceQuery) {
         .chain(out.lutrams.iter().map(|r| r.site.clone()))
         .chain(out.muxfs.iter().map(|m| m.site.clone()))
         .collect();
-    let mut seat = |name: &str, tile: &mut String, site: &mut String| {
-        let Some(&(tx, ty)) = crate::xdevice::rep_group(name).and_then(|g| target.get(&g)) else { return };
-        let alone = occupants.get(site.as_str()) == Some(&1);
-        if alone {
-            taken.remove(site.as_str());
+    // Move any slice whose occupants are all `lone_cells` of the same
+    // `rep_group(g)` together as one slice, so co-packed group-g copies
+    // stay dense right next to their hard-block group.
+    let mut sites: Vec<String> = site_cells.keys().cloned().collect();
+    sites.sort();
+    for site in sites {
+        let cells = &site_cells[&site];
+        if cells.is_empty() {
+            continue;
         }
+        let all_lone = cells.iter().all(|&(is_ff, idx, g)| {
+            g.is_some()
+                && if is_ff {
+                    lone.contains(&out.ffs[idx].name)
+                } else {
+                    lone.contains(&out.luts[idx].name)
+                }
+        });
+        if !all_lone {
+            continue;
+        }
+        let g = cells[0].2.unwrap();
+        if !cells.iter().all(|c| c.2 == Some(g)) {
+            continue;
+        }
+        let Some(&(tx, ty)) = target.get(&g) else { continue };
+        taken.remove(&site);
         match device.slice_near(tx, ty, &taken) {
             Some((t, s)) => {
-                if let Some(n) = occupants.get_mut(site.as_str()) {
-                    *n -= 1;
-                }
-                *occupants.entry(s.clone()).or_insert(0) += 1;
                 taken.insert(s.clone());
-                (*tile, *site) = (t, s);
+                for &(is_ff, idx, _) in cells {
+                    if is_ff {
+                        out.ffs[idx].tile = t.clone();
+                        out.ffs[idx].site = s.clone();
+                    } else {
+                        out.luts[idx].tile = t.clone();
+                        out.luts[idx].site = s.clone();
+                    }
+                }
             }
             None => {
-                taken.insert(site.clone());
+                taken.insert(site);
             }
         }
+    }
+}
+
+/// G42: Placement-aware fanout replication.
+///
+/// After SA placement, cluster high-fanout critical sinks (of both LUT and FF
+/// drivers) spatially so every cluster sits within [`FANOUT_CLUSTER_RADIUS`]
+/// tiles of a cluster midpoint, then replicate the driver into a free legal
+/// slice slot near each cluster's midpoint and rewire the cluster's sinks.
+pub const FANOUT_CLUSTER_RADIUS: i32 = 12;
+
+pub fn replicate_spatial_fanout(out: &mut Placed7, device: &dyn DeviceQuery) -> bool {
+    const MIN_CRIT_SINKS: usize = 16;
+    const MIN_CRIT: f32 = 0.80;
+    const MIN_WIDE_SINKS: usize = 64;
+    const MAX_CLUSTERS: usize = 16;
+
+    let mut tile_xy: HashMap<String, (i32, i32)> = HashMap::new();
+    let mut xy_of = |tile: &str| -> Option<(i32, i32)> {
+        if let Some(&xy) = tile_xy.get(tile) {
+            return Some(xy);
+        }
+        let xy = device.tile_xy(tile)?;
+        tile_xy.insert(tile.to_string(), xy);
+        Some(xy)
     };
-    for f in out.ffs.iter_mut().filter(|f| lone.contains(&f.name)) {
-        seat(&f.name, &mut f.tile, &mut f.site);
+
+    // Nets that cannot safely be replicated or whose drivers are tied to fixed sites.
+    let mut blocked_nets: HashSet<String> = HashSet::new();
+    for b in &out.packed.bufgs {
+        blocked_nets.insert(b.in_net.clone());
+        blocked_nets.insert(b.out_net.clone());
+        if let Some(n) = &b.in1_net {
+            blocked_nets.insert(n.clone());
+        }
     }
-    for l in out.luts.iter_mut().filter(|l| lone.contains(&l.name)) {
-        seat(&l.name, &mut l.tile, &mut l.site);
+    for f in &out.packed.ffs {
+        blocked_nets.insert(f.clk_net.clone());
     }
+    for s in &out.packed.srls {
+        blocked_nets.insert(s.clk_net.clone());
+        if let Some(ce) = &s.ce_net {
+            blocked_nets.insert(ce.clone());
+        }
+    }
+    for r in &out.packed.lutrams {
+        blocked_nets.insert(r.clk.clone());
+        for (pin, n, _) in &r.ins {
+            if matches!(pin.as_str(), "CE" | "WE") {
+                blocked_nets.insert(n.clone());
+            }
+        }
+    }
+    for (_, o5) in crate::pack::paired_o5(&out.packed) {
+        blocked_nets.insert(o5.to_string());
+    }
+    for c in &out.packed.carries {
+        for n in c.o_nets.iter().flatten().chain(c.co_nets.iter().flatten()).chain(c.co_net.iter()) {
+            blocked_nets.insert(n.clone());
+        }
+    }
+    for l in &out.packed.luts {
+        if out.packed.dual_luts.contains(&l.name) || out.packed.lone_cells.contains(&l.name) {
+            blocked_nets.insert(l.output_net.clone());
+        }
+    }
+    for f in &out.packed.ffs {
+        if out.packed.lone_cells.contains(&f.name) {
+            blocked_nets.insert(f.q_net.clone());
+        }
+    }
+
+    let carry_srl_lutram_muxf: HashSet<String> = out
+        .carries
+        .iter()
+        .map(|c| c.site.clone())
+        .chain(out.srls.iter().map(|s| s.site.clone()))
+        .chain(out.lutrams.iter().map(|r| r.site.clone()))
+        .chain(out.muxfs.iter().map(|m| m.site.clone()))
+        .collect();
+
+    let mut taken_sites: HashSet<String> = out
+        .luts
+        .iter()
+        .map(|l| l.site.clone())
+        .chain(out.ffs.iter().map(|f| f.site.clone()))
+        .chain(carry_srl_lutram_muxf.iter().cloned())
+        .collect();
+
+    // Identify single-cell eligible drivers: net -> (is_ff, packed_idx, placed_idx, tile, site).
+    #[derive(Clone)]
+    enum DrvKind {
+        Ff(usize, usize),
+        Lut(usize, usize),
+    }
+    let ff_p_idx: HashMap<&str, usize> = out.ffs.iter().enumerate().map(|(i, f)| (f.name.as_str(), i)).collect();
+    let lut_p_idx: HashMap<&str, usize> = out.luts.iter().enumerate().map(|(i, l)| (l.name.as_str(), i)).collect();
+    let mut drivers: Vec<(String, DrvKind, (i32, i32))> = Vec::new();
+    for (fi, f) in out.packed.ffs.iter().enumerate() {
+        if blocked_nets.contains(&f.q_net) || blocked_nets.contains(&f.d_net) {
+            continue;
+        }
+        let Some(&pi) = ff_p_idx.get(f.name.as_str()) else { continue };
+        if carry_srl_lutram_muxf.contains(&out.ffs[pi].site) {
+            continue;
+        }
+        let Some(xy) = xy_of(&out.ffs[pi].tile) else { continue };
+        drivers.push((f.q_net.clone(), DrvKind::Ff(fi, pi), xy));
+    }
+    for (li, l) in out.packed.luts.iter().enumerate() {
+        if blocked_nets.contains(&l.output_net)
+            || l.input_nets.iter().flatten().any(|n| blocked_nets.contains(n))
+        {
+            continue;
+        }
+        let Some(&pi) = lut_p_idx.get(l.name.as_str()) else { continue };
+        if carry_srl_lutram_muxf.contains(&out.luts[pi].site) {
+            continue;
+        }
+        // Skip LUTs driving an FF inside their own slice (`LutO6`) so we never duplicate an internal O6 pair.
+        let l_site = &out.luts[pi].site;
+        let drives_local_ff = out.ffs.iter().any(|f| {
+            f.site == *l_site
+                && out.packed.ffs.iter().any(|pf| pf.name == f.name && pf.d_net == l.output_net)
+        });
+        if drives_local_ff {
+            continue;
+        }
+        let Some(xy) = xy_of(&out.luts[pi].tile) else { continue };
+        drivers.push((l.output_net.clone(), DrvKind::Lut(li, pi), xy));
+    }
+
+    #[derive(Clone, Copy)]
+    enum SinkRef {
+        Lut(usize, usize),
+        FfD(usize),
+        FfCe(usize),
+        FfSr(usize),
+        MuxfS(usize),
+    }
+    // Group sinks per slice (`site`) so co-sited FFs (sharing slice CE/SR
+    // control pins) can never be split onto separate replicated copies.
+    let mut sinks_by_site: HashMap<String, HashMap<String, (Vec<SinkRef>, i32, i32)>> = HashMap::new();
+    for (li, l) in out.packed.luts.iter().enumerate() {
+        let Some(&pi) = lut_p_idx.get(l.name.as_str()) else { continue };
+        let Some((x, y)) = xy_of(&out.luts[pi].tile) else { continue };
+        let site = &out.luts[pi].site;
+        for (k, inn) in l.input_nets.iter().enumerate() {
+            if let Some(n) = inn {
+                let entry = sinks_by_site
+                    .entry(n.clone())
+                    .or_default()
+                    .entry(site.clone())
+                    .or_insert_with(|| (Vec::new(), x, y));
+                entry.0.push(SinkRef::Lut(li, k));
+            }
+        }
+    }
+    for (fi, f) in out.packed.ffs.iter().enumerate() {
+        let Some(&pi) = ff_p_idx.get(f.name.as_str()) else { continue };
+        let Some((x, y)) = xy_of(&out.ffs[pi].tile) else { continue };
+        let site = &out.ffs[pi].site;
+        {
+            let entry = sinks_by_site
+                .entry(f.d_net.clone())
+                .or_default()
+                .entry(site.clone())
+                .or_insert_with(|| (Vec::new(), x, y));
+            entry.0.push(SinkRef::FfD(fi));
+        }
+        if let Some(ce) = &f.ce_net {
+            let entry = sinks_by_site
+                .entry(ce.clone())
+                .or_default()
+                .entry(site.clone())
+                .or_insert_with(|| (Vec::new(), x, y));
+            entry.0.push(SinkRef::FfCe(fi));
+        }
+        if let Some(sr) = &f.sr_net {
+            let entry = sinks_by_site
+                .entry(sr.clone())
+                .or_default()
+                .entry(site.clone())
+                .or_insert_with(|| (Vec::new(), x, y));
+            entry.0.push(SinkRef::FfSr(fi));
+        }
+    }
+    let muxf_p_idx: HashMap<&str, usize> = out.muxfs.iter().enumerate().map(|(i, m)| (m.name.as_str(), i)).collect();
+    for (mi, m) in out.packed.muxfs.iter().enumerate() {
+        let Some(&pi) = muxf_p_idx.get(m.name.as_str()) else { continue };
+        let Some((x, y)) = xy_of(&out.muxfs[pi].tile) else { continue };
+        let entry = sinks_by_site
+            .entry(m.s_net.clone())
+            .or_default()
+            .entry(out.muxfs[pi].site.clone())
+            .or_insert_with(|| (Vec::new(), x, y));
+        entry.0.push(SinkRef::MuxfS(mi));
+    }
+
+    type SiteGroup = (Vec<SinkRef>, i32, i32);
+    let mut sinks_of: HashMap<String, Vec<SiteGroup>> = HashMap::new();
+    for (net, by_site) in sinks_by_site {
+        let mut groups: Vec<(String, SiteGroup)> = by_site.into_iter().collect();
+        groups.sort_by(|a, b| a.0.cmp(&b.0));
+        sinks_of.insert(net, groups.into_iter().map(|(_, g)| g).collect());
+    }
+
+    let mut replicated_any = false;
+    let mut seen_nets: HashSet<String> = HashSet::new();
+    for (net, drv_kind, (dx, dy)) in drivers {
+        if !seen_nets.insert(net.clone()) {
+            continue;
+        }
+        let Some(sinks) = sinks_of.get(&net) else { continue };
+        let total_sinks: usize = sinks.iter().map(|g| g.0.len()).sum();
+        if total_sinks < MIN_CRIT_SINKS || sinks.len() < 2 {
+            continue;
+        }
+        let crit = out.net_crit.get(&net).copied().unwrap_or(0.0);
+        let (x0, x1, y0, y1) = sinks.iter().fold((i32::MAX, i32::MIN, i32::MAX, i32::MIN), |(a, b, c, d), &(_, x, y)| {
+            (a.min(x), b.max(x), c.min(y), d.max(y))
+        });
+        let span = (x1 - x0) + (y1 - y0);
+        if span <= 2 * FANOUT_CLUSTER_RADIUS {
+            continue;
+        }
+        if !(crit >= MIN_CRIT || total_sinks >= MIN_WIDE_SINKS) {
+            continue;
+        }
+        // Recursive spatial bisection over slice-grouped sink atoms until
+        // every cluster has half-span <= FANOUT_CLUSTER_RADIUS.
+        let mut clusters: Vec<Vec<SiteGroup>> = vec![sinks.clone()];
+        let bbox = |cl: &[SiteGroup]| -> (i32, i32, i32, i32, i32) {
+            let (a, b, c, d) = cl.iter().fold((i32::MAX, i32::MIN, i32::MAX, i32::MIN), |(a, b, c, d), &(_, x, y)| {
+                (a.min(x), b.max(x), c.min(y), d.max(y))
+            });
+            ((b - a) + (d - c), a, b, c, d)
+        };
+        while clusters.len() < MAX_CLUSTERS {
+            let Some((ci, (sp, x0, x1, y0, y1))) = clusters
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| c.len() >= 2)
+                .map(|(i, c)| (i, bbox(c)))
+                .max_by_key(|&(_, (sp, ..))| sp)
+            else {
+                break;
+            };
+            if sp <= 2 * FANOUT_CLUSTER_RADIUS {
+                break;
+            }
+            let mut cl = clusters.swap_remove(ci);
+            if x1 - x0 >= y1 - y0 {
+                cl.sort_by_key(|g| (g.1, g.2));
+            } else {
+                cl.sort_by_key(|g| (g.2, g.1));
+            }
+            let mid = cl.len() / 2;
+            let right = cl.split_off(mid);
+            clusters.push(cl);
+            clusters.push(right);
+        }
+        if clusters.len() < 2 {
+            continue;
+        }
+        // Keep the cluster closest to the driver's existing position on the original driver.
+        let centres: Vec<(i32, i32)> = clusters
+            .iter()
+            .map(|c| {
+                let (_, a, b, y0, y1) = bbox(c);
+                ((a + b) / 2, (y0 + y1) / 2)
+            })
+            .collect();
+        let orig_ci = centres
+            .iter()
+            .enumerate()
+            .min_by_key(|&(_, &(cx, cy))| (cx - dx).abs() + (cy - dy).abs())
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+
+        // If even the closest cluster's midpoint is farther than
+        // `FANOUT_CLUSTER_RADIUS` from the original driver, move the original
+        // driver onto a free slice at that cluster's midpoint too.
+        let (ox, oy) = centres[orig_ci];
+        if (ox - dx).abs() + (oy - dy).abs() > FANOUT_CLUSTER_RADIUS {
+            if let Some((tile, site)) = device.slice_near(ox, oy, &taken_sites) {
+                taken_sites.insert(site.clone());
+                match &drv_kind {
+                    DrvKind::Ff(_, pi) => {
+                        let f = &mut out.ffs[*pi];
+                        f.tile = tile;
+                        f.site = site;
+                        f.bel = "AFF".into();
+                    }
+                    DrvKind::Lut(_, pi) => {
+                        let l = &mut out.luts[*pi];
+                        l.tile = tile;
+                        l.site = site;
+                        l.bel = "A6LUT".into();
+                    }
+                }
+            }
+        }
+
+        for (ci, cl) in clusters.iter().enumerate() {
+            if ci == orig_ci {
+                continue;
+            }
+            let (cx, cy) = centres[ci];
+            let Some((tile, site)) = device.slice_near(cx, cy, &taken_sites) else {
+                continue;
+            };
+            taken_sites.insert(site.clone());
+            let copy_net = format!("{net}_g42_{ci}");
+            match &drv_kind {
+                DrvKind::Ff(fi, _) => {
+                    let orig = out.packed.ffs[*fi].clone();
+                    let copy_name = format!("{}_g42_{ci}", orig.name);
+                    out.packed.ffs.push(crate::pack::PackedFf {
+                        name: copy_name.clone(),
+                        q_net: copy_net.clone(),
+                        ..orig
+                    });
+                    out.ffs.push(PlacedFf {
+                        name: copy_name,
+                        tile,
+                        site,
+                        bel: "AFF".into(),
+                    });
+                }
+                DrvKind::Lut(li, _) => {
+                    let orig = out.packed.luts[*li].clone();
+                    let copy_name = format!("{}_g42_{ci}", orig.name);
+                    out.packed.luts.push(crate::pack::PackedLut {
+                        name: copy_name.clone(),
+                        output_net: copy_net.clone(),
+                        ..orig.clone()
+                    });
+                    out.luts.push(PlacedLut {
+                        name: copy_name,
+                        init: orig.init,
+                        tile,
+                        site,
+                        bel: "A6LUT".into(),
+                    });
+                }
+            }
+            for (refs, _, _) in cl {
+                for &sref in refs {
+                    match sref {
+                        SinkRef::Lut(li, k) => {
+                            if out.packed.luts[li].input_nets[k].as_deref() == Some(net.as_str()) {
+                                out.packed.luts[li].input_nets[k] = Some(copy_net.clone());
+                            }
+                        }
+                        SinkRef::FfD(fi) => {
+                            if out.packed.ffs[fi].d_net == net {
+                                out.packed.ffs[fi].d_net = copy_net.clone();
+                            }
+                        }
+                        SinkRef::FfCe(fi) => {
+                            if out.packed.ffs[fi].ce_net.as_deref() == Some(net.as_str()) {
+                                out.packed.ffs[fi].ce_net = Some(copy_net.clone());
+                            }
+                        }
+                        SinkRef::FfSr(fi) => {
+                            if out.packed.ffs[fi].sr_net.as_deref() == Some(net.as_str()) {
+                                out.packed.ffs[fi].sr_net = Some(copy_net.clone());
+                            }
+                        }
+                        SinkRef::MuxfS(mi) => {
+                            if out.packed.muxfs[mi].s_net == net {
+                                out.packed.muxfs[mi].s_net = copy_net.clone();
+                            }
+                        }
+                    }
+                }
+            }
+            replicated_any = true;
+        }
+    }
+    replicated_any
 }
 
 fn place_brams(
@@ -3064,17 +4078,18 @@ mod tests {
         assert!(err.starts_with("place: no free SLICEL site") && err.contains("LUT 5 of 5"), "got: {err}");
     }
 
-    /// G72: a flop on a host's O5 net (and no flop on its O6) takes the
-    /// host into its own letter and reads O5 inside the slice; with a flop
-    /// on O6 as well, that flop keeps the host and the O5 flop goes
-    /// through the fabric.
+    /// G72 / G200: a flop on a host's O5 net (and no flop on its O6) takes the
+    /// host into its own letter and reads O5 inside the slice; with a flop on
+    /// O6 as well and matching control set, `f6` takes `xFF` (`LutO6`) and
+    /// `f5` pairs onto `x5FF` (`LutO5`) inside the same letter. When control
+    /// sets differ, `f5` falls back to another slice via `Bypass`.
     #[test]
     fn flop_on_an_o5_net_takes_its_host_letter() {
-        let ff = |name: &str, d: &str| PackedFf {
-            name: name.into(), d_net: d.into(), q_net: format!("{name}_q"), clk_net: "clk".into(),
+        let ff = |name: &str, d: &str, clk: &str| PackedFf {
+            name: name.into(), d_net: d.into(), q_net: format!("{name}_q"), clk_net: clk.into(),
             ce_net: None, sr_net: None, init: false, srval: false, sr_async: false,
         };
-        let mut packed = Packed7 { luts: vec![lut("h", "x", "nh")], ffs: vec![ff("f5", "nh5")], ..Default::default() };
+        let mut packed = Packed7 { luts: vec![lut("h", "x", "nh")], ffs: vec![ff("f5", "nh5", "clk")], ..Default::default() };
         packed.dual_luts.insert("h".into());
         packed.lut62_o5.insert("h".into(), "nh5".into());
         let placed = place(&packed, &FakeDevice).unwrap();
@@ -3082,10 +4097,19 @@ mod tests {
         assert_eq!((&l.site, &l.bel[..1]), (&f.site, &f.bel[..1]));
         assert_eq!(ff_d_source(f, &placed), FfDSource::LutO5);
 
-        packed.ffs.push(ff("f6", "nh"));
+        packed.ffs.push(ff("f6", "nh", "clk"));
         let placed = place(&packed, &FakeDevice).unwrap();
-        let src = |n: &str| ff_d_source(placed.ffs.iter().find(|f| f.name == n).unwrap(), &placed);
-        assert_eq!((src("f6"), src("f5")), (FfDSource::LutO6, FfDSource::Bypass));
+        let src = |p: &Placed7, n: &str| ff_d_source(p.ffs.iter().find(|f| f.name == n).unwrap(), p);
+        assert_eq!((src(&placed, "f6"), src(&placed, "f5")), (FfDSource::LutO6, FfDSource::LutO5));
+        let f5p = placed.ffs.iter().find(|f| f.name == "f5").unwrap();
+        let f6p = placed.ffs.iter().find(|f| f.name == "f6").unwrap();
+        assert_eq!(f5p.site, f6p.site);
+        assert_eq!(&f5p.bel[..1], &f6p.bel[..1]);
+        assert!(f5p.bel.ends_with("5FF"));
+
+        packed.ffs[0].clk_net = "clk2".into();
+        let placed_diff = place(&packed, &FakeDevice).unwrap();
+        assert_eq!((src(&placed_diff, "f6"), src(&placed_diff, "f5")), (FfDSource::LutO6, FfDSource::Bypass));
     }
 
     #[test]
@@ -3305,7 +4329,6 @@ mod tests {
 
     /// Fake column rule mirrors the device: X1 of the same tile after X0,
     /// X0 of the next row after X1; taken neighbor yields None.
-    #[test]
     /// G55: the cascade neighbour rule, checked on the real `xc7z020` grid
     /// rather than a fake one.
     ///

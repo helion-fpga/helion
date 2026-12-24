@@ -718,20 +718,38 @@ pub fn route_with_timing(placed: &Placed7, device: &dyn RouteQuery, timing_drive
         // needs no OUTMUX configuration.
         add_ep(lut.output_net.clone(), site.to_string(), &bel_letter.to_string(), true);
     }
-    let placed_ff: HashMap<&str, &crate::place::PlacedFf> = placed.ffs.iter().map(|f| (f.name.as_str(), f)).collect();
+    let ff_d_srcs = crate::place::ff_d_sources(placed);
+    let mut xmux_5ff: HashMap<(String, char), String> = HashMap::new();
     for ff in &packed.ffs {
         let site = ff_site.get(ff.name.as_str()).copied().unwrap_or("");
         let bel = ff_bel.get(ff.name.as_str()).copied().unwrap_or("AFF");
-        // Q is per-BEL (AQ/BQ/CQ/DQ); CLK/CE/SR are slice-shared.
+        let is_5ff = bel.contains('5');
+        // Q is per-BEL (AQ/BQ/CQ/DQ for AFF..DFF, AMUX..DMUX for A5FF..D5FF);
+        // CLK/CE/SR are slice-shared.
         let bel_letter = bel.chars().next().unwrap_or('A');
-        // D: the same-letter LUT O6 or carry sum stays inside the slice;
+        // D: the same-letter LUT O6, O5, or carry sum stays inside the slice;
         // anything else arrives through the letter's bypass pin.
-        let d_pin = match placed_ff.get(ff.name.as_str()).map(|p| crate::place::ff_d_source(p, placed)) {
-            Some(crate::place::FfDSource::LutO6 | crate::place::FfDSource::CarryXor | crate::place::FfDSource::LutO5) => format!("{bel_letter}FF_D"),
+        let d_src = ff_d_srcs.get(ff.name.as_str()).copied();
+        let d_pin = match d_src {
+            Some(crate::place::FfDSource::LutO6 | crate::place::FfDSource::CarryXor | crate::place::FfDSource::LutO5) => {
+                if is_5ff {
+                    format!("{bel_letter}5FF_D")
+                } else {
+                    format!("{bel_letter}FF_D")
+                }
+            }
             _ => format!("{bel_letter}X"),
         };
         add_ep(ff.d_net.clone(), site.to_string(), &d_pin, false);
-        add_ep(ff.q_net.clone(), site.to_string(), &format!("{bel_letter}Q"), true);
+        let q_pin = if is_5ff {
+            if let Some(other) = xmux_5ff.insert((site.to_string(), bel_letter), ff.name.clone()) {
+                return Err(format!("route: 5FF {} needs {site}.{bel_letter}MUX, but 5FF {other} already drives it", ff.name));
+            }
+            format!("{bel_letter}MUX")
+        } else {
+            format!("{bel_letter}Q")
+        };
+        add_ep(ff.q_net.clone(), site.to_string(), &q_pin, true);
         add_ep(ff.clk_net.clone(), site.to_string(), "CLK", false);
         if let Some(ce) = &ff.ce_net {
             add_ep(ce.clone(), site.to_string(), "CE", false);
@@ -1112,18 +1130,46 @@ pub fn route_with_timing(placed: &Placed7, device: &dyn RouteQuery, timing_drive
         }
     }
 
-    // G72: a LUT6_2's O5 net leaves the slice on its letter's xMUX. That
-    // output is the carry's, the wide mux's or the SRL's when one of those
-    // uses it; the placer keeps paired LUTs off such letters, so a clash
-    // here is a placer bug, refused by name rather than shorted.
+    // G72 / G200: a LUT6_2's O5 net leaves the slice on its letter's xMUX
+    // unless it feeds only an internal FF/5FF. That output is the carry's,
+    // the wide mux's, the SRL's, the LUTRAM's or a 5FF's when one of those
+    // uses it; a clash here is refused by name rather than shorted.
     let xmux_busy = crate::place::xmux_users(placed);
+    for ((site, letter), ff5) in &xmux_5ff {
+        if let Some(other) = xmux_busy.get(&(site.clone(), *letter)) {
+            return Err(format!("route: 5FF {ff5} needs {site}.{letter}MUX, but {other} drives that output"));
+        }
+    }
     for (host, o5) in crate::pack::paired_o5(packed) {
         let site = lut_site.get(host).copied().ok_or_else(|| format!("route: LUT6_2 {host} is not placed"))?;
         let letter = lut_bel.get(host).and_then(|b| b.chars().next()).unwrap_or('A');
         if let Some(other) = xmux_busy.get(&(site.to_string(), letter)) {
             return Err(format!("route: LUT6_2 {host} needs {site}.{letter}MUX for its O5 net `{o5}`, but {other} drives that output"));
         }
-        add_ep(o5.to_string(), site.to_string(), &format!("{letter}MUX"), true);
+        if let Some(ff5) = xmux_5ff.get(&(site.to_string(), letter)) {
+            let has_external = net_eps.get(o5).is_some_and(|eps| {
+                eps.iter()
+                    .any(|e| !e.is_driver && !(e.site == site && is_site_internal_pin(&e.pin)))
+            });
+            if has_external {
+                return Err(format!(
+                    "route: LUT6_2 {host} needs {site}.{letter}MUX for its O5 net `{o5}`, but 5FF {ff5} drives that output"
+                ));
+            }
+            if !o5.is_empty() && !is_const_net(o5) {
+                net_eps.entry(o5.to_string()).or_default().push(Endpoint {
+                    site: site.to_string(),
+                    pin: format!("{letter}O5_INT"),
+                    is_driver: true,
+                });
+            }
+        } else if !o5.is_empty() && !is_const_net(o5) {
+            net_eps.entry(o5.to_string()).or_default().push(Endpoint {
+                site: site.to_string(),
+                pin: format!("{letter}MUX"),
+                is_driver: true,
+            });
+        }
     }
     for eps in net_eps.values_mut() {
         let mut seen: HashSet<(String, String, bool)> = HashSet::new();
@@ -3952,5 +3998,64 @@ mod tests {
             sta_timed.wns_ps,
             sta_untimed.wns_ps
         );
+    }
+
+    #[test]
+    fn a5ff_routes_bypass_and_o5_modes_and_refuses_taken_xmux() {
+        use crate::device::{default_db_root, Device};
+        use crate::pack::{IobDir, Packed7, PackedCarry, PackedFf, PackedIob, PackedLut};
+        use crate::place::{DeviceQuery, Placed7, PlacedCarry, PlacedFf, PlacedIob, PlacedLut};
+        use crate::xdevice::{build_node_map, XDevice};
+
+        let mut dev = Device::load_xc7z020(&default_db_root()).expect("load xc7z020");
+        let maps = build_node_map(&mut dev);
+        let x = XDevice::new(&dev, maps);
+        let (sl_t, sl_s) = x.slice_near(4, 4, &HashSet::new()).unwrap();
+
+        // O5 -> A5FF (internal) and A5FF Q (AMUX) -> B5FF (BX bypass) -> OBUF.
+        let mut packed = Packed7::default();
+        packed.luts.push(PackedLut { name: "h".into(), init: 0x0000_FFFF_5555_AAAA, input_nets: [Some("pad_in".into()), None, None, None, None, Some("1".into())], output_net: "o6".into() });
+        packed.dual_luts.insert("h".into());
+        packed.lut62_o5.insert("h".into(), "o5".into());
+        packed.ffs = vec![
+            PackedFf { name: "fa6".into(), d_net: "o6".into(), q_net: "qa".into(), clk_net: "clk_bufg".into(), ce_net: None, sr_net: None, init: false, srval: false, sr_async: false },
+            PackedFf { name: "fa5".into(), d_net: "o5".into(), q_net: "qa5".into(), clk_net: "clk_bufg".into(), ce_net: None, sr_net: None, init: false, srval: false, sr_async: false },
+            PackedFf { name: "fb5".into(), d_net: "qa5".into(), q_net: "qb5".into(), clk_net: "clk_bufg".into(), ce_net: None, sr_net: None, init: false, srval: false, sr_async: false },
+        ];
+        packed.iobs = vec![
+            PackedIob { name: "ib_clk".into(), port: "clk".into(), dir: IobDir::In, net: "clk_bufg".into(), loc: Some("Y9".into()), iostandard: "LVCMOS33".into(), drive: None, slew: None },
+            PackedIob { name: "ib_in".into(), port: "in0".into(), dir: IobDir::In, net: "pad_in".into(), loc: Some("T22".into()), iostandard: "LVCMOS33".into(), drive: None, slew: None },
+            PackedIob { name: "ob_out".into(), port: "out0".into(), dir: IobDir::Out, net: "qb5".into(), loc: Some("T21".into()), iostandard: "LVCMOS33".into(), drive: None, slew: None },
+        ];
+        let (clk_t, clk_s) = x.iob_site_for_pin("Y9").unwrap();
+        let (in_t, in_s) = x.iob_site_for_pin("T22").unwrap();
+        let (out_t, out_s) = x.iob_site_for_pin("T21").unwrap();
+        let placed = Placed7 {
+            packed,
+            luts: vec![PlacedLut { name: "h".into(), init: 0x0000_FFFF_5555_AAAA, tile: sl_t.clone(), site: sl_s.clone(), bel: "A6LUT".into() }],
+            ffs: vec![
+                PlacedFf { name: "fa6".into(), tile: sl_t.clone(), site: sl_s.clone(), bel: "AFF".into() },
+                PlacedFf { name: "fa5".into(), tile: sl_t.clone(), site: sl_s.clone(), bel: "A5FF".into() },
+                PlacedFf { name: "fb5".into(), tile: sl_t.clone(), site: sl_s.clone(), bel: "B5FF".into() },
+            ],
+            iobs: vec![
+                PlacedIob { name: "ib_clk".into(), port: "clk".into(), dir: IobDir::In, tile: clk_t, site: clk_s },
+                PlacedIob { name: "ib_in".into(), port: "in0".into(), dir: IobDir::In, tile: in_t, site: in_s },
+                PlacedIob { name: "ob_out".into(), port: "out0".into(), dir: IobDir::Out, tile: out_t, site: out_s },
+            ],
+            ..Default::default()
+        };
+        let routed = route(&placed, &x).expect("route");
+        assert_eq!(kind_of(&routed, "o5"), "internal", "O5 -> A5FF stays site-internal");
+        assert!(kind_of(&routed, "qa5").starts_with("pips"), "A5FF Q exits AMUX to B5FF.BX");
+        assert!(kind_of(&routed, "qb5").starts_with("pips"), "B5FF Q exits BMUX to OBUF");
+
+        // AMUX collision with CARRY4 O0 is refused by name.
+        let mut collide = placed.clone();
+        collide.packed.carries.push(PackedCarry { name: "c0".into(), o_nets: [Some("sum0".into()), None, None, None], ..Default::default() });
+        collide.packed.adder_carries.insert("c0".into());
+        collide.carries.push(PlacedCarry { name: "c0".into(), tile: sl_t, site: sl_s });
+        let err = route(&collide, &x).expect_err("AMUX collision must be rejected");
+        assert!(err.contains("AMUX"), "{err}");
     }
 }

@@ -1542,9 +1542,11 @@ fn hold_of<'a>(
     let slicem: HashSet<&str> = placed.ffs.iter().filter(|f| f.tile.starts_with("CLBLM") && crate::place::parse_site_xy(&f.site).is_some_and(|(x, _)| x % 2 == 0)).map(|f| f.site.as_str()).collect();
     let ctx = HoldCtx { lut_by_out, ff_by_q, carry_by_net, site_of, lut_letter, route, bram_out, dsp_out, lr, dsp_comb, slicem, lines: &routed.clock_lines, clock_src: packed.bufgs.iter().flat_map(|b| [Some(b.in_net.as_str()), b.in1_net.as_deref()]).flatten().collect() };
     let mut hold_ends: Vec<(&str, &str, String, bool, u32, String)> = Vec::new(); // (net, site, pin, internal, hold, endpoint)
+    let ff_d_srcs = crate::place::ff_d_sources(placed);
+    let ff_by_name: HashMap<&str, &crate::pack::PackedFf> = packed.ffs.iter().map(|f| (f.name.as_str(), f)).collect();
     for pff in &placed.ffs {
-        let Some(ff) = packed.ffs.iter().find(|f| f.name == pff.name && f.clk_net == domain) else { continue };
-        let internal_d = matches!(crate::place::ff_d_source(pff, placed), crate::place::FfDSource::LutO6 | crate::place::FfDSource::CarryXor | crate::place::FfDSource::LutO5);
+        let Some(&ff) = ff_by_name.get(pff.name.as_str()).filter(|f| f.clk_net == domain) else { continue };
+        let internal_d = matches!(ff_d_srcs.get(pff.name.as_str()).copied(), Some(crate::place::FfDSource::LutO6 | crate::place::FfDSource::CarryXor | crate::place::FfDSource::LutO5));
         let letter = pff.bel.chars().next().unwrap_or('A');
         let d_pin = if internal_d { format!("{letter}FF_D") } else { format!("{letter}X") };
         // G90: hold depends on the BEL -- a 5FF position holds at 343 ps, the
@@ -1628,6 +1630,7 @@ fn arrival<'a>(
     seen_from: &mut Vec<String>,
     drv_site: &HashMap<&'a str, &'a str>,
     untimed: &HashSet<String>,
+    is_5ff: &HashSet<&'a str>,
 ) -> Result<(u32, Vec<PathStep>), String> {
     if let Some(x) = memo.get(net) {
         return Ok(x.clone());
@@ -1660,7 +1663,7 @@ fn arrival<'a>(
             None => (0, Vec::new()),
         };
         for &(inn, pin, ps) in &d.ins {
-            let (a, mut p) = arrival(inn, depth + 1, memo, visiting, lut_by_out, ff_by_q, carry_by_net, site_of, lut_letter, route, bram_out, dsp_out, xy_of, lr, dsp_comb, dom, seen_from, drv_site, untimed)?;
+            let (a, mut p) = arrival(inn, depth + 1, memo, visiting, lut_by_out, ff_by_q, carry_by_net, site_of, lut_letter, route, bram_out, dsp_out, xy_of, lr, dsp_comb, dom, seen_from, drv_site, untimed, is_5ff)?;
             let w = route(inn, d.site, pin, false);
             if !p.is_empty() && (a + w + ps > best.0 || best.1.is_empty()) {
                 p.push(PathStep { what: format!("{} ({} {pin} -> {})", d.name, d.kind, if d.kind == "DSP48E1" { "P" } else { "O" }), arrival_ps: a + w + ps, wire_ps: w, xy: None });
@@ -1676,7 +1679,7 @@ fn arrival<'a>(
             (r.cko_ps, vec![PathStep { what: format!("{} (LUT RAM, clock {}, {})", r.name, r.clk, r.site), arrival_ps: r.cko_ps, wire_ps: 0, xy: None }])
         };
         for (inn, pin) in &r.ins {
-            let (a, mut p) = arrival(inn, depth + 1, memo, visiting, lut_by_out, ff_by_q, carry_by_net, site_of, lut_letter, route, bram_out, dsp_out, xy_of, lr, dsp_comb, dom, seen_from, drv_site, untimed)?;
+            let (a, mut p) = arrival(inn, depth + 1, memo, visiting, lut_by_out, ff_by_q, carry_by_net, site_of, lut_letter, route, bram_out, dsp_out, xy_of, lr, dsp_comb, dom, seen_from, drv_site, untimed, is_5ff)?;
             let w = route(inn, r.site, pin, false);
             let t = a + w + r.read_ps;
             if !p.is_empty() && (t > best.0 || best.1.is_empty()) {
@@ -1702,14 +1705,17 @@ fn arrival<'a>(
         let mut wire = 0;
         for (k, inn) in l.input_nets.iter().enumerate() {
             let Some(inn) = inn else { continue };
-            let (a, p) = arrival(inn, depth + 1, memo, visiting, lut_by_out, ff_by_q, carry_by_net, site_of, lut_letter, route, bram_out, dsp_out, xy_of, lr, dsp_comb, dom, seen_from, drv_site, untimed)?;
+            let (a, p) = arrival(inn, depth + 1, memo, visiting, lut_by_out, ff_by_q, carry_by_net, site_of, lut_letter, route, bram_out, dsp_out, xy_of, lr, dsp_comb, dom, seen_from, drv_site, untimed, is_5ff)?;
             if p.is_empty() {
                 continue; // launched by a pad or constant: unconstrained
             }
             let w = route(inn, site, &format!("{letter}{}", k + 1), false);
             // The arc is slow when this input leaves its driver's slice on
-            // AMUX..DMUX (a LUT6_2's O5 does too); an O5 has its own arcs.
-            let xmux = matches!(carry_by_net.get(inn.as_str()), Some((_, Some(_)))) || dsp_comb.get(inn.as_str()).is_some_and(|d| d.kind.starts_with("MUXF")) || lut_by_out.get(inn.as_str()).is_some_and(|d| d.name.ends_with("/O5"));
+            // AMUX..DMUX (a carry sum, MUXF, LUT6_2 O5, or 5FF Q); an O5 has its own arcs.
+            let xmux = matches!(carry_by_net.get(inn.as_str()), Some((_, Some(_))))
+                || dsp_comb.get(inn.as_str()).is_some_and(|d| d.kind.starts_with("MUXF"))
+                || lut_by_out.get(inn.as_str()).is_some_and(|d| d.name.ends_with("/O5"))
+                || ff_by_q.get(inn.as_str()).is_some_and(|f| is_5ff.contains(f.name.as_str()));
             let arc = if l.name.ends_with("/O5") { LUT_O5_PS[k.min(4)] } else { LUT_PS };
             let t = a + w + if xmux { LUT_XMUX_PS } else { arc };
             if t > best.0 || best.1.is_empty() {
@@ -1749,7 +1755,7 @@ fn arrival<'a>(
             if arc == 0 {
                 continue;
             }
-            let (a, p) = arrival(s, depth + 1, memo, visiting, lut_by_out, ff_by_q, carry_by_net, site_of, lut_letter, route, bram_out, dsp_out, xy_of, lr, dsp_comb, dom, seen_from, drv_site, untimed)?;
+            let (a, p) = arrival(s, depth + 1, memo, visiting, lut_by_out, ff_by_q, carry_by_net, site_of, lut_letter, route, bram_out, dsp_out, xy_of, lr, dsp_comb, dom, seen_from, drv_site, untimed, is_5ff)?;
             if p.is_empty() {
                 continue;
             }
@@ -1760,7 +1766,7 @@ fn arrival<'a>(
             }
         }
         if c.cyinit.is_none() && !c.ci_net.is_empty() {
-            let (a, p) = arrival(&c.ci_net, depth + 1, memo, visiting, lut_by_out, ff_by_q, carry_by_net, site_of, lut_letter, route, bram_out, dsp_out, xy_of, lr, dsp_comb, dom, seen_from, drv_site, untimed)?;
+            let (a, p) = arrival(&c.ci_net, depth + 1, memo, visiting, lut_by_out, ff_by_q, carry_by_net, site_of, lut_letter, route, bram_out, dsp_out, xy_of, lr, dsp_comb, dom, seen_from, drv_site, untimed, is_5ff)?;
             let cascade = carry_by_net.get(c.ci_net.as_str()).map(|(_, j)| j.is_none()).unwrap_or(false);
             // Not a cascade: the chain's carry-in enters on AX through CYINIT.
             let (w, arc) = if cascade { (0, CARRY_CI_PS[out]) } else { (route(&c.ci_net, site, "AX", false), CARRY_CYINIT_PS[out]) };
@@ -1818,12 +1824,14 @@ fn endpoints_of<'a>(
     let mut ends: Vec<(String, String, EndpointProduct, u32)> = Vec::new();
     // (net, site, pin, internal, setup, endpoint name)
     let mut jobs: Vec<(&str, &str, String, bool, u32, String)> = Vec::new();
+    let ff_d_srcs = crate::place::ff_d_sources(placed);
+    let ff_by_name: HashMap<&str, &crate::pack::PackedFf> = packed.ffs.iter().map(|f| (f.name.as_str(), f)).collect();
     for pff in &placed.ffs {
-        let Some(ff) = packed.ffs.iter().find(|f| f.name == pff.name && f.clk_net == domain) else { continue };
-        let internal_d = matches!(crate::place::ff_d_source(pff, placed), crate::place::FfDSource::LutO6 | crate::place::FfDSource::CarryXor | crate::place::FfDSource::LutO5);
+        let Some(&ff) = ff_by_name.get(pff.name.as_str()).filter(|f| f.clk_net == domain) else { continue };
+        let src = ff_d_srcs.get(pff.name.as_str()).copied().unwrap_or(crate::place::FfDSource::Bypass);
+        let internal_d = matches!(src, crate::place::FfDSource::LutO6 | crate::place::FfDSource::CarryXor | crate::place::FfDSource::LutO5);
         let letter = pff.bel.chars().next().unwrap_or('A');
         let d_pin = if internal_d { format!("{letter}FF_D") } else { format!("{letter}X") };
-        let src = crate::place::ff_d_source(pff, placed);
         let setup = if matches!(src, crate::place::FfDSource::LutO6 | crate::place::FfDSource::LutO5) { FF_SETUP_LOCAL_LUT_PS } else { ff_setup_ps(&pff.bel) };
         jobs.push((ff.d_net.as_str(), pff.site.as_str(), d_pin.clone(), internal_d, setup, format!("{} {d_pin}", ff.name)));
         if let Some(ce) = &ff.ce_net {
@@ -1844,7 +1852,8 @@ fn endpoints_of<'a>(
     for (net, site, pin, setup, _block) in dsp_in {
         jobs.push((net, site, pin.clone(), false, *setup, format!("{site}.{pin}")));
     }
-    for (net, site, pin, internal, setup, endpoint) in jobs {
+    let is_5ff: HashSet<&str> = placed.ffs.iter().filter(|f| f.bel.contains('5')).map(|f| f.name.as_str()).collect();
+    for (net, site, pin, internal, setup, endpoint_name) in jobs {
         // A path this clock does not launch is a crossing (G127): its launch
         // is another clock's flop or RAM port, which the walk found, plus
         // that clock's own path to it, which a vendor's launch edge carries
@@ -1854,7 +1863,7 @@ fn endpoints_of<'a>(
         let mut memo: HashMap<String, (u32, Vec<PathStep>)> = HashMap::new();
         let mut visiting: HashSet<String> = HashSet::new();
         let mut seen_from: Vec<String> = Vec::new();
-        let (a, p) = arrival(net, 0, &mut memo, &mut visiting, &lut_by_out, &ff_by_q, &carry_by_net, &site_of, &lut_letter, &route, bram_out, dsp_out, &xy_of, lr, dsp_comb, domain, &mut seen_from, drv_site, untimed)?;
+        let (a, p) = arrival(net, 0, &mut memo, &mut visiting, &lut_by_out, &ff_by_q, &carry_by_net, &site_of, &lut_letter, &route, bram_out, dsp_out, &xy_of, lr, dsp_comb, domain, &mut seen_from, drv_site, untimed, &is_5ff)?;
         if p.is_empty() {
             continue; // launched by an input pad or a constant: unconstrained
         }
@@ -1865,7 +1874,7 @@ fn endpoints_of<'a>(
             p.insert(0, PathStep { what: format!("clock {src} path to the crossing launch"), arrival_ps: 0, wire_ps: 0, xy: None });
         }
         let w = route(net, site, &pin, internal);
-        ends.push((endpoint.clone(), site.to_string(), EndpointProduct { t: t + w, w, path: p, ep_site: site.to_string(), ep_xy: xy_of.get(site).copied() }, setup));
+        ends.push((endpoint_name.clone(), site.to_string(), EndpointProduct { t: t + w, w, path: p, ep_site: site.to_string(), ep_xy: xy_of.get(site).copied() }, setup));
     }
     let hold = hold_of(routed, packed, domain, bram_in, dsp_in, &site_of, route_min, &lut_by_out, &ff_by_q, &carry_by_net, &lut_letter, bram_out, dsp_out, lr, dsp_comb);
     Ok((ends, hold))
@@ -2780,5 +2789,32 @@ mod tests {
         two_constrained.placed.ffs.push(pff("f_other", "SLICE_X10Y0"));
         let err = analyze_clocks_async_with_untimed(&two_constrained, &|_| Some(10_000), &|_, _| false, &untimed).unwrap_err();
         assert!(err.contains("from clock `sys_clk` into flop f_other on clock `other_clk`"), "{err}");
+    }
+
+    /// G200: x5FF uses per-BEL setup/hold and pays `LUT_XMUX_PS` when its Q
+    /// leaves the slice via xMUX.
+    #[test]
+    fn a5ff_timing_uses_5ff_bel_and_xmux_arc() {
+        let mk = |src_bel: &str, dst_bel: &str| {
+            let mut r = Routed7::default();
+            let p = &mut r.placed;
+            p.packed.ffs = vec![
+                crate::pack::PackedFf { name: "f0".into(), d_net: "d0".into(), q_net: "q0".into(), clk_net: "clk".into(), ce_net: None, sr_net: None, init: false, srval: false, sr_async: false },
+                crate::pack::PackedFf { name: "f1".into(), d_net: "m".into(), q_net: "q1".into(), clk_net: "clk".into(), ce_net: None, sr_net: None, init: false, srval: false, sr_async: false },
+            ];
+            p.ffs = vec![
+                crate::place::PlacedFf { name: "f0".into(), tile: "CLBLL_L_X0Y0".into(), site: "SLICE_X0Y0".into(), bel: src_bel.into() },
+                crate::place::PlacedFf { name: "f1".into(), tile: "CLBLL_L_X4Y0".into(), site: "SLICE_X4Y0".into(), bel: dst_bel.into() },
+            ];
+            p.packed.luts = vec![crate::pack::PackedLut { name: "l".into(), init: 2, input_nets: [Some("q0".into()), None, None, None, None, None], output_net: "m".into() }];
+            p.luts = vec![crate::place::PlacedLut { name: "l".into(), init: 2, tile: "CLBLL_L_X4Y0".into(), site: "SLICE_X4Y0".into(), bel: "A6LUT".into() }];
+            r.load_delays.insert(("q0".into(), "SLICE_X4Y0".into(), "A1".into()), 500);
+            r
+        };
+        let norm = analyze_clocks(&mk("AFF", "BFF"), &|_| Some(10_000)).unwrap();
+        let f5 = analyze_clocks(&mk("A5FF", "B5FF"), &|_| Some(10_000)).unwrap();
+        let exp_diff = (LUT_XMUX_PS as i64 - LUT_PS as i64) + (ff_setup_ps("B5FF") as i64 - ff_setup_ps("BFF") as i64);
+        assert_eq!(norm.wns_ps - f5.wns_ps, exp_diff, "norm={} f5={}", norm.wns_ps, f5.wns_ps);
+        assert_eq!(f5.hold.endpoints, 1);
     }
 }

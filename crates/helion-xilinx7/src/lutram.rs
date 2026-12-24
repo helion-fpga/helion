@@ -262,16 +262,17 @@ pub fn pack(name: &str, module: &str, pins: &PinIndex, attrs: &Attrs) -> Result<
 }
 
 /// Write-port identity of a `RAM32X1D`: `(clock, write-enable net,
-/// write-address nets, data net)`. Two RAMs with the same key write the
-/// same data at the same address on the same clock, so they may share
-/// one SLICEM: the slice has one CLK pin and one CE pin, while the
-/// address and data reach separate LUT pins.
-///
-/// The write LUT is the odd letter (`D`, or `B` once the second RAM of
-/// a pair has moved there); the read LUT is the even letter (`C`, or
-/// `A`). That is the port table of `pack` (`D` reads at `A`, `C` at
-/// `DPRA`) plus the `D` -> `B`, `C` -> `A` move below.
+/// write-address nets, data net)`. Two `RAM32X1D`s with the same key
+/// write the same data at the same address on the same clock, so they
+/// may share one SLICEM (`D/C` and `B/A`).
 type WriteKey = (String, String, Vec<String>, String);
+
+/// Shared write-address identity of a `RAM32X1S`/`RAM32X1D`/`RAM64X1S`/`RAM64X1D`:
+/// `(is_64, clock, write-enable net, write-address nets)`. Primitives
+/// with the same key write at the same address on the same clock and
+/// write-enable (`D1..D5/D6`, `CLK`, `CE`), while each LUT takes its own
+/// write data on its `xX` (32-deep) or `xI` (64-deep) pin.
+type SharedAddrKey = (bool, String, String, Vec<String>);
 
 fn write_lut(r: &PackedLutRam) -> Option<char> {
     ['B', 'D']
@@ -289,6 +290,24 @@ fn write_key(r: &PackedLutRam) -> Option<WriteKey> {
         .map(|i| net(&format!("{w}{i}")))
         .collect::<Option<Vec<_>>>()?;
     Some((r.clk.clone(), net("CE")?, wa, net(&format!("{w}X"))?))
+}
+
+fn shared_addr_key(r: &PackedLutRam) -> Option<SharedAddrKey> {
+    let is_64 = match r.module.as_str() {
+        "RAM32X1S" | "RAM32X1D" => false,
+        "RAM64X1S" | "RAM64X1D" => true,
+        _ => return None,
+    };
+    let n = if is_64 { 6 } else { 5 };
+    let w = ['A', 'B', 'C', 'D']
+        .into_iter()
+        .rev()
+        .find(|&l| r.init[(l as u8 - b'A') as usize].is_some())?;
+    let net = |p: &str| r.ins.iter().find(|x| x.0 == p).map(|x| x.1.clone());
+    let wa: Vec<String> = (1..=n)
+        .map(|i| net(&format!("{w}{i}")))
+        .collect::<Option<Vec<_>>>()?;
+    Some((is_64, r.clk.clone(), net("CE")?, wa))
 }
 
 /// Move a `RAM32X1D` from the D/C LUTs to the B/A LUTs of its SLICEM:
@@ -332,13 +351,54 @@ fn move_to_upper_luts(r: &mut PackedLutRam) {
     r.init = [r.init[2], r.init[3], None, None];
 }
 
-/// Pair `RAM32X1D` primitives that share a write port into one SLICEM:
-/// the first of a pair keeps D/C, the second moves to B/A (see
-/// `move_to_upper_luts`). A third RAM on the same write port, or one
-/// with a different write port, is left alone and takes a SLICEM of its
-/// own. Runs in `pack` after the cell loop, before the clock spine
-/// rewires the clock nets (the rewire renames the clock net the same
-/// way for both members of a pair, so pairing before it is safe).
+/// Move a `RAM32X1S` or `RAM64X1S` from `D` to `target` (`A`, `B`, or `C`).
+fn move_single_lut(r: &mut PackedLutRam, target: char) {
+    debug_assert!(matches!(r.module.as_str(), "RAM32X1S" | "RAM64X1S"));
+    debug_assert!(matches!(target, 'A' | 'B' | 'C'));
+    let map_pin = |p: &str| -> String {
+        let mut c = p.chars();
+        match (c.next(), c.next(), c.next()) {
+            (Some('D'), Some(d), None) if d.is_ascii_digit() || d == 'X' || d == 'I' => format!("{target}{d}"),
+            _ => p.to_string(),
+        }
+    };
+    let mut has_di = false;
+    for (pin, _, _) in &mut r.ins {
+        if pin == "DI" {
+            has_di = true;
+        }
+        *pin = map_pin(pin);
+    }
+    for (pin, _, reads, _) in &mut r.outs {
+        if pin == "D" {
+            *pin = target.to_string();
+        }
+        for p in reads.iter_mut() {
+            *p = map_pin(p);
+        }
+    }
+    for f in &mut r.features {
+        if let Some(rest) = f.strip_prefix("DLUT") {
+            *f = format!("{target}LUT{rest}");
+        }
+    }
+    if has_di && !r.features.iter().any(|f| f == &format!("{target}LUT.DI1MUX.{target}I")) {
+        r.features.push(format!("{target}LUT.DI1MUX.{target}I"));
+    }
+    let idx = (target as u8 - b'A') as usize;
+    let img = r.init[3];
+    r.init = [None; 4];
+    r.init[idx] = img;
+}
+
+/// Pair LUT RAM primitives that share a write port into one SLICEM:
+/// 1. Two `RAM32X1D`s with identical `(clk, we, wa, d)` share one SLICEM
+///    (`D/C` + `B/A`).
+/// 2. Any remaining `RAM32X1D` (`D/C`) or `RAM32X1S` (`D`) co-packs with
+///    `RAM32X1S`s sharing `(clk, we, wa)` in unused slots (`A` first,
+///    then `B`/`C`); similarly `RAM64X1D`/`RAM64X1S` with `RAM64X1S`.
+/// Runs in `pack` after the cell loop, before the clock spine rewires
+/// the clock nets.
 pub fn co_pack_shared_write_ports(lutrams: &mut [PackedLutRam]) {
     let keys: Vec<Option<WriteKey>> = lutrams.iter().map(write_key).collect();
     let mut used: HashSet<usize> = HashSet::new();
@@ -356,14 +416,41 @@ pub fn co_pack_shared_write_ports(lutrams: &mut [PackedLutRam]) {
         used.insert(i);
         used.insert(j);
     }
+
+    // Co-pack RAM32X1S / RAM64X1S into A (then B/C) alongside RAM32X1D / RAM64X1D / RAM32X1S / RAM64X1S.
+    let addr_keys: Vec<Option<SharedAddrKey>> = lutrams.iter().map(shared_addr_key).collect();
+    for i in 0..lutrams.len() {
+        if used.contains(&i) {
+            continue;
+        }
+        let Some(ak) = &addr_keys[i] else { continue };
+        let mut free_slots: Vec<char> = match lutrams[i].module.as_str() {
+            "RAM32X1D" | "RAM64X1D" => vec!['A', 'B'],
+            "RAM32X1S" | "RAM64X1S" => vec!['A', 'C', 'B'],
+            _ => continue,
+        };
+        let want_single = if ak.0 { "RAM64X1S" } else { "RAM32X1S" };
+        for j in 0..lutrams.len() {
+            if i == j || used.contains(&j) || free_slots.is_empty() {
+                continue;
+            }
+            if lutrams[j].module != want_single || addr_keys[j].as_ref() != Some(ak) {
+                continue;
+            }
+            let target = free_slots.remove(0);
+            move_single_lut(&mut lutrams[j], target);
+            used.insert(i);
+            used.insert(j);
+        }
+    }
 }
 
-/// Place every LUT RAM in a SLICEM, nearest `(x, y)` first. Two
-/// `RAM32X1D` sharing a write port share one SLICEM when their letters
-/// are disjoint (the first uses D/C, the second B/A after
-/// `co_pack_shared_write_ports`); the placed entry carries the second
-/// name in `aliases`, so the annealer still sees one run per site and
-/// moves the pair whole. Returns one entry per site, not per primitive.
+/// Place every LUT RAM in a SLICEM, nearest `(x, y)` first. Primitives
+/// sharing a write port share one SLICEM when their letters are disjoint
+/// (`D/C` + `B/A` for `RAM32X1D` pairs, or `D/C` + `A` for `RAM32X1D` +
+/// `RAM32X1S`); the placed entry carries the co-packed names in
+/// `aliases`, so the annealer still sees one run per site and moves the
+/// group whole. Returns one entry per site, not per primitive.
 pub fn place(
     packed: &crate::pack::Packed7,
     device: &dyn DeviceQuery,
@@ -381,8 +468,8 @@ pub fn place(
         .map(|(t, s, gx, gy)| ((gx - x).abs() + (gy - y).abs(), t, s))
         .collect();
     free.sort();
-    // Sites taken, nearest first: (tile, site, letters used, write key).
-    let mut sites: Vec<(String, String, HashSet<char>, Option<WriteKey>)> = Vec::new();
+    // Sites taken, nearest first: (tile, site, letters used, write key, addr key, has_dual_ram32).
+    let mut sites: Vec<(String, String, HashSet<char>, Option<WriteKey>, Option<SharedAddrKey>, bool)> = Vec::new();
     let mut out: Vec<PlacedLutRam> = Vec::new();
     let mut next_free = 0usize;
     for r in &packed.lutrams {
@@ -394,13 +481,26 @@ pub fn place(
             .map(|(k, _)| (b'A' + k as u8) as char)
             .collect();
         let key = write_key(r);
+        let akey = shared_addr_key(r);
+        let is_dual32 = r.module == "RAM32X1D";
         // Nearest site already holding this write port with free letters.
-        let at = sites
-            .iter()
-            .position(|(_, _, taken, k)| key.is_some() && *k == key && letters.is_disjoint(taken));
+        let at = sites.iter().position(|(_, _, taken, k, ak, dual32)| {
+            if !letters.is_disjoint(taken) {
+                return false;
+            }
+            if is_dual32 && *dual32 {
+                key.is_some() && *k == key
+            } else {
+                akey.is_some() && *ak == akey
+            }
+        });
         match at {
             Some(i) => {
                 sites[i].2.extend(letters);
+                if is_dual32 {
+                    sites[i].3 = key;
+                    sites[i].5 = true;
+                }
                 out[i].aliases.push(r.name.clone());
             }
             None => {
@@ -409,7 +509,7 @@ pub fn place(
                 };
                 next_free += 1;
                 used.insert(site.clone());
-                sites.push((tile.clone(), site.clone(), letters, key));
+                sites.push((tile.clone(), site.clone(), letters, key, akey, is_dual32));
                 out.push(PlacedLutRam {
                     name: r.name.clone(),
                     tile,
@@ -420,6 +520,88 @@ pub fn place(
         }
     }
     Ok(out)
+}
+
+/// Letters (`A..D`) occupied by LUT RAMs on a placed SLICEM entry.
+pub fn site_used_letters(packed: &crate::pack::Packed7, placed: &PlacedLutRam) -> [bool; 4] {
+    let mut used = [false; 4];
+    for r in &packed.lutrams {
+        if r.name == placed.name || placed.aliases.iter().any(|a| a == &r.name) {
+            for (k, init) in r.init.iter().enumerate() {
+                if init.is_some() {
+                    used[k] = true;
+                }
+            }
+        }
+    }
+    used
+}
+
+/// `xMUX` (`AMUX..DMUX`) outputs occupied by LUT RAMs on a placed SLICEM entry.
+pub fn site_xmux_used(packed: &crate::pack::Packed7, placed: &PlacedLutRam) -> [bool; 4] {
+    let mut used = [false; 4];
+    for r in &packed.lutrams {
+        if r.name == placed.name || placed.aliases.iter().any(|a| a == &r.name) {
+            for (pin, _, _, _) in &r.outs {
+                if let Some(letter) = pin.strip_suffix("MUX").and_then(|s| s.chars().next()) {
+                    if ('A'..='D').contains(&letter) {
+                        used[(letter as u8 - b'A') as usize] = true;
+                    }
+                }
+            }
+        }
+    }
+    used
+}
+
+/// Bypass pins (`AX..DX`) occupied by LUT RAMs on a placed SLICEM entry.
+pub fn site_bypass_used(packed: &crate::pack::Packed7, placed: &PlacedLutRam) -> [bool; 4] {
+    let mut used = [false; 4];
+    for r in &packed.lutrams {
+        if r.name == placed.name || placed.aliases.iter().any(|a| a == &r.name) {
+            for (pin, _, _) in &r.ins {
+                let b = pin.as_bytes();
+                if b.len() == 2 && (b'A'..=b'D').contains(&b[0]) && b[1] == b'X' {
+                    used[(b[0] - b'A') as usize] = true;
+                }
+            }
+        }
+    }
+    used
+}
+
+/// Clock and write-enable `(clk, ce)` of a placed LUT RAM SLICEM.
+pub fn site_clk_ce<'a>(packed: &'a crate::pack::Packed7, placed: &PlacedLutRam) -> Option<(&'a str, Option<&'a str>)> {
+    let r = packed.lutrams.iter().find(|r| r.name == placed.name)?;
+    let ce = r.ins.iter().find(|(p, _, _)| p == "CE").map(|(_, n, _)| n.as_str());
+    Some((r.clk.as_str(), ce))
+}
+
+/// If `net` is driven by a LUT RAM at one of its slice sites on pin `A..D` (`O6`) or
+/// `AMUX..DMUX` (`O5` on `RAM32M`), return `(tile, site, letter, is_o5)` so a
+/// registered-read flop can co-locate in that SLICEM and sample inside the slice.
+pub fn read_output_slot<'a>(placed: &'a Placed7, net: &str) -> Option<(&'a str, &'a str, char, bool)> {
+    for r in &placed.packed.lutrams {
+        let Some(p) = site_of(placed, &r.name) else { continue };
+        for (pin, onet, _, _) in &r.outs {
+            if onet != net {
+                continue;
+            }
+            if pin.len() == 1 {
+                let c = pin.chars().next()?;
+                if ('A'..='D').contains(&c) {
+                    return Some((p.tile.as_str(), p.site.as_str(), c, false));
+                }
+            } else if r.module == "RAM32M" {
+                if let Some(c) = pin.strip_suffix("MUX").and_then(|s| s.chars().next()) {
+                    if ('A'..='D').contains(&c) {
+                        return Some((p.tile.as_str(), p.site.as_str(), c, true));
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 fn site_of<'a>(placed: &'a Placed7, name: &str) -> Option<&'a PlacedLutRam> {

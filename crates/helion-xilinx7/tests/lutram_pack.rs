@@ -231,3 +231,72 @@ fn two_ram32x1d_sharing_a_write_port_land_in_one_slicem() {
         );
     }
 }
+
+/// G61: co-pack RAM32X1S (A) + RAM32X1D (D/C) sharing write port, an
+/// unrelated logic LUT on the remaining B6LUT slot, and the registered-read FF
+/// on CFF inside ONE SLICEM, then emit valid FASM & frames on real xc7z020.
+#[test]
+fn g61_mixed_slicem_ram32x1s_ram32x1d_logic_lut_and_reg_read_ff() {
+    use helion_xilinx7::device::{default_db_root, Device};
+    use helion_xilinx7::place::place;
+    use helion_xilinx7::route::{RouteKind, Routed7, RoutedNet7};
+    use helion_xilinx7::xdevice::{build_node_map, XDevice};
+    use helion_xilinx7::{bitgen, emit};
+
+    let mut d = Design::new("mixed_slicem");
+    for p in ["clk", "we", "din", "d_in_s", "wa0", "wa1", "wa2", "wa3", "wa4", "dp0", "dp1", "dp2", "dp3", "dp4", "logic_in"] {
+        d.add_port(p, PortDir::In);
+    }
+    for p in ["spo_d", "q_dpo", "spo_s", "logic_out"] {
+        d.add_port(p, PortDir::Out);
+    }
+    ram32x1d(&mut d, "u_ramd", "32'h12345678", "dp", "spo_d", "dpo_d", "din");
+    d.add_cell("u_rams", CellKind::BlackBox { module: intern("RAM32X1S") });
+    d.cells.last_mut().unwrap().attrs.set("INIT", "32'h87654321");
+    d.connect("clk", "u_rams", "WCLK");
+    d.connect("we", "u_rams", "WE");
+    d.connect("d_in_s", "u_rams", "D");
+    for i in 0..5 {
+        d.connect(&format!("wa{i}"), "u_rams", &format!("A{i}"));
+    }
+    d.connect("spo_s", "u_rams", "O");
+    // Unrelated logic LUT sharing one SLICEM slot (B6LUT).
+    d.add_cell("u_logic", CellKind::Lut6 { init: 0x5555_5555_5555_5555 });
+    d.connect("logic_in", "u_logic", "I0");
+    d.connect("logic_out", "u_logic", "O");
+    // Registered-read FF reading `dpo_d` on same clk + we control set.
+    d.add_cell("u_reg", CellKind::Hff);
+    d.connect("clk", "u_reg", "CLK");
+    d.connect("we", "u_reg", "CE");
+    d.connect("dpo_d", "u_reg", "D");
+    d.connect("q_dpo", "u_reg", "Q");
+
+    let mut packed = pack::pack(&d).expect("pack");
+    assert_eq!(packed.lutrams.len(), 2);
+    packed.iobs.clear();
+
+    let db_root = default_db_root();
+    let mut dev = Device::load_xc7z020(&db_root).expect("load xc7z020");
+    let maps = build_node_map(&mut dev);
+    let xdev = XDevice::new(&dev, maps);
+    let placed = place(&packed, &xdev).expect("place");
+    // All LUTRAMs, the logic LUT, and the registered-read FF share ONE SLICEM.
+    let lr_sites: HashSet<&str> = placed.lutrams.iter().map(|r| r.site.as_str()).collect();
+    assert_eq!(lr_sites.len(), 1, "RAM32X1D + RAM32X1S must share 1 SLICEM: {:?}", placed.lutrams);
+    let slicem = *lr_sites.iter().next().unwrap();
+    let logic = placed.luts.iter().find(|l| l.name == "u_logic").expect("u_logic placed");
+    assert_eq!(logic.site, slicem, "logic LUT must co-pack into unused SLICEM slot {slicem}, got {}", logic.site);
+    let reg = placed.ffs.iter().find(|f| f.name == "u_reg").expect("u_reg placed");
+    assert_eq!(reg.site, slicem, "registered-read FF must co-place into {slicem}, got {}", reg.site);
+    assert!(reg.bel == "CFF" || reg.bel == "C5FF", "expected CFF for dpo_d on C, got {}", reg.bel);
+
+    let routed = Routed7 {
+        placed,
+        nets: vec![RoutedNet7 { net: "dpo_d".into(), kind: RouteKind::SiteInternal }],
+        ..Default::default()
+    };
+    let bs = emit::emit_fasm(&routed, &xdev).expect("emit_fasm");
+    let rep = bitgen::fasm_to_bit(&bs.fasm.join("\n"), "xc7z020clg484-1", "mixed_slicem").expect("bitgen");
+    assert!(rep.rejected.is_empty(), "rejected FASM lines: {:?}", rep.rejected);
+    assert!(rep.applied > 0);
+}
