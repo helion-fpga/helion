@@ -686,63 +686,14 @@ impl<'a> XDevice<'a> {
             ap.1[key] = b as u8;
             b
         };
-        // Hold fix (`RouteOpts::min_ps`): the shortest delay from a wire to
-        // the target, for the wires within `near_ps` of it. Such a wire
-        // takes no arrival that could still come in under `min_ps`.
-        let mut rem: HashMap<u32, u32> = HashMap::new();
-        if opts.min_ps > 0 {
-            let mut back: BinaryHeap<Reverse<(u32, u32)>> = targets.iter().map(|&t| Reverse((0, t))).collect();
-            while let Some(Reverse((r, w))) = back.pop() {
-                if rem.contains_key(&w) {
-                    continue;
-                }
-                let nid = self.wire_to_node[w as usize];
-                let one = [w];
-                for &m in if nid == u32::MAX { &one[..] } else { self.node_wires(nid) } {
-                    rem.insert(m, r);
-                    let (ti, wi) = self.wire_to_tile[m as usize];
-                    let base = self.device.wire_id(ti, 0).unwrap_or(0);
-                    let Some(name) = self.device.wires(ti).and_then(|ws| ws.get(wi as usize)) else { continue };
-                    for p in self.device.pips_into(ti, name) {
-                        let s = base + p.src;
-                        let r2 = r + p.delay_ps as u32 + PIP_BASE;
-                        if p.usable && !(p.is_pseudo && flags[s as usize] & 4 != 0) && flags[s as usize] & 64 == 0 && r2 <= opts.near_ps {
-                            back.push(Reverse((r2, s)));
-                        }
-                    }
-                }
-            }
-        }
-        // Only out of an INT wire: what a site's own output wire drives is
-        // the one way out of the source.
-        let early = |from: u32, g: u32, m: u32| flags[from as usize] & 8 != 0 && rem.get(&m).is_some_and(|r| g + r < opts.min_ps);
-        let mut heap: BinaryHeap<Reverse<(u32, u32, u32)>> = BinaryHeap::new();
-        macro_rules! seen {
-            ($id:expr) => {
-                sb.stamp[$id as usize] == stampv
-            };
-        }
-        sb.stamp[start as usize] = stampv;
-        sb.best[start as usize] = 0;
-        sb.parent[start as usize] = u32::MAX;
-        heap.push(Reverse((h(start), 0, start)));
         let mut near = (h(start), start);
-        for (t, w, d) in tree {
+        for (t, w, _) in tree {
             if let Some(id) = self.wire_id_of(t, w) {
-                // Branch only from general interconnect: wires past a site
-                // pin (IOI/OLOGIC route-throughs, CLB pins) are not fanout
-                // points.
                 if !clock && flags[id as usize] & 8 == 0 {
                     continue;
                 }
                 if clock && flags[id as usize] & 4 != 0 {
                     continue;
-                }
-                if !seen!(id) || *d < sb.best[id as usize] {
-                    sb.stamp[id as usize] = stampv;
-                    sb.best[id as usize] = *d;
-                    sb.parent[id as usize] = u32::MAX;
-                    heap.push(Reverse((d + h(id), *d, id)));
                 }
                 let dist = h(id);
                 if dist < near.0 {
@@ -750,16 +701,6 @@ impl<'a> XDevice<'a> {
                 }
             }
         }
-        // The row-clock lines the clock already has, by HROW tile and side
-        // (`L`/`R`). A second one there is the last resort: Vivado credits
-        // clock delay back only as far as two clock paths are one, and
-        // between two lines of one buffer it charged 0.27 ns of skew where
-        // one line gives 0.04 (G181; line 0 and line 10 in every region).
-        let lines: Vec<(usize, u8)> = tree.iter().filter(|_| clock).filter_map(|(t, w, _)| Some((self.tile_idx(t)?, *w.strip_prefix("CLK_HROW_CK_MUX_OUT_")?.as_bytes().first()?))).collect();
-        // Search region: the box spanned by the sinks, the net's source and
-        // the nearest wire of its tree. Without the source a far load could
-        // only branch off the tree near it.
-        // PathFinder widens the box per net that keeps sharing (route::pf_margin).
         let bbox = opts.bbox;
         let region = (bbox > 0).then(|| {
             let (sx, sy) = self.wire_xy(near.1);
@@ -782,6 +723,82 @@ impl<'a> XDevice<'a> {
                 }
             }
         };
+        // Hold fix (`RouteOpts::min_ps`): the shortest delay from a wire to
+        // the target, measuring `near_ps` in general interconnect (`INT_`)
+        // past any hard-block/site interface pips so BRAM/DSP entry delays
+        // (~300-450 ps) do not starve the INT halo or swallow the start node.
+        let mut rem: HashMap<u32, u32> = HashMap::new();
+        if opts.min_ps > 0 {
+            let mut back: BinaryHeap<Reverse<(u32, u32, u32)>> = targets.iter().map(|&t| Reverse((0, 0, t))).collect();
+            while let Some(Reverse((r, int_d, w))) = back.pop() {
+                if rem.contains_key(&w) {
+                    continue;
+                }
+                let nid = self.wire_to_node[w as usize];
+                let one = [w];
+                for &m in if nid == u32::MAX { &one[..] } else { self.node_wires(nid) } {
+                    rem.insert(m, r);
+                    let (ti, wi) = self.wire_to_tile[m as usize];
+                    let base = self.device.wire_id(ti, 0).unwrap_or(0);
+                    let Some(name) = self.device.wires(ti).and_then(|ws| ws.get(wi as usize)) else { continue };
+                    for p in self.device.pips_into(ti, name) {
+                        let s = base + p.src;
+                        let step = p.delay_ps as u32 + PIP_BASE;
+                        let r2 = r + step;
+                        let in_int = flags[s as usize] & 8 != 0 && flags[m as usize] & 8 != 0;
+                        let int_d2 = if in_int { int_d + step } else { int_d };
+                        if p.usable
+                            && !(p.is_pseudo && flags[s as usize] & 4 != 0)
+                            && flags[s as usize] & 64 == 0
+                            && (allowed(s) || is_target(s))
+                            && inside(s)
+                            && int_d2 <= opts.near_ps
+                            && r2 <= opts.near_ps + 1200
+                        {
+                            back.push(Reverse((r2, int_d2, s)));
+                        }
+                    }
+                }
+            }
+        }
+        // Only out of an INT wire: what a site's own output wire drives is
+        // the one way out of the source.
+        let early = |from: u32, g: u32, m: u32| flags[from as usize] & 8 != 0 && rem.get(&m).is_some_and(|r| g + r < opts.min_ps);
+        let mut heap: BinaryHeap<Reverse<(u32, u32, u32)>> = BinaryHeap::new();
+        macro_rules! seen {
+            ($id:expr) => {
+                sb.stamp[$id as usize] == stampv
+            };
+        }
+        sb.stamp[start as usize] = stampv;
+        sb.best[start as usize] = 0;
+        sb.parent[start as usize] = u32::MAX;
+        heap.push(Reverse((h(start), 0, start)));
+        for (t, w, d) in tree {
+            if let Some(id) = self.wire_id_of(t, w) {
+                // Branch only from general interconnect: wires past a site
+                // pin (IOI/OLOGIC route-throughs, CLB pins) are not fanout
+                // points.
+                if !clock && flags[id as usize] & 8 == 0 {
+                    continue;
+                }
+                if clock && flags[id as usize] & 4 != 0 {
+                    continue;
+                }
+                if !seen!(id) || *d < sb.best[id as usize] {
+                    sb.stamp[id as usize] = stampv;
+                    sb.best[id as usize] = *d;
+                    sb.parent[id as usize] = u32::MAX;
+                    heap.push(Reverse((d + h(id), *d, id)));
+                }
+            }
+        }
+        // The row-clock lines the clock already has, by HROW tile and side
+        // (`L`/`R`). A second one there is the last resort: Vivado credits
+        // clock delay back only as far as two clock paths are one, and
+        // between two lines of one buffer it charged 0.27 ns of skew where
+        // one line gives 0.04 (G181; line 0 and line 10 in every region).
+        let lines: Vec<(usize, u8)> = tree.iter().filter(|_| clock).filter_map(|(t, w, _)| Some((self.tile_idx(t)?, *w.strip_prefix("CLK_HROW_CK_MUX_OUT_")?.as_bytes().first()?))).collect();
         let mut found = None;
         let mut expanded = 0usize;
         let limit = match (opts.cap_detour, heap.peek()) {
@@ -1316,6 +1333,20 @@ impl<'a> RouteQuery for XDevice<'a> {
         let (_, dwi) = self.wire_to_tile[d as usize];
         // Same constant the search adds per pip (`astar`'s PIP_BASE).
         self.device.pips_from_idx(ti, wi).find(|p| p.dst == dwi).map(|p| p.delay_ps as u32 + 15)
+    }
+
+    fn pip_fast_min_ps(&self, tile: &str, src: &str, dst: &str) -> Option<u32> {
+        let s = self.wire_id_of(tile, src)?;
+        let d = self.wire_id_of(tile, dst)?;
+        let (ti, wi) = self.wire_to_tile[s as usize];
+        let (_, dwi) = self.wire_to_tile[d as usize];
+        self.device.pips_from_idx(ti, wi).find(|p| p.dst == dwi).map(|p| p.fast_min_ps as u32)
+    }
+
+    fn tile_grid_xy(&self, tile: &str) -> Option<(i32, i32)> {
+        let ti = self.tile_idx(tile)?;
+        let t = self.device.tile(ti)?;
+        Some((t.grid_x, t.grid_y))
     }
 
     fn contested(&self, net: &str, pips: &[RoutedPip]) -> Vec<String> {
@@ -2222,18 +2253,44 @@ impl<'a> EmitDevice for XDevice<'a> {
     }
 
     fn pudc_b(&self, low_v_tiles: &[String], used: &[(String, String)]) -> Vec<String> {
-        // Vivado (the seven reference Vivado builds using bank 34): when the bank holding
-        // the PUDC_B pin runs a <=1.8 V standard and the design leaves the pin
-        // unused, the pin is a pulled-up input of that bank's standard.
+        let iobs: Vec<(String, String, String)> = low_v_tiles
+            .iter()
+            .map(|t| (t.clone(), String::new(), "LVCMOS18".to_string()))
+            .chain(used.iter().map(|(t, s)| (t.clone(), s.clone(), "LVCMOS18".to_string())))
+            .collect();
+        self.pudc_b_bank(&iobs)
+    }
+
+    fn pudc_b_bank(&self, used_iobs: &[(String, String, String)]) -> Vec<String> {
+        // Vivado (G160): when the bank holding PUDC_B (bank 34, K16) has any
+        // placed I/O and PUDC_B itself is unused, configure it as a pulled-up
+        // input matching that bank's I/O standard.
         let pins: Vec<&crate::db::parse::PackagePin> = self.device.package_pins().collect();
         let Some(p) = pins.iter().find(|p| p.pin_function.contains("PUDC_B")) else { return Vec::new() };
-        let bank_low_v = low_v_tiles.iter().any(|t| pins.iter().any(|q| &q.tile == t && q.bank == p.bank));
-        if !bank_low_v || used.iter().any(|(t, s)| t == &p.tile && s == &p.site) {
+        let bank_stds: Vec<&str> = used_iobs
+            .iter()
+            .filter(|(t, _, _)| pins.iter().any(|q| &q.tile == t && q.bank == p.bank))
+            .map(|(_, _, std)| std.as_str())
+            .collect();
+        if bank_stds.is_empty() || used_iobs.iter().any(|(t, s, _)| t == &p.tile && s == &p.site) {
             return Vec::new();
         }
         let Some(rel) = crate::emit::EmitDevice::site_rel(self, &p.tile, &p.site) else { return Vec::new() };
+        let std_feat = if bank_stds.iter().any(|s| {
+            let u = s.to_ascii_uppercase();
+            matches!(u.as_str(), "SSTL135" | "SSTL15")
+        }) {
+            "SSTL135_SSTL15.IN"
+        } else if bank_stds.iter().any(|s| {
+            let u = s.to_ascii_uppercase();
+            matches!(u.as_str(), "LVCMOS12" | "LVCMOS15" | "LVCMOS18" | "HSTL_I" | "HSTL_II" | "HSTL_I_18" | "HSTL_II_18")
+        }) {
+            "LVCMOS12_LVCMOS15_LVCMOS18.IN"
+        } else {
+            "LVCMOS25_LVCMOS33_LVTTL.IN"
+        };
         vec![
-            format!("{}.{rel}.LVCMOS12_LVCMOS15_LVCMOS18.IN", p.tile),
+            format!("{}.{rel}.{std_feat}", p.tile),
             format!("{}.{rel}.LVCMOS12_LVCMOS15_LVCMOS18_LVCMOS25_LVCMOS33_LVDS_25_LVTTL_SSTL135_SSTL15_TMDS_33.IN_ONLY", p.tile),
             format!("{}.{rel}.PULLTYPE.PULLUP", p.tile),
         ]

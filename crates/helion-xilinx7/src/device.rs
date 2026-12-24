@@ -112,6 +112,10 @@ pub struct Pip {
     pub can_invert: bool,
     /// Slow-corner maximum delay through the pip (ps), from the DB.
     pub delay_ps: u16,
+    /// Fast-corner minimum delay through the pip (ps), from the DB (`delay[0]`).
+    pub fast_min_ps: u16,
+    /// Fast-corner maximum delay through the pip (ps), from the DB (`delay[1]`).
+    pub fast_max_ps: u16,
     /// The router may use this pip: it has configuration bits (segbits) or
     /// is an always-on / default pseudo-pip. A pip with neither cannot be
     /// encoded, and a `hint` pseudo-pip is a LUT route-through.
@@ -606,7 +610,11 @@ impl Device {
             let directional = loose_bool(&p.is_directional);
             let fwd = crate::db::load::pip_delay_ps(&p.src_to_dst);
             let rev = crate::db::load::pip_delay_ps(&p.dst_to_src);
-            let push = |tdata: &mut TileTypeData, s: u32, d: u32, delay_ps: u16| {
+            let fwd_fmin = crate::db::load::pip_fast_min_ps(&p.src_to_dst);
+            let rev_fmin = crate::db::load::pip_fast_min_ps(&p.dst_to_src);
+            let fwd_fmax = crate::db::load::pip_fast_max_ps(&p.src_to_dst);
+            let rev_fmax = crate::db::load::pip_fast_max_ps(&p.dst_to_src);
+            let push = |tdata: &mut TileTypeData, s: u32, d: u32, delay_ps: u16, fast_min_ps: u16, fast_max_ps: u16| {
                 let idx = tdata.pips.len() as u32;
                 tdata.pips.push(Pip {
                     src: s,
@@ -615,14 +623,16 @@ impl Device {
                     is_pseudo,
                     can_invert,
                     delay_ps,
+                    fast_min_ps,
+                    fast_max_ps,
                     usable: true,
                 });
                 tdata.pips_from.entry(s).or_default().push(idx);
             };
-            push(tdata, src, dst, fwd);
+            push(tdata, src, dst, fwd, fwd_fmin, fwd_fmax);
             if !directional {
                 // Bidirectional (`<<->>`) pips are traversable both ways.
-                push(tdata, dst, src, rev);
+                push(tdata, dst, src, rev, rev_fmin, rev_fmax);
             }
         }
 
@@ -1192,6 +1202,8 @@ impl Device {
                 is_pseudo: false,
                 can_invert: false,
                 delay_ps: 0,
+                fast_min_ps: 0,
+                fast_max_ps: 0,
                 usable: true,
             });
             td.pips.push(Pip {
@@ -1201,6 +1213,8 @@ impl Device {
                 is_pseudo: false,
                 can_invert: false,
                 delay_ps: 0,
+                fast_min_ps: 0,
+                fast_max_ps: 0,
                 usable: true,
             });
             td.pips_from.insert(0, vec![0]);
@@ -1263,6 +1277,8 @@ impl Device {
                 is_pseudo: true,
                 can_invert: false,
                 delay_ps: 0,
+                fast_min_ps: 0,
+                fast_max_ps: 0,
                 usable: true,
             });
             td.pips_from.insert(0, vec![0]);

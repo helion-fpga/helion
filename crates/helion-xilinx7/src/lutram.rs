@@ -30,16 +30,16 @@ use crate::place::{DeviceQuery, Placed7};
 use helion_ir::{resolve, Attrs, PinIndex};
 use std::collections::{HashMap, HashSet};
 
-/// Slow-corner delays and setup times (ps) from X-Ray's
-/// `timings/CLBLM_L.sdf` (`LUT_OR_MEM5LRAM`/`LUT_OR_MEM6LRAM`, `F7AMUX`,
-/// `F8MUX`): address to O5 or O6, clock to O, and a wide mux on top.
+/// Slow-corner delays and setup times (ps) calibrated against Vivado
+/// `cell_arcs.tsv` (`RAMD32`/`RAMS32`, `CLBLM_L.sdf` for wide muxes, G65):
+/// address to O5/O6, clock to O, wide muxes, and write-port setup.
 const READ_PS: u32 = 150;
-const CKO_PS: u32 = 1188;
+const CKO_PS: u32 = 1346;
 const F7_PS: u32 = 225;
 const F8_PS: u32 = 98;
-const SETUP_WE_PS: u32 = 654;
-const SETUP_DI_PS: u32 = 453;
-const SETUP_WA_PS: u32 = 362;
+const SETUP_WE_PS: u32 = 533;
+const SETUP_DI_PS: u32 = 258;
+const SETUP_WA_PS: u32 = 294;
 const SETUP_WA78_PS: u32 = 633;
 
 /// A packed LUT RAM primitive as the SLICEM it fills (or the half of
@@ -565,5 +565,27 @@ mod tests {
         let pin = |p: &str| r.ins.iter().find(|x| x.0 == p).map(|x| x.1.as_str());
         assert_eq!((pin("AX"), pin("CX"), pin("BX"), pin("DI")), (Some("a6"), Some("a6"), Some("a7"), Some("d")));
         assert_eq!(r.outs[0].0, "BMUX");
+    }
+
+    #[test]
+    fn lutram_arcs_match_vivado_calibration() {
+        let mut c: Vec<(String, String)> = (0..5).map(|i| (format!("ADDRD{i}"), format!("a{i}"))).collect();
+        c.extend([("WCLK".into(), "clk".into()), ("WE".into(), "we".into())]);
+        for l in ['A', 'B', 'C', 'D'] {
+            for i in 0..5 {
+                c.push((format!("ADDR{l}{i}"), format!("a{i}")));
+            }
+            for j in 0..2 {
+                c.push((format!("DI{l}{j}"), format!("d{l}{j}")));
+                c.push((format!("DO{l}{j}"), format!("q{l}{j}")));
+            }
+        }
+        let c: Vec<(&str, &str)> = c.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+        let r = cell("RAM32M", &c, &[]);
+        let setup_of = |p: &str| r.ins.iter().find(|x| x.0 == p).and_then(|x| x.2);
+        assert_eq!(setup_of("CE"), Some(533));
+        assert_eq!(setup_of("DX"), Some(258));
+        assert_eq!(setup_of("D1"), Some(294));
+        assert_eq!(CKO_PS, 1346);
     }
 }
