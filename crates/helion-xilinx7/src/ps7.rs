@@ -301,6 +301,24 @@ pub fn fclk_periods(xdc: &str, ps7s: &[PackedPs7], default_ps: u32) -> Result<(H
     Ok((out, untimed))
 }
 
+/// Output nets of the unconstrained PS7 fabric clocks named by
+/// [`fclk_periods`] (entries of the form `"<ps7>/FCLKCLK[<bit>]"`).
+pub fn untimed_fclk_nets(ps7s: &[PackedPs7], untimed: &[String]) -> HashSet<String> {
+    let mut nets = HashSet::new();
+    for u in untimed {
+        let Some((name, rest)) = u.split_once("/FCLKCLK[") else { continue };
+        let bit = rest.trim_end_matches(']');
+        let want_pin = format!("FCLKCLK{bit}");
+        let Some(p) = ps7s.iter().find(|p| p.name == name) else { continue };
+        for (pin, net, is_out) in &p.pins {
+            if *is_out && pin == &want_pin {
+                nets.insert(net.clone());
+            }
+        }
+    }
+    nets
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -366,8 +384,9 @@ mod tests {
         let xdc = "# create_clock -period 5 [get_pins ps7/FCLKCLK[0]]\ncreate_clock -period 20.000 -name f [get_pins ps7/FCLKCLK[1]]\ncreate_clock -period 10.000 -name f0 [get_pins ps7/FCLKCLK[0]]\n";
         assert_eq!(fclk_periods(xdc, std::slice::from_ref(&p), 7_000).unwrap(), (HashMap::from([("fclk_0".to_string(), 10_000)]), vec![]));
         // No create_clock for it: the default period, and the clock is named.
-        let (periods, untimed) = fclk_periods("create_clock -period 8 [get_ports clk]\n", &[p], 7_000).unwrap();
-        assert_eq!((periods, untimed), (HashMap::from([("fclk_0".to_string(), 7_000)]), vec!["ps7/FCLKCLK[0]".to_string()]));
+        let (periods, untimed) = fclk_periods("create_clock -period 8 [get_ports clk]\n", std::slice::from_ref(&p), 7_000).unwrap();
+        assert_eq!((periods, untimed.clone()), (HashMap::from([("fclk_0".to_string(), 7_000)]), vec!["ps7/FCLKCLK[0]".to_string()]));
+        assert_eq!(untimed_fclk_nets(&[p], &untimed), HashSet::from(["fclk_0".to_string()]));
     }
 
     #[test]

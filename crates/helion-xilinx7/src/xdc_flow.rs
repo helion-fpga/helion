@@ -725,7 +725,16 @@ fn glob(pat: &str, s: &str) -> bool {
 /// clock's, a LUT's or carry chain's output at its fastest input's. `None`:
 /// no known clock decides it, or one of its flops' clocks is not known yet.
 /// A flop on `dom` itself is skipped (a latch read back in its own gate).
-fn changes_at(packed: &crate::pack::Packed7, pads: &std::collections::HashSet<&str>, periods: &HashMap<String, u32>, fclk: &HashMap<String, u32>, pin_period: u32, dom: &str, net: &str) -> Option<u32> {
+fn changes_at(
+    packed: &crate::pack::Packed7,
+    pads: &std::collections::HashSet<&str>,
+    periods: &HashMap<String, u32>,
+    fclk: &HashMap<String, u32>,
+    untimed_domains: &std::collections::HashSet<String>,
+    pin_period: u32,
+    dom: &str,
+    net: &str,
+) -> Option<u32> {
     let mut drivers: HashMap<&str, Vec<&str>> = HashMap::new();
     for l in &packed.luts {
         drivers.insert(&l.output_net, l.input_nets.iter().flatten().map(String::as_str).collect());
@@ -747,7 +756,7 @@ fn changes_at(packed: &crate::pack::Packed7, pads: &std::collections::HashSet<&s
         } else if let Some(&p) = periods.get(n).or_else(|| fclk.get(n)) {
             Some(p)
         } else if let Some(&c) = flop_clk.get(n) {
-            if c == dom {
+            if c == dom || untimed_domains.contains(c) {
                 continue;
             }
             Some(*periods.get(c)?)
@@ -762,8 +771,60 @@ fn changes_at(packed: &crate::pack::Packed7, pads: &std::collections::HashSet<&s
     best
 }
 
+fn reaches_untimed(
+    packed: &crate::pack::Packed7,
+    untimed_fclk_nets: &std::collections::HashSet<String>,
+    untimed_domains: &std::collections::HashSet<String>,
+    dom: &str,
+    net: &str,
+) -> bool {
+    let mut drivers: HashMap<&str, Vec<&str>> = HashMap::new();
+    for l in &packed.luts {
+        drivers.insert(&l.output_net, l.input_nets.iter().flatten().map(String::as_str).collect());
+    }
+    for c in &packed.carries {
+        let ins: Vec<&str> = c.s_nets.iter().chain(&c.di_nets).flatten().map(String::as_str).chain([c.ci_net.as_str()]).collect();
+        for o in c.o_nets.iter().flatten().chain(&c.co_net) {
+            drivers.insert(o, ins.clone());
+        }
+    }
+    let flop_clk: HashMap<&str, &str> = packed.ffs.iter().map(|f| (f.q_net.as_str(), f.clk_net.as_str())).collect();
+    let (mut seen, mut stack) = (std::collections::HashSet::new(), vec![net]);
+    while let Some(n) = stack.pop() {
+        if !seen.insert(n) {
+            continue;
+        }
+        if untimed_fclk_nets.contains(n) || untimed_domains.contains(n) {
+            return true;
+        }
+        if let Some(&c) = flop_clk.get(n) {
+            if c == dom {
+                continue;
+            }
+            if untimed_domains.contains(c) {
+                return true;
+            }
+            continue;
+        }
+        stack.extend(drivers.get(n).into_iter().flatten());
+    }
+    false
+}
+
+#[cfg(test)]
 fn clock_periods(packed: &crate::pack::Packed7, pin_period: u32, fclk: &HashMap<String, u32>) -> Result<HashMap<String, u32>, String> {
+    clock_periods_with_untimed(packed, pin_period, fclk, &std::collections::HashSet::new()).map(|(p, _)| p)
+}
+
+fn clock_periods_with_untimed(
+    packed: &crate::pack::Packed7,
+    pin_period: u32,
+    fclk: &HashMap<String, u32>,
+    untimed_fclk_nets: &std::collections::HashSet<String>,
+) -> Result<(HashMap<String, u32>, std::collections::HashSet<String>), String> {
+    let fclk: HashMap<String, u32> = fclk.iter().filter(|(k, _)| !untimed_fclk_nets.contains(k.as_str())).map(|(k, v)| (k.clone(), *v)).collect();
     let mut periods: HashMap<String, u32> = HashMap::new();
+    let mut untimed_domains: std::collections::HashSet<String> = std::collections::HashSet::new();
     let doms: Vec<String> = crate::timing::clock_domains(packed)?.into_iter().map(str::to_string).collect();
     // Buffer input -> output, and which buffer inputs come from pads.
     let pads: std::collections::HashSet<&str> = packed
@@ -777,9 +838,17 @@ fn clock_periods(packed: &crate::pack::Packed7, pin_period: u32, fclk: &HashMap<
     let mut pending = doms.clone();
     for _ in 0..8 {
         pending.retain(|dom| {
+            if untimed_fclk_nets.contains(dom.as_str()) || untimed_domains.contains(dom.as_str()) {
+                untimed_domains.insert(dom.clone());
+                return false;
+            }
             let Some(b) = packed.bufgs.iter().find(|b| &b.out_net == dom) else { return true };
             if pads.contains(b.in_net.as_str()) {
                 periods.insert(dom.clone(), pin_period);
+                return false;
+            }
+            if untimed_fclk_nets.contains(&b.in_net) || untimed_domains.contains(&b.in_net) {
+                untimed_domains.insert(dom.clone());
                 return false;
             }
             if let Some(&p) = fclk.get(&b.in_net) {
@@ -790,6 +859,10 @@ fn clock_periods(packed: &crate::pack::Packed7, pin_period: u32, fclk: &HashMap<
             // or a clock already known.
             if let Some((c, i)) = packed.cmts.iter().find_map(|c| c.clkout_nets.iter().position(|n| n.as_deref() == Some(b.in_net.as_str())).map(|i| (c, i))) {
                 let Some(inp) = c.clkin1_net.as_deref() else { return true };
+                if untimed_fclk_nets.contains(inp) || untimed_domains.contains(inp) {
+                    untimed_domains.insert(dom.clone());
+                    return false;
+                }
                 let src = if pads.contains(inp) { pin_period } else if let Some(&p) = periods.get(inp) { p } else { return true };
                 let m = c.clkfbout_mult_f.round() as u64;
                 let o = if i == 0 { c.clkout0_divide_f.round() as u64 } else { c.clkout_divide[i] as u64 };
@@ -807,15 +880,23 @@ fn clock_periods(packed: &crate::pack::Packed7, pin_period: u32, fclk: &HashMap<
             // G190: a latch gate is decoded from flop outputs, through LUTs
             // and comparators; it changes when they do (`changes_at`).
             if !packed.ffs.iter().any(|f| f.q_net == b.in_net) {
-                return match changes_at(packed, &pads, &periods, fclk, pin_period, dom, &b.in_net) {
+                return match changes_at(packed, &pads, &periods, &fclk, &untimed_domains, pin_period, dom, &b.in_net) {
                     Some(p) => {
                         periods.insert(dom.clone(), p);
+                        false
+                    }
+                    None if reaches_untimed(packed, untimed_fclk_nets, &untimed_domains, dom, &b.in_net) => {
+                        untimed_domains.insert(dom.clone());
                         false
                     }
                     None => true,
                 };
             }
             let Some(f) = packed.ffs.iter().find(|f| f.q_net == b.in_net) else { return true };
+            if untimed_domains.contains(&f.clk_net) {
+                untimed_domains.insert(dom.clone());
+                return false;
+            }
             let Some(&src) = periods.get(&f.clk_net) else { return true };
             // A flop changes at most once per period of its own clock, so
             // the clock it makes has at least twice that period: exact for a
@@ -841,7 +922,7 @@ fn clock_periods(packed: &crate::pack::Packed7, pin_period: u32, fclk: &HashMap<
             pending.join(", ")
         ));
     }
-    Ok(periods)
+    Ok((periods, untimed_domains))
 }
 
 /// Clock domains (flop clock nets after packing) of each `-group` of every
@@ -1262,8 +1343,12 @@ pub fn run_with_io(
     let cmt_in = packed.cmts.iter().find(|c| c.clkin1_net.as_ref().is_some_and(|n| packed.iobs.iter().any(|i| &i.net == n)));
     let mut period = xdc_period_ps(&xdc).or(cmt_in.map(|c| (c.clkin1_period_ns * 1000.0).round() as u32)).unwrap_or(10_000);
     let (mut fclk, untimed) = crate::ps7::fclk_periods(&xdc, &packed.ps7s, 10_000)?;
+    let untimed_fclk_nets = crate::ps7::untimed_fclk_nets(&packed.ps7s, &untimed);
     for c in &untimed {
-        say!(log, "zedbit: warning: PS7 clock {c} has no create_clock: it is timed at 10 ns (Vivado leaves it untimed)");
+        say!(log, "zedbit: PS7 clock {c} has no create_clock: left untimed (as in Vivado)");
+    }
+    for net in &untimed_fclk_nets {
+        fclk.remove(net);
     }
     // Flops on both clock edges: a path from one edge to the other has half
     // a period. The analysis has one period for every path, so it is run
@@ -1277,24 +1362,30 @@ pub fn run_with_io(
         period /= 2;
         fclk.values_mut().for_each(|p| *p /= 2);
     }
-    let periods = clock_periods(&packed, period, &fclk)?;
+    let (periods, untimed_domains) = clock_periods_with_untimed(&packed, period, &fclk, &untimed_fclk_nets)?;
     let groups = async_groups(&xdc, &packed)?;
     let group_of = |c: &str| groups.iter().position(|g| g.iter().any(|d| d == c));
     if !groups.is_empty() {
         say!(log, "zedbit timing: asynchronous clock groups {groups:?}: flop-to-flop crossings between them allowed (timed against the capturing clock)");
     }
-    let mut ta = match crate::timing::analyze_clocks_async(&routed, &|c| periods.get(c).copied(), &|a, b| {
-        matches!((group_of(a), group_of(b)), (Some(x), Some(y)) if x != y)
-    }) {
+    let mut ta = match crate::timing::analyze_clocks_async_with_untimed(
+        &routed,
+        &|c| periods.get(c).copied(),
+        &|a, b| matches!((group_of(a), group_of(b)), (Some(x), Some(y)) if x != y),
+        &untimed_domains,
+    ) {
         // Vivado writes a bitstream whatever its timing says; Helion does
         // only when told to, and then says what it could not check (G198).
         Err(e) if ignore_timing && e.contains("paths between clock domains") => {
             say!(log, "zedbit: warning: {e}. --ignore-timing: the build goes on and PATHS BETWEEN CLOCK DOMAINS ARE NOT CHECKED");
-            crate::timing::analyze_clocks_unchecked(&routed, &|c| periods.get(c).copied())?
+            crate::timing::analyze_clocks_unchecked_with_untimed(&routed, &|c| periods.get(c).copied(), &untimed_domains)?
         }
         r => r?,
     };
-    if ta.endpoints == 0 {
+    for w in &ta.untimed_crossings {
+        say!(log, "zedbit: warning: {w}");
+    }
+    if ta.endpoints == 0 && !(ta.clocks.is_empty() && !untimed_domains.is_empty()) {
         // A purely combinational design (no flop, RAM or DSP input on any
         // clock) has no path to check: report the intended clock, not zero.
         ta.period_ps = period;
@@ -1303,14 +1394,18 @@ pub fn run_with_io(
     for (clk, wns) in &ta.clocks {
         say!(log, "zedbit timing: clock {clk}: period {:.3} ns, worst slack {:.3} ns", periods[clk] as f64 / 1000.0, *wns as f64 / 1000.0);
     }
-    say!(log, 
-        "zedbit timing: worst clock period {:.3} ns, worst slack {:.3} ns ({} of {} endpoints failing), est. fmax {:.0} MHz on that clock",
-        ta.period_ps as f64 / 1000.0,
-        ta.wns_ps as f64 / 1000.0,
-        ta.failing_endpoints,
-        ta.endpoints,
-        ta.fmax_mhz()
-    );
+    if ta.clocks.is_empty() && !untimed_domains.is_empty() {
+        say!(log, "zedbit timing: 0 timed endpoints (unconstrained PS7 FCLK clock(s) left untimed)");
+    } else {
+        say!(log, 
+            "zedbit timing: worst clock period {:.3} ns, worst slack {:.3} ns ({} of {} endpoints failing), est. fmax {:.0} MHz on that clock",
+            ta.period_ps as f64 / 1000.0,
+            ta.wns_ps as f64 / 1000.0,
+            ta.failing_endpoints,
+            ta.endpoints,
+            ta.fmax_mhz()
+        );
+    }
     say!(log, "zedbit timing: hold: worst slack {:.3} ns ({} of {} endpoints failing)", ta.hold.whs_ps as f64 / 1000.0, ta.hold.failing_endpoints, ta.hold.endpoints);
     if !ta.loops.is_empty() {
         say!(log, "zedbit timing: {} combinational loop(s) cut during timing analysis", ta.loops.len());
@@ -1786,5 +1881,71 @@ mod tests {
         // `-name gclk` is not `-name gclk2`.
         let e = async_groups(&format!("{FCLK}\ncreate_clock -period 3 -name gclk2 [get_ports gclk]\n{groups}\n"), &packed).unwrap_err();
         assert!(e.contains("clock `gclk` has no create_clock"), "{e}");
+    }
+
+    /// G205: unconstrained PS7 FCLK nets and clocks derived from them
+    /// (buffered, flop-divided, LUT-gated, MMCM) propagate as untimed
+    /// instead of getting an invented 10 ns period or failing `clock_periods`.
+    #[test]
+    fn clock_periods_with_untimed_propagates_fclk_and_derived_clocks() {
+        use crate::pack::{CmtKind, PackedBufg, PackedCmt, PackedFf, PackedLut, Packed7};
+        let bufg = |i: &str, o: &str| PackedBufg { name: format!("b_{o}"), in_net: i.into(), out_net: o.into(), ..Default::default() };
+        let ff = |name: &str, q: &str, clk: &str| PackedFf {
+            name: name.into(), d_net: "d".into(), q_net: q.into(), clk_net: clk.into(),
+            ce_net: None, sr_net: None, init: false, srval: false, sr_async: false,
+        };
+        let mut p = Packed7 {
+            ps7s: vec![crate::ps7::PackedPs7 {
+                name: "ps7".into(),
+                pins: vec![("FCLKCLK0".into(), "fclk_0".into(), true), ("FCLKCLK1".into(), "fclk_1".into(), true)],
+                ties: Vec::new(),
+            }],
+            bufgs: vec![
+                bufg("fclk_0", "fclk0_bufg"),
+                bufg("fclk_1", "fclk1_bufg"),
+                bufg("div_q", "div_bufg"),
+                bufg("lut_g", "gate_bufg"),
+                bufg("mmcm_o", "mmcm_bufg"),
+            ],
+            ffs: vec![
+                ff("f0", "div_q", "fclk0_bufg"),
+                ff("f1", "q1", "fclk1_bufg"),
+                ff("f2", "q2", "div_bufg"),
+                ff("f3", "q3", "gate_bufg"),
+                ff("f4", "q4", "mmcm_bufg"),
+            ],
+            luts: vec![PackedLut {
+                name: "g".into(),
+                init: 0x8888_8888_8888_8888,
+                input_nets: [Some("fclk0_bufg".into()), Some("en".into()), None, None, None, None],
+                output_net: "lut_g".into(),
+            }],
+            cmts: vec![PackedCmt {
+                name: "mmcm".into(),
+                kind: CmtKind::MmcmE2Adv,
+                clkin1_net: Some("fclk_0".into()),
+                clkin1_period_ns: 10.0,
+                divclk_divide: 1,
+                clkfbout_mult_f: 10.0,
+                clkout0_divide_f: 10.0,
+                clkout_nets: [Some("mmcm_o".into()), None, None, None, None, None, None],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let xdc = "create_clock -period 20.0 [get_pins ps7/FCLKCLK[1]]\n";
+        let (fclk, untimed) = crate::ps7::fclk_periods(xdc, &p.ps7s, 10_000).unwrap();
+        assert_eq!(untimed, vec!["ps7/FCLKCLK[0]"]);
+        let untimed_nets = crate::ps7::untimed_fclk_nets(&p.ps7s, &untimed);
+        let (periods, untimed_doms) = clock_periods_with_untimed(&p, 10_000, &fclk, &untimed_nets).unwrap();
+        assert_eq!(periods.get("fclk1_bufg").copied(), Some(20_000));
+        for d in ["fclk0_bufg", "div_bufg", "gate_bufg", "mmcm_bufg"] {
+            assert!(untimed_doms.contains(d), "expected {d} in untimed_doms: {untimed_doms:?}");
+            assert!(!periods.contains_key(d), "{d} must not get a constrained period: {periods:?}");
+        }
+        // Unbuffered direct FCLK domain is also untimed.
+        p.ffs.push(ff("f_direct", "qd", "fclk_0"));
+        let (_, untimed_doms2) = clock_periods_with_untimed(&p, 10_000, &fclk, &untimed_nets).unwrap();
+        assert!(untimed_doms2.contains("fclk_0"));
     }
 }

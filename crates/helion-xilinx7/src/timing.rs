@@ -720,6 +720,8 @@ pub struct Analysis {
     /// ([`comb_loops`]); as Vivado's check_timing -loops. The walk cuts the
     /// arc back into a loop, so paths around it are not timed.
     pub loops: Vec<Vec<String>>,
+    /// Crossings involving an unconstrained PS7 FCLK domain (G205), warned and left untimed.
+    pub untimed_crossings: Vec<String>,
 }
 
 /// Every combinational loop of the netlist, each as its nets (sorted): the
@@ -940,7 +942,20 @@ pub fn analyze_clocks_async(
     period_of: &dyn Fn(&str) -> Option<u32>,
     is_async: &dyn Fn(&str, &str) -> bool,
 ) -> Result<Analysis, String> {
-    analyze_impl(routed, period_of, is_async, true)
+    analyze_impl(routed, period_of, is_async, &HashSet::new(), true)
+}
+
+/// Like [`analyze_clocks_async`], skipping unconstrained PS7 FCLK clock
+/// domains in `untimed` for setup/hold period checking and treating
+/// crossings involving any domain in `untimed` as untimed warnings instead
+/// of errors (G205).
+pub fn analyze_clocks_async_with_untimed(
+    routed: &Routed7,
+    period_of: &dyn Fn(&str) -> Option<u32>,
+    is_async: &dyn Fn(&str, &str) -> bool,
+    untimed: &HashSet<String>,
+) -> Result<Analysis, String> {
+    analyze_impl(routed, period_of, is_async, untimed, true)
 }
 
 /// Like [`analyze_clocks`] with no refusal of paths between clock domains:
@@ -948,13 +963,24 @@ pub fn analyze_clocks_async(
 /// NOT a check of that path. Only for a build whose timing the user has
 /// waived (`--ignore-timing`), after telling them which paths these are.
 pub fn analyze_clocks_unchecked(routed: &Routed7, period_of: &dyn Fn(&str) -> Option<u32>) -> Result<Analysis, String> {
-    analyze_impl(routed, period_of, &|_, _| true, false)
+    analyze_impl(routed, period_of, &|_, _| true, &HashSet::new(), false)
+}
+
+/// Like [`analyze_clocks_unchecked`], skipping unconstrained PS7 FCLK clock
+/// domains in `untimed`.
+pub fn analyze_clocks_unchecked_with_untimed(
+    routed: &Routed7,
+    period_of: &dyn Fn(&str) -> Option<u32>,
+    untimed: &HashSet<String>,
+) -> Result<Analysis, String> {
+    analyze_impl(routed, period_of, &|_, _| true, untimed, false)
 }
 
 fn analyze_impl(
     routed: &Routed7,
     period_of: &dyn Fn(&str) -> Option<u32>,
     is_async: &dyn Fn(&str, &str) -> bool,
+    untimed: &HashSet<String>,
     refuse_crossings: bool,
 ) -> Result<Analysis, String> {
     let split;
@@ -971,17 +997,22 @@ fn analyze_impl(
     // an error, because no phase relation with it can be assumed.
     let from_cmt = crate::xdc_flow::cmt_clock_launches(&routed.placed.packed);
     let both_cmt = |a: &str, b: &str| from_cmt.iter().any(|c| c == a) && from_cmt.iter().any(|c| c == b);
-    if refuse_crossings {
-        check_no_crossings(&routed.placed.packed, &|launch: &str, capture: &str| is_async(launch, capture) || both_cmt(launch, capture))?;
-    }
+    let untimed_crossings = if refuse_crossings {
+        check_no_crossings_with_untimed(&routed.placed.packed, &|launch: &str, capture: &str| is_async(launch, capture) || both_cmt(launch, capture), untimed)?
+    } else {
+        Vec::new()
+    };
     let mut worst: Option<Analysis> = None;
     let (mut endpoints, mut failing) = (0usize, 0usize);
     let mut clocks = Vec::new();
     let mut endpoint_slacks = Vec::new();
     let mut hold = Hold::default();
     for dom in &domains {
+        if untimed.contains(*dom) {
+            continue;
+        }
         let period = period_of(dom).ok_or_else(|| format!("timing: no period known for clock `{dom}`"))?;
-        let a = analyze_domain(routed, dom, period)?;
+        let a = analyze_domain(routed, dom, period, untimed)?;
         endpoint_slacks.extend(a.endpoint_slacks.iter().cloned());
         hold.merge(a.hold.clone());
         endpoints += a.endpoints;
@@ -991,7 +1022,7 @@ fn analyze_impl(
             worst = Some(a);
         }
     }
-    let mut w = worst.unwrap_or(Analysis { period_ps: 0, wns_ps: 0, failing_endpoints: 0, endpoints: 0, worst_path: Vec::new(), clocks: Vec::new(), endpoint_slacks: Vec::new(), hold: Hold::default(), loops: Vec::new() });
+    let mut w = worst.unwrap_or(Analysis { period_ps: 0, wns_ps: 0, failing_endpoints: 0, endpoints: 0, worst_path: Vec::new(), clocks: Vec::new(), endpoint_slacks: Vec::new(), hold: Hold::default(), loops: Vec::new(), untimed_crossings: Vec::new() });
     w.loops = comb_loops(&routed.placed.packed);
     if domains.is_empty() {
         w.period_ps = period_of("").unwrap_or(0);
@@ -1002,6 +1033,7 @@ fn analyze_impl(
     w.clocks = clocks;
     w.endpoint_slacks = endpoint_slacks;
     w.hold = hold;
+    w.untimed_crossings = untimed_crossings;
     Ok(w)
 }
 
@@ -1056,7 +1088,16 @@ pub fn clock_domains(packed: &crate::pack::Packed7) -> Result<Vec<&str>, String>
 
 /// Every flop input's and clocked PS7 input's combinational fan-in reaches
 /// flops and clocked PS7 outputs of its own clock only.
+#[cfg(test)]
 fn check_no_crossings(packed: &crate::pack::Packed7, is_async: &dyn Fn(&str, &str) -> bool) -> Result<(), String> {
+    check_no_crossings_with_untimed(packed, is_async, &HashSet::new()).map(|_| ())
+}
+
+fn check_no_crossings_with_untimed(
+    packed: &crate::pack::Packed7,
+    is_async: &dyn Fn(&str, &str) -> bool,
+    untimed: &HashSet<String>,
+) -> Result<Vec<String>, String> {
     let lut_by_out: HashMap<&str, &crate::pack::PackedLut> = packed.luts.iter().map(|l| (l.output_net.as_str(), l)).collect();
     // Clock of each net a clock launches: flop outputs and clocked PS7 outputs.
     let mut ff_by_q: HashMap<&str, &str> = packed.ffs.iter().map(|f| (f.q_net.as_str(), f.clk_net.as_str())).collect();
@@ -1146,6 +1187,7 @@ fn check_no_crossings(packed: &crate::pack::Packed7, is_async: &dyn Fn(&str, &st
         memo.insert(net, out.clone());
         out
     }
+    let mut untimed_warnings = Vec::new();
     for (what, clk, ins, d_first) in &ends {
         for (k, i) in ins.iter().enumerate() {
             // A declared-asynchronous crossing straight from a launch into a flop's D.
@@ -1154,6 +1196,15 @@ fn check_no_crossings(packed: &crate::pack::Packed7, is_async: &dyn Fn(&str, &st
             }
             for c in launches(i, &mut memo, &lut_by_out, &ff_by_q, &carry_ins, 0) {
                 if c != *clk {
+                    if untimed.contains(c) || untimed.contains(*clk) {
+                        let msg = format!(
+                            "data path from clock `{c}` into {what} on clock `{clk}` involves an unconstrained PS7 FCLK clock; left untimed"
+                        );
+                        if !untimed_warnings.contains(&msg) {
+                            untimed_warnings.push(msg);
+                        }
+                        continue;
+                    }
                     return Err(format!(
                         "timing: data path from clock `{c}` into {what} on clock `{clk}`; paths between clock domains are not supported"
                     ));
@@ -1161,7 +1212,7 @@ fn check_no_crossings(packed: &crate::pack::Packed7, is_async: &dyn Fn(&str, &st
             }
         }
     }
-    Ok(())
+    Ok(untimed_warnings)
 }
 
 /// A clock net's pin-to-flop path delay (ps): [`CLOCK_BUFH_PS`] for a net a
@@ -1191,7 +1242,7 @@ fn clock_terms_ps(_domain: &str) -> u32 {
 }
 
 /// Paths launched by the flops of clock `domain`, timed against `period_ps`.
-fn analyze_domain(routed: &Routed7, domain: &str, period_ps: u32) -> Result<Analysis, String> {
+fn analyze_domain(routed: &Routed7, domain: &str, period_ps: u32, untimed: &HashSet<String>) -> Result<Analysis, String> {
     let placed = &routed.placed;
     let packed = &placed.packed;
     let site_of: HashMap<&str, &str> = placed
@@ -1341,12 +1392,14 @@ fn analyze_domain(routed: &Routed7, domain: &str, period_ps: u32) -> Result<Anal
         .collect();
     for d in &packed.dsps {
         let Some(pd) = placed.dsps.iter().find(|p| p.name == d.name) else { continue };
-        let on_this_clock = dsp_clk_by_name.get(d.name.as_str()).copied().flatten() == Some(domain);
+        let dsp_clk = dsp_clk_by_name.get(d.name.as_str()).copied().flatten();
+        let on_this_clock = dsp_clk == Some(domain);
+        let on_untimed = dsp_clk.is_some_and(|c| untimed.contains(c));
         let cko = dsp_cko_ps(d);
         for (pin, net, is_out) in &d.pins {
             if *is_out {
                 // P, PCOUT, CARRYOUT, ... all launch from CLK.
-                if pin.starts_with('P') || pin.starts_with("CARRYOUT") {
+                if !on_untimed && (pin.starts_with('P') || pin.starts_with("CARRYOUT")) {
                     dsp_out.insert(net.as_str(), (format!("{} (DSP48E1 output)", d.name), cko));
                 }
             } else if on_this_clock {
@@ -1363,7 +1416,9 @@ fn analyze_domain(routed: &Routed7, domain: &str, period_ps: u32) -> Result<Anal
         let Some(pp) = placed.ps7s.iter().find(|q| q.name == p.name) else { continue };
         let (launch, capture) = crate::ps7::timing_ends(p)?;
         for (net, clk, ps, pin) in launch {
-            dsp_out.insert(net, (format!("{}.{pin} (PS7 output, clock {clk})", p.name), ps));
+            if !untimed.contains(clk) {
+                dsp_out.insert(net, (format!("{}.{pin} (PS7 output, clock {clk})", p.name), ps));
+            }
         }
         for (net, _, ps, pin) in capture.into_iter().filter(|c| c.1 == domain) {
             dsp_in.push((net, pp.site.as_str(), pin.to_string(), ps, "PS7"));
@@ -1373,8 +1428,10 @@ fn analyze_domain(routed: &Routed7, domain: &str, period_ps: u32) -> Result<Anal
     // the address pins, is a read arc in `lr`); D and CE are setup ends.
     for r in &packed.srls {
         let Some(pr) = placed.srls.iter().find(|p| p.name == r.name) else { continue };
-        if let Some(q31) = &r.q31_net {
-            dsp_out.insert(q31.as_str(), (format!("{} (SRL Q31, clock {}, {})", r.name, r.clk_net, pr.site), crate::srl::CK_MC31_PS));
+        if !untimed.contains(&r.clk_net) {
+            if let Some(q31) = &r.q31_net {
+                dsp_out.insert(q31.as_str(), (format!("{} (SRL Q31, clock {}, {})", r.name, r.clk_net, pr.site), crate::srl::CK_MC31_PS));
+            }
         }
     }
     for (net, site, pin, setup, clk) in crate::srl::write_ends(placed) {
@@ -1414,7 +1471,7 @@ fn analyze_domain(routed: &Routed7, domain: &str, period_ps: u32) -> Result<Anal
             dsp_comb.insert(n, arc);
         }
     }
-    let (mut ends, hold) = endpoints_of(routed, domain, &bram_in, &bram_out, &dsp_in, &dsp_out, &lr, &dsp_comb, &site_of, &lut_by_out, &ff_by_q, &carry_by_net, &lut_letter, &route, &route_min, &drv_site, &xy_of)?;
+    let (mut ends, hold) = endpoints_of(routed, domain, &bram_in, &bram_out, &dsp_in, &dsp_out, &lr, &dsp_comb, &site_of, &lut_by_out, &ff_by_q, &carry_by_net, &lut_letter, &route, &route_min, &drv_site, &xy_of, untimed)?;
     // Clock path delay from this domain's clock pin to its flops, charged
     // once per path launch. The vendor models it as clock latency on both
     // sides and then assumes the two are equal, so a routed design's slack
@@ -1454,7 +1511,7 @@ fn analyze_domain(routed: &Routed7, domain: &str, period_ps: u32) -> Result<Anal
     if endpoints == 0 {
         wns = period_ps as i64;
     }
-    Ok(Analysis { period_ps, wns_ps: wns, failing_endpoints: failing, endpoints, worst_path, clocks: vec![(domain.to_string(), wns)], endpoint_slacks: slacks, hold, loops: Vec::new() })
+    Ok(Analysis { period_ps, wns_ps: wns, failing_endpoints: failing, endpoints, worst_path, clocks: vec![(domain.to_string(), wns)], endpoint_slacks: slacks, hold, loops: Vec::new(), untimed_crossings: Vec::new() })
 }
 
 /// The hold analysis of one domain: every input the clock ends at, walked
@@ -1570,6 +1627,7 @@ fn arrival<'a>(
     dom: &str,
     seen_from: &mut Vec<String>,
     drv_site: &HashMap<&'a str, &'a str>,
+    untimed: &HashSet<String>,
 ) -> Result<(u32, Vec<PathStep>), String> {
     if let Some(x) = memo.get(net) {
         return Ok(x.clone());
@@ -1587,18 +1645,22 @@ fn arrival<'a>(
         // P (or another clock-launched DSP or PS7 output) starts a path here.
         (*cko, vec![PathStep { what: what.clone(), arrival_ps: *cko, wire_ps: 0, xy: None }])
     } else if let Some(b) = bram_out.get(net) {
-        // A port on another clock is a crossing: the endpoint charges it.
-        if b.1 != dom {
-            seen_from.push(b.1.to_string());
+        if untimed.contains(b.1) {
+            (0, Vec::new())
+        } else {
+            // A port on another clock is a crossing: the endpoint charges it.
+            if b.1 != dom {
+                seen_from.push(b.1.to_string());
+            }
+            (BRAM_CKO_PS, vec![PathStep { what: format!("{} (block RAM DO)", b.0), arrival_ps: BRAM_CKO_PS, wire_ps: 0, xy: None }])
         }
-        (BRAM_CKO_PS, vec![PathStep { what: format!("{} (block RAM DO)", b.0), arrival_ps: BRAM_CKO_PS, wire_ps: 0, xy: None }])
     } else if let Some(d) = dsp_comb.get(net) {
         let mut best = match d.launch {
             Some(t) => (t, vec![PathStep { what: format!("{} (DSP48E1 output)", d.name), arrival_ps: t, wire_ps: 0, xy: None }]),
             None => (0, Vec::new()),
         };
         for &(inn, pin, ps) in &d.ins {
-            let (a, mut p) = arrival(inn, depth + 1, memo, visiting, lut_by_out, ff_by_q, carry_by_net, site_of, lut_letter, route, bram_out, dsp_out, xy_of, lr, dsp_comb, dom, seen_from, drv_site)?;
+            let (a, mut p) = arrival(inn, depth + 1, memo, visiting, lut_by_out, ff_by_q, carry_by_net, site_of, lut_letter, route, bram_out, dsp_out, xy_of, lr, dsp_comb, dom, seen_from, drv_site, untimed)?;
             let w = route(inn, d.site, pin, false);
             if !p.is_empty() && (a + w + ps > best.0 || best.1.is_empty()) {
                 p.push(PathStep { what: format!("{} ({} {pin} -> {})", d.name, d.kind, if d.kind == "DSP48E1" { "P" } else { "O" }), arrival_ps: a + w + ps, wire_ps: w, xy: None });
@@ -1608,12 +1670,16 @@ fn arrival<'a>(
         best
     } else if let Some(r) = lr.get(net) {
         // LUT RAM: launched by its clock, or read from its address pins.
-        let mut best = (r.cko_ps, vec![PathStep { what: format!("{} (LUT RAM, clock {}, {})", r.name, r.clk, r.site), arrival_ps: r.cko_ps, wire_ps: 0, xy: None }]);
+        let mut best = if untimed.contains(r.clk) {
+            (0, Vec::new())
+        } else {
+            (r.cko_ps, vec![PathStep { what: format!("{} (LUT RAM, clock {}, {})", r.name, r.clk, r.site), arrival_ps: r.cko_ps, wire_ps: 0, xy: None }])
+        };
         for (inn, pin) in &r.ins {
-            let (a, mut p) = arrival(inn, depth + 1, memo, visiting, lut_by_out, ff_by_q, carry_by_net, site_of, lut_letter, route, bram_out, dsp_out, xy_of, lr, dsp_comb, dom, seen_from, drv_site)?;
+            let (a, mut p) = arrival(inn, depth + 1, memo, visiting, lut_by_out, ff_by_q, carry_by_net, site_of, lut_letter, route, bram_out, dsp_out, xy_of, lr, dsp_comb, dom, seen_from, drv_site, untimed)?;
             let w = route(inn, r.site, pin, false);
             let t = a + w + r.read_ps;
-            if !p.is_empty() && t > best.0 {
+            if !p.is_empty() && (t > best.0 || best.1.is_empty()) {
                 p.push(PathStep { what: format!("{} (LUT RAM read)", r.name), arrival_ps: t, wire_ps: w, xy: None });
                 best = (t, p);
             }
@@ -1621,10 +1687,14 @@ fn arrival<'a>(
         best
     } else if ff_by_q.contains_key(net) {
         let f = ff_by_q[net];
-        if f.clk_net != dom {
-            seen_from.push(f.clk_net.clone());
+        if untimed.contains(&f.clk_net) {
+            (0, Vec::new())
+        } else {
+            if f.clk_net != dom {
+                seen_from.push(f.clk_net.clone());
+            }
+            (FF_CKQ_PS, vec![PathStep { what: format!("{} (flop Q, clock {}, {})", f.name, f.clk_net, site_of.get(f.name.as_str()).copied().unwrap_or("?")), arrival_ps: FF_CKQ_PS, wire_ps: 0, xy: xy_of.get(f.name.as_str()).copied() }])
         }
-        (FF_CKQ_PS, vec![PathStep { what: format!("{} (flop Q, clock {}, {})", f.name, f.clk_net, site_of.get(f.name.as_str()).copied().unwrap_or("?")), arrival_ps: FF_CKQ_PS, wire_ps: 0, xy: xy_of.get(f.name.as_str()).copied() }])
     } else if let Some(l) = lut_by_out.get(net) {
         let site = site_of.get(l.name.as_str()).copied().unwrap_or("");
         let letter = lut_letter.get(l.name.as_str()).copied().unwrap_or('A');
@@ -1632,7 +1702,7 @@ fn arrival<'a>(
         let mut wire = 0;
         for (k, inn) in l.input_nets.iter().enumerate() {
             let Some(inn) = inn else { continue };
-            let (a, p) = arrival(inn, depth + 1, memo, visiting, lut_by_out, ff_by_q, carry_by_net, site_of, lut_letter, route, bram_out, dsp_out, xy_of, lr, dsp_comb, dom, seen_from, drv_site)?;
+            let (a, p) = arrival(inn, depth + 1, memo, visiting, lut_by_out, ff_by_q, carry_by_net, site_of, lut_letter, route, bram_out, dsp_out, xy_of, lr, dsp_comb, dom, seen_from, drv_site, untimed)?;
             if p.is_empty() {
                 continue; // launched by a pad or constant: unconstrained
             }
@@ -1679,7 +1749,7 @@ fn arrival<'a>(
             if arc == 0 {
                 continue;
             }
-            let (a, p) = arrival(s, depth + 1, memo, visiting, lut_by_out, ff_by_q, carry_by_net, site_of, lut_letter, route, bram_out, dsp_out, xy_of, lr, dsp_comb, dom, seen_from, drv_site)?;
+            let (a, p) = arrival(s, depth + 1, memo, visiting, lut_by_out, ff_by_q, carry_by_net, site_of, lut_letter, route, bram_out, dsp_out, xy_of, lr, dsp_comb, dom, seen_from, drv_site, untimed)?;
             if p.is_empty() {
                 continue;
             }
@@ -1690,7 +1760,7 @@ fn arrival<'a>(
             }
         }
         if c.cyinit.is_none() && !c.ci_net.is_empty() {
-            let (a, p) = arrival(&c.ci_net, depth + 1, memo, visiting, lut_by_out, ff_by_q, carry_by_net, site_of, lut_letter, route, bram_out, dsp_out, xy_of, lr, dsp_comb, dom, seen_from, drv_site)?;
+            let (a, p) = arrival(&c.ci_net, depth + 1, memo, visiting, lut_by_out, ff_by_q, carry_by_net, site_of, lut_letter, route, bram_out, dsp_out, xy_of, lr, dsp_comb, dom, seen_from, drv_site, untimed)?;
             let cascade = carry_by_net.get(c.ci_net.as_str()).map(|(_, j)| j.is_none()).unwrap_or(false);
             // Not a cascade: the chain's carry-in enters on AX through CYINIT.
             let (w, arc) = if cascade { (0, CARRY_CI_PS[out]) } else { (route(&c.ci_net, site, "AX", false), CARRY_CYINIT_PS[out]) };
@@ -1741,6 +1811,7 @@ fn endpoints_of<'a>(
     route_min: &dyn Fn(&str, &str, &str, bool) -> u32,
     drv_site: &HashMap<&'a str, &'a str>,
     xy_of: &HashMap<&'a str, (i32, i32)>,
+    untimed: &HashSet<String>,
 ) -> Result<(Vec<(String, String, EndpointProduct, u32)>, Hold), String> {
     let placed = &routed.placed;
     let packed = &placed.packed;
@@ -1783,7 +1854,7 @@ fn endpoints_of<'a>(
         let mut memo: HashMap<String, (u32, Vec<PathStep>)> = HashMap::new();
         let mut visiting: HashSet<String> = HashSet::new();
         let mut seen_from: Vec<String> = Vec::new();
-        let (a, p) = arrival(net, 0, &mut memo, &mut visiting, &lut_by_out, &ff_by_q, &carry_by_net, &site_of, &lut_letter, &route, bram_out, dsp_out, &xy_of, lr, dsp_comb, domain, &mut seen_from, drv_site)?;
+        let (a, p) = arrival(net, 0, &mut memo, &mut visiting, &lut_by_out, &ff_by_q, &carry_by_net, &site_of, &lut_letter, &route, bram_out, dsp_out, &xy_of, lr, dsp_comb, domain, &mut seen_from, drv_site, untimed)?;
         if p.is_empty() {
             continue; // launched by an input pad or a constant: unconstrained
         }
@@ -2645,5 +2716,69 @@ mod tests {
         into_ps7.placed.packed.ffs.push(ff("f", "d", "q"));
         let e = analyze_clocks(&into_ps7, &|_| Some(10_000)).unwrap_err();
         assert!(e.contains("from clock `clk_b` into PS7 input ps7.MAXIGP0RDATA0 on clock `clk_a`"), "{e}");
+    }
+
+    /// G205: unconstrained PS7 FCLK domains are skipped during setup/hold
+    /// period checking, crossings involving an unconstrained FCLK warn rather
+    /// than fail, and `analyze_clocks_async` (used by `fix_hold`) still
+    /// checks hold on FCLK domains.
+    #[test]
+    fn unconstrained_ps7_fclk_and_mixed_crossings_are_untimed() {
+        let ff = |name: &str, d: &str, q: &str, clk: &str| crate::pack::PackedFf {
+            name: name.into(), d_net: d.into(), q_net: q.into(), clk_net: clk.into(),
+            ce_net: None, sr_net: None, init: false, srval: false, sr_async: false,
+        };
+        let pff = |name: &str, site: &str| crate::place::PlacedFf {
+            name: name.into(), tile: "CLBLL_L_X0Y0".into(), site: site.into(), bel: "AFF".into(),
+        };
+        let mut routed = Routed7::default();
+        routed.placed.packed.ffs = vec![
+            ff("f_launch", "pa", "qf0", "fclk_bufg"),
+            ff("f_slow", "l1", "qf1", "fclk_bufg"),
+            ff("f_cross", "qf0", "qc0", "sys_clk"),
+            ff("f_sys", "qc0", "qc1", "sys_clk"),
+        ];
+        routed.placed.ffs = vec![
+            pff("f_launch", "SLICE_X0Y0"),
+            pff("f_slow", "SLICE_X2Y0"),
+            pff("f_cross", "SLICE_X4Y0"),
+            pff("f_sys", "SLICE_X6Y0"),
+        ];
+        // A >10 ns combinational chain on the unconstrained FCLK domain.
+        routed.placed.packed.luts = vec![
+            crate::pack::PackedLut { name: "l0".into(), init: 2, input_nets: [Some("qf0".into()), None, None, None, None, None], output_net: "l0".into() },
+            crate::pack::PackedLut { name: "l1".into(), init: 2, input_nets: [Some("l0".into()), None, None, None, None, None], output_net: "l1".into() },
+        ];
+        routed.placed.luts = vec![
+            crate::place::PlacedLut { name: "l0".into(), init: 2, tile: "CLBLL_L_X0Y0".into(), site: "SLICE_X1Y0".into(), bel: "A6LUT".into() },
+            crate::place::PlacedLut { name: "l1".into(), init: 2, tile: "CLBLL_L_X0Y0".into(), site: "SLICE_X3Y0".into(), bel: "A6LUT".into() },
+        ];
+        routed.load_delays.insert(("qf0".into(), "SLICE_X1Y0".into(), "A1".into()), 8_000);
+        routed.load_delays.insert(("l0".into(), "SLICE_X3Y0".into(), "A1".into()), 8_000);
+        routed.load_delays.insert(("l1".into(), "SLICE_X2Y0".into(), "AX".into()), 8_000);
+        // Short hold path on fclk_bufg -> f_cross / f_sys, and short fclk -> fclk path:
+        routed.placed.packed.ffs.push(ff("f_hold", "qf0", "qfh", "fclk_bufg"));
+        routed.placed.ffs.push(pff("f_hold", "SLICE_X8Y0"));
+        routed.load_delays.insert(("qf0".into(), "SLICE_X8Y0".into(), "AX".into()), 100);
+        routed.load_delays.insert(("qc0".into(), "SLICE_X6Y0".into(), "AX".into()), 5_000);
+
+        let untimed = HashSet::from(["fclk_bufg".to_string()]);
+        let a = analyze_clocks_async_with_untimed(&routed, &|c| (c == "sys_clk").then_some(10_000), &|_, _| false, &untimed)
+            .expect("unconstrained FCLK + mixed crossing must not fail");
+        assert_eq!(a.clocks.len(), 1, "only constrained sys_clk is analyzed: {:?}", a.clocks);
+        assert_eq!(a.clocks[0].0, "sys_clk");
+        assert!(a.wns_ps >= 0, "constrained sys_clk path passes: {}", a.wns_ps);
+        assert!(a.untimed_crossings.iter().any(|w| w.contains("fclk_bufg") && w.contains("sys_clk")), "{:?}", a.untimed_crossings);
+
+        // With no untimed set (fix_hold path), analyze_clocks_async still checks hold on fclk_bufg!
+        let hold_check = analyze_clocks_async(&routed, &|_| Some(1_000_000), &|_, _| true).expect("fix_hold analyzes all domains");
+        assert!(hold_check.hold.short.iter().any(|(n, _, _, _)| n == "qf0"), "fix_hold still sees short FCLK hold path: {:?}", hold_check.hold.short);
+
+        // If sys_clk also crosses into a second constrained clock `other_clk`, that crossing is still refused.
+        let mut two_constrained = routed.clone();
+        two_constrained.placed.packed.ffs.push(ff("f_other", "qc1", "qo", "other_clk"));
+        two_constrained.placed.ffs.push(pff("f_other", "SLICE_X10Y0"));
+        let err = analyze_clocks_async_with_untimed(&two_constrained, &|_| Some(10_000), &|_, _| false, &untimed).unwrap_err();
+        assert!(err.contains("from clock `sys_clk` into flop f_other on clock `other_clk`"), "{err}");
     }
 }
