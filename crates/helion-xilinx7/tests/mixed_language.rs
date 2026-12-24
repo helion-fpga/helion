@@ -77,6 +77,40 @@ endmodule
     assert_eq!(flops(&d), 5 + 3 + 4 + 5);
 }
 
+/// A parameter the VHDL entity does not have is ignored with a warning, as
+/// in Vivado 2017.3 (Synth 8-3819 in its log of web corpus design 78:
+/// blk_mem_gen's simulation wrapper sets C_READ_LATENCY_A on a stub that
+/// lacks it).
+#[test]
+fn a_parameter_the_vhdl_entity_lacks_is_ignored() {
+    let top = "module top(input clk, output [4:0] a);
+  cnt #(.W(5), .C_READ_LATENCY_A(1)) u1 (.clk(clk), .q(a));
+endmodule
+";
+    let d = build("ig", &[("top.v", top), ("cnt.vhd", VHDL_CNT)], "top").expect("mixed design builds");
+    assert_eq!(flops(&d), 5);
+}
+
+/// Block-design wrappers name every port with its range
+/// (`m_axi_araddr(31 downto 0) => x(31 downto 0)`, web corpus designs 8,
+/// 12): one piece is the whole port. A port named in two pieces is refused
+/// by name.
+#[test]
+fn vhdl_formals_with_a_range_bind_the_whole_verilog_port() {
+    let top = |q: &str| format!("library ieee; use ieee.std_logic_1164.all;
+entity top is port (clk : in std_logic; q : out std_logic_vector(5 downto 0)); end;
+architecture a of top is
+  component cnt generic (W : integer := 6); port (clk : in std_logic; q : out std_logic_vector(5 downto 0)); end component;
+begin
+  u : component cnt port map (clk => clk, {q});
+end;
+");
+    let d = build("sl", &[("top.vhd", &top("q(5 downto 0) => q(5 downto 0)")), ("cnt.v", VERILOG_CNT)], "top").expect("mixed design builds");
+    assert_eq!(flops(&d), 6);
+    let e = build("sl2", &[("top.vhd", &top("q(5 downto 3) => q(5 downto 3), q(2 downto 0) => q(2 downto 0)")), ("cnt.v", VERILOG_CNT)], "top").unwrap_err();
+    assert!(e.contains("port `q` is associated in parts"), "{e}");
+}
+
 #[test]
 fn a_verilog_parameter_that_is_not_a_literal_is_named() {
     let top = "module top #(parameter N = 5) (input clk, output [4:0] a);
@@ -109,6 +143,29 @@ end;
     let d = build("srl", &[("top.vhd", top)], "top").expect("vendor cells pass through");
     let srl = d.cells.iter().filter(|c| matches!(c.kind, CellKind::BlackBox { module } if helion_ir::resolve(module) == "SRL16E")).count();
     assert_eq!(srl, 2);
+}
+
+/// Xilinx IP sets a cell's INIT by an attribute on the instance label
+/// (proc_sys_reset's power-on `POR_SRL_I`, web corpus designs 8-15, 52):
+/// it reaches the cell as its INIT, a hex string. Left out, the shift
+/// register starts at zero and the power-on reset never fires. Vivado
+/// 2017.3 gives this SRL16E INIT=16'hFFFF (probe job 27511).
+#[test]
+fn vhdl_init_attribute_on_a_cell_label_is_its_init() {
+    let top = "library ieee; use ieee.std_logic_1164.all;
+library unisim; use unisim.vcomponents.all;
+entity top is port (clk : in std_logic; q : out std_logic); end;
+architecture a of top is
+  attribute INIT : string;
+  attribute INIT of POR_SRL_I : label is \"FFFF\";
+begin
+  POR_SRL_I : SRL16E port map (Q => q, A0 => '1', A1 => '1', A2 => '1', A3 => '1', CE => '1', CLK => clk, D => '0');
+end;
+";
+    let d = build("init", &[("top.vhd", top)], "top").expect("cell with an INIT attribute builds");
+    let srl = d.cells.iter().find(|c| matches!(c.kind, CellKind::BlackBox { module } if helion_ir::resolve(module) == "SRL16E")).expect("one SRL16E");
+    let init = srl.attrs.get("INIT").map(|s| s.to_ascii_uppercase());
+    assert!(init.as_deref().is_some_and(|s| s.contains("FFFF")), "INIT = {init:?}");
 }
 
 /// A component with no entity and no cell of that name is named in the

@@ -464,6 +464,8 @@ pub struct Elab {
     pub shared: std::collections::HashSet<u32>,
     /// Values for the top entity's generics, by name (G189).
     pub top_generics: Vec<(String, TopGeneric)>,
+    /// `attribute A of l : label is v;`: (scope prefix + label, A, v).
+    pub label_attrs: Vec<(String, String, Expr)>,
 }
 
 /// A generic value given from outside VHDL: a Verilog instance's parameter.
@@ -671,6 +673,7 @@ impl Elab {
             mem_ports: Vec::new(),
             shared: Default::default(),
             top_generics: Vec::new(),
+            label_attrs: Vec::new(),
         };
         e.std_env();
         e
@@ -1431,6 +1434,11 @@ impl Elab {
                     (s, _) => s,
                 };
                 self.declare(name, sym);
+            }
+            Decl::LabelAttr { attr, labels, value, .. } => {
+                for l in labels {
+                    self.label_attrs.push((format!("{}{l}", self.prefix), attr.clone(), value.clone()));
+                }
             }
             Decl::Ignored { .. } => {}
             Decl::File { name, path, line } => {
@@ -2404,9 +2412,37 @@ impl Elab {
             let v = self.sv_generic_val(&a.actual, line)?;
             p.generics.push((g2, v));
         }
+        // `attribute INIT of u : label is "FFFF";` is the cell's INIT, a hex
+        // string (proc_sys_reset's power-on SRL16).
+        let full = format!("{}{label}", self.prefix);
+        for (l, attr, v) in self.label_attrs.clone() {
+            let Some(g) = pins.param(&attr).filter(|_| l.eq_ignore_ascii_case(&full) && attr.starts_with("init")) else { continue };
+            if p.generics.iter().any(|(k, _)| k.eq_ignore_ascii_case(&g)) {
+                continue;
+            }
+            let val = match &v {
+                Expr::Str(s) if !s.is_empty() && s.chars().all(|c| c.is_ascii_hexdigit()) => format!("{}'h{s}", s.len() * 4),
+                _ => self.sv_generic_val(&v, line)?,
+            };
+            p.generics.push((g, val));
+        }
+        // `p(31 downto 0) => x`: VHDL associates every element of a formal,
+        // so a port named in one piece is the whole port (block-design
+        // wrappers); one named in several pieces is refused by name.
+        let base = |n: &Option<Name>| match n {
+            Some(Name::Slice(b, _) | Name::Call(b, _)) => b.simple().map(str::to_string),
+            _ => None,
+        };
         for (k, a) in pmap.iter().enumerate() {
             let f = match (&a.formal, pins.listed) {
                 (Some(Name::Id(f, _)), _) => f.clone(),
+                (Some(_), _) if base(&a.formal).is_some() => {
+                    let b = base(&a.formal).unwrap();
+                    if pmap.iter().filter(|o| base(&o.formal).is_some_and(|o| o.eq_ignore_ascii_case(&b))).count() > 1 {
+                        return err(line, format!("instance `{label}` of `{module}`: port `{b}` is associated in parts, which Helion does not take yet (HELION_GAPS G189)"));
+                    }
+                    b
+                }
                 (None, true) if k < pins.ports.len() => pins.ports[k].0.clone(),
                 _ => return err(line, format!("instance `{label}` of `{module}`: ports must be associated by name")),
             };

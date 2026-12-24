@@ -260,7 +260,14 @@ fn mixed_sources(paths: &[&str], ips: &[crate::ip::Ip], top: Option<&str>, log: 
             let mut given = Vec::new();
             for (k, (name, val)) in site.params.iter().enumerate() {
                 let g = match name {
-                    Some(n) => gens.iter().find(|g| g.eq_ignore_ascii_case(n)).ok_or_else(|| format!("{file}: instance of VHDL entity `{ent}` sets parameter `{n}`, which it does not have"))?,
+                    // Vivado ignores it with a warning (Synth 8-3819; web corpus design 78).
+                    Some(n) => match gens.iter().find(|g| g.eq_ignore_ascii_case(n)) {
+                        Some(g) => g,
+                        None => {
+                            say!(log, "zedbit: warning: {file}: instance of VHDL entity `{ent}` sets parameter `{n}`, which it does not have; ignored");
+                            continue;
+                        }
+                    },
                     None => gens.get(k).ok_or_else(|| format!("{file}: instance of VHDL entity `{ent}` sets more parameters than it has"))?,
                 };
                 let v = verilog_literal(val).ok_or_else(|| format!("{file}: parameter `{g}` of VHDL entity `{ent}` is set to `{val}`; Helion takes only a literal here (HELION_GAPS G189)"))?;
