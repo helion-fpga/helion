@@ -779,14 +779,13 @@ pub fn set_stage(s: &mut AppState, stage: helion_targets::view::NetlistStage) {
 /// A different sheet is on show (another stage, a new run): go back to
 /// 100% and fit it again.
 pub(crate) fn refit(s: &mut AppState) {
-    s.schematic.zoom = 1.0;
     s.schematic.fit_pending = true;
     fit_on_open(s);
 }
 
 /// Zoom out to show the whole sheet once its canvas has a size, as Vivado
-/// opens a schematic. It keeps a zoom the user or a scene already chose,
-/// and never zooms in past 100%.
+/// opens a schematic. Keeps the existing zoom until a valid viewport arrives
+/// so unmeasured panes never flash at 100%, and never zooms in past 100%.
 fn fit_on_open(s: &mut AppState) {
     if !s.schematic.fit_pending || s.schematic.viewport[0] < 8.0 || s.schematic.viewport[1] < 8.0 {
         return;
@@ -795,12 +794,11 @@ fn fit_on_open(s: &mut AppState) {
         return;
     };
     s.schematic.fit_pending = false;
-    if (s.schematic.zoom - 1.0).abs() > f32::EPSILON {
-        return;
-    }
     let layout = SchemLayout::of(&live, &s.schematic);
     if let Some(z) = s.schematic.fit_zoom(layout.world_w, layout.world_h) {
         s.schematic.zoom = z.min(1.0);
+    } else {
+        s.schematic.zoom = 1.0;
     }
 }
 

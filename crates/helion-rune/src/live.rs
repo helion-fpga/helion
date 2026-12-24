@@ -611,14 +611,16 @@ struct BuiltFrom {
     cells: usize,
     nets: usize,
     placed: usize,
+    run_gen: u64,
 }
 
-fn built_from(d: &helion_ir::Design, placed: Option<&helion_place::Placed>) -> BuiltFrom {
+fn built_from(d: &helion_ir::Design, placed: Option<&helion_place::Placed>, run_gen: u64) -> BuiltFrom {
     BuiltFrom {
         design: std::ptr::from_ref(d) as usize,
         cells: d.cells.len(),
         nets: d.nets.len(),
         placed: placed.map_or(0, |p| std::ptr::from_ref(p) as usize),
+        run_gen,
     }
 }
 
@@ -714,7 +716,7 @@ fn cached<T>(
 /// Sorted live netlist of the session design, if any.
 pub fn live_netlist(s: &AppState) -> Option<std::rc::Rc<LiveNetlist>> {
     let d = live_design(s)?;
-    Some(cached(&NETLIST, built_from(d, None), || fingerprint(d, None), || LiveNetlist::from_design(d)))
+    Some(cached(&NETLIST, built_from(d, None, s.runs.generation), || fingerprint(d, None), || LiveNetlist::from_design(d)))
 }
 
 /// The netlist the Schematic view draws: the chosen stage of the last
@@ -723,8 +725,14 @@ pub fn schematic_netlist(s: &AppState) -> Option<std::rc::Rc<LiveNetlist>> {
     let Some(n) = s.schematic.stage.and_then(|st| s.runs.impl_view.as_ref()?.netlist(st)) else {
         return live_netlist(s);
     };
-    let key = BuiltFrom { design: std::ptr::from_ref(n) as usize, cells: n.cells.len(), nets: n.nets.len(), placed: n.stage as usize + 1 };
-    // The contract is replaced, never edited in place, so its address and sizes identify it.
+    let key = BuiltFrom {
+        design: std::ptr::from_ref(n) as usize,
+        cells: n.cells.len(),
+        nets: n.nets.len(),
+        placed: n.stage as usize + 1,
+        run_gen: s.runs.generation,
+    };
+    // The contract is replaced, never edited in place, so its address, sizes, and generation identify it.
     Some(cached(&STAGE_NETLIST, key, || 0, || LiveNetlist::from_netlist(n)))
 }
 
@@ -734,7 +742,7 @@ pub fn live_placed(s: &AppState) -> Option<std::rc::Rc<LivePlaced>> {
     let design = live_design(s)?;
     Some(cached(
         &PLACED,
-        built_from(design, Some(placed)),
+        built_from(design, Some(placed), s.runs.generation),
         || fingerprint(design, Some((placed, &live_geom(s)))),
         || LivePlaced::from_placed(placed, design, &live_geom(s)),
     ))
@@ -749,6 +757,29 @@ pub fn live_geom(s: &AppState) -> LiveDieGeom {
     }
     let (dev, _) = live_device(s);
     LiveDieGeom::from_device(&dev)
+}
+
+/// Active target part: the last run's part if non-empty, else the project part.
+pub fn active_part(s: &AppState) -> &str {
+    if !s.runs.live_part.is_empty() {
+        &s.runs.live_part
+    } else {
+        &s.project.part
+    }
+}
+
+/// Resolve an HL10 HAD device for the active part without silently falling back
+/// to `HL10T-C32-1` when the user selected a non-HL10 or unknown part.
+pub fn try_live_device(s: &AppState) -> Result<(helion_device::Device, String), String> {
+    let part = active_part(s);
+    if !part.is_empty() {
+        return helion_device::Device::load_part(part)
+            .map(|dev| (dev, part.to_string()))
+            .map_err(|e| format!("part '{part}' has no HL10 HAD model: {e}"));
+    }
+    let dev = helion_device::Device::load_part(FIXTURE_PART)
+        .expect("bundled HL10T-C32-1 HAD model must load");
+    Ok((dev, FIXTURE_PART.to_string()))
 }
 
 /// Real die geometry for the device canvas: the placed run's part, else the

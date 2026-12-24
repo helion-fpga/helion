@@ -185,6 +185,10 @@ pub fn known_ir_len(idcode: u32) -> Option<(u8, &'static str)> {
         0x0362_D093 => Some((6, "xc7a35t")),
         0x0362_C093 => Some((6, "xc7a50t")),
         0x0363_1093 => Some((6, "xc7a100t")),
+        0x0363_6093 => Some((6, "xc7a200t")),
+        0x0364_7093 => Some((6, "xc7k70t")),
+        0x0362_2093 | 0x0362_3093 => Some((6, "xc7s25")),
+        0x0372_2093 => Some((6, "xc7z010 (PL)")),
         0x0372_7093 => Some((6, "xc7z020 (PL)")),
         0x0BA0_0477 => Some((4, "ARM DAP")),
         0x0111_1043 => Some((8, "LFE5U-25F")),
@@ -651,6 +655,14 @@ impl<P: MpssePort> JtagEngine<P> {
             ));
         }
         Ok(stat)
+    }
+
+    /// Index of the Xilinx 7-series PL TAP on the scan chain (`ir_len == 6`
+    /// and Xilinx JTAG manufacturer ID `0x093` = `0x049 << 1 | 1`).
+    pub fn x7_pl_target_index(&self) -> Option<usize> {
+        self.chain.iter().position(|d| {
+            d.ir_len == 6 && d.idcode.is_some_and(|id| (id & 0x0FFF) == 0x093)
+        })
     }
 
     /// Put every device in BYPASS (IR all ones).

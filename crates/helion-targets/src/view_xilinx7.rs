@@ -771,6 +771,7 @@ pub fn fill_timing(view: &mut ImplView, analysis: &Analysis, dev: &Device) {
         worst_path,
         worst_hold_path,
         endpoints,
+        hold_endpoints: Vec::new(),
         fmax_mhz: fmax.is_finite().then_some(fmax),
     });
     view.set_provenance(

@@ -436,8 +436,10 @@ pub struct TimingSummary {
     pub worst_path: Option<TimingPath>,
     /// Worst hold path, when one exists.
     pub worst_hold_path: Option<TimingPath>,
-    /// Per-endpoint slack, for the slack heat map.
+    /// Per-endpoint setup slack, for the slack heat map.
     pub endpoints: Vec<EndpointSlack>,
+    /// Per-endpoint hold slack, when the engine reports per-endpoint hold.
+    pub hold_endpoints: Vec<EndpointSlack>,
     /// Achieved frequency, MHz, when the worst path is periodic.
     pub fmax_mhz: Option<f64>,
 }

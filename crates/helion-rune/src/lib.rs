@@ -1594,11 +1594,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     views::palette::push_cheatsheet(&mut layer, s, &t);
     views::chrome::push_about(&mut layer, s, &t);
     views::templates::push_templates(&mut layer, s, &t);
-    if layer.is_empty() {
-        shell
-    } else {
-        rune_kit::root(shell, layer)
-    }
+    rune_kit::root(shell, layer)
 }
 
 /// `AppSpec::poll` wiring: pump the synth/impl run channel and the sim

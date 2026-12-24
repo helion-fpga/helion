@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 helion-device = { workspace = true }
+helion-backend = { workspace = true }
 helion-bits = { workspace = true }
 helion-fabric = { workspace = true }
 helion-ir = { workspace = true }
@@ -13,3 +14,4 @@ helion-pack = { workspace = true }
 helion-place = { workspace = true }
 helion-route = { workspace = true }
 helion-hw = { workspace = true }
+helion-xilinx7 = { path = "../helion-xilinx7" }

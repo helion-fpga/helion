@@ -927,7 +927,12 @@ mod tests {
             }
         }
         assert!(v.usage.iter().filter_map(|u| u.overflow).any(|o| o.h_capacity + o.v_capacity == helion_device::tracks::TRACKS), "pad tiles drive one direction");
-        assert_eq!(v.missing.get("hold-endpoints").map(String::as_str), Some(helion_targets::view_hl10::HOLD_ONE_FIGURE));
+        assert!(!v.missing.contains_key("hold-endpoints"), "G115: HL10 reports per-endpoint hold slacks: {:?}", v.missing.get("hold-endpoints"));
+        let ts = v.timing.as_ref().expect("HL10 timing");
+        assert!(!ts.hold_endpoints.is_empty(), "HL10 hold_endpoints populated");
+        assert!(ts.worst_hold_path.is_some(), "HL10 worst_hold_path populated");
+        assert_eq!(ts.whs_ps, ts.hold_endpoints.iter().map(|e| e.slack_ps).min());
+        assert_eq!(ts.ths_ps, Some(ts.hold_endpoints.iter().map(|e| e.slack_ps.min(0)).sum()));
         assert!(v.missing["clock-regions"].contains("no clock regions") && v.missing["clock-capable"].contains("any HL10 input pad"));
         // No IOSTANDARD and no pin in the project: reported as Vivado would.
         assert!(v.drc.iter().any(|d| d.rule == "NSTD-1" && d.message.contains("LVCMOS18")), "{:?}", v.drc);

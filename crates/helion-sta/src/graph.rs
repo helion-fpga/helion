@@ -24,11 +24,19 @@ pub struct GraphTiming {
     /// Endpoints that miss `period_ps`, and the sum of their negative slack.
     pub failing: usize,
     pub tns_ps: i64,
-    /// The slowest path, start to end: (what, arrival in ps).
+    /// Worst hold slack (ps), total negative hold slack (ps), and failing count.
+    pub whs_ps: i64,
+    pub ths_ps: i64,
+    pub failing_hold: usize,
+    /// The slowest setup path, start to end: (what, arrival in ps).
     pub worst_path: Vec<(String, i64)>,
+    /// The fastest hold path, start to end: (what, early arrival in ps).
+    pub worst_hold_path: Vec<(String, i64)>,
     /// Every endpoint analysed: its cell, the arrival it must meet the
     /// period with (setup or pad delay included) and its site's tile.
     pub endpoint_arrivals: Vec<EndpointArrival>,
+    /// Every endpoint's shortest early arrival (ps) for per-endpoint hold.
+    pub endpoint_hold_arrivals: Vec<EndpointArrival>,
 }
 
 /// One analysed endpoint: a flop data input or an output pad.
@@ -74,8 +82,9 @@ pub fn analyze_with_pad(routed: &Routed, tm: &TimingModel, period_ps: i64, pad_p
     let site = |i: usize| placed.lutff_sites[i];
     let has_ff = |i: usize| !packed.lutffs[i].ff_cell.is_empty();
 
-    // Arrival at each cluster's LUT output, its LUT depth and its worst fan-in.
+    // Late (setup) and early (hold) arrival at each cluster's LUT output.
     let mut arr: Vec<Option<(i64, u32, Option<NetSrc>)>> = vec![None; n];
+    let mut early_arr: Vec<Option<(i64, Option<NetSrc>)>> = vec![None; n];
     let mut state = vec![0u8; n];
     // Arrival of a source as seen at its output, and its depth.
     fn src_arrival(src: NetSrc, arr: &[Option<(i64, u32, Option<NetSrc>)>], tm: &TimingModel) -> (i64, u32) {
@@ -83,6 +92,13 @@ pub fn analyze_with_pad(routed: &Routed, tm: &TimingModel, period_ps: i64, pad_p
             NetSrc::BleQ(_) => (tm.ff_ckq_ps, 0),
             NetSrc::Input(_) => (tm.iob_ps, 0),
             NetSrc::BleO(j) => arr.get(j as usize).copied().flatten().map(|a| (a.0, a.1)).unwrap_or((0, 0)),
+        }
+    }
+    fn early_src_arrival(src: NetSrc, early: &[Option<(i64, Option<NetSrc>)>], tm: &TimingModel) -> i64 {
+        match src {
+            NetSrc::BleQ(_) => tm.ff_ckq_ps,
+            NetSrc::Input(_) => tm.iob_ps,
+            NetSrc::BleO(j) => early.get(j as usize).copied().flatten().map(|a| a.0).unwrap_or(0),
         }
     }
     for root in 0..n {
@@ -112,8 +128,10 @@ pub fn analyze_with_pad(routed: &Routed, tm: &TimingModel, period_ps: i64, pad_p
             }
             let (sx, sy, sble) = (site(i).0.x, site(i).0.y, site(i).1);
             let mut best: (i64, u32, Option<NetSrc>) = (0, 0, None);
+            let mut earliest: (i64, Option<NetSrc>) = (0, None);
             for &(pin, src) in &pins[i] {
                 let (a, depth) = src_arrival(src, &arr, tm);
+                let ea = early_src_arrival(src, &early_arr, tm);
                 let mux = sble as u32 * 8 + pin as u32;
                 let hops = match wire_hops.get(&(sx, sy, mux)) {
                     Some(&h) => h as i64,
@@ -129,10 +147,15 @@ pub fn analyze_with_pad(routed: &Routed, tm: &TimingModel, period_ps: i64, pad_p
                 if best.2.is_none() || t > best.0 {
                     best = (t, depth, Some(src));
                 }
+                let et = ea + hops * tm.hop_ps;
+                if earliest.1.is_none() || et < earliest.0 {
+                    earliest = (et, Some(src));
+                }
             }
             // The model charges a LUT its input loading per connected pin.
             let load = pins[i].len() as i64 * tm.pin_ps;
             arr[i] = Some((best.0 + load + tm.lut_ps, best.1 + 1, best.2));
+            early_arr[i] = Some((earliest.0 + load + tm.lut_ps, earliest.1));
             state[i] = 2;
             stack.pop();
         }
@@ -141,6 +164,7 @@ pub fn analyze_with_pad(routed: &Routed, tm: &TimingModel, period_ps: i64, pad_p
     let mut out = GraphTiming::default();
     // (arrival incl. setup or pad, description of the endpoint, driving source)
     let mut worst: Option<(i64, String, NetSrc)> = None;
+    let mut worst_hold: Option<(i64, String, NetSrc)> = None;
     let mut note = |t: i64, what: String, src: NetSrc, out: &mut GraphTiming, worst: &mut Option<(i64, String, NetSrc)>| {
         out.endpoints += 1;
         if t > period_ps {
@@ -151,6 +175,16 @@ pub fn analyze_with_pad(routed: &Routed, tm: &TimingModel, period_ps: i64, pad_p
             *worst = Some((t, what, src));
         }
     };
+    let mut note_hold = |ea: i64, what: String, src: NetSrc, out: &mut GraphTiming, worst_hold: &mut Option<(i64, String, NetSrc)>| {
+        let slack = ea - tm.hold_req_ps;
+        if slack < 0 {
+            out.failing_hold += 1;
+            out.ths_ps += slack;
+        }
+        if worst_hold.as_ref().map(|w| ea < w.0).unwrap_or(true) {
+            *worst_hold = Some((ea, what, src));
+        }
+    };
     for i in 0..n {
         let Some((a, depth, _)) = arr[i] else { continue };
         out.levels = out.levels.max(depth);
@@ -159,14 +193,24 @@ pub fn analyze_with_pad(routed: &Routed, tm: &TimingModel, period_ps: i64, pad_p
             out.reg_ps = out.reg_ps.max(t);
             out.endpoint_arrivals.push(EndpointArrival { cell: packed.lutffs[i].ff_cell.clone(), arrival_ps: t, x: site(i).0.x, y: site(i).0.y });
             note(t, format!("{} (setup)", packed.lutffs[i].ff_cell), NetSrc::BleO(i as u32), &mut out, &mut worst);
+
+            let ea = early_arr[i].map(|x| x.0).unwrap_or(a);
+            out.endpoint_hold_arrivals.push(EndpointArrival { cell: packed.lutffs[i].ff_cell.clone(), arrival_ps: ea, x: site(i).0.x, y: site(i).0.y });
+            note_hold(ea, format!("{} (hold)", packed.lutffs[i].ff_cell), NetSrc::BleO(i as u32), &mut out, &mut worst_hold);
         }
     }
     for (ii, io) in packed.iobs.iter().enumerate() {
         let (Some(&src), Some(pad)) = (conn.iob_src.get(&io.cell), placed.iob_sites.get(ii)) else { continue };
-        let (a, _) = match src {
-            // A registered output leaves from the flop.
-            NetSrc::BleO(j) if (j as usize) < n && has_ff(j as usize) && packed.lutffs[j as usize].q_net == io.from_net => (tm.ff_ckq_ps, 0),
-            s => src_arrival(s, &arr, tm),
+        let is_reg_out = matches!(src, NetSrc::BleO(j) if (j as usize) < n && has_ff(j as usize) && packed.lutffs[j as usize].q_net == io.from_net);
+        let (a, _) = if is_reg_out {
+            (tm.ff_ckq_ps, 0)
+        } else {
+            src_arrival(src, &arr, tm)
+        };
+        let ea = if is_reg_out {
+            tm.ff_ckq_ps
+        } else {
+            early_src_arrival(src, &early_arr, tm)
         };
         let hops = match pad_hops.get(&(pad.x, pad.y)) {
             Some(&h) => h as i64,
@@ -179,9 +223,13 @@ pub fn analyze_with_pad(routed: &Routed, tm: &TimingModel, period_ps: i64, pad_p
         out.out_ps = out.out_ps.max(t);
         out.endpoint_arrivals.push(EndpointArrival { cell: io.cell.clone(), arrival_ps: t, x: pad.x, y: pad.y });
         note(t, format!("pad {}", io.cell), src, &mut out, &mut worst);
+
+        let et = ea + hops * tm.hop_ps;
+        out.endpoint_hold_arrivals.push(EndpointArrival { cell: io.cell.clone(), arrival_ps: et, x: pad.x, y: pad.y });
+        note_hold(et, format!("pad {} (hold)", io.cell), src, &mut out, &mut worst_hold);
     }
-    // Trace the slowest path back to its start.
-    if let Some((t, what, mut src)) = worst {
+    let trace_path = |end: Option<(i64, String, NetSrc)>, is_early: bool| -> Vec<(String, i64)> {
+        let Some((t, what, mut src)) = end else { return Vec::new() };
         let mut path = vec![(what, t)];
         for _ in 0..4096 {
             match src {
@@ -194,17 +242,27 @@ pub fn analyze_with_pad(routed: &Routed, tm: &TimingModel, period_ps: i64, pad_p
                     break;
                 }
                 NetSrc::BleO(j) => {
-                    let Some(Some((a, _, prev))) = arr.get(j as usize) else { break };
-                    path.push((packed.lutffs[j as usize].lut_cell.clone(), *a));
+                    let next = if is_early {
+                        early_arr.get(j as usize).copied().flatten()
+                    } else {
+                        arr.get(j as usize).copied().flatten().map(|(a, _, p)| (a, p))
+                    };
+                    let Some((a, prev)) = next else { break };
+                    path.push((packed.lutffs[j as usize].lut_cell.clone(), a));
                     match prev {
-                        Some(p) => src = *p,
+                        Some(p) => src = p,
                         None => break,
                     }
                 }
             }
         }
         path.reverse();
-        out.worst_path = path;
+        path
+    };
+    out.worst_path = trace_path(worst, false);
+    if let Some((ea, _, _)) = &worst_hold {
+        out.whs_ps = *ea - tm.hold_req_ps;
     }
+    out.worst_hold_path = trace_path(worst_hold, true);
     Some(out)
 }

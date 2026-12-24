@@ -1416,6 +1416,9 @@ pub fn emit_fasm(routed: &Routed7, device: &dyn EmitDevice) -> Result<Bitstream7
             match cfg.kind {
                 crate::pack::CfgPrimKind::Bscane2 => {
                     lines.push(format!("{}.BSCAN.JTAG_CHAIN_{}", cfg.tile, pc.jtag_chain));
+                    if pc.disable_jtag {
+                        lines.push(format!("{}.BSCAN.DISABLE_JTAG", cfg.tile));
+                    }
                 }
                 crate::pack::CfgPrimKind::Icape2 => {
                     if matches!(pc.icap_width.as_str(), "X8" | "X16") {

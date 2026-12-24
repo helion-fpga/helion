@@ -1458,6 +1458,7 @@ mod tests {
                 .iter()
                 .map(|e| helion_targets::view::EndpointSlack { endpoint: e.0.into(), slack_ps: e.1, clock: e.2.into(), site: None, x: Some(e.3), y: Some(e.4) })
                 .collect(),
+            hold_endpoints: vec![],
             fmax_mhz: None,
         }
     }
@@ -1712,6 +1713,7 @@ mod tests {
             }),
             worst_hold_path: None,
             endpoints: vec![],
+            hold_endpoints: vec![],
             fmax_mhz: Some(98.5),
         });
         let text = timing_summary(&v).render();

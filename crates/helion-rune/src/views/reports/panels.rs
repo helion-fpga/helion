@@ -716,6 +716,7 @@ pub(crate) fn x7_test_view() -> helion_targets::view::ImplView {
         worst_path: None,
         worst_hold_path: None,
         endpoints: vec![EndpointSlack { endpoint: "q0.D".into(), slack_ps: 6130, clock: "clk".into(), site: None, x: None, y: None }],
+        hold_endpoints: vec![],
         fmax_mhz: None,
     });
     helion_targets::view_drc::fill(&mut v);

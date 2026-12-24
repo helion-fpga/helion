@@ -527,20 +527,29 @@ pub fn sink_delays(routed: &RoutedIce, router: &Router) -> (HashMap<(String, hel
     let mut out = HashMap::new();
     let mut unknown = 0;
     for n in &routed.nets {
-        let mut parent: HashMap<helion_ice40::route::NodeId, (helion_ice40::route::NodeId, Delay)> = HashMap::new();
+        let mut parent: HashMap<helion_ice40::route::NodeId, (helion_ice40::route::NodeId, &str, &str, u8, u8)> = HashMap::new();
         for e in &n.edges {
             let (src, dst) = (router.rel_src(e.kind_idx, e.rel_idx), router.rel_dst(e.kind_idx, e.rel_idx));
             let (Some(s), Some(d)) = (router.lookup(e.tile_x, e.tile_y, src), router.lookup(e.tile_x, e.tile_y, dst)) else { continue };
-            let delay = data::mux_delay(src, dst).unwrap_or_else(|| {
+            if data::mux_delay_at(src, dst, None).is_none() {
                 unknown += 1;
-                (0, 0)
-            });
-            parent.insert(d, (s, delay));
+            }
+            parent.insert(d, (s, src, dst, e.tile_x, e.tile_y));
         }
         for &node in parent.keys() {
             let (mut at, mut d, mut steps) = (node, (0, 0), 0);
-            while let Some(&(up, x)) = parent.get(&at) {
+            let mut tap_xy: Option<(u8, u8)> = None;
+            while let Some(&(up, src, dst, tx, ty)) = parent.get(&at) {
+                let span_len = tap_xy.map(|(nx, ny)| {
+                    if dst.contains("_h_") || dst.contains("horz") {
+                        nx.abs_diff(tx)
+                    } else {
+                        ny.abs_diff(ty)
+                    }
+                });
+                let x = data::mux_delay_at(src, dst, span_len).unwrap_or((0, 0));
                 d = (d.0 + x.0, d.1 + x.1);
+                tap_xy = Some((tx, ty));
                 at = up;
                 steps += 1;
                 if steps > parent.len() {
