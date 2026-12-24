@@ -43,7 +43,7 @@ impl Cells {
                 Some(NetlistPin { name: pin, output, net: net.to_string(), range: None })
             })
             .collect();
-        self.cells.push(NetlistCell { name: name.to_string(), kind: kind.to_string(), pins, site: at.0.cloned(), bel: at.1.cloned() });
+        self.cells.push(NetlistCell { name: name.to_string(), kind: kind.to_string(), pins, site: at.0.cloned(), bel: at.1.cloned(), attrs: Default::default() });
     }
 }
 

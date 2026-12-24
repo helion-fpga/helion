@@ -122,12 +122,24 @@ pub struct PipInfo {
 
 /// Slow-corner maximum delay (ps) of a pip timing record.
 pub fn pip_delay_ps(t: &serde_json::Value) -> u16 {
-    t.get("delay")
-        .and_then(|d| d.as_array())
-        .and_then(|a| a.last())
-        .and_then(|x| x.as_str().and_then(|s| s.parse::<f64>().ok()).or_else(|| x.as_f64()))
-        .map(|ns| (ns * 1000.0).round().clamp(0.0, 65535.0) as u16)
-        .unwrap_or(0)
+    pip_corner_ps(t, 3).or_else(|| pip_corner_ps(t, 0)).unwrap_or(0)
+}
+
+/// Fast-corner minimum delay (ps) of a pip timing record (`delay[0]`).
+pub fn pip_fast_min_ps(t: &serde_json::Value) -> u16 {
+    pip_corner_ps(t, 0).unwrap_or(0)
+}
+
+/// Fast-corner maximum delay (ps) of a pip timing record (`delay[1]`).
+pub fn pip_fast_max_ps(t: &serde_json::Value) -> u16 {
+    pip_corner_ps(t, 1).unwrap_or(0)
+}
+
+fn pip_corner_ps(t: &serde_json::Value, idx: usize) -> Option<u16> {
+    let arr = t.get("delay")?.as_array()?;
+    let elem = arr.get(idx).or_else(|| arr.last())?;
+    let ns = elem.as_str().and_then(|s| s.parse::<f64>().ok()).or_else(|| elem.as_f64())?;
+    Some((ns * 1000.0).round().clamp(0.0, 65535.0) as u16)
 }
 
 /// Interpret the DB's loose `"1"`/`1`/`"0"`/`0` booleans.

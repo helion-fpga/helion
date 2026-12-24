@@ -1733,7 +1733,7 @@ mod tests {
         use helion_targets::view::{NetlistCell, SchematicNetlist};
         let mut v = sample();
         assert!(matches!(schematic_panel(&v).body, PanelBody::Missing(_)), "no netlist, no table");
-        let cell = |n: &str, k: &str, site: Option<&str>| NetlistCell { name: n.into(), kind: k.into(), pins: vec![], site: site.map(str::to_string), bel: None };
+        let cell = |n: &str, k: &str, site: Option<&str>| NetlistCell { name: n.into(), kind: k.into(), pins: vec![], site: site.map(str::to_string), bel: None, attrs: Default::default() };
         let net = |st, cells| SchematicNetlist { stage: st, top: "t".into(), ports: vec![], cells, nets: vec![], instances: vec![] };
         v.schematic = vec![
             net(NetlistStage::Synthesized, vec![cell("a", "LUT2", None), cell("q", "FDRE", None)]),

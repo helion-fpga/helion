@@ -55,7 +55,7 @@ pub fn fill_schematic(
     let names: HashSet<&str> = syn.cells.iter().map(|c| c.name.as_str()).collect();
     let mut added = 0usize;
     for p in view.cells.iter().filter(|p| !names.contains(p.cell.as_str())) {
-        imp.cells.push(NetlistCell { name: p.cell.clone(), kind: p.kind.clone(), pins: Vec::new(), site: Some(p.site.clone()), bel: p.bel.clone() });
+        imp.cells.push(NetlistCell { name: p.cell.clone(), kind: p.kind.clone(), pins: Vec::new(), site: Some(p.site.clone()), bel: p.bel.clone(), attrs: BTreeMap::new() });
         added += 1;
     }
     view.set_provenance(

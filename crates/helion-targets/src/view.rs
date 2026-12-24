@@ -740,6 +740,9 @@ pub struct NetlistCell {
     pub pins: Vec<NetlistPin>,
     pub site: Option<String>,
     pub bel: Option<String>,
+    /// Cell attributes / parameters carried from `helion_ir::Cell::attrs`
+    /// (`USE_DPORT`, `DOA_REG`, `DOB_REG`, `DREG`, `ADREG`, `READ_WIDTH_A`, ...).
+    pub attrs: BTreeMap<String, String>,
 }
 
 /// One net: its drivers and loads as `cell/pin`, or a bare top-level port
@@ -907,7 +910,7 @@ impl SchematicNetlist {
             .cells
             .iter()
             .zip(pins)
-            .map(|(c, pins)| NetlistCell { name: resolve(c.name).to_string(), kind: kind(c, &pins), pins, site: None, bel: None })
+            .map(|(c, pins)| NetlistCell { name: resolve(c.name).to_string(), kind: kind(c, &pins), pins, site: None, bel: None, attrs: c.attrs.map.clone() })
             .collect();
         SchematicNetlist {
             stage,

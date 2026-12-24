@@ -221,7 +221,15 @@ fn rows_for(d: &RefDesign, v: &Vivado, h: &ImplView) -> Vec<Row> {
         .filter_map(|(_, s)| num(s))
         .fold(f64::INFINITY, f64::min);
     let t = h.timing.as_ref();
-    push("WNS (ns)", ns("wns_all_ns"), t.map(|t| t.wns_ps as f64 / 1000.0).unwrap_or(f64::NAN), Tol::Abs(3.0));
+    let viv_wns = ns("wns_all_ns");
+    let period_ns = v
+        .summary
+        .iter()
+        .filter(|(k, _)| k.starts_with("clock.") && k.ends_with(".period_ns"))
+        .filter_map(|(_, p)| num(p))
+        .fold(0.0f64, f64::max);
+    let wns_floor = 0.05 * period_ns.max(period_ns - viv_wns).max(1.0);
+    push("WNS (ns)", viv_wns, t.map(|t| t.wns_ps as f64 / 1000.0).unwrap_or(f64::NAN), Tol::Rel(0.05, wns_floor));
     push("WHS (ns)", whs_viv, t.and_then(|t| t.whs_ps).map(|p| p as f64 / 1000.0).unwrap_or(f64::NAN), Tol::Abs(0.5));
     let c = h.clocks.as_ref();
     push("BUFGCTRL", v.bufg, c.map(|c| c.bufgs_used as f64).unwrap_or(f64::NAN), Tol::Exact);
@@ -277,7 +285,7 @@ fn helion_matches_vivado_reference_designs() {
         let v = match read_ref(&dir) {
             Ok(v) => v,
             Err(e) => {
-                eprintln!("golden_vivado: {}: no capture ({e}); skipped", d.name);
+                failed_builds.push(format!("{} capture missing: {e}", d.name));
                 continue;
             }
         };
@@ -310,11 +318,23 @@ fn helion_matches_vivado_reference_designs() {
         let f = top.join("GOLDEN_COMPARE.md");
         std::fs::write(&f, &table).unwrap_or_else(|e| panic!("{}: {e}", f.display()));
     }
-    assert!(failed_builds.is_empty(), "Helion failed to build: {failed_builds:?}");
+    assert!(failed_builds.is_empty(), "Helion failed to build or missing captures: {failed_builds:?}");
+    assert!(!rows.is_empty(), "golden_vivado: HELION_VIVADO_REF was set but produced zero comparison rows");
     let bad: Vec<String> = rows
         .iter()
         .filter(|r| !r.tol.ok(r.vivado, r.helion))
         .map(|r| format!("{} {}: Vivado {} Helion {} (tolerance {})", r.design, r.what, fmt(r.vivado), fmt(r.helion), r.tol.label()))
         .collect();
     assert!(bad.is_empty(), "outside tolerance:\n{}", bad.join("\n"));
+}
+
+#[test]
+fn wns_tolerance_scales_with_period_and_missing_ref_errors() {
+    // 5% of period/arrival floor on 10 ns clock -> +/-0.500 ns tolerance.
+    let tol = Tol::Rel(0.05, 0.500);
+    assert!(tol.ok(7.489, 7.100));
+    assert!(!tol.ok(7.489, 6.500));
+    // Missing Vivado capture directory returns Err rather than silent pass.
+    let missing = Path::new("/nonexistent_helion_vivado_capture_dir");
+    assert!(read_ref(missing).is_err());
 }

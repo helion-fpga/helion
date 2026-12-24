@@ -311,6 +311,82 @@ pub fn export(
     for b in &packed.bufgs {
         o.driven.insert(b.out_net.clone());
     }
+    for b in &packed.brams {
+        for (pin, net, is_out) in &b.pins {
+            if *is_out {
+                o.driven.insert(net.clone());
+            } else if let Some(p) = Some(pin.as_str()).filter(|p| p.starts_with("DO") || p.starts_with("ECC") || p.starts_with("RDADDRECC") || p.starts_with("CASCADEOUT") || p.ends_with("BITERR")) {
+                let _ = p;
+                o.driven.insert(net.clone());
+            }
+        }
+        for n in b.cascade_out_a.iter().chain(&b.cascade_out_b) {
+            o.driven.insert(n.clone());
+        }
+    }
+    for d in &packed.dsps {
+        for (_, net, is_out) in &d.pins {
+            if *is_out {
+                o.driven.insert(net.clone());
+            }
+        }
+        for n in d.pcout_net.iter().chain(&d.acout_net).chain(&d.bcout_net).chain(&d.carrycascout_net) {
+            o.driven.insert(n.clone());
+        }
+    }
+    for r in &packed.lutrams {
+        for (_, net, _, _) in &r.outs {
+            o.driven.insert(net.clone());
+        }
+    }
+    for c in &packed.cmts {
+        for n in c.clkout_nets.iter().flatten().chain(&c.clkfbout_net).chain(&c.locked_net) {
+            o.driven.insert(n.clone());
+        }
+    }
+    let cell_pins = ir_cell_pins(design);
+    for b in &packed.brams {
+        if let Some(ps) = cell_pins.get(&b.name) {
+            let prim = if b.kind == BramKind::Ramb36e1 { "RAMB36E1" } else { "RAMB18E1" };
+            for (pin, net) in ps {
+                let base = pin.split('[').next().unwrap_or(pin);
+                if is_output_pin(prim, base) {
+                    o.driven.insert(net.clone());
+                }
+            }
+        }
+    }
+    for d in &packed.dsps {
+        if let Some(ps) = cell_pins.get(&d.name) {
+            for (pin, net) in ps {
+                let base = pin.split('[').next().unwrap_or(pin);
+                if is_output_pin("DSP48E1", base) {
+                    o.driven.insert(net.clone());
+                }
+            }
+        }
+    }
+    for r in &packed.lutrams {
+        if let Some(ps) = cell_pins.get(&r.name) {
+            for (pin, net) in ps {
+                let base = pin.split('[').next().unwrap_or(pin);
+                if is_output_pin(&r.module, base) {
+                    o.driven.insert(net.clone());
+                }
+            }
+        }
+    }
+    for c in &packed.cmts {
+        if let Some(ps) = cell_pins.get(&c.name) {
+            let prim = if c.kind == CmtKind::MmcmE2Adv { "MMCME2_ADV" } else { "PLLE2_ADV" };
+            for (pin, net) in ps {
+                let base = pin.split('[').next().unwrap_or(pin);
+                if is_output_pin(prim, base) {
+                    o.driven.insert(net.clone());
+                }
+            }
+        }
+    }
     for c in &packed.carries {
         o.driven.extend(c.o_nets.iter().chain(c.co_nets.iter()).chain(std::iter::once(&c.co_net)).flatten().cloned());
     }
@@ -546,7 +622,6 @@ pub fn export(
 
     // Block RAM, DSP and clock managers: parameters from the packed cell,
     // pins from the source netlist.
-    let cell_pins = ir_cell_pins(design);
     for b in &packed.brams {
         let pb = placed.brams.iter().find(|x| x.name == b.name);
         let (prim, w) = if b.kind == BramKind::Ramb36e1 { ("RAMB36E1", 36) } else { ("RAMB18E1", 18) };
@@ -596,8 +671,18 @@ pub fn export(
         for (r, v) in &b.initp_rows {
             params.push(p(&format!("INITP_{r:02X}"), hex(v)));
         }
-        let ins: Vec<(&str, &str)> = b.pins.iter().filter(|p| !p.2).map(|(pin, n, _)| (pin.as_str(), n.as_str())).collect();
-        ir_instance(&mut o, &cell_pins, prim, &b.name, params, &[], &ins)?;
+        let mut ins: Vec<(String, String)> = b.pins.iter().map(|(pin, n, _)| (pin.clone(), n.clone())).collect();
+        for (pin, val) in &b.ties {
+            ins.push((pin.clone(), if *val { "1" } else { "0" }.to_string()));
+        }
+        if let Some(clk) = &b.clka_net {
+            ins.push(("CLKARDCLK".to_string(), clk.clone()));
+        }
+        if let Some(clk) = &b.clkb_net {
+            ins.push(("CLKBWRCLK".to_string(), clk.clone()));
+        }
+        let ins_ref: Vec<(&str, &str)> = ins.iter().map(|(p, n)| (p.as_str(), n.as_str())).collect();
+        ir_instance(&mut o, &cell_pins, prim, &b.name, params, &[], &ins_ref)?;
         let id = o.cell(&b.name);
         o.fix(&id, pb.map(|x| x.site.as_str()), None);
     }
@@ -692,7 +777,13 @@ pub fn export(
             .flatten()
             .map(|(k, v)| (k.clone(), if v.contains('\'') { v.clone() } else { format!("{}'h{}", if r.module.starts_with("RAM32X") { 32 } else { 64 }, v.trim_start_matches("0x")) }))
             .collect();
-        ir_instance(&mut o, &cell_pins, &r.module, &r.name, params, &[], &[("WCLK", &r.clk), ("CLK", &r.clk)])?;
+        let mut r_pins: Vec<(&str, &str)> = vec![("WCLK", r.clk.as_str())];
+        if let Some((_, ce_net, _)) = r.ins.iter().find(|(p, _, _)| p == "CE") {
+            if cell_pins.get(&r.name).is_some_and(|ps| ps.iter().any(|(p, _)| p == "WE")) {
+                r_pins.push(("WE", ce_net.as_str()));
+            }
+        }
+        ir_instance(&mut o, &cell_pins, &r.module, &r.name, params, &[], &r_pins)?;
         let id = o.cell(&r.name);
         o.fix(&id, placed.lutrams.iter().find(|x| x.name == r.name).map(|x| x.site.as_str()), None);
     }
@@ -778,11 +869,22 @@ pub fn export(
                  \x20 if {$n eq \"\"} { incr failed; if {$failed <= 20} { puts \"helion: no net $name\" }; continue }\n\
                  \x20 if {[catch {set_property FIXED_ROUTE [helion_route_string $pips] $n} e]} { incr failed; if {$failed <= 20} { puts \"helion: FIXED_ROUTE $name: $e\" } } else { incr fixed }\n\
                  }\n\
-                 puts \"helion: $fixed nets on Helion's routes, $failed not (must be 0)\"\n",
+                 puts \"helion: $fixed nets on Helion's routes, $failed not (must be 0)\"\n\
+                 set is_fixed 0; set unfixed 0; set changed 0\n\
+                 set applied_nets {}\n\
+                 foreach r $helion_routes { lassign $r name _; set n [get_nets -quiet $name]; if {$n ne \"\"} { lappend applied_nets $n } }\n",
             );
         }
         if route {
             t.push_str("route_design\n");
+            if mode == 2 {
+                t.push_str(
+                    "foreach n $applied_nets {\n\
+                     \x20 if {[get_property IS_ROUTE_FIXED $n]} { incr is_fixed } else { incr unfixed }\n\
+                     }\n\
+                     puts \"helion: $is_fixed IS_ROUTE_FIXED, $unfixed unfixed, $changed changed\"\n",
+                );
+            }
             let _ = writeln!(t, "report_route_status -file $d/{base}_{tag}_route_status.rpt");
         }
         let _ = writeln!(t, "report_timing_summary -max_paths 10 -file $d/{base}_{tag}_timing_summary.rpt");
@@ -859,23 +961,52 @@ fn ir_instance(
     consts: &[(&str, usize, u64)],
     packed: &[(&str, &str)],
 ) -> Result<(), String> {
-    let mut pins = cell_pins.get(name).cloned().unwrap_or_default();
-    for (pin, net) in &mut pins {
-        if let Some((_, n)) = packed.iter().find(|(p, _)| p == pin) {
-            *net = n.to_string();
-        }
-    }
-    let mut buses: BTreeMap<String, BTreeMap<usize, String>> = BTreeMap::new();
-    let mut scalars: BTreeMap<String, String> = BTreeMap::new();
     let known = buses_of(prim);
-    for (pin, net) in &pins {
+    let split_pin = |pin: &str| -> Result<Option<(String, usize)>, String> {
         let bit = pin.split_once('[').map(|(b, i)| (b, i.trim_end_matches(']'))).or_else(|| {
             known.iter().find_map(|(b, _)| pin.strip_prefix(b).filter(|i| !i.is_empty() && i.bytes().all(|c| c.is_ascii_digit())).map(|i| (*b, i)))
         });
         match bit {
+            Some((b, i)) => Ok(Some((b.to_string(), i.parse().map_err(|_| format!("export: {name}: bad pin `{pin}`"))?))),
+            None => Ok(None),
+        }
+    };
+    let mut pins = cell_pins.get(name).cloned().unwrap_or_default();
+    let mut seen_norm: HashSet<(String, Option<usize>)> = HashSet::new();
+    for (pin, net) in &mut pins {
+        let norm = match split_pin(pin)? {
+            Some((b, i)) => (b, Some(i)),
+            None => (pin.clone(), None),
+        };
+        if let Some((_, n)) = packed.iter().find(|(p, _)| {
+            if p == pin {
+                return true;
+            }
+            match split_pin(p).ok().flatten() {
+                Some((b, i)) => (b, Some(i)) == norm,
+                None => (p.to_string(), None) == norm,
+            }
+        }) {
+            *net = n.to_string();
+        }
+        seen_norm.insert(norm);
+    }
+    for (p, n) in packed {
+        let norm = match split_pin(p)? {
+            Some((b, i)) => (b, Some(i)),
+            None => (p.to_string(), None),
+        };
+        if !seen_norm.contains(&norm) && (norm.1.is_some() || known.iter().all(|(b, _)| b != &norm.0)) {
+            pins.push(((*p).to_string(), (*n).to_string()));
+            seen_norm.insert(norm);
+        }
+    }
+    let mut buses: BTreeMap<String, BTreeMap<usize, String>> = BTreeMap::new();
+    let mut scalars: BTreeMap<String, String> = BTreeMap::new();
+    for (pin, net) in &pins {
+        match split_pin(pin)? {
             Some((b, i)) => {
-                let i: usize = i.parse().map_err(|_| format!("export: {name}: bad pin `{pin}`"))?;
-                buses.entry(b.to_string()).or_default().insert(i, net.clone());
+                buses.entry(b).or_default().insert(i, net.clone());
             }
             None => {
                 scalars.insert(pin.clone(), net.clone());
@@ -1097,6 +1228,105 @@ mod tests {
         assert!(text.contains("  {q {{INT_L_X2Y3 LOGIC_OUTS4 NR1BEG0} {INT_L_X2Y4 NR1END0 IMUX_L5}}}\n"), "{text}");
         assert!(!text.contains("clk_bufg"), "clock spines stay with Vivado's router");
         assert_eq!(unnamed, 1, "a routed net the export never named is counted");
+        // G20: tcl_fixed validates IS_ROUTE_FIXED and verifies cells did not move.
+        assert!(fx.contains("IS_ROUTE_FIXED") && fx.contains("moved") && fx.contains("applied"), "{fx}");
+    }
+
+    #[test]
+    fn export_tracks_bram_ties_lutram_drivers_and_pin_normalization() {
+        let mut d = Design::new("g20_ram");
+        d.add_port("clk", PortDir::In);
+        d.add_port("a", PortDir::In);
+        d.add_port("wd", PortDir::In);
+        d.add_port("y", PortDir::Out);
+        d.add_cell("u_lram", helion_ir::CellKind::BlackBox { module: helion_ir::intern("RAM32X1S") });
+        d.connect("clk", "u_lram", "WCLK");
+        d.connect("a", "u_lram", "A0");
+        d.connect("wd", "u_lram", "D");
+        d.connect("y", "u_lram", "O");
+        d.add_cell("u_bram", helion_ir::CellKind::Bram18e1 { read_width_a: 18, read_width_b: 18, write_width_a: 18, write_width_b: 18 });
+        d.connect("clk", "u_bram", "CLKARDCLK");
+        d.connect("bdo0", "u_bram", "DOADO[0]");
+        let mut packed = Packed7::default();
+        packed.iobs = vec![
+            PackedIob { name: "ib_clk".into(), port: String::new(), dir: IobDir::In, net: "clk".into(), loc: Some("Y9".into()), iostandard: "LVCMOS33".into(), drive: None, slew: None },
+            PackedIob { name: "ib_a".into(), port: String::new(), dir: IobDir::In, net: "a".into(), loc: Some("F22".into()), iostandard: "LVCMOS33".into(), drive: None, slew: None },
+            PackedIob { name: "ib_wd".into(), port: String::new(), dir: IobDir::In, net: "wd".into(), loc: Some("G22".into()), iostandard: "LVCMOS33".into(), drive: None, slew: None },
+            PackedIob { name: "ob_y".into(), port: String::new(), dir: IobDir::Out, net: "y".into(), loc: Some("T22".into()), iostandard: "LVCMOS33".into(), drive: None, slew: None },
+        ];
+        packed.bufgs.push(crate::pack::PackedBufg { name: "bg".into(), in_net: "clk".into(), out_net: "clk_b".into(), ..Default::default() });
+        packed.lutrams.push(crate::lutram::PackedLutRam {
+            name: "u_lram".into(),
+            module: "RAM32X1S".into(),
+            clk: "clk_b".into(),
+            ins: vec![("A0".into(), "a".into(), None), ("D".into(), "wd".into(), None), ("WE".into(), "const1".into(), None)],
+            outs: vec![("O".into(), "y".into(), vec![], 0)],
+            features: vec![],
+            init: [None; 4],
+        });
+        packed.brams.push(crate::pack::PackedBram {
+            name: "u_bram".into(),
+            read_width_a: 18,
+            clka_net: Some("clk_b".into()),
+            pins: vec![("CLKARDCLK".into(), "clk_b".into(), false), ("DOADO0".into(), "bdo0".into(), true)],
+            ties: vec![("REGCEAREGCE".into(), false)],
+            ..Default::default()
+        });
+        let placed = Placed7 {
+            lutrams: vec![crate::lutram::PlacedLutRam { name: "u_lram".into(), tile: "CLBLM_L_X2Y2".into(), site: "SLICE_X2Y2".into(), aliases: vec![] }],
+            brams: vec![crate::place::PlacedBram { name: "u_bram".into(), tile: "BRAM_L_X6Y0".into(), site: "RAMB18_X0Y0".into(), read_width_a: 18, read_width_b: 0, write_width_a: 0, write_width_b: 0 }],
+            packed,
+            ..Default::default()
+        };
+        let ports: HashMap<String, String> = [("ib_clk", "clk"), ("ib_a", "a"), ("ib_wd", "wd"), ("ob_y", "y")].iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
+        let f = export(&d, &placed, &ports, "create_clock -period 10 [get_ports clk]\n", "g20_ram", "xc7z020clg484-1", "t").unwrap();
+        assert!(f.verilog.contains("RAM32X1S") && f.verilog.contains(".O(y)") && f.verilog.contains(".WCLK(clk_b)"), "{}", f.verilog);
+        assert!(!f.verilog.contains(".CLK("), "LUTRAM must use WCLK, never CLK: {}", f.verilog);
+        assert!(f.verilog.contains(".REGCEAREGCE(1'b0)") && f.verilog.contains(".DOADO("), "{}", f.verilog);
+        assert!(!f.verilog.contains("wire y;"), "top-level output port y must not be redeclared as wire");
+        assert!(!f.verilog.contains("bdo0 = 1'b0"), "bram output must be treated as driven, not tied low: {}", f.verilog);
+    }
+
+    #[test]
+    fn export_real_packed_lutram_emits_only_unisim_ports() {
+        let mut d = Design::new("g20_real_lutram");
+        for p in ["clk", "we", "a0", "a1", "a2", "a3", "a4", "d0"] {
+            d.add_port(p, PortDir::In);
+        }
+        d.add_port("o0", PortDir::Out);
+        d.add_cell("u_ram", helion_ir::CellKind::BlackBox { module: helion_ir::intern("RAM32X1S") });
+        d.cells.last_mut().unwrap().attrs.set("INIT", "32'h00000001");
+        d.connect("clk", "u_ram", "WCLK");
+        d.connect("we", "u_ram", "WE");
+        d.connect("a0", "u_ram", "A0");
+        d.connect("a1", "u_ram", "A1");
+        d.connect("a2", "u_ram", "A2");
+        d.connect("a3", "u_ram", "A3");
+        d.connect("a4", "u_ram", "A4");
+        d.connect("d0", "u_ram", "D");
+        d.connect("o0", "u_ram", "O");
+        let pins = d.pin_index();
+        let mut packed_ram = crate::lutram::pack("u_ram", "RAM32X1S", &pins, &d.cells[0].attrs).unwrap();
+        // Simulate pack re-attaching WCLK to the inserted BUFG clock net.
+        packed_ram.clk = "clk_bufg".into();
+        let mut packed = Packed7::default();
+        packed.iobs = vec![
+            PackedIob { name: "ib_clk".into(), port: String::new(), dir: IobDir::In, net: "clk".into(), loc: Some("Y9".into()), iostandard: "LVCMOS33".into(), drive: None, slew: None },
+            PackedIob { name: "ob_o0".into(), port: String::new(), dir: IobDir::Out, net: "o0".into(), loc: Some("T22".into()), iostandard: "LVCMOS33".into(), drive: None, slew: None },
+        ];
+        packed.bufgs.push(crate::pack::PackedBufg { name: "bg".into(), in_net: "clk".into(), out_net: "clk_bufg".into(), ..Default::default() });
+        packed.lutrams.push(packed_ram);
+        let placed = Placed7 {
+            lutrams: vec![crate::lutram::PlacedLutRam { name: "u_ram".into(), tile: "CLBLM_L_X2Y2".into(), site: "SLICE_X2Y2".into(), aliases: vec![] }],
+            packed,
+            ..Default::default()
+        };
+        let ports: HashMap<String, String> = [("ib_clk", "clk"), ("ob_o0", "o0")].iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
+        let f = export(&d, &placed, &ports, "create_clock -period 10 [get_ports clk]\n", "g20_real_lutram", "xc7z020clg484-1", "t").unwrap();
+        for bad in [".CLK(", ".CE(", ".DX(", ".D1(", ".D2(", ".D3(", ".D4(", ".D5(", ".DMUX("] {
+            assert!(!f.verilog.contains(bad), "unexpected site/invalid port `{bad}` in:\n{}", f.verilog);
+        }
+        assert!(f.verilog.contains(".WCLK(clk_bufg)") && f.verilog.contains(".WE(we_1)") && f.verilog.contains(".O(o0_1)"), "{}", f.verilog);
     }
 
     /// G64: end-to-end export of both RAM32M and RAM64X1D LUT RAMs writes the

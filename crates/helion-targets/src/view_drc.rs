@@ -153,7 +153,7 @@ const RULES: &[Rule] = &[
         methodology: true,
         severity: "Warning",
         title: "Timing of a block RAM might be sub-optimal",
-        method: "not computed",
+        method: "block RAM cells (RAMB18E1, RAMB36E1) in the synthesized netlist whose DOA_REG and DOB_REG attributes are both 0 (no output register merged into the block)",
         check: synth6,
     },
     Rule {
@@ -162,7 +162,7 @@ const RULES: &[Rule] = &[
         methodology: false,
         severity: "Advisory",
         title: "DSP48E1 unused D port control pins",
-        method: "not computed",
+        method: "DSP48E1 cells with USE_DPORT=FALSE whose DREG or ADREG attribute is 0",
         check: aval4,
     },
     Rule {
@@ -171,7 +171,7 @@ const RULES: &[Rule] = &[
         methodology: false,
         severity: "Error",
         title: "Primitive attribute and pin requirements (REQP-*)",
-        method: "not computed",
+        method: "DSP48E1, RAMB18E1/RAMB36E1, and flip-flop attribute ranges, register/cascade pairing, and required clock/data pin connections on the synthesized netlist",
         check: reqp,
     },
 ];
@@ -689,16 +689,227 @@ fn timing18(view: &ImplView) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
-fn synth6(_: &ImplView) -> Result<Vec<String>, String> {
-    Err("SYNTH-6 is Vivado synthesis's note on an RTL-inferred block RAM with no output register merged into it; Helion's mapper keeps no record of which block RAMs it inferred, and the contract's netlist carries no cell attributes (DOA_REG, DOB_REG)".into())
+fn attr_str<'a>(c: &'a NetlistCell, key: &str) -> Option<&'a str> {
+    c.attrs.get(key).map(|v| v.trim().trim_matches('"'))
 }
 
-fn aval4(_: &ImplView) -> Result<Vec<String>, String> {
-    Err("AVAL-4 reads each DSP48E1's USE_DPORT, DREG and ADREG attributes; the contract's netlist carries no cell attributes".into())
+fn attr_int(c: &NetlistCell, key: &str) -> Option<i64> {
+    let raw = attr_str(c, key)?;
+    if let Ok(v) = raw.parse::<i64>() {
+        return Some(v);
+    }
+    if let Some(hex) = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
+        return i64::from_str_radix(hex, 16).ok();
+    }
+    None
 }
 
-fn reqp(_: &ImplView) -> Result<Vec<String>, String> {
-    Err("the REQP rules check each primitive's attribute values against its pin connections; the contract's netlist carries no cell attributes".into())
+fn has_connected_pin(c: &NetlistCell, candidates: &[&str]) -> bool {
+    c.pins.iter().any(|p| !p.net.is_empty() && candidates.iter().any(|k| p.name == *k))
+}
+
+fn is_bram_kind(kind: &str) -> bool {
+    matches!(kind, "RAMB18" | "RAMB18E1" | "RAMB36" | "RAMB36E1")
+}
+
+fn synth6(view: &ImplView) -> Result<Vec<String>, String> {
+    let syn = synthesized(view)?;
+    let mut out = Vec::new();
+    for c in &syn.cells {
+        if !is_bram_kind(&c.kind) {
+            continue;
+        }
+        let doa = attr_int(c, "DOA_REG").unwrap_or(0);
+        let dob = attr_int(c, "DOB_REG").unwrap_or(0);
+        if doa == 0 && dob == 0 {
+            out.push(format!(
+                "Timing for block RAM {} ({}) might be sub-optimal as no output register (DOA_REG/DOB_REG) is enabled",
+                c.name, c.kind
+            ));
+        }
+    }
+    Ok(out)
+}
+
+fn aval4(view: &ImplView) -> Result<Vec<String>, String> {
+    let syn = synthesized(view)?;
+    let mut out = Vec::new();
+    for c in &syn.cells {
+        if c.kind != "DSP48E1" {
+            continue;
+        }
+        let use_dport = attr_str(c, "USE_DPORT").unwrap_or("FALSE");
+        if use_dport.eq_ignore_ascii_case("FALSE") {
+            let dreg = attr_int(c, "DREG").unwrap_or(1);
+            let adreg = attr_int(c, "ADREG").unwrap_or(1);
+            if dreg == 0 || adreg == 0 {
+                out.push(format!(
+                    "{}: DSP48E1 is not using the D port (USE_DPORT = FALSE); set DREG and ADREG to 1 and tie CED, CEAD, and RSTD to logic 0",
+                    c.name
+                ));
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn reqp(view: &ImplView) -> Result<Vec<String>, String> {
+    let syn = synthesized(view)?;
+    let mut out = Vec::new();
+    for c in &syn.cells {
+        match c.kind.as_str() {
+            "FDRE" | "FDSE" | "FDCE" | "FDPE" | "HFF" => {
+                if !has_connected_pin(c, &["D"]) {
+                    out.push(format!("REQP-1: {} ({}) is missing required input pin D", c.name, c.kind));
+                }
+                if !has_connected_pin(c, &["C", "CLK"]) {
+                    out.push(format!("REQP-2: {} ({}) is missing required clock pin C/CLK", c.name, c.kind));
+                }
+            }
+            "DSP48E1" => {
+                let areg = attr_int(c, "AREG").unwrap_or(1);
+                let breg = attr_int(c, "BREG").unwrap_or(1);
+                let acascreg = attr_int(c, "ACASCREG").unwrap_or(areg);
+                let bcascreg = attr_int(c, "BCASCREG").unwrap_or(breg);
+                if !(0..=2).contains(&areg) {
+                    out.push(format!("REQP-12: {}: DSP48E1 AREG={areg} must be 0, 1, or 2", c.name));
+                }
+                if !(0..=2).contains(&breg) {
+                    out.push(format!("REQP-12: {}: DSP48E1 BREG={breg} must be 0, 1, or 2", c.name));
+                }
+                let ok_acasc = match areg {
+                    0 | 1 => acascreg == areg,
+                    2 => matches!(acascreg, 1 | 2),
+                    _ => true,
+                };
+                if !ok_acasc {
+                    out.push(format!("REQP-168: {}: DSP48E1 ACASCREG={acascreg} is invalid for AREG={areg}", c.name));
+                }
+                let ok_bcasc = match breg {
+                    0 | 1 => bcascreg == breg,
+                    2 => matches!(bcascreg, 1 | 2),
+                    _ => true,
+                };
+                if !ok_bcasc {
+                    out.push(format!("REQP-169: {}: DSP48E1 BCASCREG={bcascreg} is invalid for BREG={breg}", c.name));
+                }
+                let single_regs = [
+                    "ADREG", "CREG", "DREG", "MREG", "PREG", "INMODEREG", "OPMODEREG", "ALUMODEREG", "CARRYINREG",
+                    "CARRYINSELREG",
+                ];
+                let mut any_reg = areg > 0 || breg > 0;
+                for reg in single_regs {
+                    if let Some(v) = attr_int(c, reg) {
+                        if !(0..=1).contains(&v) {
+                            out.push(format!("REQP-12: {}: DSP48E1 {reg}={v} must be 0 or 1", c.name));
+                        }
+                        if v > 0 {
+                            any_reg = true;
+                        }
+                    }
+                }
+                let use_mult = attr_str(c, "USE_MULT").unwrap_or("MULTIPLY");
+                let mreg = attr_int(c, "MREG").unwrap_or(if use_mult.eq_ignore_ascii_case("NONE") { 0 } else { 1 });
+                if use_mult.eq_ignore_ascii_case("NONE") && mreg != 0 {
+                    out.push(format!("REQP-1839: {}: DSP48E1 USE_MULT=NONE requires MREG=0 (got {mreg})", c.name));
+                }
+                let use_dport = attr_str(c, "USE_DPORT").unwrap_or("FALSE");
+                if use_mult.eq_ignore_ascii_case("DYNAMIC") && !use_dport.eq_ignore_ascii_case("TRUE") {
+                    out.push(format!("REQP-171: {}: DSP48E1 USE_MULT=DYNAMIC requires USE_DPORT=TRUE", c.name));
+                }
+                if attr_str(c, "A_INPUT").is_some_and(|v| v.eq_ignore_ascii_case("CASCADE"))
+                    && !c.pins.iter().any(|p| !p.net.is_empty() && p.name.starts_with("ACIN"))
+                {
+                    out.push(format!("REQP-28: {}: DSP48E1 A_INPUT=CASCADE requires ACIN pins connected", c.name));
+                }
+                if attr_str(c, "B_INPUT").is_some_and(|v| v.eq_ignore_ascii_case("CASCADE"))
+                    && !c.pins.iter().any(|p| !p.net.is_empty() && p.name.starts_with("BCIN"))
+                {
+                    out.push(format!("REQP-29: {}: DSP48E1 B_INPUT=CASCADE requires BCIN pins connected", c.name));
+                }
+                if any_reg && !has_connected_pin(c, &["CLK"]) {
+                    out.push(format!("REQP-20: {}: DSP48E1 with pipeline registers enabled requires CLK connected", c.name));
+                }
+            }
+            "RAMB18E1" | "RAMB36E1" | "RAMB18" | "RAMB36" => {
+                let sdp = attr_str(c, "RAM_MODE").is_some_and(|m| m.eq_ignore_ascii_case("SDP"));
+                let is_18 = c.kind.starts_with("RAMB18");
+                for (wattr, allowed) in [
+                    (
+                        "READ_WIDTH_A",
+                        if !is_18 && sdp {
+                            [0i64, 1, 2, 4, 9, 18, 36, 72].as_slice()
+                        } else {
+                            [0i64, 1, 2, 4, 9, 18, 36].as_slice()
+                        },
+                    ),
+                    ("READ_WIDTH_B", if is_18 { &[0, 1, 2, 4, 9, 18] } else { &[0, 1, 2, 4, 9, 18, 36] }),
+                    ("WRITE_WIDTH_A", if is_18 { &[0, 1, 2, 4, 9, 18] } else { &[0, 1, 2, 4, 9, 18, 36] }),
+                    (
+                        "WRITE_WIDTH_B",
+                        if is_18 && !sdp {
+                            &[0, 1, 2, 4, 9, 18]
+                        } else if !is_18 && sdp {
+                            &[0, 1, 2, 4, 9, 18, 36, 72]
+                        } else {
+                            &[0, 1, 2, 4, 9, 18, 36]
+                        },
+                    ),
+                ] {
+                    if let Some(w) = attr_int(c, wattr) {
+                        if !allowed.contains(&w) {
+                            out.push(format!("REQP-1840: {}: {} {wattr}={w} is invalid", c.name, c.kind));
+                        }
+                    }
+                }
+                for reg in ["DOA_REG", "DOB_REG"] {
+                    if let Some(v) = attr_int(c, reg) {
+                        if !(0..=1).contains(&v) {
+                            out.push(format!("REQP-1841: {}: {} {reg}={v} must be 0 or 1", c.name, c.kind));
+                        }
+                    }
+                }
+                let port_a_pins = c.pins.iter().any(|p| {
+                    !p.net.is_empty()
+                        && (p.name.starts_with("ADDRARDADDR")
+                            || p.name.starts_with("ENARDEN")
+                            || p.name.starts_with("DIADI")
+                            || p.name.starts_with("DIPADIP")
+                            || p.name.starts_with("DOADO")
+                            || p.name.starts_with("DOPADOP")
+                            || p.name.starts_with("WEA"))
+                });
+                let port_b_pins = c.pins.iter().any(|p| {
+                    !p.net.is_empty()
+                        && (p.name.starts_with("ADDRBWRADDR")
+                            || p.name.starts_with("ENBWREN")
+                            || p.name.starts_with("DIBDI")
+                            || p.name.starts_with("DIPBDIP")
+                            || p.name.starts_with("DOBDO")
+                            || p.name.starts_with("DOPBDOP")
+                            || p.name.starts_with("WEBWE"))
+                });
+                let port_a_width = if sdp {
+                    attr_int(c, "READ_WIDTH_A").unwrap_or(0) > 0
+                } else {
+                    attr_int(c, "READ_WIDTH_A").unwrap_or(0) > 0 || attr_int(c, "WRITE_WIDTH_A").unwrap_or(0) > 0
+                };
+                if port_a_width && port_a_pins && !has_connected_pin(c, &["CLKARDCLK", "CLKA"]) {
+                    out.push(format!("REQP-10: {}: {} port A active without CLKARDCLK connected", c.name, c.kind));
+                }
+                let port_b_width = if sdp {
+                    attr_int(c, "WRITE_WIDTH_B").unwrap_or(0) > 0
+                } else {
+                    attr_int(c, "READ_WIDTH_B").unwrap_or(0) > 0 || attr_int(c, "WRITE_WIDTH_B").unwrap_or(0) > 0
+                };
+                if port_b_width && port_b_pins && !has_connected_pin(c, &["CLKBWRCLK", "CLKB"]) {
+                    out.push(format!("REQP-11: {}: {} port B active without CLKBWRCLK connected", c.name, c.kind));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -715,7 +926,7 @@ mod tests {
     fn cellp(name: &str, kind: &str, ins: &[(&str, &str)], outs: &[(&str, &str)]) -> NetlistCell {
         let mut pins: Vec<NetlistPin> = ins.iter().map(|(p, n)| NetlistPin { name: p.to_string(), output: false, net: n.to_string(), range: None }).collect();
         pins.extend(outs.iter().map(|(p, n)| NetlistPin { name: p.to_string(), output: true, net: n.to_string(), range: None }));
-        NetlistCell { name: name.into(), kind: kind.into(), pins, site: None, bel: None }
+        NetlistCell { name: name.into(), kind: kind.into(), pins, site: None, bel: None, attrs: BTreeMap::new() }
     }
 
     fn cell(name: &str, kind: &str, ins: &[&str], out: &str) -> NetlistCell {
@@ -790,14 +1001,11 @@ mod tests {
         assert_eq!(run(&mut v), vec![]);
         assert_eq!(v.drc_rules.len(), RULES.len());
         let skipped: Vec<&str> = v.drc_rules.iter().filter(|r| r.not_run.is_some()).map(|r| r.id).collect();
-        // Not computable from any contract today, and CFGBVS-1 on a Zynq part.
-        assert_eq!(skipped, vec!["CFGBVS-1", "SYNTH-6", "AVAL-4", "REQP"], "{:?}", v.drc_rules);
+        // Not computable from any contract today: CFGBVS-1 on a Zynq part.
+        assert_eq!(skipped, vec!["CFGBVS-1"], "{:?}", v.drc_rules);
         assert!(v.provenance["drc"].method.contains("LUTLP-1") && v.provenance["drc"].method.contains("TIMING-18"));
         let meth: Vec<&str> = v.drc_rules.iter().filter(|r| r.methodology).map(|r| r.id).collect();
         assert_eq!(meth, vec!["TIMING-17", "TIMING-18", "SYNTH-6"]);
-        // Each not-run rule names the data it lacks.
-        assert!(not_run(&v, "AVAL-4").unwrap().contains("USE_DPORT"));
-        assert!(not_run(&v, "SYNTH-6").unwrap().contains("DOA_REG"));
     }
 
     #[test]
@@ -1086,5 +1294,95 @@ mod tests {
         assert!(Constraints::matches(&p(&["sw?"]), "sw1"));
         assert!(!Constraints::matches(&p(&["led[1]"]), "led[3]"));
         assert!(!Constraints::matches(&p(&["le"]), "led"));
+    }
+
+    #[test]
+    fn synth6_aval4_and_reqp_use_cell_attributes_and_pins() {
+        let mut v = clean();
+        let s = syn(&mut v);
+        let mut bram_no_reg = cellp("m0", "RAMB18E1", &[("CLKARDCLK", "clk_g")], &[("DOADO", "q")]);
+        bram_no_reg.attrs.insert("READ_WIDTH_A".into(), "18".into());
+        bram_no_reg.attrs.insert("DOA_REG".into(), "0".into());
+        bram_no_reg.attrs.insert("DOB_REG".into(), "0".into());
+
+        let mut bram_reg = cellp("m1", "RAMB18E1", &[("CLKARDCLK", "clk_g")], &[("DOADO", "q")]);
+        bram_reg.attrs.insert("READ_WIDTH_A".into(), "18".into());
+        bram_reg.attrs.insert("DOA_REG".into(), "1".into());
+        bram_reg.attrs.insert("DOB_REG".into(), "0".into());
+
+        let mut dsp_bad = cellp("d0", "DSP48E1", &[], &[("P", "q")]);
+        dsp_bad.attrs.insert("USE_DPORT".into(), "FALSE".into());
+        dsp_bad.attrs.insert("DREG".into(), "0".into());
+        dsp_bad.attrs.insert("ADREG".into(), "0".into());
+        dsp_bad.attrs.insert("AREG".into(), "2".into());
+        dsp_bad.attrs.insert("ACASCREG".into(), "0".into());
+        dsp_bad.attrs.insert("USE_MULT".into(), "NONE".into());
+        dsp_bad.attrs.insert("MREG".into(), "1".into());
+
+        s.cells.extend([bram_no_reg, bram_reg, dsp_bad]);
+        let found = run(&mut v);
+        let rules: Vec<&str> = found.iter().map(|r| r.0.as_str()).collect();
+        assert!(rules.contains(&"SYNTH-6"), "{found:?}");
+        assert!(!found.iter().any(|r| r.0 == "SYNTH-6" && r.1.contains("m1")), "{found:?}");
+        assert!(rules.contains(&"AVAL-4"), "{found:?}");
+        assert!(found.iter().any(|r| r.0 == "REQP" && r.1.contains("REQP-168")), "{found:?}");
+        assert!(found.iter().any(|r| r.0 == "REQP" && r.1.contains("REQP-1839")), "{found:?}");
+        assert!(found.iter().any(|r| r.0 == "REQP" && r.1.contains("REQP-20")), "{found:?}");
+    }
+
+    #[test]
+    fn reqp_allows_72bit_sdp_ramb36_and_1port_bram_without_false_positives() {
+        let mut v = clean();
+        let s = syn(&mut v);
+
+        // 72-bit SDP RAMB36E1 (as lowered by helion-sv/src/v2/mem.rs)
+        let mut sdp72 = cellp(
+            "m_sdp72",
+            "RAMB36E1",
+            &[("CLKARDCLK", "clk_g"), ("CLKBWRCLK", "clk_g"), ("ENARDEN", "d"), ("ENBWREN", "d")],
+            &[("DOADO[0]", "q")],
+        );
+        sdp72.attrs.insert("RAM_MODE".into(), "SDP".into());
+        sdp72.attrs.insert("READ_WIDTH_A".into(), "72".into());
+        sdp72.attrs.insert("READ_WIDTH_B".into(), "0".into());
+        sdp72.attrs.insert("WRITE_WIDTH_A".into(), "0".into());
+        sdp72.attrs.insert("WRITE_WIDTH_B".into(), "72".into());
+        sdp72.attrs.insert("DOA_REG".into(), "1".into());
+        sdp72.attrs.insert("DOB_REG".into(), "0".into());
+
+        // 1-port TDP RAMB18E1 with READ_WIDTH_B/WRITE_WIDTH_B = 18 and port B completely unconnected
+        let mut one_port = cellp(
+            "m_1p",
+            "RAMB18E1",
+            &[("CLKARDCLK", "clk_g"), ("ENARDEN", "d"), ("ADDRARDADDR[0]", "d")],
+            &[("DOADO[0]", "q")],
+        );
+        one_port.attrs.insert("RAM_MODE".into(), "TDP".into());
+        one_port.attrs.insert("READ_WIDTH_A".into(), "18".into());
+        one_port.attrs.insert("READ_WIDTH_B".into(), "18".into());
+        one_port.attrs.insert("WRITE_WIDTH_A".into(), "18".into());
+        one_port.attrs.insert("WRITE_WIDTH_B".into(), "18".into());
+        one_port.attrs.insert("DOA_REG".into(), "1".into());
+        one_port.attrs.insert("DOB_REG".into(), "0".into());
+
+        // Active port B missing CLKBWRCLK must still flag REQP-11
+        let mut bad_b = cellp(
+            "m_bad_b",
+            "RAMB18E1",
+            &[("CLKARDCLK", "clk_g"), ("ENARDEN", "d"), ("ENBWREN", "d"), ("ADDRBWRADDR[0]", "d")],
+            &[("DOBDO[0]", "q")],
+        );
+        bad_b.attrs.insert("RAM_MODE".into(), "TDP".into());
+        bad_b.attrs.insert("READ_WIDTH_A".into(), "18".into());
+        bad_b.attrs.insert("READ_WIDTH_B".into(), "18".into());
+        bad_b.attrs.insert("DOA_REG".into(), "1".into());
+        bad_b.attrs.insert("DOB_REG".into(), "1".into());
+
+        s.cells.extend([sdp72, one_port, bad_b]);
+        let found = run(&mut v);
+        let reqps: Vec<&str> = found.iter().filter(|r| r.0 == "REQP").map(|r| r.1.as_str()).collect();
+        assert!(!reqps.iter().any(|m| m.contains("m_sdp72")), "unexpected REQP on 72-bit SDP RAMB36E1: {reqps:?}");
+        assert!(!reqps.iter().any(|m| m.contains("m_1p")), "unexpected REQP on 1-port BRAM: {reqps:?}");
+        assert!(reqps.iter().any(|m| m.contains("REQP-11") && m.contains("m_bad_b")), "expected REQP-11 on active unwired port B: {reqps:?}");
     }
 }

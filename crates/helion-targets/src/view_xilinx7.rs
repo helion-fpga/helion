@@ -560,10 +560,10 @@ pub fn fill_resources(view: &mut ImplView, routed: &Routed7, dev: &Device) {
 /// Each is fitted to the class row of Vivado's report on the reference
 /// design where that class dominates; see [`POWER_FIT`].
 pub mod power_coeffs {
-    /// Bounded by oled (322 LUTs, 132 units of activity, Vivado under 1 mW).
-    pub const LUT: f64 = 0.0076;
-    /// Carried from the per-class fit that included dsp_prims (8,097 flops).
-    pub const FF: f64 = 0.003;
+    /// Fitted to dsp_prims (41 mW for 3,273 active XOR LUTs) while keeping oled (<1 mW).
+    pub const LUT: f64 = 0.0189;
+    /// Fitted to dsp_prims (3 mW for 8,097 flops at propagated activity).
+    pub const FF: f64 = 0.0013;
     /// Bounded by blinky and oled (Vivado under 1 mW each).
     pub const CARRY4: f64 = 0.1;
     /// Per block RAM tile (a RAMB18 is half), at its clock: bram, 9 mW.
@@ -572,13 +572,13 @@ pub mod power_coeffs {
     pub const DSP: f64 = 0.9635;
     /// blinky, 6 mW for eight counter LEDs.
     pub const IO: f64 = 0.75;
-    /// Per routed fabric wire (non-pseudo PIP) of a data net: bram, 2 mW.
-    pub const WIRE: f64 = 0.00184;
+    /// Per routed fabric wire (non-pseudo PIP) of a data net: dsp_prims (91 mW) & bram (<=2 mW).
+    pub const WIRE: f64 = 0.002387;
     /// Clock tree: per global buffer, per flop, shift register, LUT RAM or
     /// DSP clock pin (oled 2 mW, dsp_prims 34 mW), and per block RAM clock
     /// pin (bram 14 mW).
     pub const BUFG: f64 = 1.778;
-    pub const CLOCK_LOAD: f64 = 0.004013;
+    pub const CLOCK_LOAD: f64 = 0.00389;
     pub const CLOCK_LOAD_BRAM: f64 = 0.0127;
     /// Device static: base, per block RAM tile, and the leakage rise per mW
     /// of dynamic power (junction heating).

@@ -11,6 +11,7 @@ sites), the same convention Project X-Ray's own tools use.
 """
 from __future__ import annotations
 
+import re
 from collections import defaultdict
 from dataclasses import dataclass, field
 
@@ -163,14 +164,24 @@ def decode(db: Db, frames_in: dict[int, list[int]]) -> DesignDecode:
                 continue
             active, rest = matchers[key].match(setbits)
             covered.update(_abs(bits, m, b) for m, b in setbits - rest)
-            if alias and alias["start_offset"] == 0:
-                # The SING tile's only site is the alias tile's Y1 half;
-                # report it under the SING tile's own (Y0) naming.
+            if alias and alias["start_offset"] in (0, 2):
+                # In LIOI3_SING / RIOI3_SING, the single site uses Y0 naming
+                # while alias Y1 (start_offset=0) or Y0 (start_offset=2) holds
+                # the matched features and tile wires.
                 fixed = []
                 for f in active:
                     site, _, restf = f.partition(".")
-                    if site.endswith("_Y1"):
-                        site = site[:-1] + "0"
+                    if alias["start_offset"] == 0:
+                        if site.endswith("_Y1"):
+                            site = site[:-1] + "0"
+                        elif re.match(r"^IOI_(ILOGIC|OLOGIC)1_", site):
+                            site = re.sub(r"^(IOI_(?:ILOGIC|OLOGIC))1_", r"\g<1>0_", site)
+                        elif re.match(r"^IOI_(OCLK|OCLKM)_1$", site):
+                            site = re.sub(r"_1$", "_0", site)
+                    if re.match(r"^IOI_IMUX\d+_1$", restf):
+                        restf = restf[:-1] + "0"
+                    elif re.match(r"^IOI_(LEAF_GCLK|RCLK_FORIO|IOCLK)\d+$", restf):
+                        restf = "IOI_SING_" + restf[len("IOI_"):]
                     fixed.append(f"{site}.{restf}" if restf else site)
                 active = fixed
             td.features.extend(active)

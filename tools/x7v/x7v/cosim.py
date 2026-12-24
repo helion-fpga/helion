@@ -392,6 +392,22 @@ def is_verilog(rtl: list[str]) -> bool:
     return rtl[0].endswith((".v", ".sv"))
 
 
+def is_unisim_rtl(rtl_files: list[str]) -> bool:
+    """True when the RTL includes Xilinx unisim models / glbl (G161)."""
+    for f in rtl_files:
+        base = os.path.basename(f)
+        if base in ("glbl.v", "glbl_cosim.v", "RAMB36E1.v", "RAMB18E1.v", "FIFO18E1.v", "FIFO36E1.v", "DSP48E1.v"):
+            return True
+        if base != "x7v_prims.v":
+            try:
+                head = open(f).read(8192)
+                if "module glbl" in head or "Xilinx" in head and "unisim" in head.lower():
+                    return True
+            except OSError:
+                pass
+    return False
+
+
 # ---- run -------------------------------------------------------------------------
 
 @dataclass
@@ -409,8 +425,13 @@ class CosimResult:
     axi_errors: list[str] = field(default_factory=list)   # its readback and protocol errors
 
     @property
+    def unknown_ratio_ok(self) -> bool:
+        total = self.compared + self.rtl_unknown
+        return total > 0 and self.rtl_unknown <= 0.05 * total
+
+    @property
     def ok(self) -> bool:
-        return not self.mismatches and not self.unmapped_outputs and self.compared > 0
+        return not self.mismatches and not self.unmapped_outputs and self.compared > 0 and self.unknown_ratio_ok
 
 
 # Registers the PS7's AXI masters must read back as written, {address: bit
@@ -449,13 +470,20 @@ def run(workdir: str, rtl_files: list[str], top: str, xdc: str, netlist_v: str,
     res.unmapped_outputs = [b for b in out_bits if pin_of.get(b) not in ports_out]
     if is_verilog(rtl_files):
         # Clocking primitives the RTL instantiates (MMCM/PLL/BUFG) and does
-        # not define: x7v's shims onto its own clock model (mmcm.py).
-        from . import mmcm
+        # not define: x7v's shims onto its own clock model (mmcm.py), plus DSP48E1 (dsp.py, G145).
+        from . import dsp, mmcm
         text = "\n".join(open(f).read() for f in rtl_files)
+        extra_rtl = []
         if any(re.search(rf"\b{p}\b", text) and not re.search(rf"\bmodule\s+{p}\b", text) for p in mmcm.PRIM_NAMES):
             prims = os.path.join(workdir, "x7v_prims.v")
             open(prims, "w").write(mmcm.RTL_PRIMS)
-            rtl_files = [prims, *rtl_files]
+            extra_rtl.append(prims)
+        if re.search(r"\bDSP48E1\b", text) and not re.search(r"\bmodule\s+DSP48E1\b", text) and not is_unisim_rtl(rtl_files):
+            dsp_shim = os.path.join(workdir, "x7v_dsp_prims.v")
+            open(dsp_shim, "w").write(dsp.VERILOG_MODEL + "\n" + dsp.RTL_SHIM)
+            extra_rtl.append(dsp_shim)
+        if extra_rtl:
+            rtl_files = [*extra_rtl, *rtl_files]
     if ps:
         stub = os.path.join(workdir, "x7v_ps7.v")
         open(stub, "w").write(ps7.stub(ps7_ports))
@@ -506,7 +534,8 @@ def run(workdir: str, rtl_files: list[str], top: str, xdc: str, netlist_v: str,
                             os.path.join(workdir, "tb_rtl.v"), *rtl_files], capture_output=True, text=True)
         logs.append(r.stdout + r.stderr)
         if r.returncode == 0:
-            r = subprocess.run(["vvp", "-n", *zero_init_vpi(workdir), os.path.join(workdir, "rtl.vvp")],
+            vpi = [] if is_unisim_rtl(rtl_files) else zero_init_vpi(workdir)
+            r = subprocess.run(["vvp", "-n", *vpi, os.path.join(workdir, "rtl.vvp")],
                                capture_output=True, text=True, cwd=workdir)
             logs.append(r.stdout[-2000:] + r.stderr[-2000:])
         if r.returncode != 0:

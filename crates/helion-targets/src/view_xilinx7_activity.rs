@@ -71,12 +71,149 @@ fn xor(a: Act, b: Act, cap: f64) -> Act {
     Act { p: a.p * (1.0 - b.p) + b.p * (1.0 - a.p), rate: (a.rate + b.rate).min(cap) }
 }
 
+/// Identify flop indices whose `q_net` can feed back (directly or through
+/// combinational cells and other flops) into their own `d_net`.
+fn feedback_flops(k: &Packed7) -> Vec<bool> {
+    fn intern<'a>(n: &'a str, id_of: &mut HashMap<&'a str, usize>, adj: &mut Vec<Vec<usize>>) -> usize {
+        if let Some(&id) = id_of.get(n) {
+            return id;
+        }
+        let id = adj.len();
+        id_of.insert(n, id);
+        adj.push(Vec::new());
+        id
+    }
+    fn add_edge<'a>(u: &'a str, v: &'a str, id_of: &mut HashMap<&'a str, usize>, adj: &mut Vec<Vec<usize>>) {
+        let a = intern(u, id_of, adj);
+        let b = intern(v, id_of, adj);
+        adj[a].push(b);
+    }
+    let mut id_of: HashMap<&str, usize> = HashMap::new();
+    let mut adj: Vec<Vec<usize>> = Vec::new();
+    for l in &k.luts {
+        for i in l.input_nets.iter().flatten() {
+            add_edge(i, &l.output_net, &mut id_of, &mut adj);
+        }
+    }
+    for c in &k.carries {
+        let outs: Vec<&str> = c
+            .o_nets
+            .iter()
+            .chain(&c.co_nets)
+            .flatten()
+            .chain(c.co_net.iter())
+            .map(String::as_str)
+            .collect();
+        for o in &outs {
+            if let Some(n) = &c.cyinit_net {
+                add_edge(n, o, &mut id_of, &mut adj);
+            }
+            add_edge(&c.ci_net, o, &mut id_of, &mut adj);
+            for i in c.s_nets.iter().chain(&c.di_nets).flatten() {
+                add_edge(i, o, &mut id_of, &mut adj);
+            }
+        }
+    }
+    for m in &k.muxfs {
+        for i in [&m.s_net, &m.i0_net, &m.i1_net] {
+            add_edge(i, &m.o_net, &mut id_of, &mut adj);
+        }
+    }
+    for r in &k.lutrams {
+        for o in &r.outs {
+            for i in &r.ins {
+                add_edge(&i.1, &o.1, &mut id_of, &mut adj);
+            }
+        }
+    }
+    for s in &k.srls {
+        add_edge(&s.d_net, &s.q_net, &mut id_of, &mut adj);
+    }
+    for b in &k.brams {
+        let outs: Vec<&str> = b.pins.iter().filter(|p| p.2).map(|p| p.1.as_str()).collect();
+        for p in b.pins.iter().filter(|p| !p.2 && (p.0.starts_with("ADDR") || p.0.starts_with("DI"))) {
+            for o in &outs {
+                add_edge(&p.1, o, &mut id_of, &mut adj);
+            }
+        }
+    }
+    for d in &k.dsps {
+        let outs: Vec<&str> = d.pins.iter().filter(|p| p.2).map(|p| p.1.as_str()).collect();
+        for p in d.pins.iter().filter(|p| !p.2) {
+            for o in &outs {
+                add_edge(&p.1, o, &mut id_of, &mut adj);
+            }
+        }
+    }
+    for f in &k.ffs {
+        add_edge(&f.d_net, &f.q_net, &mut id_of, &mut adj);
+    }
+
+    let n = adj.len();
+    let mut radj = vec![Vec::new(); n];
+    for (u, vs) in adj.iter().enumerate() {
+        for &v in vs {
+            radj[v].push(u);
+        }
+    }
+    let mut seen = vec![false; n];
+    let mut order = Vec::with_capacity(n);
+    for start in 0..n {
+        if seen[start] {
+            continue;
+        }
+        seen[start] = true;
+        let mut stack = vec![(start, 0usize)];
+        while let Some((u, idx)) = stack.last_mut() {
+            let u = *u;
+            if *idx < adj[u].len() {
+                let v = adj[u][*idx];
+                *idx += 1;
+                if !seen[v] {
+                    seen[v] = true;
+                    stack.push((v, 0));
+                }
+            } else {
+                order.push(u);
+                stack.pop();
+            }
+        }
+    }
+    let mut comp = vec![usize::MAX; n];
+    let mut cid = 0usize;
+    for &start in order.iter().rev() {
+        if comp[start] != usize::MAX {
+            continue;
+        }
+        comp[start] = cid;
+        let mut stack = vec![start];
+        while let Some(u) = stack.pop() {
+            for &v in &radj[u] {
+                if comp[v] == usize::MAX {
+                    comp[v] = cid;
+                    stack.push(v);
+                }
+            }
+        }
+        cid += 1;
+    }
+
+    k.ffs
+        .iter()
+        .map(|f| match (id_of.get(f.d_net.as_str()), id_of.get(f.q_net.as_str())) {
+            (Some(&d), Some(&q)) => d == q || comp[d] == comp[q],
+            _ => false,
+        })
+        .collect()
+}
+
 /// Activity of every net of a packed design. `clock_mhz` gives a clock
 /// net's frequency (0 when no timing clock reaches it); `alpha` is the
 /// default toggle rate (transitions per cycle) of data inputs and of a
 /// flop before the fixed point.
 pub fn propagate(k: &Packed7, clock_mhz: &dyn Fn(&str) -> f64, alpha: f64) -> HashMap<String, Act> {
     let clocks: Vec<f64> = k.ffs.iter().map(|f| clock_mhz(&f.clk_net)).collect();
+    let fb = feedback_flops(k);
     let f_max = clocks.iter().copied().fold(0.0, f64::max).max(k.brams.iter().filter_map(|b| b.clka_net.as_deref()).map(clock_mhz).fold(0.0, f64::max));
     let cap = f_max;
     let mut a: HashMap<String, Act> = HashMap::new();
@@ -132,12 +269,17 @@ pub fn propagate(k: &Packed7, clock_mhz: &dyn Fn(&str) -> f64, alpha: f64) -> Ha
             }
         }
         // Sequential cells.
-        for (f, &mhz) in k.ffs.iter().zip(&clocks) {
+        for ((f, &mhz), &in_fb) in k.ffs.iter().zip(&clocks).zip(&fb) {
             let d = get(&a, &f.d_net);
             let ce = f.ce_net.as_deref().map_or(ONE, |n| get(&a, n));
             let r = f.sr_net.as_deref().map_or(ZERO, |n| get(&a, n));
             let p = r.p * if f.srval { 1.0 } else { 0.0 } + (1.0 - r.p) * d.p;
-            a.insert(f.q_net.clone(), Act { p, rate: (ce.p * (1.0 - r.p) * d.rate).min(mhz) });
+            let raw = ce.p * (1.0 - r.p) * d.rate;
+            // Feedback loops (counters, FSMs, LFSRs) contract toward zero under
+            // repeated `(ce.p * (1 - r.p))^k` gating or reset mux attenuation; hold
+            // an active feedback flop's closed-loop floor at `ce.p * alpha * mhz`.
+            let rate = if in_fb { raw.max(ce.p * alpha * mhz) } else { raw }.min(mhz);
+            a.insert(f.q_net.clone(), Act { p, rate });
         }
         for s in &k.srls {
             let mhz = clock_mhz(&s.clk_net);
@@ -146,12 +288,39 @@ pub fn propagate(k: &Packed7, clock_mhz: &dyn Fn(&str) -> f64, alpha: f64) -> Ha
             a.insert(s.q_net.clone(), Act { p: d.p, rate: (ce.p * d.rate + 0.5 * addr).min(mhz) });
         }
         for b in &k.brams {
-            let mhz = b.clka_net.as_deref().or(b.clkb_net.as_deref()).map_or(0.0, clock_mhz);
+            let mhz_a = b.clka_net.as_deref().map_or(0.0, clock_mhz);
+            let mhz_b = b.clkb_net.as_deref().or(b.clka_net.as_deref()).map_or(0.0, clock_mhz);
             let tied = |pin: &str| b.ties.iter().find(|t| t.0 == pin).map(|t| if t.1 { ONE } else { ZERO });
-            let en = b.pins.iter().filter(|p| !p.2 && p.0.starts_with("EN")).map(|p| get(&a, &p.1).p).chain(["ENARDEN", "ENBWREN"].into_iter().filter_map(tied).map(|t| t.p)).fold(None, |m: Option<f64>, x| Some(m.map_or(x, |m| m.max(x)))).unwrap_or(1.0);
-            let addr: f64 = b.pins.iter().filter(|p| !p.2 && p.0.starts_with("ADDR")).map(|p| get(&a, &p.1).rate).sum();
+            let port_en = |pins: &[&str], prefix: &str| -> f64 {
+                b.pins
+                    .iter()
+                    .filter(|p| !p.2 && (p.0.starts_with(prefix) || pins.contains(&p.0.as_str())))
+                    .map(|p| get(&a, &p.1).p)
+                    .chain(pins.iter().filter_map(|pin| tied(pin)).map(|t| t.p))
+                    .fold(None, |m: Option<f64>, x| Some(m.map_or(x, |m| m.max(x))))
+                    .unwrap_or(1.0)
+            };
+            let en_a = port_en(&["ENARDEN"], "ENA");
+            let en_b = port_en(&["ENBWREN"], "ENB");
+            let addr_rate = |prefix: &str| -> (f64, usize) {
+                let mut sum = 0.0;
+                let mut cnt = 0usize;
+                for p in b.pins.iter().filter(|p| !p.2 && p.0.starts_with(prefix)) {
+                    sum += get(&a, &p.1).rate;
+                    cnt += 1;
+                }
+                (sum, cnt)
+            };
+            let (addr_a, na) = addr_rate("ADDRA");
+            let (addr_b, nb) = addr_rate("ADDRB");
+            let mean_a = if na > 0 { addr_a / na as f64 } else { 0.0 };
+            let mean_b = if nb > 0 { addr_b / nb as f64 } else { 0.0 };
+            let sdp = matches!(b.ram_mode, helion_xilinx7::pack::RamMode::Sdp);
+            let rate_a = 0.5 * en_a * mean_a.min(alpha * mhz_a);
+            let rate_b = if sdp { rate_a } else { 0.5 * en_b * mean_b.min(alpha * mhz_b) };
             for p in b.pins.iter().filter(|p| p.2) {
-                a.insert(p.1.clone(), Act { p: 0.5, rate: en * addr.min(0.5 * mhz) });
+                let port_b = p.0.starts_with("DOB") || p.0.starts_with("DOPB") || p.0 == "CASCADEOUTB";
+                a.insert(p.1.clone(), Act { p: 0.5, rate: if port_b { rate_b } else { rate_a } });
             }
         }
         for d in &k.dsps {
@@ -198,5 +367,30 @@ mod tests {
         assert_eq!((m.p, m.rate), (0.5, 20.0));
         assert_eq!(xor(HALF, HALF, 100.0).rate, 20.0);
         assert_eq!(xor(ONE, ZERO, 100.0).p, 1.0);
+    }
+
+    #[test]
+    fn feedback_flop_with_reset_does_not_collapse_to_zero() {
+        use helion_xilinx7::pack::{Packed7, PackedFf, PackedLut};
+        let mut p = Packed7::default();
+        p.luts.push(PackedLut {
+            name: "inv".into(),
+            init: 0b01,
+            input_nets: [Some("q".into()), None, None, None, None, None],
+            output_net: "d".into(),
+        });
+        p.ffs.push(PackedFf {
+            name: "ff".into(),
+            clk_net: "clk".into(),
+            d_net: "d".into(),
+            q_net: "q".into(),
+            ce_net: None,
+            sr_net: Some("rst".into()),
+            init: false,
+            srval: false,
+            sr_async: false,
+        });
+        let a = propagate(&p, &|c| if c == "clk" { 100.0 } else { 0.0 }, 0.125);
+        assert!((a["q"].rate - 12.5).abs() < 1e-6, "got {:?}", a["q"]);
     }
 }

@@ -106,6 +106,14 @@ pub trait RouteQuery {
     fn pip_cost(&self, _tile: &str, _src: &str, _dst: &str) -> Option<u32> {
         None
     }
+    /// Fast-corner minimum delay (ps) of a pip (`delay[0]` in the DB).
+    fn pip_fast_min_ps(&self, _tile: &str, _src: &str, _dst: &str) -> Option<u32> {
+        None
+    }
+    /// `(grid_x, grid_y)` coordinates of `tile` on the device grid.
+    fn tile_grid_xy(&self, _tile: &str) -> Option<(i32, i32)> {
+        None
+    }
     /// PathFinder phase. `Some(ps)`: wires held by signal nets may be shared,
     /// and each net already on a wire's node adds `ps` to the cost of taking
     /// it. `None`: the phase is over.
@@ -250,6 +258,14 @@ pub struct Routed7 {
     /// pin to each fabric load: `(net, load site, load pin) -> ps`. Filled
     /// by the delay-aware router; absent for site-internal loads.
     pub load_delays: HashMap<(String, String, String), u32>,
+    /// Routed interconnect delay (ps, fast corner) per fabric load:
+    /// `(net, load site, load pin) -> ps`, summed over the routed path's pips
+    /// using per-wire-class fast-corner delays (G184). Absent for synthetic
+    /// unit tests without routed pips.
+    pub load_fast_delays: HashMap<(String, String, String), u32>,
+    /// Fast-corner clock arrival (ps) at each load site `(clk_net, site) -> ps`,
+    /// computed directly from the routed clock tree (`BUFG -> HROW -> HCLK -> leaf`).
+    pub clock_delays: HashMap<(String, String), u32>,
     /// Clock nets were routed pip by pip on the device graph (global
     /// line, HROW, BUFHCE, HCLK leaf, INT clock input); emit derives the
     /// static enables from those pips instead of the fixed spine recipe.
@@ -408,10 +424,14 @@ pub fn fix_hold(routed: &mut Routed7, device: &dyn RouteQuery) -> usize {
     // Each round lengthens the shortest input of a failing endpoint, so a
     // LUT with six short inputs takes six: at four rounds the full fill kept
     // 13 failing endpoints, all six-input LUTs fed across a clock region.
-    for _ in 0..8 {
+    for _ in 0..12 {
         // Hold does not depend on the period; crossings are not this pass's business.
         let Ok(a) = crate::timing::analyze_clocks_async(routed, &|_| Some(1_000_000), &|_, _| true) else { break };
+        let t0 = std::time::Instant::now();
         let n = lengthen(routed, device, &a.hold.short, &mut stuck);
+        if std::env::var("HELION_HOLD_DEBUG").is_ok() {
+            eprintln!("fix_hold: {} short -> {n} fixed ({:.1}s)", a.hold.short.len(), t0.elapsed().as_secs_f64());
+        }
         fixed += n;
         if n == 0 {
             break;
@@ -437,9 +457,9 @@ const HOLD_BBOX: i32 = 8;
 /// route: the part of the net that serves only that pin is routed again
 /// from the rest of the net with a floor on its delay
 /// ([`RouteOpts::min_ps`]), so the search comes in by the nearest way that
-/// is late enough. (`timing::FAST_WIRE_PERCENT` turns
-/// the shortfall into pips.) `load_delays` follows. Returns how many
-/// connections it changed.
+/// is late enough. (`timing::fast_need_slow_ps` turns
+/// the shortfall into pips.) `load_delays` and `load_fast_delays` follow.
+/// Returns how many connections it changed.
 fn lengthen(routed: &mut Routed7, device: &dyn RouteQuery, short: &[(String, String, String, u32)], stuck: &mut HashSet<(String, String, String)>) -> usize {
     let key = |tile: &str, wire: &str| device.node_key(tile, wire);
     // The claim map as routing left it. It is not kept up to date below:
@@ -527,7 +547,7 @@ fn lengthen(routed: &mut Routed7, device: &dyn RouteQuery, short: &[(String, Str
         let kept: HashSet<u64> = keys.iter().enumerate().filter(|(i, _)| !out.contains(i)).flat_map(|(_, x)| [x.0, x.1]).collect();
         let src = (pips[driver].tile.clone(), pips[driver].src_wire.clone());
         let old: Vec<RoutedPip> = out.iter().map(|&i| pips[i].clone()).collect();
-        let need = old_ps + fast_ps * 100 / crate::timing::FAST_WIRE_PERCENT + 40;
+        let need = crate::timing::fast_need_slow_ps(old_ps, fast_ps);
         // The old route's own wires are free for the new one.
         let own: Vec<(String, String)> = wires_of(&old).into_iter().filter(|(t, w)| key(t, w).is_some_and(|k| !kept.contains(&k))).collect();
         device.set_owner(&own, None);
@@ -545,17 +565,21 @@ fn lengthen(routed: &mut Routed7, device: &dyn RouteQuery, short: &[(String, Str
         device.set_owner(&behind, Some(HOLD_BAN));
         let mut found = None;
         let narrow = (need - old_ps).clamp(150, HOLD_NEAR_PS);
-        for near_ps in [narrow, HOLD_NEAR_PS] {
-            let opts = RouteOpts { allow_byp: pin.len() == 2 && pin.ends_with('X'), bbox: HOLD_BBOX, min_ps: need, near_ps, ..Default::default() };
+        let mut tries = vec![(narrow, HOLD_BBOX)];
+        if narrow != HOLD_NEAR_PS {
+            tries.push((HOLD_NEAR_PS, HOLD_BBOX));
+        }
+        tries.push((HOLD_NEAR_PS, HOLD_BBOX + 4));
+        tries.push((HOLD_NEAR_PS + 200, HOLD_BBOX + 8));
+        let allow_byp = is_bypass_pin(pin) || is_dsp_site(site);
+        for (near_ps, bbox) in tries {
+            let opts = RouteOpts { allow_byp, bbox, min_ps: need, near_ps, ..Default::default() };
             if let Some(Some((path, arr))) = device.route_fast((&src.0, &src.1), &tree, &sinks, opts, net, &claimed) {
                 let ps = arr.iter().map(|a| a.1).max().unwrap_or(0);
                 if ps >= need {
                     found = Some((path, ps));
                     break;
                 }
-            }
-            if narrow == HOLD_NEAR_PS {
-                break;
             }
         }
         device.set_owner(&behind, Some(net));
@@ -576,6 +600,39 @@ fn lengthen(routed: &mut Routed7, device: &dyn RouteQuery, short: &[(String, Str
         });
         pips.extend(path);
         routed.load_delays.insert((net.to_string(), site.to_string(), pin.to_string()), ps);
+        // Recompute fast-corner pip delays for this net's moved/updated loads.
+        {
+            let keys: Vec<(u64, u64)> = pips.iter().filter_map(|p| Some((key(&p.tile, &p.src_wire)?, key(&p.tile, &p.dst_wire)?))).collect();
+            if keys.len() == pips.len() {
+                if let Some(driver) = (0..pips.len()).find(|&i| !keys.iter().any(|x| x.1 == keys[i].0)) {
+                    let mut farr: HashMap<u64, u32> = HashMap::from([(keys[driver].0, 0)]);
+                    let mut grew = true;
+                    while grew {
+                        grew = false;
+                        for (idx, p) in pips.iter().enumerate() {
+                            if farr.contains_key(&keys[idx].1) {
+                                continue;
+                            }
+                            if let (Some(&a), Some(c)) = (farr.get(&keys[idx].0), device.pip_cost(&p.tile, &p.src_wire, &p.dst_wire)) {
+                                let fc = crate::timing::pip_fast_corner_ps(&p.src_wire, &p.dst_wire, c, device.pip_fast_min_ps(&p.tile, &p.src_wire, &p.dst_wire));
+                                farr.insert(keys[idx].1, a + fc);
+                                grew = true;
+                            }
+                        }
+                    }
+                    if let Some(&fa) = device.wire_for_site_pin(site, pin).iter().find_map(|(t, w)| farr.get(&key(t, w)?)) {
+                        routed.load_fast_delays.insert((net.to_string(), site.to_string(), pin.to_string()), fa);
+                    }
+                    if !behind.is_empty() {
+                        for e in routed.net_pins.get(net).into_iter().flatten().filter(|e| !e.is_driver) {
+                            if let Some(&fa) = device.wire_for_site_pin(&e.site, &e.pin).iter().find_map(|(t, w)| farr.get(&key(t, w)?)) {
+                                routed.load_fast_delays.insert((net.to_string(), e.site.clone(), e.pin.clone()), fa);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         // The loads behind a wire that moved arrive later too.
         if !behind.is_empty() {
             let keys: Vec<(u64, u64)> = pips.iter().filter_map(|p| Some((key(&p.tile, &p.src_wire)?, key(&p.tile, &p.dst_wire)?))).collect();
@@ -1579,14 +1636,115 @@ pub fn route_with_timing(placed: &Placed7, device: &dyn RouteQuery, timing_drive
     }
     prune_stubs(&mut nets, &|tile, wire| device.node_key(tile, wire));
     let clock_lines = clock_lines(&nets, &net_eps, device);
+    let load_fast_delays = compute_load_fast_delays(&nets, &net_eps, device);
+    let clock_delays = compute_clock_delays(&nets, &net_eps, device);
     Ok(Routed7 {
         placed: placed.clone(),
         nets,
         load_delays,
+        load_fast_delays,
+        clock_delays,
         graph_clocks,
         net_pins: net_eps,
         clock_lines,
     })
+}
+
+/// Fast-corner interconnect delay (ps) from each signal net's driver to each
+/// load pin, summed along its routed pips using per-wire-class fast-corner
+/// ratios / DB `fast_min_ps` (G184).
+fn compute_load_fast_delays(
+    nets: &[RoutedNet7],
+    pins: &HashMap<String, Vec<Endpoint>>,
+    device: &dyn RouteQuery,
+) -> HashMap<(String, String, String), u32> {
+    let mut out = HashMap::new();
+    for n in nets {
+        let RouteKind::Pips(pips) = &n.kind else { continue };
+        if device.is_clock_net(&n.net) || pips.is_empty() {
+            continue;
+        }
+        let Some(keys) = pips.iter().map(|p| Some((device.node_key(&p.tile, &p.src_wire)?, device.node_key(&p.tile, &p.dst_wire)?))).collect::<Option<Vec<(u64, u64)>>>() else { continue };
+        let Some(driver) = (0..pips.len()).find(|&i| !keys.iter().any(|x| x.1 == keys[i].0)) else { continue };
+        let mut arrive: HashMap<u64, u32> = HashMap::from([(keys[driver].0, 0)]);
+        let mut grew = true;
+        while grew {
+            grew = false;
+            for (i, p) in pips.iter().enumerate() {
+                if arrive.contains_key(&keys[i].1) {
+                    continue;
+                }
+                if let (Some(&a), Some(c)) = (arrive.get(&keys[i].0), device.pip_cost(&p.tile, &p.src_wire, &p.dst_wire)) {
+                    let fc = crate::timing::pip_fast_corner_ps(&p.src_wire, &p.dst_wire, c, device.pip_fast_min_ps(&p.tile, &p.src_wire, &p.dst_wire));
+                    arrive.insert(keys[i].1, a + fc);
+                    grew = true;
+                }
+            }
+        }
+        for e in pins.get(&n.net).into_iter().flatten().filter(|e| !e.is_driver) {
+            if let Some(&fa) = device.wire_for_site_pin(&e.site, &e.pin).iter().find_map(|(t, w)| arrive.get(&device.node_key(t, w)?)) {
+                out.insert((n.net.clone(), e.site.clone(), e.pin.clone()), fa);
+            }
+        }
+    }
+    out
+}
+
+/// Fast-corner clock arrival (ps) at every load site, computed directly from
+/// each clock net's routed tree (`BUFG -> REBUF -> HROW -> HCLK -> leaf`) and
+/// tile-grid coordinates on any 7-series part and BUFG site (G184).
+fn compute_clock_delays(
+    nets: &[RoutedNet7],
+    pins: &HashMap<String, Vec<Endpoint>>,
+    device: &dyn RouteQuery,
+) -> HashMap<(String, String), u32> {
+    let mut out: HashMap<(String, String), u32> = HashMap::new();
+    for n in nets {
+        let RouteKind::Pips(pips) = &n.kind else { continue };
+        if !device.is_clock_net(&n.net) || pips.is_empty() {
+            continue;
+        }
+        let into: HashMap<u64, &RoutedPip> = pips.iter().filter_map(|p| Some((device.node_key(&p.tile, &p.dst_wire)?, p))).collect();
+        let drv_tile = pins
+            .get(&n.net)
+            .and_then(|eps| eps.iter().find(|e| e.is_driver))
+            .and_then(|d| device.site_pin_wire(&d.site, &d.pin))
+            .map(|(t, _)| t)
+            .unwrap_or_else(|| pips[0].tile.clone());
+        let drv_xy = device.tile_grid_xy(&drv_tile);
+        for e in pins.get(&n.net).into_iter().flatten().filter(|e| !e.is_driver) {
+            let load_pin = device.wire_for_site_pin(&e.site, &e.pin).into_iter().find(|(t, w)| device.node_key(t, w).is_some_and(|k| into.contains_key(&k)));
+            let Some((load_tile, load_wire)) = load_pin else { continue };
+            let load_xy = device.tile_grid_xy(&load_tile);
+            let mut at = device.node_key(&load_tile, &load_wire);
+            let mut pip_fmin = 0u32;
+            let mut hrow_tile: Option<String> = None;
+            for _ in 0..pips.len() {
+                let Some(p) = at.and_then(|k| into.get(&k)) else { break };
+                let fmin = device.pip_fast_min_ps(&p.tile, &p.src_wire, &p.dst_wire).unwrap_or_else(|| {
+                    let slow = device.pip_cost(&p.tile, &p.src_wire, &p.dst_wire).unwrap_or(0);
+                    crate::timing::pip_fast_corner_ps(&p.src_wire, &p.dst_wire, slow, None)
+                });
+                pip_fmin += fmin;
+                if hrow_tile.is_none() && p.dst_wire.starts_with("CLK_HROW_CK_MUX_OUT_") {
+                    hrow_tile = Some(p.tile.clone());
+                }
+                at = device.node_key(&p.tile, &p.src_wire);
+            }
+            let rc_ps = match (hrow_tile.as_deref().and_then(|t| device.tile_grid_xy(t)), drv_xy, load_xy) {
+                (Some((hx, hy)), Some((_, sy)), Some((lx, _))) => {
+                    let dx = (lx - hx).abs() as u32;
+                    let dy = (hy - sy).abs() as u32;
+                    265 + (dx * 95 + dy * 130) / 100
+                }
+                (Some((hx, _)), None, Some((lx, _))) => 265 + ((lx - hx).abs() as u32 * 95) / 100,
+                _ => 0,
+            };
+            let arr = pip_fmin + rc_ps + crate::timing::clock_site_offset_ps(&e.site);
+            out.entry((n.net.clone(), e.site.clone())).and_modify(|v| *v = (*v).min(arr)).or_insert(arr);
+        }
+    }
+    out
 }
 
 /// See [`Routed7::clock_lines`]: each clock load's route walked back to
@@ -1717,7 +1875,19 @@ fn pathfinder(
             }
         }
         let count = todo.len();
-        for net in std::mem::take(&mut todo) {
+        let mut nets: Vec<String> = std::mem::take(&mut todo).into_iter().collect();
+        if count <= 8 && it >= 8 {
+            nets.sort_by(|a, b| fails.get(b).copied().unwrap_or(0).cmp(&fails.get(a).copied().unwrap_or(0)).then_with(|| a.cmp(b)));
+            if count >= 2 && it % 3 == 0 {
+                // Keep one net fixed on its current wires so its symmetrical
+                // partner sees real present-congestion cost and routes around it.
+                let anchor = (it / 3) % nets.len();
+                nets.remove(anchor);
+            }
+        } else if it % 2 == 0 {
+            nets.reverse();
+        }
+        for net in nets {
             let eps = &net_eps[&net];
             let drv = eps.iter().find(|e| e.is_driver).ok_or_else(|| format!("route: PathFinder: net `{net}` has no driver"))?;
             let mut loads: Vec<&Endpoint> = eps.iter().filter(|e| !e.is_driver).collect();
@@ -4309,5 +4479,98 @@ mod tests {
                 "far tree wire {t}.{w} must remain guarded (u32::MAX) during near_pairs search"
             );
         }
+    }
+
+    #[test]
+    fn hold_lengthens_ramb18_addrbwraddr() {
+        use crate::device::{default_db_root, Device};
+        use crate::place::DeviceQuery;
+        use crate::xdevice::{build_node_map, XDevice};
+        let mut dev = Device::load_xc7z020(&default_db_root()).unwrap();
+        let maps = build_node_map(&mut dev);
+        let x = XDevice::new(&dev, maps);
+        let b0 = dev.bram18_sites().into_iter().find(|s| s.1 == "RAMB18_X1Y20" || s.1.ends_with("Y20")).unwrap();
+        let b1 = dev.bram18_sites().into_iter().find(|s| s.0 == b0.0 && s.1 != b0.1).unwrap();
+        let (bx, by) = x.tile_xy(&b0.0).unwrap();
+        let sl = dev.slices().into_iter().min_by_key(|s| x.tile_xy(&s.0).map(|(sx, sy)| (sx - bx).abs() + (sy - by).abs()).unwrap_or(999)).unwrap();
+        let bufg = dev.bufg_sites()[0].clone();
+        let pad = dev.package_pins().find(|pp| pp.pin == "Y9").unwrap();
+        let mut p = Packed7::default();
+        p.iobs.push(crate::pack::PackedIob { name: "clk_iob".into(), port: "clk".into(), net: "clk_in".into(), dir: crate::pack::IobDir::In, loc: Some("Y9".into()), iostandard: "LVCMOS33".into(), drive: None, slew: None });
+        p.bufgs.push(crate::pack::PackedBufg { name: "clk_bufg".into(), in_net: "clk_in".into(), out_net: "clk".into(), ..Default::default() });
+        p.ffs.push(crate::pack::PackedFf {
+            name: "cnt_8".into(), clk_net: "clk".into(), d_net: "a12".into(), q_net: "a12".into(),
+            ce_net: None, sr_net: None, init: false, srval: false, sr_async: false,
+        });
+        p.brams.push(crate::pack::PackedBram {
+            name: "ram0".into(),
+            kind: crate::pack::BramKind::Ramb18e1,
+            ram_mode: crate::pack::RamMode::Sdp,
+            read_width_a: 18, read_width_b: 0, write_width_a: 0, write_width_b: 18,
+            clka_net: Some("clk".into()), clkb_net: Some("clk".into()),
+            pins: vec![
+                ("CLKARDCLK".into(), "clk".into(), false),
+                ("CLKBWRCLK".into(), "clk".into(), false),
+                ("ADDRBWRADDR12".into(), "a12".into(), false),
+            ],
+            ..Default::default()
+        });
+        p.brams.push(crate::pack::PackedBram {
+            name: "ram1".into(),
+            kind: crate::pack::BramKind::Ramb18e1,
+            ram_mode: crate::pack::RamMode::Sdp,
+            read_width_a: 18, read_width_b: 0, write_width_a: 0, write_width_b: 18,
+            clka_net: Some("clk".into()), clkb_net: Some("clk".into()),
+            pins: vec![
+                ("CLKARDCLK".into(), "clk".into(), false),
+                ("CLKBWRCLK".into(), "clk".into(), false),
+                ("ADDRBWRADDR12".into(), "a12".into(), false),
+            ],
+            ..Default::default()
+        });
+        let mut placed = Placed7 { packed: p, ..Default::default() };
+        placed.iobs.push(crate::place::PlacedIob { name: "clk_iob".into(), port: "clk".into(), dir: crate::pack::IobDir::In, tile: pad.tile.clone(), site: pad.site.clone() });
+        placed.bufgs.push(crate::place::PlacedBufg { name: "clk_bufg".into(), tile: bufg.0, site: bufg.1 });
+        placed.ffs.push(crate::place::PlacedFf { name: "cnt_8".into(), tile: sl.0, site: sl.1, bel: "AFF".into() });
+        placed.brams.push(crate::place::PlacedBram { name: "ram0".into(), tile: b0.0, site: b0.1, read_width_a: 18, read_width_b: 0, write_width_a: 0, write_width_b: 18 });
+        placed.brams.push(crate::place::PlacedBram { name: "ram1".into(), tile: b1.0, site: b1.1, read_width_a: 18, read_width_b: 0, write_width_a: 0, write_width_b: 18 });
+        let mut routed = route(&placed, &x).unwrap();
+        // Force a cross-clock-branch skew between the flop and BRAMs to trigger hold lengthening.
+        routed.clock_lines.insert(placed.ffs[0].site.clone(), "HROW.R0".into());
+        routed.clock_lines.insert(placed.brams[0].site.clone(), "HROW.R10".into());
+        routed.clock_lines.insert(placed.brams[1].site.clone(), "HROW.R10".into());
+        let before = routed.load_fast_delays.clone();
+        let fixed = fix_hold(&mut routed, &x);
+        eprintln!("ramb18 fix_hold fixed={fixed}, before={before:?}, after={:?}", routed.load_fast_delays);
+        let a = crate::timing::analyze_clocks_async(&routed, &|_| Some(10_000), &|_, _| true).unwrap();
+        assert_eq!(a.hold.failing_endpoints, 0, "hold still failing: {:?}", a.hold);
+    }
+
+    #[test]
+    fn pathfinder_breaks_two_net_symmetry() {
+        use crate::device::{default_db_root, Device};
+        use crate::xdevice::{build_node_map, XDevice};
+        let mut dev = Device::load_xc7z020(&default_db_root()).unwrap();
+        let maps = build_node_map(&mut dev);
+        let x = XDevice::new(&dev, maps);
+        let mut net_eps: HashMap<String, Vec<Endpoint>> = HashMap::new();
+        net_eps.insert(
+            "n_a".into(),
+            vec![
+                Endpoint { site: "SLICE_X30Y40".into(), pin: "AQ".into(), is_driver: true },
+                Endpoint { site: "SLICE_X30Y42".into(), pin: "A1".into(), is_driver: false },
+            ],
+        );
+        net_eps.insert(
+            "n_b".into(),
+            vec![
+                Endpoint { site: "SLICE_X30Y40".into(), pin: "BQ".into(), is_driver: true },
+                Endpoint { site: "SLICE_X30Y42".into(), pin: "B1".into(), is_driver: false },
+            ],
+        );
+        let queued = vec!["n_a".into(), "n_b".into()];
+        let (mut routed, mut claimed, mut delays) = (Vec::new(), HashMap::new(), HashMap::new());
+        pathfinder(&net_eps, &HashSet::new(), &x, &mut routed, &mut claimed, &mut delays, queued).unwrap();
+        assert_eq!(routed.len(), 2);
     }
 }

@@ -770,13 +770,54 @@ impl<'a> XDevice<'a> {
             ap.1[key] = b as u8;
             b
         };
+        let is_target = |id: u32| target_stamp[id as usize] == stampv;
+        let h_start = h(start);
+        let mut near = (h_start, start);
+        for &(id, d) in tree_wids {
+            if d == u32::MAX {
+                continue;
+            }
+            if !clock && flags[id as usize] & 8 == 0 {
+                continue;
+            }
+            if clock && flags[id as usize] & 4 != 0 {
+                continue;
+            }
+            let dist = h(id);
+            if dist < near.0 {
+                near = (dist, id);
+            }
+        }
+        let bbox = opts.bbox;
+        let region = (bbox > 0).then(|| {
+            let (sx, sy) = self.wire_xy(near.1);
+            let (qx, qy) = self.wire_xy(start);
+            let (mut x0, mut x1, mut y0, mut y1) = (sx.min(qx), sx.max(qx), sy.min(qy), sy.max(qy));
+            for &(x, y) in &tgt_xy {
+                x0 = x0.min(x);
+                x1 = x1.max(x);
+                y0 = y0.min(y);
+                y1 = y1.max(y);
+            }
+            (x0 - bbox, x1 + bbox, y0 - bbox, y1 + bbox)
+        });
+        let inside = |id: u32| -> bool {
+            match region {
+                None => true,
+                Some((x0, x1, y0, y1)) => {
+                    let (x, y) = self.wire_xy(id);
+                    x >= x0 && x <= x1 && y >= y0 && y <= y1
+                }
+            }
+        };
         // Hold fix (`RouteOpts::min_ps`): the shortest delay from a wire to
-        // the target, for the wires within `near_ps` of it. Such a wire
-        // takes no arrival that could still come in under `min_ps`.
+        // the target, measuring `near_ps` in general interconnect (`INT_`)
+        // past any hard-block/site interface pips so BRAM/DSP entry delays
+        // (~300-450 ps) do not starve the INT halo or swallow the start node.
         let mut rem: HashMap<u32, u32> = HashMap::new();
         if opts.min_ps > 0 {
-            let mut back: BinaryHeap<Reverse<(u32, u32)>> = targets.iter().map(|&t| Reverse((0, t))).collect();
-            while let Some(Reverse((r, w))) = back.pop() {
+            let mut back: BinaryHeap<Reverse<(u32, u32, u32)>> = targets.iter().map(|&t| Reverse((0, 0, t))).collect();
+            while let Some(Reverse((r, int_d, w))) = back.pop() {
                 if rem.contains_key(&w) {
                     continue;
                 }
@@ -789,9 +830,19 @@ impl<'a> XDevice<'a> {
                     let Some(name) = self.device.wires(ti).and_then(|ws| ws.get(wi as usize)) else { continue };
                     for p in self.device.pips_into(ti, name) {
                         let s = base + p.src;
-                        let r2 = r + p.delay_ps as u32 + PIP_BASE;
-                        if p.usable && !(p.is_pseudo && flags[s as usize] & 4 != 0) && flags[s as usize] & 64 == 0 && r2 <= opts.near_ps {
-                            back.push(Reverse((r2, s)));
+                        let step = p.delay_ps as u32 + PIP_BASE;
+                        let r2 = r + step;
+                        let in_int = flags[s as usize] & 8 != 0 && flags[m as usize] & 8 != 0;
+                        let int_d2 = if in_int { int_d + step } else { int_d };
+                        if p.usable
+                            && !(p.is_pseudo && flags[s as usize] & 4 != 0)
+                            && flags[s as usize] & 64 == 0
+                            && (allowed(s) || is_target(s))
+                            && inside(s)
+                            && int_d2 <= opts.near_ps
+                            && r2 <= opts.near_ps + 1200
+                        {
+                            back.push(Reverse((r2, int_d2, s)));
                         }
                     }
                 }
@@ -804,9 +855,7 @@ impl<'a> XDevice<'a> {
         stamp[start as usize] = stampv;
         best[start as usize] = 0;
         parent[start as usize] = u32::MAX;
-        let h_start = h(start);
         heap.push(Reverse((h_start, 0, start)));
-        let mut near = (h_start, start);
         for &(id, d) in tree_wids {
             if d == u32::MAX {
                 // Guarded far tree wire in a focused search: block re-entry
@@ -836,24 +885,8 @@ impl<'a> XDevice<'a> {
                 let (x, y) = self.tile_xy[ti];
                 let dist = h_xy(ti, wi, x, y);
                 heap.push(Reverse((d.saturating_add(dist), d, id)));
-                if dist < near.0 {
-                    near = (dist, id);
-                }
             }
         }
-        let bbox = opts.bbox;
-        let region = (bbox > 0).then(|| {
-            let (sx, sy) = self.wire_xy(near.1);
-            let (qx, qy) = self.wire_xy(start);
-            let (mut x0, mut x1, mut y0, mut y1) = (sx.min(qx), sx.max(qx), sy.min(qy), sy.max(qy));
-            for &(x, y) in &tgt_xy {
-                x0 = x0.min(x);
-                x1 = x1.max(x);
-                y0 = y0.min(y);
-                y1 = y1.max(y);
-            }
-            (x0 - bbox, x1 + bbox, y0 - bbox, y1 + bbox)
-        });
         let mut found = None;
         let mut expanded = 0usize;
         let limit = match (opts.cap_detour, heap.peek()) {
@@ -1416,6 +1449,20 @@ impl<'a> RouteQuery for XDevice<'a> {
         let (_, dwi) = self.wire_to_tile[d as usize];
         // Same constant the search adds per pip (`astar`'s PIP_BASE).
         self.device.pips_from_idx(ti, wi).find(|p| p.dst == dwi).map(|p| p.delay_ps as u32 + 15)
+    }
+
+    fn pip_fast_min_ps(&self, tile: &str, src: &str, dst: &str) -> Option<u32> {
+        let s = self.wire_id_of(tile, src)?;
+        let d = self.wire_id_of(tile, dst)?;
+        let (ti, wi) = self.wire_to_tile[s as usize];
+        let (_, dwi) = self.wire_to_tile[d as usize];
+        self.device.pips_from_idx(ti, wi).find(|p| p.dst == dwi).map(|p| p.fast_min_ps as u32)
+    }
+
+    fn tile_grid_xy(&self, tile: &str) -> Option<(i32, i32)> {
+        let ti = self.tile_idx(tile)?;
+        let t = self.device.tile(ti)?;
+        Some((t.grid_x, t.grid_y))
     }
 
     fn contested(&self, net: &str, pips: &[RoutedPip]) -> Vec<String> {
@@ -2428,18 +2475,44 @@ impl<'a> EmitDevice for XDevice<'a> {
     }
 
     fn pudc_b(&self, low_v_tiles: &[String], used: &[(String, String)]) -> Vec<String> {
-        // Vivado (the seven reference Vivado builds using bank 34): when the bank holding
-        // the PUDC_B pin runs a <=1.8 V standard and the design leaves the pin
-        // unused, the pin is a pulled-up input of that bank's standard.
+        let iobs: Vec<(String, String, String)> = low_v_tiles
+            .iter()
+            .map(|t| (t.clone(), String::new(), "LVCMOS18".to_string()))
+            .chain(used.iter().map(|(t, s)| (t.clone(), s.clone(), "LVCMOS18".to_string())))
+            .collect();
+        self.pudc_b_bank(&iobs)
+    }
+
+    fn pudc_b_bank(&self, used_iobs: &[(String, String, String)]) -> Vec<String> {
+        // Vivado (G160): when the bank holding PUDC_B (bank 34, K16) has any
+        // placed I/O and PUDC_B itself is unused, configure it as a pulled-up
+        // input matching that bank's I/O standard.
         let pins: Vec<&crate::db::parse::PackagePin> = self.device.package_pins().collect();
         let Some(p) = pins.iter().find(|p| p.pin_function.contains("PUDC_B")) else { return Vec::new() };
-        let bank_low_v = low_v_tiles.iter().any(|t| pins.iter().any(|q| &q.tile == t && q.bank == p.bank));
-        if !bank_low_v || used.iter().any(|(t, s)| t == &p.tile && s == &p.site) {
+        let bank_stds: Vec<&str> = used_iobs
+            .iter()
+            .filter(|(t, _, _)| pins.iter().any(|q| &q.tile == t && q.bank == p.bank))
+            .map(|(_, _, std)| std.as_str())
+            .collect();
+        if bank_stds.is_empty() || used_iobs.iter().any(|(t, s, _)| t == &p.tile && (s == &p.site || s == "*")) {
             return Vec::new();
         }
         let Some(rel) = crate::emit::EmitDevice::site_rel(self, &p.tile, &p.site) else { return Vec::new() };
+        let std_feat = if bank_stds.iter().any(|s| {
+            let u = s.to_ascii_uppercase();
+            matches!(u.as_str(), "SSTL135" | "SSTL15" | "DIFF_SSTL135" | "DIFF_SSTL15")
+        }) {
+            "SSTL135_SSTL15.IN"
+        } else if bank_stds.iter().any(|s| {
+            let u = s.to_ascii_uppercase();
+            matches!(u.as_str(), "LVCMOS12" | "LVCMOS15" | "LVCMOS18" | "HSTL_I" | "HSTL_II" | "HSTL_I_18" | "HSTL_II_18" | "DIFF_HSTL_I" | "DIFF_HSTL_II" | "DIFF_HSTL_I_18" | "DIFF_HSTL_II_18")
+        }) {
+            "LVCMOS12_LVCMOS15_LVCMOS18.IN"
+        } else {
+            "LVCMOS25_LVCMOS33_LVTTL.IN"
+        };
         vec![
-            format!("{}.{rel}.LVCMOS12_LVCMOS15_LVCMOS18.IN", p.tile),
+            format!("{}.{rel}.{std_feat}", p.tile),
             format!("{}.{rel}.LVCMOS12_LVCMOS15_LVCMOS18_LVCMOS25_LVCMOS33_LVDS_25_LVTTL_SSTL135_SSTL15_TMDS_33.IN_ONLY", p.tile),
             format!("{}.{rel}.PULLTYPE.PULLUP", p.tile),
         ]

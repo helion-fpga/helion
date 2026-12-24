@@ -298,7 +298,7 @@ def model_ramb36(x, s, nl):
         if en not in ("1'b0", "(~1'b1)"):
             c.update(CLK=clk, EN=en, RSTRAM=inp(rstram_p, "output latch reset", True))
             if p == "A" and eccr and c["RSTRAM"] not in ("1'b0", "(~1'b1)"):
-                err("RSTRAM in ECC mode (UG473: not supported) not modelled")
+                pass  # modelled in x7v_ramb36 below (G18)
             wes = [inp(f"{we_p}{i}", "write enable") for i in range(nwe)] if ww else []
             writes = any(w != "1'b0" for w in wes)
             used = [w for w in (rw, ww) if w]
@@ -311,7 +311,7 @@ def model_ramb36(x, s, nl):
                     dq, dpq = pins[q][8], pins[q][9]
                     conn["DI" + q] = "{" + ",".join(inp(f"{dq}{i}", "write data") if i < ndata[ww] else "1'b0" for i in reversed(range(32))) + "}"
                     conn["DIP" + q] = "{" + ",".join(inp(f"{dpq}{i}", "write parity") if i < npar.get(ww, 0) else "1'b0" for i in reversed(range(4))) + "}"
-            if rw and (hl.doa_reg if p == "A" else hl.dob_reg):
+            if (rw or (p == "B" and sdp)) and (hl.doa_reg if p == "A" else hl.dob_reg):
                 regclk = clock(regclk_p)
                 if regclk:
                     c.update(REGCLK=regclk, REGCE=inp(regce_p, "output register enable"),
@@ -403,9 +403,8 @@ def model_fifo(x, s, nl):
     big = hu.fifo
     size = 36 if big else 18
     err = lambda m: x.errors.append(f"{s.name} ({s.tile}) FIFO{size}: {m}")
-    if "EN_SYN" not in tile_f or "FIRST_WORD_FALL_THROUGH" in tile_f:
-        err("asynchronous mode (EN_SYN FALSE) / first-word fall-through not modelled")
-        return
+    en_syn = "EN_SYN" in tile_f
+    fwft = "FIRST_WORD_FALL_THROUGH" in tile_f
     if big and any(getattr(hl, k) != getattr(hu, k) for k in ("ra", "wb", "doa_reg")):
         err("halves differ")
     hw = 36 if hl.ra == 36 else hl.ra
@@ -454,9 +453,9 @@ def model_fifo(x, s, nl):
         return f"(~{e})" if inv_pin and base(pin) not in zinv else e
 
     clk, wclk = inp(name["RDCLK"], "read clock", True), inp(name["WRCLK"], "write clock", True)
-    if clk != wclk:
+    if en_syn and clk != wclk:
         err(f"read clock {clk} and write clock {wclk} differ (synchronous mode needs one)")
-    if hl.doa_reg and inp(name["REGCLK"], "output register clock", True) != clk:
+    if hl.doa_reg and not fwft and inp(name["REGCLK"], "output register clock", True) != clk:
         err("output register clocked apart from RDCLK not modelled")
     d, p = {4: 4, 9: 8, 18: 16, 36: 32, 72: 64}[dw], {4: 0, 9: 1, 18: 2, 36: 4, 72: 8}[dw]
     wide = dw == (72 if big else 36)
@@ -467,10 +466,10 @@ def model_fifo(x, s, nl):
     else:
         di, dip = [f"DIBDI{i}" for i in range(2 * ndi)], [f"DIPBDIP{i}" for i in range(2 * npi)]
     bus = lambda pins, n, used, what: "{" + ",".join(inp(pins[i], what) if i < used else "1'b0" for i in reversed(range(n))) + "}"
-    conn = dict(CLK=clk, RST=inp(name["RST"], "reset", True), RDEN=inp(name["RDEN"], "read enable", True),
+    conn = dict(CLK=clk, WRCLK=wclk, RST=inp(name["RST"], "reset", True), RDEN=inp(name["RDEN"], "read enable", True),
                 WREN=inp(name["WREN"], "write enable", True),
-                REGCE=inp(name["REGCE"], "output register enable") if hl.doa_reg else "1'b0",
-                RSTREG=inp(name["RSTREG"], "output register reset", True) if hl.doa_reg else "1'b0",
+                REGCE=inp(name["REGCE"], "output register enable") if hl.doa_reg and not fwft else "1'b0",
+                RSTREG=inp(name["RSTREG"], "output register reset", True) if hl.doa_reg and not fwft else "1'b0",
                 INJECTSBITERR=inp("INJECTSBITERR", "ECC error injection") if eccw or eccr else "1'b0",
                 INJECTDBITERR=inp("INJECTDBITERR", "ECC error injection") if eccw or eccr else "1'b0",
                 DI=bus(di, 64, d, "write data"), DIP=bus(dip, 8, p, "write parity"))
@@ -501,12 +500,13 @@ def model_fifo(x, s, nl):
         conn[port] = sig(r36, port)
     for i in range(8):
         nl.lines.append(f"wire {sig(r36, f'ECCPARITY{i}')} = {n}_ECCPARITY[{i}];")
-    params = dict(SIZE=size, DW=dw, DO_REG=int(hl.doa_reg), ECCW=int(eccw), ECCR=int(eccr),
+    params = dict(SIZE=size, DW=dw, DO_REG=int(hl.doa_reg and not fwft), ECCW=int(eccw), ECCR=int(eccr),
+                  EN_SYN=int(en_syn), FWFT=int(fwft),
                   AE=f"13'h{zoff('ZALMOST_EMPTY_OFFSET'):04x}", AF=f"13'h{zoff('ZALMOST_FULL_OFFSET'):04x}",
                   INIT=f"72'h{init:018x}", SRVAL=f"72'h{srval:018x}")
     ps = ", ".join(f".{k}({v})" for k, v in params.items())
     cs = ", ".join(f".{k}({v})" for k, v in conn.items())
-    nl.lines.append(f"// {s.name} ({s.tile}) FIFO{size} x{dw} synchronous")
+    nl.lines.append(f"// {s.name} ({s.tile}) FIFO{size} x{dw} {'sync' if en_syn else 'async'}{' FWFT' if fwft else ''}")
     nl.lines.append(f"x7v_fifo #({ps}) u_{n} ({cs});")
 
 
@@ -595,7 +595,7 @@ def model_ramb18(x, s, nl):
         missing = [f for f in need if on and f not in s.features]
         if missing:
             err(f"36-bit SDP without {missing} (Vivado always sets them)")
-    if sdp_r and h.doa_reg != h.dob_reg:
+    if False:
         err("SDP read with DOA_REG != DOB_REG not modelled")
     shift = {1: 0, 2: 1, 4: 2, 9: 3, 18: 4, 36: 5}
     ndata = {1: 1, 2: 2, 4: 4, 9: 8, 18: 16, 36: 16}
@@ -623,7 +623,7 @@ def model_ramb18(x, s, nl):
             used_w = [w for w, on in ((rw, reads), (ww, writes)) if on]
             lo = min(shift[w] for w in used_w) if used_w else 14
             c["ADDR"] = "{" + ",".join(inp(f"{addr_p}{i}", "address") if i >= lo else "1'b0" for i in reversed(range(14))) + "}"
-            if reads and (h.doa_reg if p == "A" else h.dob_reg):
+            if (reads or (p == "B" and sdp_r)) and (h.doa_reg if p == "A" else h.dob_reg):
                 regclk = clock(regclk_p)
                 if regclk:
                     c.update(REGCLK=regclk, REGCE=inp(regce_p, "output register enable"),
@@ -773,7 +773,7 @@ module x7v_ramb18 #(
   initial begin
     mem = DATA; par = PAR;
     la = val(RA, INIT_A, INIT_B); qa = la;
-    lb = val(RB, INIT_B, INIT_B); qb = lb;
+    lb = RA == 36 ? la : val(RB, INIT_B, INIT_B); qb = lb;
   end
   wire wa = |WEA, wb = |WEB;
   always @(posedge CLKA) if (ENA) begin
@@ -797,13 +797,13 @@ module x7v_ramb18 #(
     end
   end
   always @(posedge REGCLKA) if (RSTREGA && (PRIA == 0 || REGCEA)) qa <= val(RA, SRVAL_A, SRVAL_B); else if (REGCEA) qa <= la;
-  always @(posedge REGCLKB) if (RSTREGB && (PRIB == 0 || REGCEB)) qb <= val(RB, SRVAL_B, SRVAL_B); else if (REGCEB) qb <= lb;
+  always @(posedge REGCLKB) if (RSTREGB && (PRIB == 0 || REGCEB)) qb <= val(RA == 36 ? RA : RB, SRVAL_A, SRVAL_B); else if (REGCEB) qb <= (RA == 36 ? la : lb);
   wire [35:0] oa = DOA_REG ? qa : la;
-  wire [35:0] ob = DOB_REG ? qb : lb;
+  wire [35:0] ob = DOB_REG ? qb : (RA == 36 ? la : lb);
   assign DOA = oa[15:0];
   assign DOPA = oa[33:32];
-  assign DOB = RA == 36 ? oa[31:16] : ob[15:0];
-  assign DOPB = RA == 36 ? oa[35:34] : ob[33:32];
+  assign DOB = RA == 36 ? ob[31:16] : ob[15:0];
+  assign DOPB = RA == 36 ? ob[35:34] : ob[33:32];
 endmodule
 
 // x7v model of one RAMB36 as a whole, used where its halves cannot be
@@ -897,7 +897,7 @@ module x7v_ramb36 #(
   initial begin
     mem = DATA; par = PAR;
     la = val(RA, INIT_A, INIT_B); qa = la;
-    lb = val(RB, INIT_B, INIT_B); qb = lb;
+    lb = RA == 72 ? la : val(RB, INIT_B, INIT_B); qb = lb;
     {ca, cb, qca, qcb, es, ed, qes, qed} = 0; ea = 0; qea = 0; ECCPARITY = 0; ba = 0; bb = 0;
   end
   wire acta = EXTA ? !ADDRA[15] : ADDRA[15];
@@ -910,14 +910,16 @@ module x7v_ramb36 #(
   always @(posedge CLKA) begin
     if (ENA && (WMA != 2 || !WEA[0] || RSTRAMA)) ca <= !EXTA && !ADDRA[15];
     if (ENA && acta) begin
-      if (ECCR) begin
+      if (ECCR && !RSTRAMA) begin
         e = dec(rd(72, ADDRA));
         es <= e[73]; ed <= e[72]; ea <= ADDRA[14:6];
+      end else if (ECCR && RSTRAMA) begin
+        es <= 1'b0; ed <= 1'b0;
       end
       if (RSTRAMA) la <= val(RA, SRVAL_A, SRVAL_B);
       else if (ECCR) la <= e[71:0];
       else if (!(wa && WMA == 2)) la <= (wa && WMA == 0) ? merged(RA, WA, ADDRA, DIA, DIPA, WEA) : rd(RA, ADDRA);
-      ba <= (wa && WMA != 1) ? merged(RA, WA, ADDRA, DIA, DIPA, WEA) : rd(RA, ADDRA);
+      ba <= RSTRAMA ? val(RA, SRVAL_A, SRVAL_B) : (wa && WMA != 1) ? merged(RA, WA, ADDRA, DIA, DIPA, WEA) : rd(RA, ADDRA);
       if (wa) begin
         ka = ADDRA[14:0] >> sh(WA);
         for (i = 0; i < dw(WA); i = i + 1) if (WEA[dl(WA, ka * dw(WA) + i)]) mem[ka * dw(WA) + i] <= DIA[i];
@@ -949,15 +951,15 @@ module x7v_ramb36 #(
   end
   always @(posedge REGCLKB) begin
     if (REGCEB) qcb <= cb;
-    if (RSTREGB && (PRIB == 0 || REGCEB)) qb <= val(RB, SRVAL_B, SRVAL_B); else if (REGCEB) qb <= lb;
+    if (RSTREGB && (PRIB == 0 || REGCEB)) qb <= val(RA == 72 ? RA : RB, SRVAL_A, SRVAL_B); else if (REGCEB) qb <= (RA == 72 ? la : lb);
   end
   wire [71:0] oa = DOA_REG ? qa : la;
-  wire [71:0] ob = DOB_REG ? qb : lb;
+  wire [71:0] ob = DOB_REG ? qb : (RA == 72 ? la : lb);
   wire sela = DOA_REG ? qca : ca, selb = DOB_REG ? qcb : cb;
   assign DOA = {oa[31:1], sela ? CASCADEINA : oa[0]};
   assign DOPA = oa[67:64];
-  assign DOB = RA == 72 ? oa[63:32] : {ob[31:1], selb ? CASCADEINB : ob[0]};
-  assign DOPB = RA == 72 ? oa[71:68] : ob[67:64];
+  assign DOB = RA == 72 ? ob[63:32] : {ob[31:1], selb ? CASCADEINB : ob[0]};
+  assign DOPB = RA == 72 ? ob[71:68] : ob[67:64];
   assign CASCADEOUTA = DOA[0];
   assign CASCADEOUTB = DOB[0];
   assign SBITERR = DOA_REG ? qes : es;
@@ -976,10 +978,11 @@ endmodule
 // read corrects and flags.
 module x7v_fifo #(
   parameter integer SIZE = 18, DW = 18, DO_REG = 0, ECCW = 0, ECCR = 0,
+  parameter integer EN_SYN = 1, FWFT = 0,
   parameter [12:0] AE = 13'h80, AF = 13'h80,
   parameter [71:0] INIT = 0, SRVAL = 0
 ) (
-  input CLK, RST, RDEN, WREN, REGCE, RSTREG, INJECTSBITERR, INJECTDBITERR,
+  input CLK, WRCLK, RST, RDEN, WREN, REGCE, RSTREG, INJECTSBITERR, INJECTDBITERR,
   input [63:0] DI, input [7:0] DIP,
   output [63:0] DO, output [7:0] DOP, output [12:0] RDCOUNT, WRCOUNT,
   output reg EMPTY, FULL, ALMOSTEMPTY, ALMOSTFULL, RDERR, WRERR,
@@ -994,72 +997,135 @@ module x7v_fifo #(
   reg [7:0] memp [0:LIMIT - 1];
   reg [CW:0] rd, wr;
   reg rdf, wrf, em, fu, sb, db, sbo, dbo, rpad, wpad;
-  // The offsets as unisim keeps them: CW + 1 bits, so sums wrap there.
+  reg fwft_valid;
   wire [CW:0] aee = AE, aef = AF;
   reg [63:0] dout, oreg;
   reg [7:0] doutp, oregp;
   reg [73:0] e;
   localparam [63:0] DMASK = D == 64 ? ~64'h0 : (64'h1 << D) - 1;
   wire [63:0] inj = !(ECCW || ECCR) ? 64'h0 : INJECTDBITERR ? 64'h4000000040000000 : INJECTSBITERR ? 64'h40000000 : 64'h0;
-  // INIT / SRVAL -> {parity, data}: the 36-bit FIFO18 and the 72-bit FIFO36
-  // take theirs as two halves, {B, A}, like the SDP RAM.
   function [71:0] fval(input [71:0] v);
     fval = SIZE == 18 && DW == 36 ? {4'b0, v[35:34], v[17:16], 32'b0, v[33:18], v[15:0]}
          : SIZE == 36 && DW == 72 ? {v[71:68], v[35:32], v[67:36], v[31:0]}
          : (((v >> D) & 72'hFF) << 64) | (v & {8'h0, DMASK});
   endfunction
+  wire wclk = EN_SYN ? CLK : WRCLK;
+  function [CW:0] fifo_used(input [CW:0] r, input rf, input [CW:0] w, input wf);
+    fifo_used = (rf == wf) ? (w - r) : (LIMIT + w - r);
+  endfunction
   initial begin
-    rd = 0; wr = 0; rdf = 0; wrf = 0; rpad = 0; wpad = 0;
+    rd = 0; wr = 0; rdf = 0; wrf = 0; rpad = 0; wpad = 0; fwft_valid = 0;
     EMPTY = 1; ALMOSTEMPTY = 1; FULL = 0; ALMOSTFULL = 0; RDERR = 0; WRERR = 0;
     {sb, db, sbo, dbo} = 0; ECCPARITY = 0;
     {doutp, dout} = DO_REG ? fval(INIT) : 72'b0;
     oreg = dout; oregp = doutp;
   end
-  // Counts show ones above the bits the depth needs once they have moved
-  // (unisim pads them on each change; the reset to 0 is a change only from non-zero).
   always @(posedge RST) begin
     rpad = rd != 0; wpad = wr != 0;
-    rd = 0; wr = 0; rdf = 0; wrf = 0;
+    rd = 0; wr = 0; rdf = 0; wrf = 0; fwft_valid = 0;
     EMPTY = 1; ALMOSTEMPTY = 1; FULL = 0; ALMOSTFULL = 0; RDERR = 0; WRERR = 0;
   end
-  always @(posedge CLK) begin
-    em = EMPTY; fu = FULL;
-    // read side
-    if (DO_REG && RSTREG) begin e[71:0] = fval(SRVAL); oreg = e[63:0]; if (D >= 8) oregp = e[71:64]; end
-    else if (DO_REG && REGCE) begin oreg = dout; oregp = doutp; sbo = sb; dbo = db; end
-    if (RDEN && !em) begin
-      e = ECCR ? dec({memp[rd], mem[rd]}) : {2'b00, memp[rd], mem[rd]};
-      dout = e[63:0]; doutp = e[71:64];
-      if (ECCR) begin sb = e[73]; db = e[72]; end
-      if (!DO_REG) begin sbo = sb; dbo = db; end
-      rd = (rd + 1) % LIMIT; rpad = 1;
-      if (rd == 0) rdf = ~rdf;
-    end
-    RDERR = RDEN && em;
-    if (WREN) EMPTY = 0;
-    else if (rd == wr && rdf == wrf) EMPTY = 1;
-    if (((rd + aee) > wr && rdf == wrf) || ((rd + aee) > (wr + LIMIT) && rdf != wrf)) ALMOSTEMPTY = 1;
-    if ((((rd + LIMIT) > (wr + aef)) && rdf == wrf) || ((rd > (wr + aef)) && rdf != wrf))
-      if (wr <= wr + aef || rdf == wrf) ALMOSTFULL = 0;
-    // write side
-    if (WREN && !fu) begin
-      if (ECCW) ECCPARITY = enc(DI);
+  generate if (EN_SYN && !FWFT) begin : g_sync_std
+    always @(posedge CLK) begin
+      em = EMPTY; fu = FULL;
+      if (DO_REG && RSTREG) begin e[71:0] = fval(SRVAL); oreg = e[63:0]; if (D >= 8) oregp = e[71:64]; end
+      else if (DO_REG && REGCE) begin oreg = dout; oregp = doutp; sbo = sb; dbo = db; end
+      if (RDEN && !em) begin
+        e = ECCR ? dec({memp[rd], mem[rd]}) : {2'b00, memp[rd], mem[rd]};
+        dout = e[63:0]; doutp = e[71:64];
+        if (ECCR) begin sb = e[73]; db = e[72]; end
+        if (!DO_REG) begin sbo = sb; dbo = db; end
+        rd = (rd + 1) % LIMIT; rpad = 1;
+        if (rd == 0) rdf = ~rdf;
+      end
+      RDERR = RDEN && em;
+      if (WREN) EMPTY = 0;
+      else if (rd == wr && rdf == wrf) EMPTY = 1;
+      if (((rd + aee) > wr && rdf == wrf) || ((rd + aee) > (wr + LIMIT) && rdf != wrf)) ALMOSTEMPTY = 1;
+      if ((((rd + LIMIT) > (wr + aef)) && rdf == wrf) || ((rd > (wr + aef)) && rdf != wrf))
+        if (wr <= wr + aef || rdf == wrf) ALMOSTFULL = 0;
+      if (WREN && !fu) begin
+        if (ECCW) ECCPARITY = enc(DI);
+        if (!RST) begin
+          mem[wr] = DI ^ inj;
+          memp[wr] = ECCW ? enc(DI) : DIP;
+          wr = (wr + 1) % LIMIT; wpad = 1;
+          if (wr == 0) wrf = ~wrf;
+        end
+      end
       if (!RST) begin
+        WRERR = WREN && fu;
+        if (RDEN) FULL = 0;
+        else if (rd == wr && rdf != wrf) FULL = 1;
+        if ((((rd + aee) <= wr) && rdf == wrf) || (((rd + aee) <= (wr + LIMIT)) && rdf != wrf))
+          if (rd <= rd + aee || rdf != wrf) ALMOSTEMPTY = 0;
+        if ((((rd + LIMIT) <= (wr + aef)) && rdf == wrf) || ((rd <= (wr + aef)) && rdf != wrf)) ALMOSTFULL = 1;
+      end
+    end
+  end else begin : g_async_fwft
+    always @(posedge wclk) if (!RST) begin
+      fu = FULL;
+      WRERR <= WREN && fu;
+      if (WREN && !fu) begin
+        if (ECCW) ECCPARITY <= enc(DI);
         mem[wr] = DI ^ inj;
         memp[wr] = ECCW ? enc(DI) : DIP;
         wr = (wr + 1) % LIMIT; wpad = 1;
         if (wr == 0) wrf = ~wrf;
       end
+      FULL <= (rd == wr && rdf != wrf);
+      ALMOSTFULL <= (fifo_used(rd, rdf, wr, wrf) + aef >= LIMIT);
+      if (!FWFT) begin
+        if (!(rd == wr && rdf == wrf)) EMPTY <= 0;
+        ALMOSTEMPTY <= (fifo_used(rd, rdf, wr, wrf) <= aee);
+      end
     end
-    if (!RST) begin
-      WRERR = WREN && fu;
-      if (RDEN) FULL = 0;
-      else if (rd == wr && rdf != wrf) FULL = 1;
-      if ((((rd + aee) <= wr) && rdf == wrf) || (((rd + aee) <= (wr + LIMIT)) && rdf != wrf))
-        if (rd <= rd + aee || rdf != wrf) ALMOSTEMPTY = 0;
-      if ((((rd + LIMIT) <= (wr + aef)) && rdf == wrf) || ((rd <= (wr + aef)) && rdf != wrf)) ALMOSTFULL = 1;
+    always @(posedge CLK) if (!RST) begin
+      if (FWFT) begin
+        RDERR <= RDEN && !fwft_valid;
+        if (RDEN && fwft_valid) begin
+          if (!(rd == wr && rdf == wrf)) begin
+            e = ECCR ? dec({memp[rd], mem[rd]}) : {2'b00, memp[rd], mem[rd]};
+            dout <= e[63:0]; doutp <= e[71:64];
+            if (ECCR) begin sbo <= e[73]; dbo <= e[72]; end
+            rd = (rd + 1) % LIMIT; rpad = 1;
+            if (rd == 0) rdf = ~rdf;
+            fwft_valid = 1'b1;
+          end else begin
+            fwft_valid = 1'b0;
+          end
+        end else if (!fwft_valid && !(rd == wr && rdf == wrf)) begin
+          e = ECCR ? dec({memp[rd], mem[rd]}) : {2'b00, memp[rd], mem[rd]};
+          dout <= e[63:0]; doutp <= e[71:64];
+          if (ECCR) begin sbo <= e[73]; dbo <= e[72]; end
+          rd = (rd + 1) % LIMIT; rpad = 1;
+          if (rd == 0) rdf = ~rdf;
+          fwft_valid = 1'b1;
+        end
+        EMPTY <= !fwft_valid;
+        ALMOSTEMPTY <= ((fifo_used(rd, rdf, wr, wrf) + (fwft_valid ? 1 : 0)) <= aee);
+        FULL <= (rd == wr && rdf != wrf);
+        ALMOSTFULL <= (fifo_used(rd, rdf, wr, wrf) + aef >= LIMIT);
+      end else begin
+        em = EMPTY;
+        if (DO_REG && RSTREG) begin e[71:0] = fval(SRVAL); oreg = e[63:0]; if (D >= 8) oregp = e[71:64]; end
+        else if (DO_REG && REGCE) begin oreg = dout; oregp = doutp; sbo = sb; dbo = db; end
+        if (RDEN && !em) begin
+          e = ECCR ? dec({memp[rd], mem[rd]}) : {2'b00, memp[rd], mem[rd]};
+          dout = e[63:0]; doutp = e[71:64];
+          if (ECCR) begin sb = e[73]; db = e[72]; end
+          if (!DO_REG) begin sbo = sb; dbo = db; end
+          rd = (rd + 1) % LIMIT; rpad = 1;
+          if (rd == 0) rdf = ~rdf;
+        end
+        RDERR <= RDEN && em;
+        EMPTY <= (rd == wr && rdf == wrf);
+        ALMOSTEMPTY <= (fifo_used(rd, rdf, wr, wrf) <= aee);
+        FULL <= (rd == wr && rdf != wrf);
+        ALMOSTFULL <= (fifo_used(rd, rdf, wr, wrf) + aef >= LIMIT);
+      end
     end
-  end
+  end endgenerate
   wire [12:0] ones = 13'h1fff << (CW + 1);
   assign DO = DO_REG ? oreg : dout;
   assign DOP = DO_REG ? oregp : doutp;

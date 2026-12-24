@@ -1165,9 +1165,17 @@ fn place_hinted(
             _ => {
                 // A buffer driven by a CMT goes in the CMT's half of the chip:
                 // a CMT output reaches only the buffers of its own half.
+                // Similarly a PS7 FCLK reaches CLK_BUFG_TOP_R over the dedicated
+                // CLK_HROW_CK_IN_L* path (G164).
+                let ps7_fclk = packed
+                    .ps7s
+                    .iter()
+                    .any(|p| p.pins.iter().any(|(pin, net, out)| *out && pin.starts_with("FCLKCLK") && *net == bufg.in_net));
                 let mut order: Vec<&(String, String)> = bufg_candidates.iter().collect();
                 if let Some((cx, cy)) = cmt_xy {
                     order.sort_by_key(|(t, _)| device.tile_xy(t).map_or(i32::MAX, |(x, y)| (x - cx).abs() + (y - cy).abs()));
+                } else if ps7_fclk {
+                    order.sort_by_key(|(t, _)| (!t.contains("TOP"), t.as_str()));
                 }
                 let (tile, site) = order
                     .into_iter()
@@ -4616,5 +4624,46 @@ mod tests {
         );
         let (peak, _hpwl) = placement_score(&placed_default, &FakeDevice);
         assert!(peak <= placed_default.luts.len() as u64 + placed_default.ffs.len() as u64 + 4);
+    }
+
+    #[test]
+    fn ps7_fclk_bufg_prefers_top_half_and_routes_via_hrow() {
+        use crate::device::{default_db_root, Device};
+        use crate::xdevice::{build_node_map, XDevice};
+        let mut dev = Device::load_xc7z020(&default_db_root()).unwrap();
+        let maps = build_node_map(&mut dev);
+        let mut x = XDevice::new(&dev, maps);
+        x.clock_nets.insert("clk0".into());
+        let mut p = crate::pack::Packed7::default();
+        p.iobs.push(crate::pack::PackedIob {
+            name: "ib_d".into(), port: "d".into(), dir: crate::pack::IobDir::In,
+            net: "d0".into(), loc: Some("F22".into()), iostandard: "LVCMOS25".into(), drive: None, slew: None,
+        });
+        p.ps7s.push(crate::ps7::PackedPs7 {
+            name: "u_ps7".into(),
+            pins: vec![("FCLKCLK0".into(), "fclk0".into(), true)],
+            ties: vec![],
+        });
+        p.bufgs.push(crate::pack::PackedBufg {
+            name: "u_bufg".into(),
+            in_net: "fclk0".into(),
+            out_net: "clk0".into(),
+            ..Default::default()
+        });
+        p.ffs.push(crate::pack::PackedFf {
+            name: "ff0".into(),
+            d_net: "d0".into(),
+            q_net: "q0".into(),
+            clk_net: "clk0".into(),
+            ce_net: None, sr_net: None, init: false, srval: false, sr_async: false,
+        });
+        let placed = place_with_pools(&p, &x, (dev.bram18_sites(), dev.bram36_sites(), dev.dsp48_sites())).unwrap();
+        let bufg_site = &placed.bufgs[0].site;
+        let (_, by) = parse_site_xy(bufg_site).unwrap();
+        assert!(by >= 16, "PS7 FCLK BUFG should prefer TOP half (Y>=16), got {bufg_site}");
+        let routed = crate::route::route(&placed, &x).unwrap();
+        let fclk_route = routed.nets.iter().find(|n| n.net == "fclk0").expect("fclk0 routed");
+        let crate::route::RouteKind::Pips(pips) = &fclk_route.kind else { panic!("expected pips for fclk0") };
+        assert!(pips.iter().any(|pip| pip.src_wire.contains("CLK_HROW_CK_IN_L") && pip.dst_wire.contains("CLK_HROW_TOP_R_CK_BUFG_CASCO")), "expected CLK_HROW_CK_IN_L* pip in {pips:?}");
     }
 }
