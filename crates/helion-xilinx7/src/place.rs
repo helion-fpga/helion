@@ -434,7 +434,7 @@ pub struct Placed7 {
 }
 
 /// FF control set: CLK, CE, SR nets and SR mode. Slice-wide in 7-series.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct CtrlSet {
     pub clk: String,
     pub ce: Option<String>,
@@ -1124,6 +1124,20 @@ fn place_hinted(
     // the SR mode (FFSYNC is slice-wide), so an FF only joins a slice whose
     // FFs have the same set. LUT-only slices have none yet.
     let mut site_ctrl: HashMap<String, CtrlSet> = HashMap::new();
+    // An SRL's clock and write enable are the slice's CLK and CE pins, so a
+    // flop joins an SRL slice only with that clock and CE (and no SR). A
+    // flop with another CE there gave the CE pin two nets (design 14).
+    for p in &out.srls {
+        let Some(s) = packed.srls.iter().find(|s| s.name == p.name) else { continue };
+        site_ctrl.insert(p.site.clone(), CtrlSet {
+            clk: s.clk_net.clone(),
+            ce: s.ce_net.clone().filter(|n| crate::srl::const_value(n) != Some(true)),
+            sr: None,
+            sr_async: false,
+            clk_inv: s.is_clk_inverted,
+            latch: false,
+        });
+    }
     // `taken(site, letter)`: that letter's xMUX is in use and the cell
     // being placed needs it (a LUT6_2 whose O5 leaves the slice).
     let alloc = |used: &mut HashSet<String>,
@@ -1277,6 +1291,12 @@ fn place_hinted(
     let paired: HashSet<&str> = crate::pack::paired_o5(packed).map(|(h, _)| h).collect();
     let no_xmux = |_: &str, _: char| false;
     let xmux_taken = |site: &str, l: char| xmux_busy.contains_key(&(site.to_string(), l));
+    // Letters of plain slices holding a flop and no LUT (the flop's D comes
+    // in on the bypass pin). When no slice is left, a lone LUT takes one, as
+    // Vivado fills a slice: without this a design with many unpaired flops
+    // and LUTs ran out of slices at 70 % of the part's LUTs.
+    let srl_sites: HashSet<String> = out.srls.iter().map(|s| s.site.clone()).collect();
+    let mut ff_only: Vec<(String, String, char)> = Vec::new();
     for (fi, ff) in packed.ffs.iter().enumerate() {
         let _ = fi;
         // Carry-driven FF: same slice and letter as its carry bit, so the
@@ -1327,7 +1347,12 @@ fn place_hinted(
             let pref = crate::xdevice::rep_group(&ff.name).and_then(|g| group_centre.get(&g).copied());
             lone(pref, &mut used_sites, &mut site_bels, &mut site_tile)?
         } else {
-            alloc(&mut used_sites, &mut site_bels, &mut site_tile, &mut site_ctrl, Some(&ctrl), taken, device)?
+            let at = alloc(&mut used_sites, &mut site_bels, &mut site_tile, &mut site_ctrl, Some(&ctrl), taken, device)
+                .map_err(|e| format!("{e} (flop {} of {}; {})", fi + 1, packed.ffs.len(), fill_report(&out, &site_bels, &site_ctrl)))?;
+            if lut_idx.is_none() && !carry_sites.contains(&at.1) && !srl_sites.contains(&at.1) {
+                ff_only.push(at.clone());
+            }
+            at
         };
         site_bels.get_mut(&site).unwrap().insert(letter);
         if let Some(li) = lut_idx {
@@ -1378,7 +1403,13 @@ fn place_hinted(
             let pref = crate::xdevice::rep_group(&lut.name).and_then(|g| group_centre.get(&g).copied());
             lone(pref, &mut used_sites, &mut site_bels, &mut site_tile)?
         } else {
-            alloc(&mut used_sites, &mut site_bels, &mut site_tile, &mut site_ctrl, None, taken, device)?
+            match alloc(&mut used_sites, &mut site_bels, &mut site_tile, &mut site_ctrl, None, taken, device) {
+                Ok(at) => at,
+                Err(e) => match ff_only.iter().position(|(_, s, l)| !taken(s, *l)) {
+                    Some(k) => ff_only.swap_remove(k),
+                    None => return Err(format!("{e} (LUT {} of {}; {})", li + 1, packed.luts.len(), fill_report(&out, &site_bels, &site_ctrl))),
+                },
+            }
         };
         site_bels.get_mut(&site).unwrap().insert(letter);
         out.luts.push(PlacedLut {
@@ -1400,6 +1431,33 @@ fn place_hinted(
     reseat_hard_block_copies(&mut out, device);
     check_one_cell_per_bel(&out)?;
     Ok(out)
+}
+
+/// Where the slices went when none is left: the numbers that tell a design
+/// over the part from a placer that packs slices loosely (G196).
+fn fill_report(out: &Placed7, site_bels: &HashMap<String, HashSet<char>>, site_ctrl: &HashMap<String, CtrlSet>) -> String {
+    let carry: HashSet<&str> = out.carries.iter().map(|c| c.site.as_str()).collect();
+    let mut ffs: HashMap<&str, usize> = HashMap::new();
+    for f in &out.ffs {
+        *ffs.entry(f.site.as_str()).or_default() += 1;
+    }
+    let free_letters: usize = site_bels.values().map(|b| 4 - b.len().min(4)).sum();
+    let free_ffs: usize = site_bels.keys().map(|s| 4 - ffs.get(s.as_str()).copied().unwrap_or(0).min(4)).sum();
+    let free_ffs_carry: usize = carry.iter().map(|s| 4 - ffs.get(s).copied().unwrap_or(0).min(4)).sum();
+    let ctrl: HashSet<&CtrlSet> = site_ctrl.values().collect();
+    format!(
+        "{} slices in use ({} carry, {} SRL, {} LUT RAM); {} LUTs and {} flops placed; {} letters and {} flop positions free in slices in use ({} of them in carry slices); {} control sets",
+        site_bels.len() + out.lutrams.len(),
+        carry.len(),
+        out.srls.iter().map(|s| &s.site).collect::<HashSet<_>>().len(),
+        out.lutrams.len(),
+        out.luts.len(),
+        out.ffs.len(),
+        free_letters,
+        free_ffs,
+        free_ffs_carry,
+        ctrl.len()
+    )
 }
 
 /// Two LUTs or two flops on one slice position would drive one slice output
@@ -1654,6 +1712,17 @@ fn place_brams(
         }
     }
     let (ramb18_pool, ramb36_pool) = pools;
+    // More block RAM than the part holds is a capacity stop, not a column
+    // fault (design 39: 559 RAMB18 on a part with 280).
+    let need = brams.iter().map(|b| if b.kind == BramKind::Ramb36e1 { 2 } else { 1 }).sum::<usize>();
+    let have = ramb18_pool.len().max(2 * ramb36_pool.len());
+    if need > have {
+        let n36 = brams.iter().filter(|b| b.kind == BramKind::Ramb36e1).count();
+        return Err(format!(
+            "place: the design needs {need} RAMB18 sites ({n36} RAMB36 + {} RAMB18) but the part has {have}",
+            brams.len() - n36
+        ));
+    }
 
     // Build cascade chains among BRAMs via CASCADEOUTA->CASCADEINA or CASCADEOUTB->CASCADEINB.
     let mut out_a_map: HashMap<&str, usize> = HashMap::new();
@@ -2849,6 +2918,85 @@ mod tests {
         let placed = place(&packed, &SrlDevice).unwrap();
         assert_eq!(at(&placed, "p2"), ("SLICE_X2Y0".into(), "C6LUT".into()));
         assert_ne!(at(&placed, "h").0, "SLICE_X2Y0");
+
+        // An SRL's CE is the slice's CE pin: a flop with another CE stays
+        // out of its slice, a flop with the same clock and CE may join.
+        let ff = |name: &str, ce: &str| PackedFf {
+            name: name.into(), d_net: format!("{name}_d"), q_net: format!("{name}_q"), clk_net: "clk".into(),
+            ce_net: Some(ce.into()), sr_net: None, init: false, srval: false, sr_async: false,
+        };
+        let packed = Packed7 { srls: packed.srls.clone(), ffs: vec![ff("f_other", "ce2"), ff("f_same", "ce")], ..Default::default() };
+        let placed = place(&packed, &SrlDevice).unwrap();
+        let site = |n: &str| placed.ffs.iter().find(|f| f.name == n).unwrap().site.clone();
+        assert_ne!(site("f_other"), "SLICE_X2Y0");
+        assert_eq!(site("f_same"), "SLICE_X2Y0");
+    }
+
+    /// G196: more block RAM than the part holds says so (design 39 had
+    /// 559 RAMB18 for 280 sites and stopped on "no contiguous column").
+    #[test]
+    fn more_block_ram_than_the_part_is_a_capacity_error() {
+        let s = |n: &str| ("BRAM_L_X6Y0".to_string(), n.to_string());
+        let pools = (vec![s("RAMB18_X0Y0"), s("RAMB18_X0Y1")], vec![s("RAMB36_X0Y0")]);
+        let b = |n: &str, kind| PackedBram { name: n.into(), kind, ..Default::default() };
+        let mut out = Vec::new();
+        let three = [b("r0", BramKind::Ramb18e1), b("r1", BramKind::Ramb18e1), b("r2", BramKind::Ramb18e1)];
+        let err = place_brams(&three, &pools, &mut HashSet::new(), &mut out, &HashMap::new()).unwrap_err();
+        assert_eq!(err, "place: the design needs 3 RAMB18 sites (0 RAMB36 + 3 RAMB18) but the part has 2");
+        place_brams(&three[..2], &pools, &mut HashSet::new(), &mut out, &HashMap::new()).unwrap();
+        assert_eq!(out.len(), 2);
+    }
+
+    /// G196: with no slice left, a LUT that drives no flop shares a letter
+    /// with a flop that has no LUT (its D on the bypass pin), so four such
+    /// flops and four such LUTs fit one slice.
+    #[test]
+    fn lone_luts_fill_the_lut_of_lone_flop_letters_when_the_part_is_full() {
+        struct OneSlice;
+        impl DeviceQuery for OneSlice {
+            fn iob_site_for_pin(&self, pin: &str) -> Option<(String, String)> {
+                FakeDevice.iob_site_for_pin(pin)
+            }
+            fn bufg_site(&self) -> Option<(String, String)> {
+                FakeDevice.bufg_site()
+            }
+            fn ramb_site(&self) -> Option<(String, String)> {
+                FakeDevice.ramb_site()
+            }
+            fn dsp_site(&self) -> Option<(String, String)> {
+                FakeDevice.dsp_site()
+            }
+            fn tile_xy(&self, tile: &str) -> Option<(i32, i32)> {
+                FakeDevice.tile_xy(tile)
+            }
+            fn slice_near(&self, _: i32, _: i32, used: &HashSet<String>) -> Option<(String, String)> {
+                (!used.contains("SLICE_X0Y0")).then(|| ("CLB_X0Y0".into(), "SLICE_X0Y0".into()))
+            }
+            fn slice_above(&self, _: &str, _: &HashSet<String>) -> Option<(String, String)> {
+                None
+            }
+            fn anchor_slice(&self, _: &str, _: &HashSet<String>) -> Option<(String, String)> {
+                None
+            }
+        }
+        let ff = |name: &str, d: &str| PackedFf {
+            name: name.into(), d_net: d.into(), q_net: format!("{name}_q"), clk_net: "clk".into(),
+            ce_net: None, sr_net: None, init: false, srval: false, sr_async: false,
+        };
+        // A flop chain (D from another flop) and LUTs that read it.
+        let packed = Packed7 {
+            ffs: (0..4).map(|i| ff(&format!("f{i}"), &format!("f{}_q", (i + 3) % 4))).collect(),
+            luts: (0..4).map(|i| lut(&format!("l{i}"), &format!("f{i}_q"), &format!("y{i}"))).collect(),
+            ..Default::default()
+        };
+        let placed = place(&packed, &OneSlice).unwrap();
+        assert!(placed.luts.len() == 4 && placed.luts.iter().all(|l| l.site == "SLICE_X0Y0"));
+        assert!(placed.ffs.iter().all(|f| f.site == "SLICE_X0Y0" && ff_d_source(f, &placed) == FfDSource::Bypass));
+        // A fifth LUT has nowhere to go: the error says how far placement got.
+        let mut more = packed.clone();
+        more.luts.push(lut("l4", "f0_q", "y4"));
+        let err = place(&more, &OneSlice).unwrap_err();
+        assert!(err.starts_with("place: no free SLICEL site") && err.contains("LUT 5 of 5"), "got: {err}");
     }
 
     /// G72: a flop on a host's O5 net (and no flop on its O6) takes the

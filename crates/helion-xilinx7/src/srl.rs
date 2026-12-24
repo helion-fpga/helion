@@ -172,7 +172,7 @@ fn placed_srls(placed: &Placed7) -> Result<Vec<At<'_>>, String> {
 }
 
 /// A constant net's value (the names the router never routes).
-fn const_value(net: &str) -> Option<bool> {
+pub(crate) fn const_value(net: &str) -> Option<bool> {
     match net {
         "0" | "gnd" | "GND" | "$false" => Some(false),
         "1" | "vcc" | "VCC" | "$true" => Some(true),
