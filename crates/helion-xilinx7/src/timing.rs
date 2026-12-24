@@ -2753,6 +2753,13 @@ pub fn check_timing_18(
     } else {
         clocks.join(", ")
     };
+    let clk_tags: Vec<String> = clocks
+        .iter()
+        .cloned()
+        .chain(xdc.clocks.iter().map(|c| c.name.clone()))
+        .chain(xdc.generated_clocks.iter().map(|g| g.name.clone()))
+        .collect();
+    let clk_refs: Vec<&str> = clk_tags.iter().map(String::as_str).collect();
     let mut warnings = Vec::new();
     for iob in &packed.iobs {
         if clk_nets.contains(iob.net.as_str()) {
@@ -2760,7 +2767,9 @@ pub fn check_timing_18(
         }
         match iob.dir {
             crate::pack::IobDir::In => {
-                let fp = xdc.matches_false_path(&[&iob.port, &iob.net], &[], &["*"]);
+                let mut to_refs = vec!["*"];
+                to_refs.extend(clk_refs.iter().copied());
+                let fp = xdc.matches_false_path(&[&iob.port, &iob.net], &[], &to_refs);
                 if !fp && xdc.has_input_delay_for(&iob.port).is_none() {
                     warnings.push(format!(
                         "[Timing 38-18] [TIMING-18] Missing input delay on port '{}' relative to clock(s) {}",
@@ -2769,7 +2778,9 @@ pub fn check_timing_18(
                 }
             }
             crate::pack::IobDir::Out => {
-                let fp = xdc.matches_false_path(&["*"], &[], &[&iob.port, &iob.net]);
+                let mut from_refs = vec!["*"];
+                from_refs.extend(clk_refs.iter().copied());
+                let fp = xdc.matches_false_path(&from_refs, &[], &[&iob.port, &iob.net]);
                 if !fp && xdc.has_output_delay_for(&iob.port).is_none() {
                     warnings.push(format!(
                         "[Timing 38-18] [TIMING-18] Missing output delay on port '{}' relative to clock(s) {}",
@@ -2781,6 +2792,116 @@ pub fn check_timing_18(
         }
     }
     warnings
+}
+
+fn xdc_clock_domain_maps(
+    packed: &Packed7,
+    domains: &[&str],
+    xdc: &XdcConstraints,
+) -> (HashMap<String, Vec<String>>, HashMap<String, String>) {
+    let mut net_to_clocks: HashMap<String, Vec<String>> = HashMap::new();
+    let mut clock_to_net: HashMap<String, String> = HashMap::new();
+    for &dom in domains {
+        net_to_clocks.insert(dom.to_string(), vec![dom.to_string()]);
+    }
+
+    let resolve_through_bufg = |start_net: &str| -> String {
+        let mut cur = start_net.to_string();
+        for _ in 0..4 {
+            if let Some(b) = packed.bufgs.iter().find(|b| b.in_net == cur) {
+                cur = b.out_net.clone();
+            } else {
+                break;
+            }
+        }
+        cur
+    };
+
+    let mut bind = |clk_name: &str, dom: String| {
+        if dom.is_empty() {
+            return;
+        }
+        let dom = resolve_through_bufg(&dom);
+        let dom = if domains.contains(&dom.as_str()) {
+            dom
+        } else if let Some(&matched) = domains.iter().find(|&&d| d == clk_name) {
+            matched.to_string()
+        } else {
+            return;
+        };
+        let entry = net_to_clocks.entry(dom.clone()).or_insert_with(|| vec![dom.clone()]);
+        if !entry.iter().any(|x| x == clk_name) {
+            entry.push(clk_name.to_string());
+        }
+        clock_to_net.entry(clk_name.to_string()).or_insert(dom);
+    };
+
+    let resolve_target_domains = |target: &str| -> Vec<String> {
+        let mut found = Vec::new();
+        for iob in packed.iobs.iter().filter(|i| xdc_glob(target, &i.port)) {
+            found.push(resolve_through_bufg(&iob.net));
+        }
+        let cell = target.split('/').next().unwrap_or(target);
+        for ff in &packed.ffs {
+            if ff.name == cell || ff.q_net == target {
+                found.push(resolve_through_bufg(&ff.q_net));
+            }
+        }
+        for bufg in &packed.bufgs {
+            if bufg.name == cell || bufg.in_net == target || bufg.out_net == target {
+                found.push(bufg.out_net.clone());
+            }
+        }
+        for cmt in &packed.cmts {
+            if cmt.name == cell {
+                for net in cmt.clkout_nets.iter().flatten() {
+                    found.push(resolve_through_bufg(net));
+                }
+            } else if let Some(net) = cmt.clkout_nets.iter().flatten().find(|n| *n == target) {
+                found.push(resolve_through_bufg(net));
+            }
+        }
+        let via_bufg = resolve_through_bufg(target);
+        if domains.contains(&via_bufg.as_str()) {
+            found.push(via_bufg);
+        }
+        for &d in domains {
+            if xdc_glob(target, d) {
+                found.push(d.to_string());
+            }
+        }
+        found
+    };
+
+    for c in &xdc.clocks {
+        if c.targets.is_empty() {
+            for dom in resolve_target_domains(&c.name) {
+                bind(&c.name, dom);
+            }
+        } else {
+            for tgt in &c.targets {
+                for dom in resolve_target_domains(tgt) {
+                    bind(&c.name, dom.clone());
+                    bind(tgt, dom);
+                }
+            }
+        }
+    }
+    for g in &xdc.generated_clocks {
+        if g.targets.is_empty() {
+            for dom in resolve_target_domains(&g.name) {
+                bind(&g.name, dom);
+            }
+        } else {
+            for tgt in &g.targets {
+                for dom in resolve_target_domains(tgt) {
+                    bind(&g.name, dom.clone());
+                    bind(tgt, dom);
+                }
+            }
+        }
+    }
+    (net_to_clocks, clock_to_net)
 }
 
 /// Full XDC-aware static timing analysis: enforces `set_false_path`,
@@ -2802,24 +2923,36 @@ pub fn analyze_clocks_with_xdc(
         }
     }
     xdc.resolve_generated_periods(&routed.placed.packed, &mut periods_map);
+    let (net_to_clocks, clock_to_net) = xdc_clock_domain_maps(&routed.placed.packed, &domains, xdc);
+    fn tags_for<'a>(net_to_clocks: &'a HashMap<String, Vec<String>>, dom: &'a str) -> Vec<&'a str> {
+        match net_to_clocks.get(dom) {
+            Some(v) => v.iter().map(String::as_str).collect(),
+            None => vec![dom],
+        }
+    }
+    let resolve_clock_domain = |clk_ref: &str| -> Option<String> {
+        if clk_ref.is_empty() {
+            return None;
+        }
+        if periods_map.contains_key(clk_ref) {
+            return Some(clk_ref.to_string());
+        }
+        if let Some(net) = clock_to_net.get(clk_ref) {
+            return Some(net.clone());
+        }
+        clock_to_net
+            .iter()
+            .find(|(name, _)| xdc_glob(clk_ref, name))
+            .map(|(_, net)| net.clone())
+    };
 
     let effective_async = |a: &str, b: &str| -> bool {
         if is_async(a, b) {
             return true;
         }
-        // Check clock names & net names against `set_false_path`
-        let clk_names_for = |net: &str| -> Vec<String> {
-            let mut v = vec![net.to_string()];
-            for c in &xdc.clocks {
-                v.push(c.name.clone());
-            }
-            for g in &xdc.generated_clocks {
-                v.push(g.name.clone());
-            }
-            v
-        };
-        let _ = clk_names_for;
-        xdc.matches_false_path(&[a], &[], &[b])
+        let a_tags = tags_for(&net_to_clocks, a);
+        let b_tags = tags_for(&net_to_clocks, b);
+        xdc.matches_false_path(&a_tags, &[], &b_tags)
     };
 
     let mut base = analyze_impl(
@@ -2843,8 +2976,9 @@ pub fn analyze_clocks_with_xdc(
     for mut ep in base.endpoint_slacks.drain(..) {
         let ep_cell = ep.endpoint.split_whitespace().next().unwrap_or(&ep.endpoint);
         let dom_p = domain_period(&ep.clock);
-        let from_tags = [ep.clock.as_str()];
-        let to_tags = [ep.clock.as_str(), ep_cell, ep.endpoint.as_str(), ep.site.as_str()];
+        let from_tags = tags_for(&net_to_clocks, &ep.clock);
+        let mut to_tags = from_tags.clone();
+        to_tags.extend([ep_cell, ep.endpoint.as_str(), ep.site.as_str()]);
         if xdc.matches_false_path(&from_tags, &[], &to_tags) {
             continue;
         }
@@ -2895,15 +3029,13 @@ pub fn analyze_clocks_with_xdc(
         match iob.dir {
             crate::pack::IobDir::In => {
                 if let Some(idly) = xdc.has_input_delay_for(&iob.port) {
-                    let clk_dom = if !idly.clock.is_empty()
-                        && periods_map.contains_key(&idly.clock)
-                    {
-                        idly.clock.clone()
-                    } else {
-                        default_dom.clone()
-                    };
+                    let clk_dom = resolve_clock_domain(&idly.clock).unwrap_or_else(|| default_dom.clone());
                     let p = domain_period(&clk_dom);
-                    if !xdc.matches_false_path(&[&iob.port, &iob.net, &clk_dom], &[], &["*"]) {
+                    let mut from_tags = vec![iob.port.as_str(), iob.net.as_str()];
+                    from_tags.extend(tags_for(&net_to_clocks, &clk_dom));
+                    let mut to_tags = vec!["*"];
+                    to_tags.extend(tags_for(&net_to_clocks, &clk_dom));
+                    if !xdc.matches_false_path(&from_tags, &[], &to_tags) {
                         let arrival = idly.delay_ps + i64::from(io_route_ps(&iob.net, None)) + i64::from(FF_SETUP_LOCAL_LUT_PS);
                         let slack = i64::from(p) - arrival;
                         retained.push(EndpointSlack {
@@ -2917,15 +3049,13 @@ pub fn analyze_clocks_with_xdc(
             }
             crate::pack::IobDir::Out => {
                 if let Some(odly) = xdc.has_output_delay_for(&iob.port) {
-                    let clk_dom = if !odly.clock.is_empty()
-                        && periods_map.contains_key(&odly.clock)
-                    {
-                        odly.clock.clone()
-                    } else {
-                        default_dom.clone()
-                    };
+                    let clk_dom = resolve_clock_domain(&odly.clock).unwrap_or_else(|| default_dom.clone());
                     let p = domain_period(&clk_dom);
-                    if !xdc.matches_false_path(&["*"], &[], &[&iob.port, &iob.net, &clk_dom]) {
+                    let mut from_tags = vec!["*"];
+                    from_tags.extend(tags_for(&net_to_clocks, &clk_dom));
+                    let mut to_tags = vec![iob.port.as_str(), iob.net.as_str()];
+                    to_tags.extend(tags_for(&net_to_clocks, &clk_dom));
+                    if !xdc.matches_false_path(&from_tags, &[], &to_tags) {
                         let arrival = i64::from(FF_CKQ_PS) + i64::from(io_route_ps(&iob.net, iob_site)) + odly.delay_ps;
                         let slack = i64::from(p) - arrival;
                         retained.push(EndpointSlack {

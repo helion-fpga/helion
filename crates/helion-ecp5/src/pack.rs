@@ -859,7 +859,7 @@ fn ramb18e1_to_dp16kd(name: &str, kind: &CellKind, attrs: &Attrs, pins: Vec<(Str
                 raw_pins.push((format!("ADR{k}"), n));
             }
             if let Some(n) = net(&format!("ADDRBWRADDR{k}")) {
-                raw_pins.push((format!("ADW{k}"), n));
+                raw_pins.push((format!("ADW{}", k - 5), n));
             }
         }
         // 36-bit SDP merges A+B 18-bit data & parity into DI0..35 / DO0..35.
@@ -1307,153 +1307,22 @@ fn dsp48e1_to_ecp5(
     let wide_a = !upper_a.iter().all(&zero)
         && !upper_a.iter().all(|n| n.is_some() && *n == net("A17"));
 
-    if is_plain_mult && !wide_a {
-        let (mapped, regs, sx) = dsp48e1_to_mult18(name, kind, attrs, pins)?;
-        let mut dsp = pack_dsp(name, mapped, attrs)?;
-        dsp.regs = regs;
-        return Ok((vec![dsp], Vec::new(), sx));
-    }
-
-    // Check shared attributes supported by MULT18X18D + ALU54B.
-    let attr = |k: &str, def: &str| {
-        attrs
-            .get(k)
-            .map(|v| v.trim().trim_matches('"').to_ascii_uppercase())
-            .unwrap_or_else(|| def.to_string())
-    };
-    let bad = |what: String| format!("ecp5 pack: DSP48E1 {name}: {what} has no MULT18X18D equivalent");
-    for (k, def, ok) in [
-        ("USE_MULT", "MULTIPLY", "MULTIPLY"),
-        ("USE_DPORT", "FALSE", "FALSE"),
-        ("A_INPUT", "DIRECT", "DIRECT"),
-        ("B_INPUT", "DIRECT", "DIRECT"),
-        ("USE_SIMD", "ONE48", "ONE48"),
-    ] {
-        let v = attr(k, def);
-        if v != ok {
-            return Err(bad(format!("{k} {v}")));
-        }
-    }
-
-    let bit = |bus: &str, k: u32| {
-        net(&format!("{bus}{k}")).or_else(|| if k == 0 { net(bus) } else { None })
-    };
-    let mut regs = Vec::new();
-    let mut ces = Vec::new();
-    let mut rsts = Vec::new();
-    for (k, reg, ce, rst) in [
-        ("AREG", "REG_INPUTA_CLK", "CEA2", "RSTA"),
-        ("BREG", "REG_INPUTB_CLK", "CEB2", "RSTB"),
-        ("MREG", "REG_PIPELINE_CLK", "CEM", "RSTM"),
-        ("PREG", "REG_OUTPUT_CLK", "CEP", "RSTP"),
-    ] {
-        match attr(k, "0").as_str() {
-            "0" => {}
-            "1" => {
-                regs.push((reg.to_string(), "CLK0".to_string()));
-                ces.push(net(ce));
-                rsts.push(net(rst));
-            }
-            v => return Err(bad(format!("{k}={v}"))),
-        }
-    }
-    let mut ctrl_pins = Vec::new();
-    if !regs.is_empty() {
-        let clk = net("CLK").ok_or_else(|| bad("a register with no CLK".to_string()))?;
-        ctrl_pins.push(("CLK0".to_string(), clk));
-        let ce = ces.iter().find(|n| n.is_some()).cloned().flatten();
-        ctrl_pins.push(("CE0".to_string(), ce.unwrap_or_else(|| "vcc".into())));
-        if let Some(r) = rsts.iter().find(|n| !zero(n)).cloned().flatten() {
-            ctrl_pins.push(("RST0".to_string(), r));
-        }
-    }
-
-    // Wide multiplier (>18-bit A): two MULT18X18D tiles + ALU54B partial-product summer.
     if wide_a {
-        let mut lo_pins = Vec::new();
-        let mut hi_pins = Vec::new();
-        let mut alu_pins = Vec::new();
-        for k in 0..18 {
-            if let Some(n) = bit("A", k) {
-                lo_pins.push((format!("A{k}"), n));
-            }
-            if let Some(n) = bit("B", k) {
-                lo_pins.push((format!("B{k}"), n.clone()));
-                hi_pins.push((format!("B{k}"), n));
-            }
-        }
-        for k in 0..12 {
-            if let Some(n) = bit("A", k + 18) {
-                hi_pins.push((format!("A{k}"), n));
-            }
-        }
-        lo_pins.push(("SIGNEDA".into(), "gnd".into()));
-        lo_pins.push(("SIGNEDB".into(), "vcc".into()));
-        hi_pins.push(("SIGNEDA".into(), "vcc".into()));
-        hi_pins.push(("SIGNEDB".into(), "vcc".into()));
-        lo_pins.extend(ctrl_pins.clone());
-        hi_pins.extend(ctrl_pins.clone());
-        alu_pins.extend(ctrl_pins);
-
-        for k in 0..36 {
-            let plo = format!("{name}$plo{k}");
-            lo_pins.push((format!("P{k}"), plo.clone()));
-            alu_pins.push((format!("MA{k}"), plo));
-        }
-        for k in 0..30 {
-            let phi = format!("{name}$phi{k}");
-            hi_pins.push((format!("P{k}"), phi.clone()));
-            if k + 18 < 36 {
-                alu_pins.push((format!("MB{}", k + 18), phi));
-            } else {
-                alu_pins.push((format!("C{}", k + 18), phi));
-            }
-        }
-        for k in 0..48 {
-            if let Some(n) = bit("P", k) {
-                alu_pins.push((format!("R{k}"), n));
-            }
-        }
-        let mut d_lo = pack_dsp(&format!("{name}$lo"), lo_pins, attrs)?;
-        d_lo.regs = regs.clone();
-        let mut d_hi = pack_dsp(&format!("{name}$hi"), hi_pins, attrs)?;
-        d_hi.regs = regs;
-        let alu = pack_alu54(&format!("{name}$alu"), alu_pins, attrs)?;
-        return Ok((vec![d_lo, d_hi], vec![alu], Vec::new()));
+        return Err(format!(
+            "ecp5 pack: DSP48E1 {name}: wide A operand (>18 bits) has no supported MULT18X18D/ALU54B equivalent"
+        ));
     }
 
-    // MACC / Post-add: one MULT18X18D + one ALU54B accumulator/adder in the same sysDSP slice.
-    let mut mult_pins = Vec::new();
-    for bus in ["A", "B"] {
-        for k in 0..18 {
-            if let Some(n) = bit(bus, k) {
-                mult_pins.push((format!("{bus}{k}"), n));
-            }
-        }
+    if !is_plain_mult {
+        return Err(format!(
+            "ecp5 pack: DSP48E1 {name}: OPMODE {opmode:07b} with ALUMODE {alumode:04b} (only P = A*B, OPMODE 0000101 ALUMODE 0000, maps to MULT18X18D)"
+        ));
     }
-    mult_pins.push(("SIGNEDA".into(), "vcc".into()));
-    mult_pins.push(("SIGNEDB".into(), "vcc".into()));
-    mult_pins.extend(ctrl_pins.clone());
 
-    let mut alu_pins = Vec::new();
-    alu_pins.extend(ctrl_pins);
-    for k in 0..36 {
-        let mp = format!("{name}$mp{k}");
-        mult_pins.push((format!("P{k}"), mp.clone()));
-        alu_pins.push((format!("MA{k}"), mp));
-    }
-    for k in 0..48 {
-        if let Some(n) = bit("C", k) {
-            alu_pins.push((format!("C{k}"), n));
-        }
-        if let Some(n) = bit("P", k) {
-            alu_pins.push((format!("R{k}"), n));
-        }
-    }
-    let mut dsp = pack_dsp(name, mult_pins, attrs)?;
+    let (mapped, regs, sx) = dsp48e1_to_mult18(name, kind, attrs, pins)?;
+    let mut dsp = pack_dsp(name, mapped, attrs)?;
     dsp.regs = regs;
-    let alu = pack_alu54(&format!("{name}$alu"), alu_pins, attrs)?;
-    Ok((vec![dsp], vec![alu], Vec::new()))
+    Ok((vec![dsp], Vec::new(), sx))
 }
 
 fn dsp48e1_to_mult18(name: &str, kind: &CellKind, attrs: &Attrs, pins: Vec<(String, String)>) -> Result<(Vec<(String, String)>, Vec<(String, String)>, Vec<PackedEcp5Lut>), String> {

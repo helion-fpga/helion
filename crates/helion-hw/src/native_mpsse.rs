@@ -1123,20 +1123,23 @@ pub fn x7_program_engine<P: MpssePort>(
     })
 }
 
-/// Pure encoder producing the exact UG470 7-series MPSSE byte stream
-/// (`JPROGRAM` + `CFG_IN` + `JSTART` + `CFG_OUT` `STAT`), with optional 4-bit `0xF`
-/// ARM DAP bypass upstream. Exposed for MPSSE stream inspection & unit tests.
+/// Pure encoder producing a UG470 7-series MPSSE byte stream (`JPROGRAM` +
+/// `CFG_IN` + `JSTART` + `CFG_IN READ STAT` + `CFG_OUT`) with optional 4-bit `0xF`
+/// ARM DAP bypass upstream. Used to inspect raw MPSSE opcodes; live USB and
+/// `mpsse-sim` programming execute through [`x7_program_engine`].
 pub fn x7_encode_program_mpsse_stream(bit: &[u8], with_arm_dap: bool) -> Result<Vec<u8>, String> {
     let payload = x7_bit_payload_with_shutdown(bit)?;
     let swapped = x7_bit_swap_bytes(&payload);
+    let stat_req_swapped = x7_bit_swap_bytes(&x7_encode_stat_read_packets());
     let mut cmd = MpsseCmd::new();
     cmd.jtag_init_with(mpsse::divisor_for_hz(15_000_000), mpsse::CablePins::GENERIC);
+    // Enter Run-Test/Idle once at the beginning; subsequent IR/DR scans transition
+    // cleanly from Idle without asserting Test-Logic-Reset between steps.
+    cmd.tms(0b01_1111, 6, false, false);
     let shift_ir_6 = |cmd: &mut MpsseCmd, ir6: u8| {
-        // Test-Logic-Reset -> Idle -> Shift-IR
-        cmd.tms(0b01_1111, 6, false, false);
+        // Idle -> Shift-IR (0b0011 LSB-first: 1, 1, 0, 0)
         cmd.tms(0b0011, 4, false, false);
         if with_arm_dap {
-            // 6-bit PL IR (5 bits + last bit if no DAP; with DAP send all 6 then 4-bit 0xF)
             cmd.data_bits(ir6 & 0x3F, 6, false);
             cmd.data_bits(ARM_DAP_IR_BYPASS, 3, false);
             cmd.tms(0b011, 3, true, false);
@@ -1145,19 +1148,23 @@ pub fn x7_encode_program_mpsse_stream(bit: &[u8], with_arm_dap: bool) -> Result<
             cmd.tms(0b011, 3, (ir6 >> 5) & 1 == 1, false);
         }
     };
+    let shift_dr_bytes_out = |cmd: &mut MpsseCmd, data: &[u8]| {
+        cmd.tms(0b001, 3, false, false);
+        if data.len() > 1 {
+            cmd.data_bytes(&data[..data.len() - 1], false);
+        }
+        let last = *data.last().unwrap_or(&0);
+        cmd.data_bits(last, 7, false);
+        cmd.tms(0b011, 3, (last >> 7) & 1 == 1, false);
+    };
     shift_ir_6(&mut cmd, X7_IR_JPROGRAM);
     cmd.tms(0, 7, false, false);
     shift_ir_6(&mut cmd, X7_IR_CFG_IN);
-    // Enter Shift-DR, write swapped .bit payload, exit to Idle.
-    cmd.tms(0b001, 3, false, false);
-    if swapped.len() > 1 {
-        cmd.data_bytes(&swapped[..swapped.len() - 1], false);
-    }
-    let last = *swapped.last().unwrap_or(&0);
-    cmd.data_bits(last, 7, false);
-    cmd.tms(0b011, 3, (last >> 7) & 1 == 1, false);
+    shift_dr_bytes_out(&mut cmd, &swapped);
     shift_ir_6(&mut cmd, X7_IR_JSTART);
     cmd.tms(0, 7, false, false);
+    shift_ir_6(&mut cmd, X7_IR_CFG_IN);
+    shift_dr_bytes_out(&mut cmd, &stat_req_swapped);
     shift_ir_6(&mut cmd, X7_IR_CFG_OUT);
     cmd.tms(0b001, 3, false, false);
     cmd.data_bytes(&[0; 3], true);
