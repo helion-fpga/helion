@@ -259,9 +259,13 @@ thread_local! {
     static NET_CRIT: std::cell::RefCell<HashMap<String, u8>> = std::cell::RefCell::new(HashMap::new());
     /// G71: per-connection criticality, `(net, sink site)`.
     static SINK_CRIT: std::cell::RefCell<HashMap<(String, String), u8>> = std::cell::RefCell::new(HashMap::new());
-    /// Set once the rip-up phase has displaced enough nets: a net then takes a
-    /// free path or none (see [`NO_FREE_PATH`]).
+    /// Set once the rip-up phase has displaced enough nets: a load then takes a
+    /// free path or none (see [`FREE_SKIPPED`]).
     static FREE_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Loads [`route_net`] left unrouted, with [`FREE_ONLY`] set, for having
+    /// no free path: the caller leaves the net to PathFinder with the rest of
+    /// its tree routed.
+    static FREE_SKIPPED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Set by PathFinder for the net being routed: the margin (grid tiles) of
     /// its search box, 0 for the whole device (see [`pf_margin`]).
     static PF_MARGIN: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
@@ -269,6 +273,22 @@ thread_local! {
 
 /// The failure at which a PathFinder net searches the whole device (see [`pf_margin`]).
 const PF_OPEN: u32 = 12;
+
+/// Loads from which a PathFinder net keeps the part of its tree that shares
+/// nothing and reroutes only the loads cut off (see [`pathfinder`]).
+const PF_PARTIAL_LOADS: usize = 32;
+
+/// Tree size (entries: two per pip) from which a load's search starts at the
+/// net's own wire nearest the load (see [`route_net`]).
+const FOCUS_TREE: usize = 128;
+/// How near, in tiles by tile name, that wire must be to the load's tile.
+const FOCUS_TILES: i32 = 4;
+/// Arrival added to the rest of the tree for a focused search: those wires
+/// stay seeds (the search never enters a wire of its own tree a second time)
+/// but are only worth starting from if nothing near reaches the load.
+const FOCUS_FAR_PS: u32 = 1 << 28;
+/// Criticality (`route_crit`) from which a load's search keeps the whole tree.
+const FOCUS_CRIT: u8 = 64;
 
 /// PathFinder search box margin for a net that has been on an overused node
 /// in `fails` iterations: the first pass's 8 grid tiles, doubled every second
@@ -546,10 +566,6 @@ fn lengthen(routed: &mut Routed7, device: &dyn RouteQuery, short: &[(String, Str
     device.release_claims(&[], usize::MAX);
     done
 }
-
-/// What [`route_net`] returns, as its error, when [`FREE_ONLY`] is set and a
-/// load has no free path: the caller leaves the net for PathFinder.
-const NO_FREE_PATH: &str = "route: no free path (left for PathFinder)";
 
 /// Criticality as the router uses it: only nets close to the critical path
 /// get relief (the cube; 8 left Ibex at 38.1 MHz, 3 gives 40.7), so most nets still negotiate at full price. `HELION_ROUTE_CRIT_EXP` overrides the power.
@@ -1042,6 +1058,24 @@ pub fn route(placed: &Placed7, device: &dyn RouteQuery) -> Result<Routed7, Strin
         let mut seen: HashSet<(String, String, bool)> = HashSet::new();
         eps.retain(|e| seen.insert((e.site.clone(), e.pin.clone(), e.is_driver)));
     }
+    // Two nets read at one site pin can never both reach it: PathFinder would
+    // share the pin's wire until it gave up (corpus design 7: three slices'
+    // CE pins each read by two nets, 39 iterations, 4,700 s). Refused here,
+    // by name: the placement put them together.
+    let mut pin_net: BTreeMap<(&str, &str), &str> = BTreeMap::new();
+    let mut clash = Vec::new();
+    let mut by_name: Vec<&String> = net_eps.keys().collect();
+    by_name.sort();
+    for n in by_name {
+        for e in net_eps[n].iter().filter(|e| !e.is_driver && !is_site_internal_pin(&e.pin)) {
+            if let Some(o) = pin_net.insert((e.site.as_str(), e.pin.as_str()), n.as_str()).filter(|o| *o != n.as_str()) {
+                clash.push(format!("{}.{} (`{o}` and `{n}`)", e.site, e.pin));
+            }
+        }
+    }
+    if !clash.is_empty() {
+        return Err(format!("route: {} site pins are each read by two nets, which no routing can give both: {}", clash.len(), clash[..clash.len().min(8)].join(", ")));
+    }
     let mut nets = Vec::new();
     // Wire ownership across nets in this run: (tile, wire) -> net.
     // A net that enters another net's wire would short against it or
@@ -1092,6 +1126,12 @@ pub fn route(placed: &Placed7, device: &dyn RouteQuery) -> Result<Routed7, Strin
     let t_start = std::time::Instant::now();
     let mut t_report = t_start;
     let mut routed_count = 0usize;
+    // The free searches estimate cost to go by PathFinder's lookahead table,
+    // which the device keeps with the PathFinder state; at price 0 that state
+    // changes nothing else (no net shares a wire before PathFinder). With the
+    // flat estimate they flooded their box: six corpus designs that route took
+    // 1.4-1.9x as long to route (design 138: 514 s, 275 s with the table; G196).
+    device.pf_present(Some(0));
     loop {
         if rips > pf_after && !FREE_ONLY.with(|f| f.get()) {
             FREE_ONLY.with(|f| f.set(true));
@@ -1222,18 +1262,20 @@ pub fn route(placed: &Placed7, device: &dyn RouteQuery) -> Result<Routed7, Strin
             None => (Vec::new(), loads.clone()),
         };
         let seed = if kept.is_empty() { Vec::new() } else { tree_arrivals(device, drivers[0], &kept)?.1 };
+        FREE_SKIPPED.with(|s| s.set(0));
         let kind = if !kept.is_empty() && todo.is_empty() {
             // The cut only dropped branches no load needed.
             RouteKind::Pips(Vec::new())
         } else {
-            match route_net(&net, drivers[0], &todo, &clock_spine_nets, device, &claimed, &mut delays, &seed) {
-                Err(e) if e == NO_FREE_PATH => {
-                    deferred.push(net);
-                    continue;
-                }
-                r => r?,
-            }
+            route_net(&net, drivers[0], &todo, &clock_spine_nets, device, &claimed, &mut delays, &seed)?
         };
+        // Loads with no free path wait for PathFinder; the rest stay routed.
+        // The net used to wait whole: corpus design 100 handed PathFinder a
+        // 2,500-load net that way, and its first iteration laid 4,080 such
+        // nets over 262,000 wires other nets held (G196).
+        if FREE_SKIPPED.with(|s| s.get()) > 0 {
+            deferred.push(net.clone());
+        }
         let kind = match kind {
             RouteKind::Pips(mut p) if !kept.is_empty() => {
                 p.extend(kept);
@@ -1354,6 +1396,7 @@ pub fn route(placed: &Placed7, device: &dyn RouteQuery) -> Result<Routed7, Strin
     }
 
     FREE_ONLY.with(|f| f.set(false));
+    device.pf_present(None);
     let left: Vec<String> = queue.into_iter().chain(deferred).collect();
     if !left.is_empty() {
         eprintln!("route: {} nets still queued after {rips} rip-ups; PathFinder", left.len());
@@ -1466,10 +1509,13 @@ fn pathfinder(
     for n in &todo {
         pf.entry(n.clone()).or_default();
     }
-    let names: Vec<String> = pf.keys().cloned().collect();
     claimed.retain(|_, o| !pf.contains_key(o));
-    device.release_claims(&names, claimed.len());
-    let mut present: u32 = 200;
+    // Drop the occupancy index rather than release every net from it: that
+    // compares each claimed wire with every net name (45 s on corpus design
+    // 99, 45,000 nets). The first search rebuilds it from what is left.
+    device.release_claims(&[], usize::MAX);
+    // HELION_ROUTE_PF_PRESENT: the first iteration's sharing price, ps (200).
+    let mut present: u32 = std::env::var("HELION_ROUTE_PF_PRESENT").ok().and_then(|v| v.parse().ok()).unwrap_or(200);
     device.pf_present(Some(present));
     for p in pf.values() {
         device.pf_occupy(&wires_of(p), 1);
@@ -1493,18 +1539,43 @@ fn pathfinder(
         }
         let count = todo.len();
         for net in std::mem::take(&mut todo) {
-            device.pf_occupy(&wires_of(&pf[&net]), -1);
             let eps = &net_eps[&net];
             let drv = eps.iter().find(|e| e.is_driver).ok_or_else(|| format!("route: PathFinder: net `{net}` has no driver"))?;
-            let loads: Vec<&Endpoint> = eps.iter().filter(|e| !e.is_driver).collect();
+            let mut loads: Vec<&Endpoint> = eps.iter().filter(|e| !e.is_driver).collect();
+            // A net with many loads keeps the branches off overused wires and
+            // routes again only the loads they cut off: rerouted whole, each
+            // 1,600-load net of corpus design 99 cost 1,600 searches in every
+            // iteration it shared one wire (G196). Small nets are rerouted
+            // whole, as before.
+            let mut kept = Vec::new();
+            if loads.len() >= PF_PARTIAL_LOADS {
+                let old = &pf[&net];
+                let hot: HashSet<u64> = old
+                    .iter()
+                    .flat_map(|p| [(&p.tile, &p.src_wire), (&p.tile, &p.dst_wire)])
+                    .filter(|(t, w)| !is_power_wire(w) && device.pf_overused(&[(t.to_string(), w.to_string())]))
+                    .filter_map(|(t, w)| device.node_key(t, w))
+                    .collect();
+                if let Some((k, lost)) = cut_tree(device, drv, eps, old, &hot).filter(|(k, _)| !k.is_empty()) {
+                    loads.retain(|l| lost.contains(&(l.site.clone(), l.pin.clone())));
+                    kept = k;
+                }
+            }
+            device.pf_occupy(&wires_of(&pf[&net]), -1);
+            let seed = if kept.is_empty() { Vec::new() } else { tree_arrivals(device, drv, &kept)?.1 };
             let mut delays = Vec::new();
             PF_MARGIN.with(|m| m.set(Some(pf_margin(fails.get(&net).copied().unwrap_or(0), open, cap))));
-            let r = route_net(&net, drv, &loads, clock_spine_nets, device, claimed, &mut delays, &[]);
+            let r = if loads.is_empty() { Ok(RouteKind::Pips(Vec::new())) } else { route_net(&net, drv, &loads, clock_spine_nets, device, claimed, &mut delays, &seed) };
             PF_MARGIN.with(|m| m.set(None));
-            let p = match r? {
+            let mut p = match r? {
                 RouteKind::Pips(p) => p,
                 k => return Err(format!("route: PathFinder: net `{net}` routed as {k:?}, not pips")),
             };
+            if !kept.is_empty() {
+                p.extend(kept);
+                p.sort_by(|a, b| (&a.tile, &a.dst_wire, &a.src_wire).cmp(&(&b.tile, &b.dst_wire, &b.src_wire)));
+                p.dedup_by(|a, b| a.tile == b.tile && a.dst_wire == b.dst_wire && a.src_wire == b.src_wire && a.is_pseudo == b.is_pseudo);
+            }
             device.pf_occupy(&wires_of(&p), 1);
             if count <= 4 && std::env::var("HELION_ROUTE_DEBUG").is_ok() {
                 let hot = |t: &str, w: &str| device.pf_overused(&[(t.to_string(), w.to_string())]);
@@ -1827,7 +1898,7 @@ fn route_net(
         return Ok(RouteKind::ClockSpine);
     }
 
-    let external_loads: Vec<&Endpoint> = external.into_iter().copied().collect();
+    let mut external_loads: Vec<&Endpoint> = external.into_iter().copied().collect();
     let (src_tile, src_wire) = device
         .site_pin_wire(&driver.site, &driver.pin)
         .ok_or_else(|| {
@@ -1836,6 +1907,21 @@ fn route_net(
                 driver.site, driver.pin
             )
         })?;
+    // G71: each sink's own criticality, else its net's.
+    let sink_crit = |l: &Endpoint| {
+        SINK_CRIT.with(|m| m.borrow().get(&(net.to_string(), l.site.clone())).copied().unwrap_or_else(|| NET_CRIT.with(|n| n.borrow().get(net).copied().unwrap_or(0))))
+    };
+    // G196: a large net routes its critical loads first, then the rest
+    // nearest the source first, so its tree grows outward and a later load
+    // finds it close by (see `anchor` below).
+    if external_loads.len() >= PF_PARTIAL_LOADS {
+        let s = parse_site_xy(&src_tile);
+        external_loads.sort_by_cached_key(|l| {
+            let at = device.wire_for_site_pin(&l.site, &l.pin).first().and_then(|(t, _)| parse_site_xy(t));
+            let d = s.zip(at).map_or(i32::MAX, |(a, b)| (a.0 - b.0).abs() + (a.1 - b.1).abs());
+            (sink_crit(*l) < FOCUS_CRIT, d)
+        });
+    }
 
     let mut all_pips: Vec<RoutedPip> = Vec::new();
     // Only tie-off nets (driven by a power wire) may travel on power and
@@ -1850,6 +1936,9 @@ fn route_net(
     // A partly ripped-up net keeps the rest of its tree: new loads branch off
     // it, with the arrival times it already has.
     tree.extend(seed.iter().cloned());
+    // Each tree wire's own arrival and tile position, for focused searches.
+    let mut tree_d: Vec<u32> = tree.iter().map(|e| e.2).collect();
+    let mut tree_xy: Vec<Option<(i32, i32)>> = tree.iter().map(|e| e.0.starts_with("INT_").then(|| parse_site_xy(&e.0)).flatten()).collect();
     for load in &external_loads {
         let sinks = device.wire_for_site_pin(&load.site, &load.pin);
         if sinks.is_empty() {
@@ -1858,6 +1947,37 @@ fn route_net(
                 load.site, load.pin
             ));
         }
+        let crit = sink_crit(*load);
+        // G196: a load of a large tree starts at the tree's interconnect wires
+        // within FOCUS_TILES of it, and its search box spans them and the
+        // load. From
+        // the source with the whole tree as seeds, every seed that looked
+        // about as good flooded its surroundings: on corpus design 99 a
+        // 1,000-load net expanded 161,000 wires a load, 222 s for the net.
+        // A critical load keeps the whole tree and the source.
+        let lxy = sinks.first().and_then(|(t, _)| parse_site_xy(t));
+        let special = matches!(load.pin.as_str(), "I0" | "I1" | "CLKIN1" | "CLKIN2" | "CLKFBIN");
+        let anchor = lxy.filter(|_| tree.len() >= FOCUS_TREE && crit < FOCUS_CRIT && !special).and_then(|(lx, ly)| {
+            let dist = |xy: (i32, i32)| (xy.0 - lx).abs() + (xy.1 - ly).abs();
+            (0..tree.len()).filter(|&i| tree_xy[i].is_some_and(|xy| dist(xy) <= FOCUS_TILES)).min_by_key(|&i| (tree_d[i], dist(tree_xy[i].unwrap_or_default())))
+        });
+        // The search's arrivals count from its start, the earliest tree wire
+        // near the load (so no other near wire arrives before it): the
+        // anchor's arrival goes back on afterwards (and FOCUS_FAR_PS off,
+        // from a far seed).
+        let base = anchor.map_or(0, |a| tree_d[a]);
+        for (i, e) in tree.iter_mut().enumerate() {
+            e.2 = match anchor {
+                None => tree_d[i],
+                Some(_) if tree_xy[i].is_some_and(|xy| lxy.is_some_and(|(lx, ly)| (xy.0 - lx).abs() + (xy.1 - ly).abs() <= FOCUS_TILES)) => tree_d[i].saturating_sub(base),
+                Some(_) => tree_d[i] + FOCUS_FAR_PS - base,
+            };
+        }
+        let (src_tile, src_wire) = match anchor {
+            Some(a) => (&tree[a].0, &tree[a].1),
+            None => (&src_tile, &src_wire),
+        };
+        let (src_tile, src_wire) = (src_tile.clone(), src_wire.clone());
         // A DSP48E1 input reached over `DSP_BYP*` also comes in through an
         // INT tile `BYP_ALT` mux, so it needs the same exemption as a slice
         // bypass pin (G35). Keying on the pin name alone would not catch it:
@@ -1866,13 +1986,7 @@ fn route_net(
         // G71: price this sink, not its net. A driver feeding one critical
         // sink and many slack ones used to give every branch the critical
         // sink's weight; the placer records each connection's own
-        // criticality, so a slack branch is routed as slack.
-        let crit = SINK_CRIT.with(|m| {
-            m.borrow()
-                .get(&(net.to_string(), load.site.clone()))
-                .copied()
-                .unwrap_or_else(|| NET_CRIT.with(|n| n.borrow().get(net).copied().unwrap_or(0)))
-        });
+        // criticality (`sink_crit`), so a slack branch is routed as slack.
         let opts = RouteOpts { allow_power, allow_byp, crit, ..Default::default() };
         // A BUFG or CMT clock input takes the dedicated clock path
         // (clock-capable pad or CMT -> HCLK_CMT/HROW -> BUFG, CMT feedback)
@@ -1890,14 +2004,20 @@ fn route_net(
             }
         }
         if fast.is_none() {
+            let mut skip = false;
             for &(negotiate, bbox, cap_detour) in &search_tries(PF_MARGIN.with(|m| m.get())) {
                 if negotiate && FREE_ONLY.with(|f| f.get()) {
-                    return Err(NO_FREE_PATH.to_string());
+                    skip = true;
+                    break;
                 }
                 fast = device.route_fast((&src_tile, &src_wire), &tree, &sinks, RouteOpts { negotiate, bbox, cap_detour, ..opts }, net, claimed);
                 if !matches!(fast, Some(None)) {
                     break;
                 }
+            }
+            if skip {
+                FREE_SKIPPED.with(|s| s.set(s.get() + 1));
+                continue;
             }
         }
         let bufg_input = matches!(load.pin.as_str(), "I0" | "I1") && load.site.starts_with("BUFGCTRL");
@@ -1921,17 +2041,29 @@ fn route_net(
             fast = device.route_fast((&src_tile, &src_wire), &tree, &sinks, RouteOpts { allow_power: true, any_pip: true, ..opts }, net, claimed);
         }
         let (pips, arr) = match fast {
-            Some(Some((p, a))) => (Some(p), Some(a)),
+            Some(Some((p, mut a))) => {
+                // Back to arrivals from the source (see `anchor`).
+                let far = if a.first().is_some_and(|x| x.0 >= FOCUS_FAR_PS / 2) { FOCUS_FAR_PS } else { 0 };
+                for x in &mut a {
+                    *x = (x.0 + base - far, x.1 + base - far);
+                }
+                (Some(p), Some(a))
+            }
             Some(None) => (None, None),
             None => (bfs_route(&src_tile, &src_wire, &sinks, device, allow_power, allow_byp, net, claimed), None),
         };
         let pips = pips
             .ok_or_else(|| format!("route: net `{net}` unroutable to {}.{} (src {src_tile}.{src_wire})", load.site, load.pin))?;
+        let mut grow = |t: &str, w: &str, d: u32| {
+            tree.push((t.to_string(), w.to_string(), d));
+            tree_d.push(d);
+            tree_xy.push(t.starts_with("INT_").then(|| parse_site_xy(t)).flatten());
+        };
         match &arr {
             Some(a) => {
                 for (p, (sa, da)) in pips.iter().zip(a) {
-                    tree.push((p.tile.clone(), p.src_wire.clone(), *sa));
-                    tree.push((p.tile.clone(), p.dst_wire.clone(), *da));
+                    grow(&p.tile, &p.src_wire, *sa);
+                    grow(&p.tile, &p.dst_wire, *da);
                 }
                 // Loads with no new pips sit on the tree already.
                 let d = a.last().map(|x| x.1).unwrap_or(0);
@@ -1939,8 +2071,8 @@ fn route_net(
             }
             None => {
                 for p in &pips {
-                    tree.push((p.tile.clone(), p.src_wire.clone(), 0));
-                    tree.push((p.tile.clone(), p.dst_wire.clone(), 0));
+                    grow(&p.tile, &p.src_wire, 0);
+                    grow(&p.tile, &p.dst_wire, 0);
                 }
             }
         }
@@ -2318,6 +2450,20 @@ mod tests {
             }],
             ..Default::default()
         }
+    }
+
+    /// Two flops of one slice with different clock enables: the slice has one
+    /// CE pin, so no routing serves both. The router names the pin at once
+    /// instead of sharing it through PathFinder until that gives up (G196,
+    /// corpus design 7).
+    #[test]
+    fn two_nets_on_one_site_pin_are_refused_by_name() {
+        let mut p = placed_two_site();
+        let ff = |name: &str, ce: &str| PackedFf { name: name.into(), d_net: "n1".into(), q_net: format!("q_{name}"), clk_net: "n1".into(), ce_net: Some(ce.into()), sr_net: None, init: false, srval: false, sr_async: false };
+        p.packed.ffs = vec![ff("f0", "ce_a"), ff("f1", "ce_b")];
+        p.ffs = ["f0", "f1"].iter().zip(["AFF", "BFF"]).map(|(n, b)| PlacedFf { name: n.to_string(), tile: "CLB_X1".into(), site: "SLICE_X1".into(), bel: b.into() }).collect();
+        let err = route(&p, &FakeRouter).expect_err("two CE nets in one slice");
+        assert!(err.contains("SLICE_X1.CE (`ce_a` and `ce_b`)"), "{err}");
     }
 
     #[test]
@@ -3027,7 +3173,8 @@ mod tests {
         });
         placed.iobs.push(PlacedIob {
             name: "obuf_clk".into(), port: "c".into(), dir: IobDir::Out,
-            tile: "IOB_T".into(), site: "IOB_X1".into(),
+            // Its own pad: `obuf` holds IOB_X1, and one O pin reads one net.
+            tile: "IOB_T".into(), site: "IOB_X2".into(),
         });
         let routed = route(&placed, &TieoffDevice).unwrap();
         assert!(
@@ -3264,6 +3411,265 @@ mod tests {
         assert!(!p.iter().flat_map(|q| [node(&q.tile, &q.src_wire), node(&q.tile, &q.dst_wire)]).flatten().any(|k| wall_nodes.contains(&k)), "took a clock wire");
         let far = p.iter().any(|q| (dev.tile(dev.tile_by_name(&q.tile).expect("tile")).expect("tile").grid_y - sy).abs() > 8);
         assert!(far, "stayed inside the first box");
+    }
+
+    /// G196: PathFinder starts at once on a large design. It used to release
+    /// every routed net from the occupancy index by name, comparing each
+    /// claimed wire with every net name: on 20,000 nets of 20 wires that is
+    /// 4e9 string compares before the first iteration.
+    #[test]
+    fn pathfinder_starts_at_once_with_many_claimed_nets() {
+        use crate::device::{default_db_root, Device};
+        use crate::xdevice::{build_node_map, XDevice};
+        let mut dev = Device::load_xc7z020(&default_db_root()).expect("load xc7z020");
+        let maps = build_node_map(&mut dev);
+        let x = XDevice::new(&dev, maps);
+        let mut claimed = HashMap::new();
+        let wires = (0..dev.tile_count())
+            .filter(|&i| dev.tile(i).is_some_and(|t| t.name.starts_with("INT_")))
+            .flat_map(|i| {
+                let t = &dev.tile(i).expect("tile").name;
+                dev.wires(i).unwrap_or(&[]).iter().filter(|w| !is_power_wire(w)).map(move |w| (t.clone(), w.clone()))
+            })
+            .take(400_000);
+        for (k, w) in wires.enumerate() {
+            claimed.insert(w, format!("net_{}", k / 20));
+        }
+        let mut nets: Vec<RoutedNet7> = (0..claimed.len().div_ceil(20)).map(|k| RoutedNet7 { net: format!("net_{k}"), kind: RouteKind::Pips(Vec::new()) }).collect();
+        assert!(nets.len() >= 19_000, "{} nets", nets.len());
+        x.sync_claims(&claimed);
+        let t = std::time::Instant::now();
+        let its = pathfinder(&HashMap::new(), &HashSet::new(), &x, &mut nets, &mut claimed, &mut HashMap::new(), Vec::new()).expect("nothing to route");
+        let secs = t.elapsed().as_secs_f64();
+        assert_eq!(its, 1);
+        assert!(secs < 10.0, "PathFinder took {secs:.1}s to start");
+    }
+
+    /// G196: the first pass searches with PathFinder's lookahead (the device
+    /// keeps it with the PathFinder state, here at price 0) and turns that
+    /// state off again for what follows it (the hold fix).
+    #[test]
+    fn first_pass_searches_estimate_by_the_lookahead() {
+        struct Spy(std::cell::Cell<Option<u32>>, std::cell::RefCell<Vec<Option<u32>>>);
+        impl RouteQuery for Spy {
+            fn pips_from(&self, t: &str, w: &str) -> Vec<(String, String, bool)> {
+                FakeRouter.pips_from(t, w)
+            }
+            fn node_wires(&self, t: &str, w: &str) -> Vec<(String, String)> {
+                FakeRouter.node_wires(t, w)
+            }
+            fn site_pin_wire(&self, s: &str, p: &str) -> Option<(String, String)> {
+                FakeRouter.site_pin_wire(s, p)
+            }
+            fn wire_for_site_pin(&self, s: &str, p: &str) -> Vec<(String, String)> {
+                FakeRouter.wire_for_site_pin(s, p)
+            }
+            fn is_clock_net(&self, n: &str) -> bool {
+                FakeRouter.is_clock_net(n)
+            }
+            fn bufg_tieoff_pips(&self, s: &str) -> Result<BufgTieoff, String> {
+                FakeRouter.bufg_tieoff_pips(s)
+            }
+            fn bufg_spine(&self, s: &str) -> Result<BufgSpine, String> {
+                FakeRouter.bufg_spine(s)
+            }
+            fn pf_present(&self, ps: Option<u32>) {
+                self.0.set(ps)
+            }
+            fn route_fast(&self, _: (&str, &str), _: &[(String, String, u32)], _: &[(String, String)], _: RouteOpts, _: &str, _: &HashMap<(String, String), String>) -> Option<Option<(Vec<RoutedPip>, Vec<(u32, u32)>)>> {
+                self.1.borrow_mut().push(self.0.get());
+                None
+            }
+        }
+        let spy = Spy(Default::default(), Default::default());
+        route(&placed_two_site(), &spy).expect("routes");
+        let seen = spy.1.borrow();
+        assert!(!seen.is_empty() && seen.iter().all(|&ps| ps == Some(0)), "PathFinder state during the first pass: {seen:?}");
+        assert_eq!(spy.0.get(), None, "left on after routing");
+    }
+
+    /// The xc7z020 model, recording where each search starts and its first
+    /// sink's tile.
+    struct Searches<'a>(&'a crate::xdevice::XDevice<'a>, std::cell::RefCell<Vec<(String, String)>>);
+    impl RouteQuery for Searches<'_> {
+        fn pips_from(&self, t: &str, w: &str) -> Vec<(String, String, bool)> {
+            self.0.pips_from(t, w)
+        }
+        fn node_wires(&self, t: &str, w: &str) -> Vec<(String, String)> {
+            RouteQuery::node_wires(self.0, t, w)
+        }
+        fn site_pin_wire(&self, s: &str, p: &str) -> Option<(String, String)> {
+            self.0.site_pin_wire(s, p)
+        }
+        fn note_claims(&self, n: &str, w: &[(String, String)], l: usize) {
+            self.0.note_claims(n, w, l)
+        }
+        fn contested(&self, n: &str, p: &[RoutedPip]) -> Vec<String> {
+            self.0.contested(n, p)
+        }
+        fn sync_claims(&self, c: &HashMap<(String, String), String>) {
+            self.0.sync_claims(c)
+        }
+        fn set_owner(&self, w: &[(String, String)], n: Option<&str>) {
+            self.0.set_owner(w, n)
+        }
+        fn release_claims(&self, n: &[String], l: usize) {
+            self.0.release_claims(n, l)
+        }
+        fn node_key(&self, t: &str, w: &str) -> Option<u64> {
+            self.0.node_key(t, w)
+        }
+        fn pip_cost(&self, t: &str, s: &str, d: &str) -> Option<u32> {
+            self.0.pip_cost(t, s, d)
+        }
+        fn pf_present(&self, ps: Option<u32>) {
+            self.0.pf_present(ps)
+        }
+        fn pf_occupy(&self, w: &[(String, String)], d: i32) {
+            self.0.pf_occupy(w, d)
+        }
+        fn pf_overused(&self, w: &[(String, String)]) -> bool {
+            self.0.pf_overused(w)
+        }
+        fn pf_history(&self) -> usize {
+            self.0.pf_history()
+        }
+        fn route_fast(&self, src: (&str, &str), tree: &[(String, String, u32)], sinks: &[(String, String)], opts: RouteOpts, net: &str, claimed: &HashMap<(String, String), String>) -> Option<Option<(Vec<RoutedPip>, Vec<(u32, u32)>)>> {
+            self.1.borrow_mut().push((src.0.to_string(), sinks[0].0.clone()));
+            self.0.route_fast(src, tree, sinks, opts, net, claimed)
+        }
+        fn wire_for_site_pin(&self, s: &str, p: &str) -> Vec<(String, String)> {
+            self.0.wire_for_site_pin(s, p)
+        }
+        fn is_clock_net(&self, n: &str) -> bool {
+            self.0.is_clock_net(n)
+        }
+        fn open_bypass_bounce(&self, c: &[String]) {
+            self.0.open_bypass_bounce(c)
+        }
+        fn bufg_tieoff_pips(&self, s: &str) -> Result<BufgTieoff, String> {
+            self.0.bufg_tieoff_pips(s)
+        }
+        fn bufg_spine(&self, s: &str) -> Result<BufgSpine, String> {
+            self.0.bufg_spine(s)
+        }
+    }
+
+    /// G196: a PathFinder net with many loads that shares one wire keeps the
+    /// rest of its tree and routes again only the loads that wire cut off. It
+    /// used to reroute every load: an iteration cost as much as routing the
+    /// net from scratch.
+    #[test]
+    fn pathfinder_reroutes_only_the_cut_loads_of_a_large_net() {
+        use crate::device::{default_db_root, Device};
+        use crate::xdevice::{build_node_map, XDevice};
+        let mut dev = Device::load_xc7z020(&default_db_root()).expect("load xc7z020");
+        let maps = build_node_map(&mut dev);
+        let x = XDevice::new(&dev, maps);
+        let ep = |site: String, pin: &str, is_driver: bool| Endpoint { site, pin: pin.into(), is_driver };
+        let mut eps = vec![ep("SLICE_X40Y40".into(), "AQ", true)];
+        for sx in 42..54 {
+            for sy in 42..54 {
+                for pin in ["A1", "B1"] {
+                    eps.push(ep(format!("SLICE_X{sx}Y{sy}"), pin, false));
+                }
+            }
+        }
+        let loads = eps.len() - 1;
+        let net_eps: HashMap<String, Vec<Endpoint>> = [("big".to_string(), eps.clone())].into_iter().collect();
+        let (mut nets, mut claimed, mut delays) = (Vec::new(), HashMap::new(), HashMap::new());
+        let spy = Searches(&x, Default::default());
+        pathfinder(&net_eps, &HashSet::new(), &spy, &mut nets, &mut claimed, &mut delays, vec!["big".into()]).expect("routes");
+        let first = spy.1.take().len();
+        let RouteKind::Pips(old) = nets[0].kind.clone() else { panic!("not pips") };
+        // A wire of the tree whose loss cuts off between one and four loads.
+        let drv = &eps[0];
+        let key = |t: &str, w: &str| x.node_key(t, w).expect("node");
+        let shared = old
+            .iter()
+            .filter(|p| p.tile.starts_with("INT_") && !is_power_wire(&p.dst_wire))
+            .find(|p| {
+                let cut = cut_tree(&x, drv, &eps, &old, &[key(&p.tile, &p.dst_wire)].into_iter().collect()).expect("cut");
+                (1..=4).contains(&cut.1.len())
+            })
+            .expect("a wire near the loads");
+        let w = (shared.tile.clone(), shared.dst_wire.clone());
+        // Another user holds that wire for good.
+        x.pf_present(Some(200));
+        x.pf_occupy(std::slice::from_ref(&w), 1);
+        let its = pathfinder(&net_eps, &HashSet::new(), &spy, &mut nets, &mut claimed, &mut delays, Vec::new()).expect("routes around it");
+        let again = spy.1.take().len();
+        assert_eq!(its, 1);
+        let RouteKind::Pips(new) = &nets[0].kind else { panic!("not pips") };
+        assert!(!new.iter().any(|p| key(&p.tile, &p.src_wire) == key(&w.0, &w.1) || key(&p.tile, &p.dst_wire) == key(&w.0, &w.1)), "still on the shared wire");
+        assert_eq!(delays.len(), loads, "every load routed");
+        // (Timed instead, the guard passed with the whole net rerouted too.)
+        assert!(again * 20 <= first, "rerouting took {again} searches, the first route {first}");
+    }
+
+    /// G196: once the first pass takes free paths only, a load with none is
+    /// left for PathFinder and the net's other loads stay routed. The whole
+    /// net used to wait, and PathFinder's first iteration then laid every
+    /// load of it (2,500 for one net of corpus design 100) over wires other
+    /// nets held.
+    #[test]
+    fn a_load_with_no_free_path_leaves_the_rest_routed() {
+        use crate::device::{default_db_root, Device};
+        use crate::xdevice::{build_node_map, XDevice};
+        let mut dev = Device::load_xc7z020(&default_db_root()).expect("load xc7z020");
+        let maps = build_node_map(&mut dev);
+        let x = XDevice::new(&dev, maps);
+        let ep = |site: &str, pin: &str, is_driver: bool| Endpoint { site: site.into(), pin: pin.into(), is_driver };
+        let (drv, free, held) = (ep("SLICE_X40Y40", "AQ", true), ep("SLICE_X42Y40", "A1", false), ep("SLICE_X44Y40", "A1", false));
+        // Another net holds the second load's pin wire.
+        let claimed: HashMap<(String, String), String> = x.wire_for_site_pin(&held.site, &held.pin).into_iter().map(|w| (w, "other".to_string())).collect();
+        assert!(!claimed.is_empty());
+        FREE_ONLY.with(|f| f.set(true));
+        FREE_SKIPPED.with(|s| s.set(0));
+        let mut delays = Vec::new();
+        let r = route_net("n", &drv, &[&free, &held], &HashSet::new(), &x, &claimed, &mut delays, &[]);
+        FREE_ONLY.with(|f| f.set(false));
+        let RouteKind::Pips(pips) = r.expect("the free load routes") else { panic!("not pips") };
+        assert!(!pips.is_empty());
+        assert_eq!(FREE_SKIPPED.with(|s| s.get()), 1);
+        assert_eq!(delays.iter().map(|d| (d.0.as_str(), d.1.as_str())).collect::<Vec<_>>(), [("SLICE_X42Y40", "A1")]);
+    }
+
+    /// G196: a load of a large tree starts its search at the tree's own
+    /// interconnect wire nearest it, not at the source with every tree wire
+    /// as a seed (on corpus design 99 that flooded 161,000 wires a load); the
+    /// delays it reports still count from the source.
+    #[test]
+    fn a_large_tree_routes_each_load_from_its_nearest_wire() {
+        use crate::device::{default_db_root, Device};
+        use crate::xdevice::{build_node_map, XDevice};
+        let mut dev = Device::load_xc7z020(&default_db_root()).expect("load xc7z020");
+        let maps = build_node_map(&mut dev);
+        let x = XDevice::new(&dev, maps);
+        let spy = Searches(&x, Default::default());
+        let ep = |site: String, pin: &str, is_driver: bool| Endpoint { site, pin: pin.into(), is_driver };
+        let drv = ep("SLICE_X56Y60".into(), "AQ", true);
+        let loads: Vec<Endpoint> = (0..10).flat_map(|i| (0..10).map(move |j| (i, j))).map(|(i, j)| ep(format!("SLICE_X{}Y{}", 40 + 3 * i, 10 + 4 * j), "A1", false)).filter(|e| !x.wire_for_site_pin(&e.site, &e.pin).is_empty()).collect();
+        assert!(loads.len() >= 80, "{} loads", loads.len());
+        let refs: Vec<&Endpoint> = loads.iter().collect();
+        let mut delays = Vec::new();
+        let RouteKind::Pips(pips) = route_net("big", &drv, &refs, &HashSet::new(), &spy, &HashMap::new(), &mut delays, &[]).expect("routes") else { panic!("not pips") };
+        // Most loads (all but the first few, while the tree is small) start
+        // near themselves.
+        let starts = spy.1.borrow();
+        let src_tile = x.site_pin_wire("SLICE_X56Y60", "AQ").expect("driver wire").0;
+        let near = starts
+            .iter()
+            .filter(|(s, t)| *s != src_tile && s.starts_with("INT_") && parse_site_xy(s).zip(parse_site_xy(t)).is_some_and(|(a, b)| (a.0 - b.0).abs() + (a.1 - b.1).abs() <= FOCUS_TILES))
+            .count();
+        assert!(near * 10 >= starts.len() * 8, "{near} of {} searches started near their load", starts.len());
+        // Every load's delay is its arrival over the routed tree from the driver.
+        let (arr, _) = tree_arrivals(&x, &drv, &pips).expect("a tree");
+        assert_eq!(delays.len(), loads.len());
+        for (site, pin, d) in &delays {
+            let at = x.wire_for_site_pin(site, pin).iter().find_map(|(t, w)| arr.get(&x.node_key(t, w)?).copied());
+            assert_eq!(at, Some(*d), "{site}.{pin}");
+        }
     }
 
     /// G77 benchmark: PathFinder alone on a dense patch of the xc7z020 (every
