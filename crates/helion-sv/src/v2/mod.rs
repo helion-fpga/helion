@@ -25,6 +25,9 @@ use helion_ir::Design;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 static HARD: AtomicBool = AtomicBool::new(false);
+thread_local! {
+    static THREAD_HARD: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
 
 /// Build hard blocks for the Xilinx 7-series back end: block RAM from
 /// memories, device primitives (`RAMB36E1`, `DSP48E1`, ...) from their
@@ -32,12 +35,13 @@ static HARD: AtomicBool = AtomicBool::new(false);
 /// `HELION_V2_HARD=1` turns it on too, `HELION_V2_HARD=0` keeps it off.
 pub fn set_hard(on: bool) {
     HARD.store(on, Ordering::Relaxed);
+    THREAD_HARD.with(|c| c.set(Some(on)));
 }
 
 pub fn hard() -> bool {
     match std::env::var("HELION_V2_HARD") {
         Ok(v) => v != "0",
-        Err(_) => HARD.load(Ordering::Relaxed),
+        Err(_) => THREAD_HARD.with(|c| c.get()).unwrap_or_else(|| HARD.load(Ordering::Relaxed)),
     }
 }
 
@@ -233,10 +237,12 @@ pub fn synth(sources: &[(String, String)], top: Option<&str>, defines: &[(String
         defines.push(("SYNTHESIS".into(), String::new()));
     }
     let carry = dag::carry_arith();
+    let use_hard = hard();
     std::thread::Builder::new()
         .stack_size(1 << 30)
         .spawn(move || {
             dag::set_carry_arith(carry);
+            THREAD_HARD.with(|c| c.set(Some(use_hard)));
             run(&sources, top.as_deref(), &defines, dirs)
         })
         .map_err(|e| format!("cannot start the synthesis thread: {e}"))?

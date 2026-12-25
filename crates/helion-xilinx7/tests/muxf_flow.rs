@@ -221,23 +221,25 @@ fn muxf_flow() {
     // RTL in svcheck --regs.
     // A5FF..D5FF pairing (G200): two flop-feeding LUTs with matching control
     // set pair into LUT6_2 with O6 -> xFF and O5 -> x5FF when O5 stays inside
-    // the slice: edge_cnt 21 to 20, mmcm 145 to 143, hamming 59 to 58, iir 171
-    // to 139, popcount 48 to 47, mask_gen 117 to 108, pico 1239 to 1210, ibex
-    // 4366 to 4342.
+    // the slice. Combined M3 (A5FF..D5FF) + M4 (depth-primary AIG opt & DSP
+    // C-port sweep): mmcm 150->146 (vs M3 143 / M4 147), hamming 86->62 (vs
+    // M3 58 / M4 63), iir 125->88 (vs M3 139 / M4 120), mask_gen 133->109
+    // (vs M3 108 / M4 117), pico 1287->1206 (vs M3 1210 / M4 1237, depth 5),
+    // ibex 4860->4318 (vs M3 4342 / M4 4364, depth 15, MUXF 233).
     let cases: &[(&str, &str, &str, (usize, usize, usize, usize))] = &[
         ("rot_mm", "ip/h_rot_mm/h_rot_mm.v", "h_rot_mm", (197, 197, 3, 0)),
         ("carry", "tools/x7v/tests/micro_vhdl/carry_add_sub_cmp.vhd", "top", (42, 42, 1, 0)),
         ("edge_cnt", "ip/h_edge_cnt/h_edge_cnt.v", "h_edge_cnt", (20, 4, 1, 0)),
-        ("mmcm", "examples/zedboard_mmcm.sv", "zedboard_mmcm", (143, 27, 3, 0)),
-        ("hamming", "ip/h_hamming/h_hamming.v", "h_hamming", (58, 58, 8, 0)),
-        ("iir", "ip/h_iir_biquad/h_iir_biquad.v", "h_iir_biquad", (120, 120, 1, 0)),
+        ("mmcm", "examples/zedboard_mmcm.sv", "zedboard_mmcm", (146, 30, 3, 0)),
+        ("hamming", "ip/h_hamming/h_hamming.v", "h_hamming", (62, 62, 8, 0)),
+        ("iir", "ip/h_iir_biquad/h_iir_biquad.v", "h_iir_biquad", (88, 88, 1, 0)),
         ("dsp_wide_regs", "tools/svcheck/tests_hard/dsp_wide_regs.sv", "dsp_wide_regs", (949, 762, 1, 0)),
         ("popcount", "ip/h_popcount/h_popcount.v", "h_popcount", (47, 47, 8, 0)),
         ("serv", "examples/serv/serv_aligner.v", "serv_aligner", (65, 34, 1, 0)),
         ("dsp_comb", "tools/svcheck/tests_hard/dsp_comb.sv", "dsp_comb", (82, 69, 2, 0)),
-        ("mask_gen", "ip/h_mask_gen/h_mask_gen.v", "h_mask_gen", (108, 108, 4, 0)),
-        ("pico", "examples/zedboard_pico_soc.sv,third_party/picorv32/picorv32.v", "zedboard_pico_soc", (1210, 1179, 5, 0)),
-        ("ibex", "examples/ysyx_ibex.sv,examples/ibex_obs_wrap.sv", "ibex_obs_wrap", (4342, 4090, 15, 233)),
+        ("mask_gen", "ip/h_mask_gen/h_mask_gen.v", "h_mask_gen", (109, 109, 4, 6)),
+        ("pico", "examples/zedboard_pico_soc.sv,third_party/picorv32/picorv32.v", "zedboard_pico_soc", (1206, 1175, 5, 0)),
+        ("ibex", "examples/ysyx_ibex.sv,examples/ibex_obs_wrap.sv", "ibex_obs_wrap", (4318, 4066, 15, 233)),
     ];
     let mut bad = Vec::new();
     for (name, paths, top, expect) in cases {

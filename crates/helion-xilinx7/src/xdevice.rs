@@ -2629,8 +2629,13 @@ impl<'a> EmitDevice for XDevice<'a> {
             // segbits: SLICEL_X0 / SLICEM_X1 (X index within tile).
             Some(format!("{stype}_X{pos}"))
         } else if stype.starts_with("BUFG") {
-            // segbits: BUFGCTRL.BUFGCTRL_X0Y0 (full site name).
-            Some(site.to_string())
+            // segbits: BUFGCTRL.BUFGCTRL_X0Y0..BUFGCTRL_X0Y15 (tile-relative Y index,
+            // so CLK_BUFG_TOP_R sites BUFGCTRL_X0Y16..31 map to Y0..15).
+            if let Some((_, y)) = crate::place::parse_site_xy(site) {
+                Some(format!("BUFGCTRL_X0Y{}", y % 16))
+            } else {
+                Some(site.to_string())
+            }
         } else {
             Some(format!("{stype}_X{pos}"))
         }

@@ -598,6 +598,10 @@ pub struct SchematicState {
     /// (and a stage switch or a new run) zooms out to show all of it, as
     /// Vivado opens a schematic.
     pub fit_pending: bool,
+    /// Set by `refit` so switching stages or runs still refits even when the
+    /// prior sheet was zoomed away from 100%, without overwriting a zoom set
+    /// before initial layout.
+    pub fit_force: bool,
 }
 
 impl Default for SchematicState {
@@ -626,6 +630,7 @@ impl SchematicState {
             find_ix: 0,
             find_last: String::new(),
             fit_pending: true,
+            fit_force: false,
         }
     }
 
@@ -776,16 +781,19 @@ pub fn set_stage(s: &mut AppState, stage: helion_targets::view::NetlistStage) {
     refit(s);
 }
 
-/// A different sheet is on show (another stage, a new run): go back to
-/// 100% and fit it again.
+/// A different sheet is on show (another stage, a new run): refit it once a
+/// valid viewport arrives without flashing at 100% beforehand.
 pub(crate) fn refit(s: &mut AppState) {
     s.schematic.fit_pending = true;
+    s.schematic.fit_force = true;
     fit_on_open(s);
 }
 
 /// Zoom out to show the whole sheet once its canvas has a size, as Vivado
-/// opens a schematic. Keeps the existing zoom until a valid viewport arrives
-/// so unmeasured panes never flash at 100%, and never zooms in past 100%.
+/// opens a schematic. Keeps a zoom the user or scene chose before initial
+/// layout (unless `refit` forced a new sheet fit), keeps existing zoom until
+/// a valid viewport arrives so unmeasured panes never flash at 100%, and
+/// never zooms in past 100%.
 fn fit_on_open(s: &mut AppState) {
     if !s.schematic.fit_pending || s.schematic.viewport[0] < 8.0 || s.schematic.viewport[1] < 8.0 {
         return;
@@ -793,7 +801,11 @@ fn fit_on_open(s: &mut AppState) {
     let Some(live) = schematic_netlist(s) else {
         return;
     };
+    let force = std::mem::take(&mut s.schematic.fit_force);
     s.schematic.fit_pending = false;
+    if !force && (s.schematic.zoom - 1.0).abs() > f32::EPSILON {
+        return;
+    }
     let layout = SchemLayout::of(&live, &s.schematic);
     if let Some(z) = s.schematic.fit_zoom(layout.world_w, layout.world_h) {
         s.schematic.zoom = z.min(1.0);
