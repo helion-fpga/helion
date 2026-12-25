@@ -577,6 +577,24 @@ pub fn site_clk_ce<'a>(packed: &'a crate::pack::Packed7, placed: &PlacedLutRam) 
     Some((r.clk.as_str(), ce))
 }
 
+/// Decode a LUT RAM output pin (`A..D` -> `O6`, `AMUX..DMUX` on `RAM32M` -> `O5`)
+/// to `(slice_letter, is_o5)`.
+pub(crate) fn out_pin_slot(module: &str, pin: &str) -> Option<(char, bool)> {
+    if pin.len() == 1 {
+        let c = pin.chars().next()?;
+        if ('A'..='D').contains(&c) {
+            return Some((c, false));
+        }
+    } else if module == "RAM32M" {
+        if let Some(c) = pin.strip_suffix("MUX").filter(|s| s.len() == 1).and_then(|s| s.chars().next()) {
+            if ('A'..='D').contains(&c) {
+                return Some((c, true));
+            }
+        }
+    }
+    None
+}
+
 /// If `net` is driven by a LUT RAM at one of its slice sites on pin `A..D` (`O6`) or
 /// `AMUX..DMUX` (`O5` on `RAM32M`), return `(tile, site, letter, is_o5)` so a
 /// registered-read flop can co-locate in that SLICEM and sample inside the slice.
@@ -587,17 +605,8 @@ pub fn read_output_slot<'a>(placed: &'a Placed7, net: &str) -> Option<(&'a str, 
             if onet != net {
                 continue;
             }
-            if pin.len() == 1 {
-                let c = pin.chars().next()?;
-                if ('A'..='D').contains(&c) {
-                    return Some((p.tile.as_str(), p.site.as_str(), c, false));
-                }
-            } else if r.module == "RAM32M" {
-                if let Some(c) = pin.strip_suffix("MUX").and_then(|s| s.chars().next()) {
-                    if ('A'..='D').contains(&c) {
-                        return Some((p.tile.as_str(), p.site.as_str(), c, true));
-                    }
-                }
+            if let Some((c, is_o5)) = out_pin_slot(&r.module, pin) {
+                return Some((p.tile.as_str(), p.site.as_str(), c, is_o5));
             }
         }
     }

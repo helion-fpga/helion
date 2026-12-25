@@ -193,7 +193,8 @@ fn hw_program_stops_family_parts_with_the_reason_before_any_cable_io() {
     assert!(err.contains("configuration memory isn't supported"), "{err}");
     let (code, err) = run(&["program", "--cable", "sim", "--part", "xc7z020clg484-1", "/r/top.bit"]);
     assert_eq!(code, Some(1), "{err}");
-    assert!(err.contains("load through openFPGALoader"), "{err}");
+    assert!(err.contains("read /r/top.bit"), "{err}");
+    assert!(!err.contains("load through openFPGALoader"), "{err}");
     // The SHUTDOWN copy needs the file: a missing one stops before openFPGALoader runs.
     let (code, err) = run(&["program", "--part", "xc7a35t", "/nonexistent/top.bit"]);
     assert_eq!(code, Some(1), "{err}");

@@ -104,6 +104,23 @@ fn helion_rule_hits_match_vivado_reference_designs() {
                 }
                 // Clock pins differ with the mapping (Helion's own synthesis).
                 "TIMING-17" => (v > 0) == (n > 0) && (n as f64 - v as f64).abs() <= 0.35 * v as f64,
+                // Small tables (e.g. oled) may stay in LUTs instead of BRAMs; only
+                // treat `v > 0 && n == 0` as mapping-dependent when Helion
+                // synthesized zero BRAM cells.
+                "SYNTH-6" => {
+                    let has_bram = h
+                        .netlist(helion_targets::view::NetlistStage::Synthesized)
+                        .is_some_and(|syn| {
+                            syn.cells
+                                .iter()
+                                .any(|c| matches!(c.kind.as_str(), "RAMB18E1" | "RAMB36E1"))
+                        });
+                    if !has_bram {
+                        n == 0
+                    } else {
+                        (v > 0) == (n > 0)
+                    }
+                }
                 _ => (v > 0) == (n > 0),
             };
             compared += 1;

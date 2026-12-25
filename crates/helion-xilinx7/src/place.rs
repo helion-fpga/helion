@@ -565,19 +565,22 @@ pub fn ff_d_sources(placed: &Placed7) -> HashMap<&str, FfDSource> {
             lut_slot.entry((lut.site.as_str(), ch)).or_default().push((lut.name.as_str(), o6, o5));
         }
     }
+    let mut lr_site_by_name: HashMap<&str, &str> = HashMap::with_capacity(placed.lutrams.len() * 2);
+    for p in &placed.lutrams {
+        lr_site_by_name.insert(p.name.as_str(), p.site.as_str());
+        for a in &p.aliases {
+            lr_site_by_name.insert(a.as_str(), p.site.as_str());
+        }
+    }
     let lr_by_net: HashMap<&str, (&str, char, bool)> = placed
         .packed
         .lutrams
         .iter()
-        .filter_map(|r| {
-            let pr = placed.lutrams.iter().find(|p| p.name == r.name)?;
-            Some((r, pr.site.as_str()))
-        })
+        .filter_map(|r| Some((r, *lr_site_by_name.get(r.name.as_str())?)))
         .flat_map(|(r, site)| {
-            r.outs.iter().map(move |(pin, net, _, _)| {
-                let is_o5 = pin.ends_with('5') || (r.module == "RAM32M" && matches!(pin.as_str(), "DOA" | "DOB" | "DOC" | "DOD"));
-                let ch = pin.chars().next().unwrap_or('A');
-                (net.as_str(), (site, ch, is_o5))
+            r.outs.iter().filter_map(move |(pin, net, _, _)| {
+                let (ch, is_o5) = crate::lutram::out_pin_slot(&r.module, pin)?;
+                Some((net.as_str(), (site, ch, is_o5)))
             })
         })
         .collect();

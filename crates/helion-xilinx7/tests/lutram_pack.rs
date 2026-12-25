@@ -300,3 +300,151 @@ fn g61_mixed_slicem_ram32x1s_ram32x1d_logic_lut_and_reg_read_ff() {
     assert!(rep.rejected.is_empty(), "rejected FASM lines: {:?}", rep.rejected);
     assert!(rep.applied > 0);
 }
+
+fn assign_test_iobs(packed: &mut pack::Packed7, xdev: &mut helion_xilinx7::xdevice::XDevice<'_>) {
+    const PINS: &[(&str, &str)] = &[
+        ("T22", "LVCMOS33"), ("T21", "LVCMOS33"), ("U22", "LVCMOS33"), ("U21", "LVCMOS33"),
+        ("V22", "LVCMOS33"), ("W22", "LVCMOS33"), ("U19", "LVCMOS33"), ("U14", "LVCMOS33"),
+        ("Y11", "LVCMOS33"), ("AA11", "LVCMOS33"), ("Y10", "LVCMOS33"), ("AA9", "LVCMOS33"),
+        ("AB11", "LVCMOS33"), ("AB10", "LVCMOS33"), ("AB9", "LVCMOS33"), ("AA8", "LVCMOS33"),
+        ("W12", "LVCMOS33"), ("W11", "LVCMOS33"), ("V10", "LVCMOS33"), ("W8", "LVCMOS33"),
+        ("V12", "LVCMOS33"), ("W10", "LVCMOS33"), ("V9", "LVCMOS33"), ("V8", "LVCMOS33"),
+        ("F22", "LVCMOS18"), ("G22", "LVCMOS18"), ("H22", "LVCMOS18"), ("F21", "LVCMOS18"),
+        ("H19", "LVCMOS18"), ("H18", "LVCMOS18"), ("H17", "LVCMOS18"), ("M15", "LVCMOS18"),
+        ("P16", "LVCMOS18"), ("R16", "LVCMOS18"), ("N15", "LVCMOS18"), ("R18", "LVCMOS18"),
+        ("T18", "LVCMOS18"),
+    ];
+    for b in &packed.bufgs {
+        xdev.clock_nets.insert(b.out_net.clone());
+    }
+    let mut next = 0usize;
+    for iob in &mut packed.iobs {
+        if iob.port == "clk" {
+            iob.loc = Some("Y9".into());
+            iob.iostandard = "LVCMOS33".into();
+        } else {
+            let (loc, std) = PINS[next];
+            next += 1;
+            iob.loc = Some(loc.into());
+            iob.iostandard = std.into();
+        }
+    }
+}
+
+/// Regression probe: RAM32M O5 outputs (`DOx0`, packed on site pins
+/// `AMUX..DMUX`) co-placed with registered-read flops on `xFF` must be
+/// classified as `FfDSource::LutO5` (emitting `xFFMUX.O5`, not `xFFMUX.O6`).
+#[test]
+fn g61_ram32m_o5_reg_read_ff_uses_ffmux_o5() {
+    use helion_xilinx7::device::{default_db_root, Device};
+    use helion_xilinx7::emit;
+    use helion_xilinx7::place::{ff_d_source, ff_d_sources, place, FfDSource};
+    use helion_xilinx7::route::route;
+    use helion_xilinx7::xdevice::{build_node_map, XDevice};
+
+    let mut d1 = Design::new("ram32m_o5_reg");
+    for p in ["clk", "we", "di0", "di1", "wa0", "wa1", "wa2", "wa3", "wa4"] {
+        d1.add_port(p, PortDir::In);
+    }
+    for p in ["q0", "q1"] {
+        d1.add_port(p, PortDir::Out);
+    }
+    d1.add_cell("u_ram", CellKind::BlackBox { module: intern("RAM32M") });
+    d1.cells.last_mut().unwrap().attrs.set("INIT_A", "64'hAAAAAAAAAAAAAAAA");
+    d1.cells.last_mut().unwrap().attrs.set("INIT_D", "64'h0000000000000000");
+    d1.connect("clk", "u_ram", "WCLK");
+    d1.connect("we", "u_ram", "WE");
+    d1.connect("di0", "u_ram", "DIA0");
+    d1.connect("di1", "u_ram", "DIA1");
+    d1.connect("di0", "u_ram", "DID0");
+    d1.connect("di1", "u_ram", "DID1");
+    for i in 0..5 {
+        let wi = format!("wa{i}");
+        d1.connect(&wi, "u_ram", &format!("ADDRA{i}"));
+        d1.connect(&wi, "u_ram", &format!("ADDRD{i}"));
+    }
+    d1.connect("doa0", "u_ram", "DOA0");
+    d1.connect("doa1", "u_ram", "DOA1");
+    d1.add_cell("u_q0", CellKind::Hff);
+    d1.connect("clk", "u_q0", "CLK");
+    d1.connect("doa0", "u_q0", "D");
+    d1.connect("q0", "u_q0", "Q");
+    d1.add_cell("u_q1", CellKind::Hff);
+    d1.connect("clk", "u_q1", "CLK");
+    d1.connect("doa1", "u_q1", "D");
+    d1.connect("q1", "u_q1", "Q");
+
+    let mut p1 = pack::pack(&d1).expect("pack ram32m");
+    let db_root = default_db_root();
+    let mut dev = Device::load_xc7z020(&db_root).expect("load xc7z020");
+    let maps = build_node_map(&mut dev);
+    let mut xdev = XDevice::new(&dev, maps);
+    assign_test_iobs(&mut p1, &mut xdev);
+    let pl1 = place(&p1, &xdev).expect("place ram32m");
+    let lr_site = pl1.lutrams[0].site.clone();
+    let lr_tile = pl1.lutrams[0].tile.clone();
+    let q0_ff = pl1.ffs.iter().find(|f| f.name == "u_q0").unwrap();
+    assert_eq!(q0_ff.site, lr_site);
+    assert_eq!(q0_ff.bel, "AFF");
+    let batch1 = ff_d_sources(&pl1);
+    assert_eq!(
+        batch1.get("u_q0").copied(),
+        Some(ff_d_source(q0_ff, &pl1)),
+        "ff_d_sources must match ff_d_source for RAM32M O5 (DOA0 / AMUX)"
+    );
+    assert_eq!(batch1.get("u_q0").copied(), Some(FfDSource::LutO5));
+    let rt1 = route(&pl1, &xdev).expect("route ram32m");
+    let bs1 = emit::emit_fasm(&rt1, &xdev).expect("emit ram32m");
+    let fasm1 = bs1.fasm.join("\n");
+    assert!(
+        fasm1.contains(&format!("{lr_tile}.SLICEM_X0.AFFMUX.O5")),
+        "DOA0 co-located on AFF must select AFFMUX.O5, got:\n{fasm1}"
+    );
+}
+
+/// Regression probe: registered-read flops on an aliased co-packed `RAM32X1D`
+/// must resolve via `aliases` in `ff_d_sources` as `FfDSource::LutO6`
+/// (not `FfDSource::Bypass`), avoiding AX bypass pin conflicts with write data.
+#[test]
+fn g61_ram32x1d_alias_reg_read_ff_uses_ffmux_o6() {
+    use helion_xilinx7::device::{default_db_root, Device};
+    use helion_xilinx7::place::{ff_d_source, ff_d_sources, place, FfDSource};
+    use helion_xilinx7::route::route;
+    use helion_xilinx7::xdevice::{build_node_map, XDevice};
+
+    let mut d2 = Design::new("ram32x1d_alias_reg");
+    for p in [
+        "clk", "we", "din", "wa0", "wa1", "wa2", "wa3", "wa4",
+        "dpa0", "dpa1", "dpa2", "dpa3", "dpa4", "dpb0", "dpb1", "dpb2", "dpb3", "dpb4",
+    ] {
+        d2.add_port(p, PortDir::In);
+    }
+    for p in ["spo_a", "dpo_a", "spo_b", "qb_d"] {
+        d2.add_port(p, PortDir::Out);
+    }
+    ram32x1d(&mut d2, "ram_a", "32'hAAAAAAAA", "dpa", "spo_a", "dpo_a", "din");
+    ram32x1d(&mut d2, "ram_b", "32'h55555555", "dpb", "spo_b", "dpo_b", "din");
+    d2.add_cell("u_qb", CellKind::Hff);
+    d2.connect("clk", "u_qb", "CLK");
+    d2.connect("dpo_b", "u_qb", "D");
+    d2.connect("qb_d", "u_qb", "Q");
+
+    let mut p2 = pack::pack(&d2).expect("pack alias pair");
+    let db_root = default_db_root();
+    let mut dev = Device::load_xc7z020(&db_root).expect("load xc7z020");
+    let maps = build_node_map(&mut dev);
+    let mut xdev = XDevice::new(&dev, maps);
+    assign_test_iobs(&mut p2, &mut xdev);
+    let pl2 = place(&p2, &xdev).expect("place alias pair");
+    assert_eq!(pl2.lutrams.len(), 1, "pair shares 1 SLICEM");
+    let qb_ff = pl2.ffs.iter().find(|f| f.name == "u_qb").unwrap();
+    assert_eq!(qb_ff.site, pl2.lutrams[0].site);
+    let batch2 = ff_d_sources(&pl2);
+    assert_eq!(
+        batch2.get("u_qb").copied(),
+        Some(ff_d_source(qb_ff, &pl2)),
+        "ff_d_sources must resolve aliases like ff_d_source"
+    );
+    assert_eq!(batch2.get("u_qb").copied(), Some(FfDSource::LutO6));
+    route(&pl2, &xdev).expect("route alias pair without AX bypass pin conflict");
+}

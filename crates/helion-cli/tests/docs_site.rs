@@ -60,17 +60,17 @@ fn public_html_documents_the_app() {
 
     let home_l = home.to_ascii_lowercase();
     assert!(
-        home_l.contains("original") && home_l.contains("fpga") && home_l.contains("family"),
-        "home must state an original FPGA family"
+        home_l.contains("fpga") && home.contains("HL10") && home_l.contains("simulated test fabric"),
+        "home must state the FPGA target and simulated test fabric"
     );
     assert!(
-        home_l.contains("cad")
-            && (home_l.contains("synth")
-                || home_l.contains("pack")
-                || home_l.contains("place")
-                || home_l.contains("pathfinder")
-                || home_l.contains("route")),
-        "home must name the in-repo CAD (synth / pack / place / route / PathFinder)"
+        (home_l.contains("cad") || home_l.contains("implementation flow"))
+            && home_l.contains("synth")
+            && home_l.contains("pack")
+            && home_l.contains("place")
+            && home_l.contains("pathfinder")
+            && home_l.contains("route"),
+        "home must name the in-repo CAD flow (synth / pack / place / route / PathFinder)"
     );
     assert!(
         home_l.contains("ide") || home.contains("helion-ide"),
