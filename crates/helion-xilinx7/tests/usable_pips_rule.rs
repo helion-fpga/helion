@@ -150,6 +150,7 @@ fn allowed(f: &PipFacts) -> bool {
                 || (!f.alias_bits.is_empty() && f.alias_bits.iter().all(|&b| b))
                 || dsp_fixed_input(f)
                 || Device::ioi_oclkm_clkb_pip(&f.ty, &f.dst, &f.src)
+                || Device::cfg_center_internal_pip(&f.ty, &f.dst, &f.src)
         }
     }
 }

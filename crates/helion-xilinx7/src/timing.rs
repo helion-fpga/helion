@@ -1836,6 +1836,7 @@ fn hold_of<'a>(
     dsp_out: &'a HashMap<&'a str, (String, u32, &'a str, &'a str)>,
     lr: &'a HashMap<&'a str, crate::lutram::ReadArc<'a>>,
     dsp_comb: &'a HashMap<&'a str, &'a DspArc<'a>>,
+    untimed: &HashSet<String>,
 ) -> Hold {
     let placed = &routed.placed;
     // The M site of a CLBLM tile is the even slice column.
@@ -1880,6 +1881,7 @@ fn hold_of<'a>(
         // clock's branch pays the small clock spread, the other the large.
         let worst = min_arrival(net, &mut hmemo, &ctx)
             .into_iter()
+            .filter(|c| !untimed.contains(&c.clk))
             .map(|c| {
                 // Capture clock arrival from routed clock tree (`clock_arrival_ps`).
                 // For a crossing between a flop-made clock and its source clock (G198),
@@ -2266,7 +2268,7 @@ fn endpoints_of<'a>(
         let w = route(net, site, &pin, internal);
         ends.push((endpoint_name.clone(), site.to_string(), EndpointProduct { t: t + w, w, path: p, ep_site: site.to_string(), ep_xy: xy_of.get(site).copied() }, setup));
     }
-    let hold = hold_of(routed, packed, domain, flop_gens, bram_in, dsp_in, &site_of, route_min, &lut_by_out, &ff_by_q, &carry_by_net, &lut_letter, bram_out, dsp_out, lr, dsp_comb);
+    let hold = hold_of(routed, packed, domain, flop_gens, bram_in, dsp_in, &site_of, route_min, &lut_by_out, &ff_by_q, &carry_by_net, &lut_letter, bram_out, dsp_out, lr, dsp_comb, untimed);
     Ok((ends, hold))
 }
 
@@ -2543,6 +2545,12 @@ pub struct XdcConstraints {
 
 fn xdc_glob(pat: &str, text: &str) -> bool {
     if pat == "*" || pat == text {
+        return true;
+    }
+    // Bus wildcard `sw[*]` matches bare bus `iob.port` `"sw"` as well as `"sw[0]"`.
+    if let Some(pat_base) = pat.strip_suffix("[*]")
+        && xdc_glob(pat_base, text.split('[').next().unwrap_or(text))
+    {
         return true;
     }
     if let Some((pre, suf)) = pat.split_once('*') {
@@ -3299,6 +3307,25 @@ fn xdc_clock_domain_maps(
                 }
             } else if let Some(net) = cmt.clkout_nets.iter().flatten().find(|n| *n == target) {
                 found.push(resolve_through_bufg(net));
+            }
+        }
+        for ps7 in &packed.ps7s {
+            for (pin_name, net, is_out) in &ps7.pins {
+                if !*is_out || net.is_empty() {
+                    continue;
+                }
+                let idx_form = pin_name
+                    .strip_prefix("FCLKCLK")
+                    .and_then(|n| n.parse::<usize>().ok())
+                    .map(|i| format!("{}/FCLKCLK[{i}]", ps7.name));
+                let bare_form = format!("{}/{pin_name}", ps7.name);
+                if target == net
+                    || xdc_glob(target, &bare_form)
+                    || idx_form.as_deref().is_some_and(|f| xdc_glob(target, f))
+                    || ps7.name == target
+                {
+                    found.push(resolve_through_bufg(net));
+                }
             }
         }
         let via_bufg = resolve_through_bufg(target);

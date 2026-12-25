@@ -909,7 +909,7 @@ fn absorb_c_port(flat: &mut Flat, comb_dsp: &HashMap<N, CombDsp>) {
         }
         None
     };
-    let unwrap_dsp = |dag: &Dag, sigs: &[SigInfo], n: N| -> Option<(N, bool, N, u32, ExtKind)> {
+    let unwrap_dsp = |dag: &Dag, sigs: &[SigInfo], live_refs: &[u32], n: N| -> Option<(N, bool, N, u32, ExtKind)> {
         if let Some((base, holder)) = peel_read(dag, sigs, n) {
             return Some((base, !comb_dsp[&base].nonneg, holder, 1, ExtKind::Direct));
         }
@@ -919,6 +919,9 @@ fn absorb_c_port(flat: &mut Flat, comb_dsp: &HashMap<N, CombDsp>) {
             }
         }
         if let Op::Concat(parts) = dag.op(n) {
+            if parts.len() < 2 {
+                return None;
+            }
             let last = *parts.last()?;
             let (base, holder) = match *dag.op(last) {
                 Op::Slice(x, 0) => peel_read(dag, sigs, x).filter(|&(b, _)| dag.w(last) == dag.w(b))?,
@@ -929,12 +932,26 @@ fn absorb_c_port(flat: &mut Flat, comb_dsp: &HashMap<N, CombDsp>) {
                 dag.w(p) == 1 && *dag.op(p) == Op::Slice(holder, bw - 1)
             });
             if is_sext {
+                // `Op::Slice(holder, bw - 1)` is DAG-deduplicated; if any external
+                // consumer reads that sign-bit slice (or a width slice `last`),
+                // mutating `base`'s DSP in place would corrupt that reader.
+                let sign_node = parts[0];
+                let expected_sign_refs = parts.iter().filter(|&&p| p == sign_node).count() as u32;
+                if live_refs.get(sign_node as usize).copied().unwrap_or(0) != expected_sign_refs {
+                    return None;
+                }
+                if last != holder && last != sign_node && live_refs.get(last as usize).copied().unwrap_or(0) != 1 {
+                    return None;
+                }
                 return Some((base, true, holder, 2, ExtKind::Sext));
             }
             let is_zext = parts[..parts.len() - 1].iter().all(|&p| {
                 dag.as_const(p).is_some_and(|b| b.iter().all(|&bit| !bit))
             });
             if is_zext {
+                if last != holder && live_refs.get(last as usize).copied().unwrap_or(0) != 1 {
+                    return None;
+                }
                 return Some((base, false, holder, 1, ExtKind::Zext));
             }
         }
@@ -1094,7 +1111,7 @@ fn absorb_c_port(flat: &mut Flat, comb_dsp: &HashMap<N, CombDsp>) {
         let mut neg_dsps: Vec<(usize, N, usize, u32)> = Vec::new();
         let mut keep = vec![true; terms.len()];
         for (ti, &(is_neg, tn)) in terms.iter().enumerate() {
-            let Some((base_m, signed_c, ref_node, exp_refs, ext_kind)) = unwrap_dsp(&flat.dag, &flat.sigs, tn) else { continue };
+            let Some((base_m, signed_c, ref_node, exp_refs, ext_kind)) = unwrap_dsp(&flat.dag, &flat.sigs, &live_refs, tn) else { continue };
             let cd = comb_dsp[&base_m];
             let (hi, psig) = (cd.hi, cd.psig);
             let tn_ok = tn == ref_node || live_refs.get(tn as usize).copied().unwrap_or(0) <= 1;

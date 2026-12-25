@@ -938,9 +938,15 @@ fn refine_impl(out: &mut Placed7, device: &dyn DeviceQuery, downhill_only: bool)
     let mut mark: Vec<u32> = vec![0; nets.len()];
     let mut stamp = 0u32;
 
-    // Small slice-spread penalty encourages dense co-packing (G103) without
-    // overriding critical-path timing weights.
-    const SLICE_PENALTY: i64 = INTERNAL_WEIGHT * 2;
+    // Encourage dense slice packing only when slice capacity is tight
+    // (> 37.5% of slice slots occupied, e.g. >53k FFs) or on compact
+    // co-packing blocks (`n_all <= 256`, G103); normal mid-size designs stay
+    // spread enough for clean INT switchbox routing.
+    let slice_penalty: i64 = if n_all <= 256 || n_all * 2 > sites.len() * 3 {
+        INTERNAL_WEIGHT * 2
+    } else {
+        0
+    };
     let mut moved: Vec<(u32, usize)> = Vec::new();
     // Helper: check if placing unit `u` (at `as_5ff` when `flex_ff`) into `slot`
     // (after removing `leaving` from `slot`) is legal for bypass, xMUX, ctrl, latch.
@@ -1052,12 +1058,12 @@ fn refine_impl(out: &mut Placed7, device: &dyn DeviceQuery, downhill_only: bool)
             let mut want_ff = units[a].ff.is_some();
             let mut want_ff5 = units[a].ff5.is_some();
             if units[a].flex_ff {
-                // Prefer free xFF, then free x5FF, else swap with ff_occ[to] or ff5_occ[to].
+                // Prefer free xFF; only pack into x5FF when dense packing is active.
                 if ff_occ[to] == FREE && fits_slot(a, false, to, &[], pos, units, lut_occ, ff_occ, ff5_occ, site_ctrl, site_latch) {
                     want_ff = true;
                     want_ff5 = false;
                     a_as_5ff = false;
-                } else if !units[a].is_latch && ff5_occ[to] == FREE && fits_slot(a, true, to, &[], pos, units, lut_occ, ff_occ, ff5_occ, site_ctrl, site_latch) {
+                } else if slice_penalty > 0 && !units[a].is_latch && ff5_occ[to] == FREE && fits_slot(a, true, to, &[], pos, units, lut_occ, ff_occ, ff5_occ, site_ctrl, site_latch) {
                     want_ff = false;
                     want_ff5 = true;
                     a_as_5ff = true;
@@ -1065,7 +1071,14 @@ fn refine_impl(out: &mut Placed7, device: &dyn DeviceQuery, downhill_only: bool)
             }
             let mut conflicts: [u32; 3] = [FREE; 3];
             let mut nc = 0usize;
-            for (want, arr) in [(want_lut, lut_occ.as_slice()), (want_ff, ff_occ.as_slice()), (want_ff5, ff5_occ.as_slice())] {
+            // When not densely packing, avoid co-packing unrelated units into
+            // the same slice letter so LUT+FF pin demand stays spread for routing.
+            let no_copack = slice_penalty == 0;
+            for (want, arr) in [
+                (want_lut || no_copack, lut_occ.as_slice()),
+                (want_ff || no_copack, ff_occ.as_slice()),
+                (want_ff5 || no_copack, ff5_occ.as_slice()),
+            ] {
                 if want {
                     let o = arr[to];
                     if o != FREE && !conflicts[..nc].contains(&o) {
@@ -1212,7 +1225,7 @@ fn refine_impl(out: &mut Placed7, device: &dyn DeviceQuery, downhill_only: bool)
         } else {
             0
         };
-        let delta = net_delta + slice_delta * SLICE_PENALTY;
+        let delta = net_delta + slice_delta * slice_penalty;
         let accept = delta <= 0 || (temp > 0.0 && rng.unit() < (-(delta as f64) / temp).exp());
         if !accept {
             for &(u, old) in &moved {

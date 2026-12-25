@@ -105,6 +105,11 @@ fn unconstrained_ps7_fclk_builds_without_ignore_timing_and_constrained_enforces_
     .expect("mixed constrained + unconstrained PS7 FCLK crossing must build without --ignore-timing")
     .expect("bitstream built");
     assert!(built_mixed.slack_ns >= 0.0, "sys_clk domain should pass: {}", built_mixed.slack_ns);
+    assert_eq!(
+        built_mixed.timing.hold.failing_endpoints, 0,
+        "untimed PS7 FCLK -> sys_clk crossings must not trigger hold failures: {:?}",
+        built_mixed.timing.hold
+    );
     assert!(
         logs_mixed.iter().any(|l| l.contains("unconstrained PS7 FCLK clock; left untimed")),
         "missing crossing warning: {logs_mixed:?}"

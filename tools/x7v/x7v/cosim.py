@@ -482,6 +482,17 @@ def run(workdir: str, rtl_files: list[str], top: str, xdc: str, netlist_v: str,
             dsp_shim = os.path.join(workdir, "x7v_dsp_prims.v")
             open(dsp_shim, "w").write(dsp.VERILOG_MODEL + "\n" + dsp.RTL_SHIM)
             extra_rtl.append(dsp_shim)
+        diff_shims = []
+        if re.search(r"\bIBUFDS\b", text) and not re.search(r"\bmodule\s+IBUFDS\b", text) and not is_unisim_rtl(rtl_files):
+            diff_shims.append('module IBUFDS #(parameter DIFF_TERM="FALSE", parameter IBUF_LOW_PWR="TRUE", parameter IOSTANDARD="DEFAULT") (input wire I, input wire IB, output wire O); assign O = I; endmodule')
+        if re.search(r"\bOBUFDS\b", text) and not re.search(r"\bmodule\s+OBUFDS\b", text) and not is_unisim_rtl(rtl_files):
+            diff_shims.append('module OBUFDS #(parameter IOSTANDARD="DEFAULT", parameter SLEW="SLOW") (input wire I, output wire O, output wire OB); assign O = I; assign OB = ~I; endmodule')
+        if re.search(r"\bIOBUFDS\b", text) and not re.search(r"\bmodule\s+IOBUFDS\b", text) and not is_unisim_rtl(rtl_files):
+            diff_shims.append('module IOBUFDS #(parameter DIFF_TERM="FALSE", parameter IBUF_LOW_PWR="TRUE", parameter IOSTANDARD="DEFAULT", parameter SLEW="SLOW") (input wire I, input wire T, output wire O, inout wire IO, inout wire IOB); assign IO = T ? 1\'bz : I; assign IOB = T ? 1\'bz : ~I; assign O = IO; endmodule')
+        if diff_shims:
+            diff_v = os.path.join(workdir, "x7v_diff_prims.v")
+            open(diff_v, "w").write("\n".join(diff_shims) + "\n")
+            extra_rtl.append(diff_v)
         if extra_rtl:
             rtl_files = [*extra_rtl, *rtl_files]
     if ps:

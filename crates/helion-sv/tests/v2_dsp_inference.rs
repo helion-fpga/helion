@@ -683,3 +683,35 @@ fn absorb_c_port_rejects_unsafe_m_widening_and_keeps_sound_cases() {
         "sound signed sext subtraction should fold into DSP48E1.C"
     );
 }
+
+#[test]
+fn absorb_c_port_does_not_overwrite_dsp_with_external_sign_bit_reader() {
+    let d = v2(
+        "module probe_svcheck_dsp_bug (
+            input  logic        clk,
+            input  logic signed [7:0] a, b, c, d,
+            output logic signed [31:0] out_sum,
+            output logic        out_sign_bit
+        );
+            logic signed [15:0] p1, p2;
+            assign p1 = a * b;
+            assign p2 = c * d;
+            assign out_sign_bit = p2[15];
+            always_ff @(posedge clk) out_sum <= $signed(p1) + $signed(p2);
+        endmodule",
+    );
+    let ds = dsps(&d);
+    assert_eq!(ds.len(), 2, "expected 2 multiplier DSPs, got {ds:?}");
+    let cd_dsp = ds
+        .iter()
+        .find(|(name, _)| {
+            net(&d, name, "A0").is_some_and(|n| n.starts_with('c'))
+                || net(&d, name, "B0").is_some_and(|n| n.starts_with('d'))
+        })
+        .expect("c * d DSP");
+    assert_eq!(
+        opmode(&d, &cd_dsp.0),
+        0b0000101,
+        "DSP with external sign-bit reader p2[15] must not absorb sum into C"
+    );
+}

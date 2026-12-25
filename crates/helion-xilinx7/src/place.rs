@@ -1762,18 +1762,21 @@ fn place_hinted(
     };
 
     let mut open_ff_sites: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut open_ff5_sites: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     let mut open_lut_sites: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     let mut promo_sites: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     let mut carry_open_sites: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     let sync_site = |site: &str,
                      e: &SliceOcc,
                      open_ff: &mut std::collections::BTreeSet<String>,
+                     open_ff5: &mut std::collections::BTreeSet<String>,
                      open_lut: &mut std::collections::BTreeSet<String>,
                      promo: &mut std::collections::BTreeSet<String>,
                      carry_open: &mut std::collections::BTreeSet<String>,
                      ff_byp: &[bool]| {
         if e.is_lone {
             open_ff.remove(site);
+            open_ff5.remove(site);
             open_lut.remove(site);
             promo.remove(site);
             carry_open.remove(site);
@@ -1781,6 +1784,7 @@ fn place_hinted(
         }
         if e.is_carry {
             open_ff.remove(site);
+            open_ff5.remove(site);
             open_lut.remove(site);
             promo.remove(site);
             if !e.is_srl && (0..4).any(|k| !e.lut[k] || (e.ff[k].is_none() && !e.byp[k]) || (e.ff5[k].is_none() && !e.xmux[k] && !e.byp[k])) {
@@ -1790,10 +1794,15 @@ fn place_hinted(
             }
             return;
         }
-        if (0..4).any(|k| (e.ff[k].is_none() && !e.byp[k]) || (e.ff5[k].is_none() && !e.xmux[k] && !e.byp[k])) {
+        if (0..4).any(|k| e.ff[k].is_none() && !e.byp[k]) {
             open_ff.insert(site.to_string());
         } else {
             open_ff.remove(site);
+        }
+        if !e.is_srl && (0..4).any(|k| e.ff5[k].is_none() && !e.xmux[k] && !e.byp[k]) {
+            open_ff5.insert(site.to_string());
+        } else {
+            open_ff5.remove(site);
         }
         if (0..4).any(|k| !e.lut[k]) {
             open_lut.insert(site.to_string());
@@ -1811,7 +1820,7 @@ fn place_hinted(
         }
     };
     for (site, e) in &occ {
-        sync_site(site, e, &mut open_ff_sites, &mut open_lut_sites, &mut promo_sites, &mut carry_open_sites, &ff_uses_bypass);
+        sync_site(site, e, &mut open_ff_sites, &mut open_ff5_sites, &mut open_lut_sites, &mut promo_sites, &mut carry_open_sites, &ff_uses_bypass);
     }
 
     // Place O6-LUT/carry/LUTRAM FFs before O5-driven FFs so any LUT6_2 host
@@ -1844,7 +1853,7 @@ fn place_hinted(
             }
             let ff_idx = placed_ffs_buf.len();
             e.ff[k] = Some(ff_idx);
-            sync_site(site, e, &mut open_ff_sites, &mut open_lut_sites, &mut promo_sites, &mut carry_open_sites, &ff_uses_bypass);
+            sync_site(site, e, &mut open_ff_sites, &mut open_ff5_sites, &mut open_lut_sites, &mut promo_sites, &mut carry_open_sites, &ff_uses_bypass);
             placed_ffs_buf.push(PlacedFf {
                 name: ff.name.clone(),
                 tile: tile.clone(),
@@ -1863,7 +1872,7 @@ fn place_hinted(
                     e.ctrl = Some(ctrl.clone());
                     let ff_idx = placed_ffs_buf.len();
                     e.ff[k] = Some(ff_idx);
-                    sync_site(&lr_site, e, &mut open_ff_sites, &mut open_lut_sites, &mut promo_sites, &mut carry_open_sites, &ff_uses_bypass);
+                    sync_site(&lr_site, e, &mut open_ff_sites, &mut open_ff5_sites, &mut open_lut_sites, &mut promo_sites, &mut carry_open_sites, &ff_uses_bypass);
                     placed_ffs_buf.push(PlacedFf {
                         name: ff.name.clone(),
                         tile: lr_tile,
@@ -1886,7 +1895,7 @@ fn place_hinted(
                         e.reserved_ff5[k] = false;
                         let ff_idx = placed_ffs_buf.len();
                         e.ff5[k] = Some(ff_idx);
-                        sync_site(&site, e, &mut open_ff_sites, &mut open_lut_sites, &mut promo_sites, &mut carry_open_sites, &ff_uses_bypass);
+                        sync_site(&site, e, &mut open_ff_sites, &mut open_ff5_sites, &mut open_lut_sites, &mut promo_sites, &mut carry_open_sites, &ff_uses_bypass);
                         placed_ffs_buf.push(PlacedFf {
                             name: ff.name.clone(),
                             tile,
@@ -2053,7 +2062,7 @@ fn place_hinted(
             });
             let ff_idx = placed_ffs_buf.len();
             e.ff[k] = Some(ff_idx);
-            sync_site(&site, e, &mut open_ff_sites, &mut open_lut_sites, &mut promo_sites, &mut carry_open_sites, &ff_uses_bypass);
+            sync_site(&site, e, &mut open_ff_sites, &mut open_ff5_sites, &mut open_lut_sites, &mut promo_sites, &mut carry_open_sites, &ff_uses_bypass);
             placed_ffs_buf.push(PlacedFf {
                 name: ff.name.clone(),
                 tile,
@@ -2064,9 +2073,10 @@ fn place_hinted(
             continue;
         }
 
-        // Unpaired FF (uses bypass xX). Try xFF, then x5FF on already-open
-        // compatible slices, then a fresh slice, then carry-slice gaps, and
-        // finally passthrough LUT promotion when >53,200 flops saturate AFF..DFF.
+        // Unpaired FF (uses bypass xX). Try xFF on already-open compatible
+        // slices, then a fresh slice, and fall back to x5FF / carry-slice
+        // gaps / passthrough LUT promotion only when fresh slices run out
+        // (avoids packing 8 bypass FFs per slice when slices are plentiful).
         let mut found: Option<(String, String, usize, bool)> = None;
         for site in &open_ff_sites {
             let e = &occ[site];
@@ -2076,12 +2086,6 @@ fn place_hinted(
             if let Some(k) = (0..4).find(|&k| e.ff[k].is_none() && !e.byp[k]) {
                 found = Some((e.tile.clone(), site.clone(), k, false));
                 break;
-            }
-            if !ctrl.latch {
-                if let Some(k) = (0..4).find(|&k| e.ff5[k].is_none() && !e.xmux[k] && !e.byp[k]) {
-                    found = Some((e.tile.clone(), site.clone(), k, true));
-                    break;
-                }
             }
         }
         if found.is_none() {
@@ -2097,6 +2101,18 @@ fn place_hinted(
                 let e = occ.entry(site.clone()).or_default();
                 e.tile = tile.clone();
                 found = Some((tile, site, 0, false));
+            }
+        }
+        if found.is_none() && !ctrl.latch {
+            for site in &open_ff5_sites {
+                let e = &occ[site];
+                if !ctrl_fits(e, &ctrl) {
+                    continue;
+                }
+                if let Some(k) = (0..4).find(|&k| e.ff5[k].is_none() && !e.xmux[k] && !e.byp[k]) {
+                    found = Some((e.tile.clone(), site.clone(), k, true));
+                    break;
+                }
             }
         }
         if found.is_none() {
@@ -2179,7 +2195,7 @@ fn place_hinted(
             e.ff5[k] = Some(ff_idx);
             e.xmux[k] = true;
         }
-        sync_site(&site, e, &mut open_ff_sites, &mut open_lut_sites, &mut promo_sites, &mut carry_open_sites, &ff_uses_bypass);
+        sync_site(&site, e, &mut open_ff_sites, &mut open_ff5_sites, &mut open_lut_sites, &mut promo_sites, &mut carry_open_sites, &ff_uses_bypass);
         placed_ffs_buf.push(PlacedFf {
             name: ff.name.clone(),
             tile,
@@ -2228,8 +2244,26 @@ fn place_hinted(
             (tile, site, 'A')
         } else {
             let mut found = None;
-            // Prefer non-LUTRAM open slices (including free LUT slots on SRL
-            // slices), then unused slots of LUTRAM SLICEMs (G61).
+            // Prefer non-LUTRAM letters without bypass FFs (avoids turning
+            // independent bypass FFs into coupled LUT+FF pairs when slices are
+            // plentiful), then fresh slices, then shared-letter/LUTRAM/carry slots.
+            for site in &open_lut_sites {
+                let e = &occ[site];
+                if e.lutram_ctrl.is_some() {
+                    continue;
+                }
+                if let Some(k) = (0..4).find(|&k| !e.lut[k] && e.ff[k].is_none() && e.ff5[k].is_none() && (!needs_xm || !e.xmux[k])) {
+                    found = Some((e.tile.clone(), site.clone(), BEL_LETTERS[k]));
+                    break;
+                }
+            }
+            if found.is_none() {
+                if let Some((tile, site)) = next_fresh_anchor(&mut used_sites) {
+                    let e = occ.entry(site.clone()).or_default();
+                    e.tile = tile.clone();
+                    found = Some((tile, site, 'A'));
+                }
+            }
             for allow_lutram in [false, true] {
                 if found.is_some() {
                     break;
@@ -2243,13 +2277,6 @@ fn place_hinted(
                         found = Some((e.tile.clone(), site.clone(), BEL_LETTERS[k]));
                         break;
                     }
-                }
-            }
-            if found.is_none() {
-                if let Some((tile, site)) = next_fresh_anchor(&mut used_sites) {
-                    let e = occ.entry(site.clone()).or_default();
-                    e.tile = tile.clone();
-                    found = Some((tile, site, 'A'));
                 }
             }
             if found.is_none() {
@@ -2271,7 +2298,7 @@ fn place_hinted(
         if needs_xm {
             e.xmux[k] = true;
         }
-        sync_site(&site, e, &mut open_ff_sites, &mut open_lut_sites, &mut promo_sites, &mut carry_open_sites, &ff_uses_bypass);
+        sync_site(&site, e, &mut open_ff_sites, &mut open_ff5_sites, &mut open_lut_sites, &mut promo_sites, &mut carry_open_sites, &ff_uses_bypass);
         out.luts.push(PlacedLut {
             name: lut.name.clone(),
             init: lut.init,
@@ -2589,8 +2616,7 @@ pub const FANOUT_CLUSTER_RADIUS: i32 = 12;
 
 pub fn replicate_spatial_fanout(out: &mut Placed7, device: &dyn DeviceQuery) -> bool {
     const MIN_CRIT_SINKS: usize = 16;
-    const MIN_CRIT: f32 = 0.80;
-    const MIN_WIDE_SINKS: usize = 64;
+    const MIN_CRIT: f32 = 0.85;
     const MAX_CLUSTERS: usize = 16;
 
     let mut tile_xy: HashMap<String, (i32, i32)> = HashMap::new();
@@ -2799,10 +2825,12 @@ pub fn replicate_spatial_fanout(out: &mut Placed7, device: &dyn DeviceQuery) -> 
             (a.min(x), b.max(x), c.min(y), d.max(y))
         });
         let span = (x1 - x0) + (y1 - y0);
-        if span <= 2 * FANOUT_CLUSTER_RADIUS {
+        // Only replicate genuinely chip-spanning critical nets (> 4 * radius)
+        // so compact SoC cores aren't flooded with extra LUT input/output routes.
+        if span <= 4 * FANOUT_CLUSTER_RADIUS {
             continue;
         }
-        if !(crit >= MIN_CRIT || total_sinks >= MIN_WIDE_SINKS) {
+        if crit < MIN_CRIT {
             continue;
         }
         // Recursive spatial bisection over slice-grouped sink atoms until

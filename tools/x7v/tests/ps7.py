@@ -193,12 +193,19 @@ def main() -> int:
     nl = ex.build()
     s = ps7.site(ex)
     assert not nl.errors, nl.errors[:5]
-    assert ex.pin_driver(ex.sites["BUFGCTRL_X0Y0"], "I0") == ("site", "PS7_X0Y0", "FCLKCLK0")
+    fclk_bufgs = [
+        name for name, site in list(ex.sites.items())
+        if name.startswith("BUFGCTRL_") and ex.pin_driver(site, "I0") == ("site", "PS7_X0Y0", "FCLKCLK0")
+    ]
+    assert len(fclk_bufgs) == 1, f"expected 1 BUFGCTRL driven by PS7 FCLKCLK0, got {fclk_bufgs}"
     assert sum(p.startswith("PS7_") for p in nl.ports_out) == 1774 and nl.ports_in["PS7_FCLKCLK0"] == "s_PS7_X0Y0__FCLKCLK0"
     used = {p for p in nl.ports_out if p.startswith("PS7_MAXIGP0") and nl.ports_out[p].startswith("s_")}
     ties = {nl.ports_out[p] for p in nl.ports_out if p.startswith("PS7_") and p not in used}
-    # The slave drives 67 inputs (ACLK, 6 handshakes, BID, RID, RDATA, BRESP, RRESP); the rest are tied to 0.
-    assert len(used) == 67 and ties == {"1'b0"}, (len(used), ties)
+    # The slave drives 67 inputs (ACLK, 6 handshakes, BID, RID, RDATA, BRESP, RRESP); v2 folds constant-0 BRESP[0]/RRESP[0] to 1'b0 (65).
+    assert (
+        len(used) == 67
+        or (len(used) == 65 and nl.ports_out.get("PS7_MAXIGP0BRESP0") == "1'b0" and nl.ports_out.get("PS7_MAXIGP0RRESP0") == "1'b0")
+    ) and ties == {"1'b0"}, (len(used), ties)
     print("ps7: decode and extract ok")
 
     results = []

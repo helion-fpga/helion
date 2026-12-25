@@ -356,3 +356,145 @@ fn multi_clock_named_get_clocks_match_for_exceptions_and_io_delays() {
         .slack_ps;
     assert_eq!(md_a, base_a - 8_500, "max_delay 1.5ns on [get_clocks fast_sys_clk] tightens slack by 8.5ns");
 }
+
+#[test]
+fn ps7_fclk_named_clock_and_bus_wildcard_io_delays_resolve() {
+    use helion_xilinx7::pack::{IobDir, Packed7, PackedBufg, PackedFf, PackedIob};
+    use helion_xilinx7::place::{Placed7, PlacedFf};
+    use helion_xilinx7::ps7::PackedPs7;
+    use helion_xilinx7::route::Routed7;
+    use helion_xilinx7::timing::{analyze_clocks_with_xdc, parse_xdc_constraints};
+    use std::collections::{HashMap, HashSet};
+
+    let mut packed = Packed7::default();
+    packed.ps7s.push(PackedPs7 {
+        name: "u_ps7".into(),
+        pins: vec![("FCLKCLK0".into(), "fclk0_raw".into(), true)],
+        ties: Vec::new(),
+    });
+    packed.iobs = vec![
+        PackedIob {
+            name: "sys_clk_iob".into(),
+            port: "sys_clk".into(),
+            dir: IobDir::In,
+            net: "sys_pad".into(),
+            loc: Some("Y9".into()),
+            iostandard: "LVCMOS33".into(),
+            drive: None,
+            slew: None,
+        },
+        // Bare bus port names (e.g. `sw`, `led`) matched by `sw[*]` / `led[*]`.
+        PackedIob {
+            name: "sw_0_iob".into(),
+            port: "sw".into(),
+            dir: IobDir::In,
+            net: "sw_0".into(),
+            loc: Some("F22".into()),
+            iostandard: "LVCMOS18".into(),
+            drive: None,
+            slew: None,
+        },
+        PackedIob {
+            name: "led_0_iob".into(),
+            port: "led".into(),
+            dir: IobDir::Out,
+            net: "led_0".into(),
+            loc: Some("T22".into()),
+            iostandard: "LVCMOS33".into(),
+            drive: None,
+            slew: None,
+        },
+    ];
+    packed.bufgs = vec![
+        PackedBufg {
+            name: "b_fclk0".into(),
+            in_net: "fclk0_raw".into(),
+            out_net: "fclk0_bufg".into(),
+            ..Default::default()
+        },
+        PackedBufg {
+            name: "b_sys".into(),
+            in_net: "sys_pad".into(),
+            out_net: "sys_bufg".into(),
+            ..Default::default()
+        },
+    ];
+    packed.ffs = vec![
+        PackedFf {
+            name: "f_ps".into(),
+            d_net: "sw_0".into(),
+            q_net: "q_ps".into(),
+            clk_net: "fclk0_bufg".into(),
+            ce_net: None,
+            sr_net: None,
+            init: false,
+            srval: false,
+            sr_async: false,
+        },
+        PackedFf {
+            name: "f_sys".into(),
+            d_net: "q_ps".into(),
+            q_net: "led_0".into(),
+            clk_net: "sys_bufg".into(),
+            ce_net: None,
+            sr_net: None,
+            init: false,
+            srval: false,
+            sr_async: false,
+        },
+    ];
+    let placed = Placed7 {
+        packed,
+        ffs: vec![
+            PlacedFf {
+                name: "f_ps".into(),
+                tile: "CLBLL_L_X0Y0".into(),
+                site: "SLICE_X0Y0".into(),
+                bel: "AFF".into(),
+            },
+            PlacedFf {
+                name: "f_sys".into(),
+                tile: "CLBLL_L_X0Y0".into(),
+                site: "SLICE_X1Y0".into(),
+                bel: "AFF".into(),
+            },
+        ],
+        ..Default::default()
+    };
+    let mut routed = Routed7 {
+        placed,
+        ..Default::default()
+    };
+    routed.load_delays.insert(("q_ps".into(), "SLICE_X1Y0".into(), "AX".into()), 600);
+    let xdc = parse_xdc_constraints(
+        "create_clock -period 10.000 -name clk_fpga_0 [get_pins u_ps7/FCLKCLK[0]]\n\
+         create_clock -period 10.000 -name sys_clk [get_ports sys_clk]\n\
+         set_false_path -from [get_clocks clk_fpga_0] -to [get_clocks sys_clk]\n\
+         set_input_delay -clock [get_clocks sys_clk] -max 2.000 [get_ports {sw[*]}]\n\
+         set_output_delay -clock [get_clocks sys_clk] -max 2.000 [get_ports {led[*]}]\n",
+    );
+    let periods = HashMap::from([
+        ("fclk0_bufg".to_string(), 10_000u32),
+        ("sys_bufg".to_string(), 10_000u32),
+    ]);
+    let a = analyze_clocks_with_xdc(
+        &routed,
+        &|c| periods.get(c).copied(),
+        &|_, _| false,
+        &HashSet::new(),
+        true,
+        &xdc,
+    )
+    .expect("named [get_pins u_ps7/FCLKCLK[0]] clock false_path must succeed");
+    assert!(a.timing_18.is_empty(), "sw[*]/led[*] must satisfy TIMING-18: {:?}", a.timing_18);
+    assert!(
+        a.endpoint_slacks.iter().any(|e| e.endpoint.contains("input port sw")),
+        "sw[*] must produce input delay endpoint: {:?}",
+        a.endpoint_slacks
+    );
+    assert!(
+        a.endpoint_slacks.iter().any(|e| e.endpoint.contains("output port led")),
+        "led[*] must produce output delay endpoint: {:?}",
+        a.endpoint_slacks
+    );
+}

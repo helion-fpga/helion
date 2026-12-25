@@ -393,7 +393,7 @@ class Extractor:
                     continue
                 if f in known:
                     continue
-                if not _is_clock_tile_feature(self.db.tilegrid[tile]["type"], f):
+                if not _is_clock_tile_feature(self.db.tilegrid[tile]["type"], f) and f not in ("OUT_DIFF", "DIFF.ZIBUF_LOW_PWR"):
                     self.warnings.append(f"unclassified feature {tile}.{f}")
         nl.errors = self.errors
         nl.warnings = self.warnings
@@ -597,8 +597,13 @@ def model_iob(x: Extractor, s: Site, nl: Netlist):
     F = s.features
     n = lambda pin: sig(s.name, pin)
     pin = _package_pin(x.db, s.name)
-    is_in = any(f.endswith((".IN", ".IN_ONLY")) for f in F)
-    is_out = any(".DRIVE." in f for f in F) and not any(f.endswith(".IN_ONLY") for f in F)
+    tile_feats = x.active.get(s.tile, ())
+    is_out_diff = "OUT_DIFF" in tile_feats
+    if is_out_diff and s.fprefix == "IOB_Y1":
+        # Differential output N pad is driven as ~P by the paired IOB_Y0.
+        return
+    is_in = any(f.endswith((".IN", ".IN_ONLY", ".IN_DIFF")) for f in F)
+    is_out = any(".DRIVE." in f for f in F) and (not any(f.endswith(".IN_ONLY") for f in F) or is_out_diff)
     pull = "UP" if "PULLTYPE.PULLUP" in F else "DOWN" if "PULLTYPE.PULLDOWN" in F else "KEEPER" if "PULLTYPE.KEEPER" in F else "NONE"
     nl.lines.append(f"// {s.name} ({s.stype}) pad {pin} in={is_in} out={is_out} pull={pull}")
     # A released pad (T = 1) reads its pull resistor: the open-drain I2C
@@ -610,6 +615,13 @@ def model_iob(x: Extractor, s: Site, nl: Netlist):
         t = x.inp(s, "T", "output tristate", matters=False)
         pad = f"(({t}) === 1'b0 ? ({o}) : {released})"
         nl.ports_out[pin] = pad
+        if is_out_diff and s.fprefix == "IOB_Y0":
+            n_site = next((st for st in x.sites.values() if st.tile == s.tile and st.fprefix == "IOB_Y1"), None)
+            if n_site is not None:
+                n_pin = _package_pin(x.db, n_site.name)
+                n_pull = "UP" if "PULLTYPE.PULLUP" in n_site.features else "DOWN" if "PULLTYPE.PULLDOWN" in n_site.features else "KEEPER" if "PULLTYPE.KEEPER" in n_site.features else "NONE"
+                n_rel = {"UP": "1'b1", "DOWN": "1'b0"}.get(n_pull, "1'bz")
+                nl.ports_out[n_pin] = f"(({t}) === 1'b0 ? ~({o}) : {n_rel})"
         if t != "1'b0" and not t.startswith("s_"):
             x.warnings.append(f"{s.name} ({pin}): output tristate resolves to {t}")
     if is_in and pad is not None:

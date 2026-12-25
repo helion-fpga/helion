@@ -710,6 +710,42 @@ impl Device {
             && dst_wire.strip_prefix("IOI_OLOGIC").and_then(|r| r.strip_suffix("_CLKB")).is_some_and(|n| src_wire == format!("IOI_OCLKM_{n}"))
     }
 
+    /// Internal site-pin <-> tile-interface connections inside `CFG_CENTER_*`
+    /// tiles (`BSCAN`, `ICAP`, `STARTUP`, `CAPTURE`, `DCIRESET`, `FRAME_ECC`,
+    /// `USR_ACCESS`, `DNA_PORT`, `EFUSE_USR`) that carry no pip bits in X-Ray
+    /// (`segbits_cfg_center_mid.db` encodes only block config features).
+    pub fn cfg_center_internal_pip(tile_type: &str, dst_wire: &str, src_wire: &str) -> bool {
+        if !tile_type.starts_with("CFG_CENTER_") {
+            return false;
+        }
+        let is_iface = |w: &str| {
+            w.starts_with("CFG_CENTER_IMUX")
+                || w.starts_with("CFG_CENTER_CLK")
+                || w.starts_with("CFG_CENTER_LOGIC_OUTS")
+        };
+        let is_site_pin = |w: &str| {
+            [
+                "CFG_CENTER_BSCAN",
+                "CFG_CENTER_ICAP",
+                "CFG_CENTER_STARTUP",
+                "CFG_CENTER_CAPTURE",
+                "CFG_CENTER_DCIRESET",
+                "CFG_CENTER_FRAME_ECC",
+                "CFG_CENTER_USR_ACCESS",
+                "CFG_CENTER_DNA_PORT",
+                "CFG_CENTER_EFUSE_USR",
+                "CFG_CENTER_MID",
+                "CFG_CENTER_TOP",
+                "CFG_CENTER_BOT",
+            ]
+            .iter()
+            .any(|p| w.starts_with(p))
+        };
+        (is_iface(dst_wire) && is_site_pin(src_wire))
+            || (is_site_pin(dst_wire) && is_iface(src_wire))
+            || (is_site_pin(dst_wire) && is_site_pin(src_wire))
+    }
+
     /// A block RAM tile's address cascade: an address pin taken from the
     /// tile below (`BRAM_CASCINBOT_ADDR*`) or from the tile's other half
     /// (`BRAM_CASCINTOP_ADDR*`), and the output that feeds the tile above
@@ -758,7 +794,7 @@ impl Device {
                             || !td.has_frames
                             || Self::dsp_bitless_input_pip(name, d, s)
                             || Self::ioi_oclkm_clkb_pip(name, d, s)
-                            || name.starts_with("CFG_CENTER_")
+                            || Self::cfg_center_internal_pip(name, d, s)
                             || td.segbits.contains_key(&key)
                             || (!aliases.is_empty()
                                 && aliases.iter().all(|&(bt, off)| {
