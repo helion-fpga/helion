@@ -167,6 +167,7 @@ struct SearchBuf {
     generation: u32,
     stamp: Vec<u32>,
     best: Vec<u32>,
+    pen: Vec<u32>,
     parent: Vec<u32>,
     /// Stamp of the search that expanded the wire: a wire is expanded once
     /// (the distance estimate is not exact on long wires, and reopening
@@ -581,9 +582,13 @@ impl<'a> XDevice<'a> {
         self.ensure_owner(claimed);
         let own = self.owner.borrow();
         let my = own.1.get(net).copied().unwrap_or(u32::MAX);
-        // Clock nets keep their wires: they are never displaced.
+        // Clock nets (and hold-fix banned wires) keep their wires: never displaced.
         let locked: Vec<u32> = if opts.negotiate {
-            self.clock_nets.iter().filter_map(|c| own.1.get(c).copied()).collect()
+            self.clock_nets
+                .iter()
+                .filter_map(|c| own.1.get(c).copied())
+                .chain(own.1.get(crate::route::HOLD_BAN).copied())
+                .collect()
         } else {
             Vec::new()
         };
@@ -646,10 +651,19 @@ impl<'a> XDevice<'a> {
             // A critical net pays down to a fifth of the congestion price.
             (c as u64 * (320 - opts.crit as u64) / 320) as u32
         };
+        let hold_neg = opts.min_ps > 0 && opts.negotiate;
+        let hold_pen = |id: u32| -> u32 {
+            if !hold_neg {
+                return 0;
+            }
+            let o = own.0.get(id as usize).copied().unwrap_or(0);
+            if o != 0 && o != my { PRESENT_PS } else { 0 }
+        };
         let mut sb = self.search.borrow_mut();
         if sb.stamp.len() != n {
             sb.stamp = vec![0; n];
             sb.best = vec![0; n];
+            sb.pen = vec![0; n];
             sb.parent = vec![u32::MAX; n];
             sb.closed = vec![0; n];
             sb.target_stamp = vec![0; n];
@@ -677,6 +691,7 @@ impl<'a> XDevice<'a> {
         let SearchBuf {
             stamp,
             best,
+            pen,
             parent,
             closed,
             target_stamp,
@@ -854,6 +869,9 @@ impl<'a> XDevice<'a> {
         let mut heap: BinaryHeap<Reverse<(u32, u32, u32)>> = BinaryHeap::new();
         stamp[start as usize] = stampv;
         best[start as usize] = 0;
+        if hold_neg {
+            pen[start as usize] = 0;
+        }
         parent[start as usize] = u32::MAX;
         heap.push(Reverse((h_start, 0, start)));
         for &(id, d) in tree_wids {
@@ -864,6 +882,9 @@ impl<'a> XDevice<'a> {
                 if target_stamp[id as usize] != stampv && stamp[id as usize] != stampv {
                     stamp[id as usize] = stampv;
                     best[id as usize] = 0;
+                    if hold_neg {
+                        pen[id as usize] = 0;
+                    }
                     parent[id as usize] = u32::MAX;
                 }
                 continue;
@@ -877,9 +898,12 @@ impl<'a> XDevice<'a> {
             if clock && flags[id as usize] & 4 != 0 {
                 continue;
             }
-            if stamp[id as usize] != stampv || d < best[id as usize] {
+            if stamp[id as usize] != stampv || (hold_neg && pen[id as usize] > 0) || d < best[id as usize] {
                 stamp[id as usize] = stampv;
                 best[id as usize] = d;
+                if hold_neg {
+                    pen[id as usize] = 0;
+                }
                 parent[id as usize] = u32::MAX;
                 let (ti, wi) = self.wire_to_tile[id as usize];
                 let (x, y) = self.tile_xy[ti];
@@ -897,7 +921,7 @@ impl<'a> XDevice<'a> {
             if f > limit {
                 break;
             }
-            if g > best[id as usize] || closed[id as usize] == stampv {
+            if (if hold_neg { g != best[id as usize] } else { g > best[id as usize] }) || closed[id as usize] == stampv {
                 continue;
             }
             closed[id as usize] = stampv;
@@ -933,11 +957,21 @@ impl<'a> XDevice<'a> {
                     if closed[m as usize] == stampv || early(id, gm, m) {
                         continue;
                     }
-                    if stamp[m as usize] != stampv || gm < best[m as usize] {
+                    let np = if hold_neg { pen[id as usize] } else { 0 };
+                    let better = stamp[m as usize] != stampv
+                        || if hold_neg {
+                            (np, gm) < (pen[m as usize], best[m as usize])
+                        } else {
+                            gm < best[m as usize]
+                        };
+                    if better {
                         stamp[m as usize] = stampv;
                         best[m as usize] = gm;
+                        if hold_neg {
+                            pen[m as usize] = np;
+                        }
                         parent[m as usize] = id;
-                        heap.push(Reverse((gm.saturating_add(h_xy(mti, mwi, mx, my)), gm, m)));
+                        heap.push(Reverse((gm.saturating_add(np).saturating_add(h_xy(mti, mwi, mx, my)), gm, m)));
                     }
                 }
             }
@@ -980,11 +1014,21 @@ impl<'a> XDevice<'a> {
                 if closed[dst as usize] == stampv || early(id, ng, dst) {
                     continue;
                 }
-                if stamp[dst as usize] != stampv || ng < best[dst as usize] {
+                let np = if hold_neg { pen[id as usize].saturating_add(hold_pen(dst)) } else { 0 };
+                let better = stamp[dst as usize] != stampv
+                    || if hold_neg {
+                        (np, ng) < (pen[dst as usize], best[dst as usize])
+                    } else {
+                        ng < best[dst as usize]
+                    };
+                if better {
                     stamp[dst as usize] = stampv;
                     best[dst as usize] = ng;
+                    if hold_neg {
+                        pen[dst as usize] = np;
+                    }
                     parent[dst as usize] = id;
-                    heap.push(Reverse((ng.saturating_add(h_xy(dti, dwi, dx, dy)), ng, dst)));
+                    heap.push(Reverse((ng.saturating_add(np).saturating_add(h_xy(dti, dwi, dx, dy)), ng, dst)));
                 }
             }
         }

@@ -421,6 +421,9 @@ pub fn fix_hold(routed: &mut Routed7, device: &dyn RouteQuery) -> usize {
     let mut fixed = 0;
     // Connections no longer route was found for: not tried again.
     let mut stuck: HashSet<(String, String, String)> = HashSet::new();
+    // Nets lengthened in this pass: protected nets keep hold margin if displaced.
+    let mut protected: HashSet<String> = HashSet::new();
+    let mut displaced_prot: HashSet<String> = HashSet::new();
     // Each round lengthens the shortest input of a failing endpoint, so a
     // LUT with six short inputs takes six: at four rounds the full fill kept
     // 13 failing endpoints, all six-input LUTs fed across a clock region.
@@ -428,7 +431,7 @@ pub fn fix_hold(routed: &mut Routed7, device: &dyn RouteQuery) -> usize {
         // Hold does not depend on the period; crossings are not this pass's business.
         let Ok(a) = crate::timing::analyze_clocks_async(routed, &|_| Some(1_000_000), &|_, _| true) else { break };
         let t0 = std::time::Instant::now();
-        let n = lengthen(routed, device, &a.hold.short, &mut stuck);
+        let n = lengthen(routed, device, &a.hold.short, &mut stuck, &mut protected, &mut displaced_prot);
         if std::env::var("HELION_HOLD_DEBUG").is_ok() {
             eprintln!("fix_hold: {} short -> {n} fixed ({:.1}s)", a.hold.short.len(), t0.elapsed().as_secs_f64());
         }
@@ -449,9 +452,57 @@ pub fn fix_hold(routed: &mut Routed7, device: &dyn RouteQuery) -> usize {
 /// tried first.
 const HOLD_NEAR_PS: u32 = 400;
 /// Net the hold fix parks on wires a search may not enter.
-const HOLD_BAN: &str = "__hold_ban";
+pub(crate) const HOLD_BAN: &str = "__hold_ban";
 /// The hold fix searches this many tiles around the connection.
 const HOLD_BBOX: i32 = 8;
+
+/// Recompute slow- and fast-corner `load_delays` / `load_fast_delays` for
+/// every fabric load of `net` at `routed.nets[ni]`.
+fn update_net_delays(routed: &mut Routed7, device: &dyn RouteQuery, key: &impl Fn(&str, &str) -> Option<u64>, net: &str, ni: usize) {
+    let RouteKind::Pips(pips) = &routed.nets[ni].kind else { return };
+    let keys: Vec<(u64, u64)> = pips.iter().filter_map(|p| Some((key(&p.tile, &p.src_wire)?, key(&p.tile, &p.dst_wire)?))).collect();
+    if keys.len() != pips.len() {
+        return;
+    }
+    let Some(driver) = (0..pips.len()).find(|&i| !keys.iter().any(|x| x.1 == keys[i].0)) else { return };
+    let mut sarr: HashMap<u64, u32> = HashMap::from([(keys[driver].0, 0)]);
+    let mut farr: HashMap<u64, u32> = HashMap::from([(keys[driver].0, 0)]);
+    let mut grew = true;
+    while grew {
+        grew = false;
+        for (idx, p) in pips.iter().enumerate() {
+            let need_s = !sarr.contains_key(&keys[idx].1);
+            let need_f = !farr.contains_key(&keys[idx].1);
+            if !need_s && !need_f {
+                continue;
+            }
+            if let Some(c) = device.pip_cost(&p.tile, &p.src_wire, &p.dst_wire) {
+                if need_s {
+                    if let Some(&a) = sarr.get(&keys[idx].0) {
+                        sarr.insert(keys[idx].1, a + c);
+                        grew = true;
+                    }
+                }
+                if need_f {
+                    if let Some(&fa) = farr.get(&keys[idx].0) {
+                        let fc = crate::timing::pip_fast_corner_ps(&p.src_wire, &p.dst_wire, c, device.pip_fast_min_ps(&p.tile, &p.src_wire, &p.dst_wire));
+                        farr.insert(keys[idx].1, fa + fc);
+                        grew = true;
+                    }
+                }
+            }
+        }
+    }
+    for e in routed.net_pins.get(net).into_iter().flatten().filter(|e| !e.is_driver) {
+        let sinks = device.wire_for_site_pin(&e.site, &e.pin);
+        if let Some(&a) = sinks.iter().find_map(|(t, w)| sarr.get(&key(t, w)?)) {
+            routed.load_delays.insert((net.to_string(), e.site.clone(), e.pin.clone()), a);
+        }
+        if let Some(&fa) = sinks.iter().find_map(|(t, w)| farr.get(&key(t, w)?)) {
+            routed.load_fast_delays.insert((net.to_string(), e.site.clone(), e.pin.clone()), fa);
+        }
+    }
+}
 
 /// Give each `(net, load site, load pin, fast-corner ps short)` a longer
 /// route: the part of the net that serves only that pin is routed again
@@ -460,7 +511,14 @@ const HOLD_BBOX: i32 = 8;
 /// is late enough. (`timing::fast_need_slow_ps` turns
 /// the shortfall into pips.) `load_delays` and `load_fast_delays` follow.
 /// Returns how many connections it changed.
-fn lengthen(routed: &mut Routed7, device: &dyn RouteQuery, short: &[(String, String, String, u32)], stuck: &mut HashSet<(String, String, String)>) -> usize {
+fn lengthen(
+    routed: &mut Routed7,
+    device: &dyn RouteQuery,
+    short: &[(String, String, String, u32)],
+    stuck: &mut HashSet<(String, String, String)>,
+    protected: &mut HashSet<String>,
+    displaced_prot: &mut HashSet<String>,
+) -> usize {
     let key = |tile: &str, wire: &str| device.node_key(tile, wire);
     // The claim map as routing left it. It is not kept up to date below:
     // its size must stay the one the occupancy index was built for, and
@@ -571,6 +629,7 @@ fn lengthen(routed: &mut Routed7, device: &dyn RouteQuery, short: &[(String, Str
         }
         tries.push((HOLD_NEAR_PS, HOLD_BBOX + 4));
         tries.push((HOLD_NEAR_PS + 200, HOLD_BBOX + 8));
+        tries.push((need.max(HOLD_NEAR_PS + 200), HOLD_BBOX + 12));
         let allow_byp = is_bypass_pin(pin) || is_dsp_site(site);
         for (near_ps, bbox) in tries {
             let opts = RouteOpts { allow_byp, bbox, min_ps: need, near_ps, ..Default::default() };
@@ -582,7 +641,244 @@ fn lengthen(routed: &mut Routed7, device: &dyn RouteQuery, short: &[(String, Str
                 }
             }
         }
-        device.set_owner(&behind, Some(net));
+        let mut displaced_applied = false;
+        if found.is_none() {
+            let mut neg_tries = vec![(narrow, HOLD_BBOX + 12)];
+            if narrow != HOLD_NEAR_PS {
+                neg_tries.push((HOLD_NEAR_PS, HOLD_BBOX + 12));
+            }
+            neg_tries.push((need.max(HOLD_NEAR_PS + 200), HOLD_BBOX + 12));
+            neg_tries.push((narrow.min(100), HOLD_BBOX + 16));
+            for (near_ps, bbox) in neg_tries {
+                let opts = RouteOpts {
+                    allow_byp,
+                    bbox,
+                    min_ps: need,
+                    near_ps,
+                    negotiate: true,
+                    ..Default::default()
+                };
+                let Some(Some((path, arr))) = device.route_fast((&src.0, &src.1), &tree, &sinks, opts, net, &claimed) else {
+                    if debug {
+                        eprintln!("hold fix neg: {net} -> {site}.{pin}: route_fast(near={near_ps}, bbox={bbox}) None");
+                    }
+                    continue;
+                };
+                let ps = arr.iter().map(|a| a.1).max().unwrap_or(0);
+                if ps < need {
+                    continue;
+                }
+                let displaced = device.contested(net, &path);
+                if displaced.is_empty() {
+                    found = Some((path, ps));
+                    break;
+                }
+                let conflict_keys: HashSet<u64> = wires_of(&path).into_iter().filter_map(|(t, w)| key(&t, &w)).collect();
+                let eligible = displaced.iter().all(|dn| {
+                    dn != HOLD_BAN
+                        && (!protected.contains(dn) || !displaced_prot.contains(dn))
+                        && index.get(dn.as_str()).is_some_and(|&dni| {
+                            let RouteKind::Pips(dp) = &routed.nets[dni].kind else { return false };
+                            let Some(dk) = dp.iter().map(|p| Some((key(&p.tile, &p.src_wire)?, key(&p.tile, &p.dst_wire)?))).collect::<Option<Vec<(u64, u64)>>>() else { return false };
+                            let Some(ddrv) = (0..dp.len()).find(|&i| !dk.iter().any(|x| x.1 == dk[i].0)) else { return false };
+                            !conflict_keys.contains(&dk[ddrv].0)
+                        })
+                });
+                if !eligible {
+                    if debug {
+                        eprintln!("hold fix neg: {net} -> {site}.{pin}: ineligible displaced={displaced:?}");
+                    }
+                    continue;
+                }
+
+                // Snapshot original routes/delays for displaced nets before rerouting them around `path`.
+                struct SavedNet {
+                    dni: usize,
+                    name: String,
+                    pips: Vec<RoutedPip>,
+                }
+                let mut saved: Vec<SavedNet> = Vec::with_capacity(displaced.len());
+                for dn in &displaced {
+                    let dni = index[dn.as_str()];
+                    let RouteKind::Pips(dp) = &routed.nets[dni].kind else { unreachable!() };
+                    saved.push(SavedNet { dni, name: dn.clone(), pips: dp.clone() });
+                }
+                let saved_delays = routed.load_delays.clone();
+                let saved_fast = routed.load_fast_delays.clone();
+
+                // Park `net`'s new `path` and `behind` as owned by `net` so displaced nets avoid them;
+                // `own` stays unowned (`None`) so displaced nets may swap into vacated wires.
+                device.set_owner(&behind, Some(net));
+                device.set_owner(&wires_of(&path), Some(net));
+
+                let mut all_ok = true;
+                for s in &saved {
+                    let dpips = &s.pips;
+                    let dkeys: Vec<(u64, u64)> = dpips.iter().filter_map(|p| Some((key(&p.tile, &p.src_wire)?, key(&p.tile, &p.dst_wire)?))).collect();
+                    let d_driver = (0..dpips.len()).find(|&i| !dkeys.iter().any(|x| x.1 == dkeys[i].0)).unwrap();
+                    let old_darrive = arrive_of(dpips, &dkeys, d_driver, &[]);
+
+                    let mut kept_edge = vec![false; dpips.len()];
+                    let mut reached_w: HashSet<u64> = HashSet::from([dkeys[d_driver].0]);
+                    let mut q = VecDeque::from([dkeys[d_driver].0]);
+                    while let Some(w) = q.pop_front() {
+                        for (i, &(sw, dw)) in dkeys.iter().enumerate() {
+                            if !kept_edge[i] && sw == w && !conflict_keys.contains(&sw) && !conflict_keys.contains(&dw) {
+                                kept_edge[i] = true;
+                                if reached_w.insert(dw) {
+                                    q.push_back(dw);
+                                }
+                            }
+                        }
+                    }
+                    let mut d_kept: Vec<RoutedPip> = Vec::new();
+                    let mut d_ripped: Vec<RoutedPip> = Vec::new();
+                    for (i, p) in dpips.iter().enumerate() {
+                        if kept_edge[i] {
+                            d_kept.push(p.clone());
+                        } else {
+                            d_ripped.push(p.clone());
+                        }
+                    }
+                    let kept_wkeys: HashSet<u64> = wires_of(&d_kept).into_iter().filter_map(|(t, w)| key(&t, &w)).collect();
+                    let d_freed: Vec<(String, String)> = wires_of(&d_ripped)
+                        .into_iter()
+                        .filter(|(t, w)| key(t, w).is_some_and(|k| !conflict_keys.contains(&k) && !kept_wkeys.contains(&k)))
+                        .collect();
+                    device.set_owner(&d_freed, None);
+
+                    let d_src = (dpips[d_driver].tile.clone(), dpips[d_driver].src_wire.clone());
+                    let d_src_key = dkeys[d_driver].0;
+                    let d_loads: Vec<(String, String)> = routed
+                        .net_pins
+                        .get(&s.name)
+                        .into_iter()
+                        .flatten()
+                        .filter(|e| !e.is_driver)
+                        .filter(|e| device.wire_for_site_pin(&e.site, &e.pin).into_iter().filter_map(|(t, w)| key(&t, &w)).any(|k| old_darrive.contains_key(&k)))
+                        .map(|e| (e.site.clone(), e.pin.clone()))
+                        .collect();
+                    let is_prot = protected.contains(&s.name);
+                    let old_prot_fast: Vec<((String, String), u32)> = if is_prot {
+                        d_loads
+                            .iter()
+                            .filter_map(|(ds, dp)| Some(((ds.clone(), dp.clone()), *saved_fast.get(&(s.name.clone(), ds.clone(), dp.clone()))?)))
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+
+                    for (dsite, dpin) in &d_loads {
+                        let d_arrive = if d_kept.is_empty() {
+                            HashMap::from([(d_src_key, 0)])
+                        } else {
+                            let dk: Vec<(u64, u64)> = d_kept.iter().filter_map(|p| Some((key(&p.tile, &p.src_wire)?, key(&p.tile, &p.dst_wire)?))).collect();
+                            let dd = (0..d_kept.len()).find(|&i| !dk.iter().any(|x| x.1 == dk[i].0)).unwrap_or(0);
+                            arrive_of(&d_kept, &dk, dd, &[])
+                        };
+                        let dsinks = device.wire_for_site_pin(dsite, dpin);
+                        if dsinks.iter().filter_map(|(t, w)| key(t, w)).any(|k| d_arrive.contains_key(&k)) {
+                            continue;
+                        }
+                        let d_tree: Vec<(String, String, u32)> = if d_kept.is_empty() {
+                            Vec::new()
+                        } else {
+                            let dk: Vec<(u64, u64)> = d_kept.iter().filter_map(|p| Some((key(&p.tile, &p.src_wire)?, key(&p.tile, &p.dst_wire)?))).collect();
+                            d_kept
+                                .iter()
+                                .enumerate()
+                                .flat_map(|(i, p)| [(p.tile.clone(), p.src_wire.clone(), dk[i].0), (p.tile.clone(), p.dst_wire.clone(), dk[i].1)])
+                                .filter_map(|(t, w, k)| Some((t, w, *d_arrive.get(&k)?)))
+                                .collect()
+                        };
+                        let keep_min = if is_prot {
+                            saved_delays.get(&(s.name.clone(), dsite.clone(), dpin.clone())).copied().unwrap_or(0)
+                        } else {
+                            0
+                        };
+                        let allow_dbyp = is_bypass_pin(dpin) || is_dsp_site(dsite);
+                        let mut rerouted_load = None;
+                        for d_bbox in [HOLD_BBOX + 12, 0] {
+                            let d_opts = RouteOpts {
+                                allow_byp: allow_dbyp,
+                                bbox: d_bbox,
+                                min_ps: keep_min,
+                                near_ps: if keep_min > 0 { HOLD_NEAR_PS } else { 0 },
+                                ..Default::default()
+                            };
+                            if let Some(Some((dpath, darr))) = device.route_fast((&d_src.0, &d_src.1), &d_tree, &dsinks, d_opts, &s.name, &claimed) {
+                                let dps = darr.iter().map(|a| a.1).max().unwrap_or(0);
+                                if dps >= keep_min {
+                                    rerouted_load = Some(dpath);
+                                    break;
+                                }
+                            }
+                        }
+                        if let Some(dpath) = rerouted_load {
+                            device.set_owner(&wires_of(&dpath), Some(&s.name));
+                            d_kept.extend(dpath);
+                        } else {
+                            all_ok = false;
+                            break;
+                        }
+                    }
+                    if !all_ok {
+                        break;
+                    }
+                    routed.nets[s.dni].kind = RouteKind::Pips(d_kept);
+                    prune_stubs(&mut routed.nets[s.dni..=s.dni], &key);
+                    if let RouteKind::Pips(final_dp) = &routed.nets[s.dni].kind {
+                        let final_keys: HashSet<u64> = wires_of(final_dp).into_iter().filter_map(|(t, w)| key(&t, &w)).collect();
+                        let pruned: Vec<(String, String)> = wires_of(dpips)
+                            .into_iter()
+                            .filter(|(t, w)| key(t, w).is_some_and(|k| !conflict_keys.contains(&k) && !final_keys.contains(&k)))
+                            .collect();
+                        device.set_owner(&pruned, None);
+                        device.set_owner(&wires_of(final_dp), Some(&s.name));
+                    }
+                    update_net_delays(routed, device, &key, &s.name, s.dni);
+                    if is_prot
+                        && old_prot_fast
+                            .iter()
+                            .any(|((ds, dp), old_f)| routed.load_fast_delays.get(&(s.name.clone(), ds.clone(), dp.clone())).copied().unwrap_or(0) < *old_f)
+                    {
+                        all_ok = false;
+                        break;
+                    }
+                }
+
+                if all_ok {
+                    for s in &saved {
+                        if protected.contains(&s.name) {
+                            displaced_prot.insert(s.name.clone());
+                        }
+                    }
+                    displaced_applied = true;
+                    found = Some((path, ps));
+                    break;
+                } else {
+                    if debug {
+                        eprintln!("hold fix neg: {net} -> {site}.{pin}: displaced reroute failed for {displaced:?}");
+                    }
+                    for s in &saved {
+                        if let RouteKind::Pips(cur_dp) = &routed.nets[s.dni].kind {
+                            device.set_owner(&wires_of(cur_dp), None);
+                        }
+                        routed.nets[s.dni].kind = RouteKind::Pips(s.pips.clone());
+                    }
+                    device.set_owner(&wires_of(&path), None);
+                    for s in &saved {
+                        device.set_owner(&wires_of(&s.pips), Some(&s.name));
+                    }
+                    device.set_owner(&behind, Some(HOLD_BAN));
+                    routed.load_delays = saved_delays;
+                    routed.load_fast_delays = saved_fast;
+                }
+            }
+        }
+        if !displaced_applied {
+            device.set_owner(&behind, Some(net));
+        }
         let Some((path, ps)) = found else {
             if debug {
                 eprintln!("hold fix: {net} -> {site}.{pin}: no route of {need} ps or more found (now {old_ps} ps)");
@@ -600,51 +896,9 @@ fn lengthen(routed: &mut Routed7, device: &dyn RouteQuery, short: &[(String, Str
         });
         pips.extend(path);
         routed.load_delays.insert((net.to_string(), site.to_string(), pin.to_string()), ps);
-        // Recompute fast-corner pip delays for this net's moved/updated loads.
-        {
-            let keys: Vec<(u64, u64)> = pips.iter().filter_map(|p| Some((key(&p.tile, &p.src_wire)?, key(&p.tile, &p.dst_wire)?))).collect();
-            if keys.len() == pips.len() {
-                if let Some(driver) = (0..pips.len()).find(|&i| !keys.iter().any(|x| x.1 == keys[i].0)) {
-                    let mut farr: HashMap<u64, u32> = HashMap::from([(keys[driver].0, 0)]);
-                    let mut grew = true;
-                    while grew {
-                        grew = false;
-                        for (idx, p) in pips.iter().enumerate() {
-                            if farr.contains_key(&keys[idx].1) {
-                                continue;
-                            }
-                            if let (Some(&a), Some(c)) = (farr.get(&keys[idx].0), device.pip_cost(&p.tile, &p.src_wire, &p.dst_wire)) {
-                                let fc = crate::timing::pip_fast_corner_ps(&p.src_wire, &p.dst_wire, c, device.pip_fast_min_ps(&p.tile, &p.src_wire, &p.dst_wire));
-                                farr.insert(keys[idx].1, a + fc);
-                                grew = true;
-                            }
-                        }
-                    }
-                    if let Some(&fa) = device.wire_for_site_pin(site, pin).iter().find_map(|(t, w)| farr.get(&key(t, w)?)) {
-                        routed.load_fast_delays.insert((net.to_string(), site.to_string(), pin.to_string()), fa);
-                    }
-                    if !behind.is_empty() {
-                        for e in routed.net_pins.get(net).into_iter().flatten().filter(|e| !e.is_driver) {
-                            if let Some(&fa) = device.wire_for_site_pin(&e.site, &e.pin).iter().find_map(|(t, w)| farr.get(&key(t, w)?)) {
-                                routed.load_fast_delays.insert((net.to_string(), e.site.clone(), e.pin.clone()), fa);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        // The loads behind a wire that moved arrive later too.
-        if !behind.is_empty() {
-            let keys: Vec<(u64, u64)> = pips.iter().filter_map(|p| Some((key(&p.tile, &p.src_wire)?, key(&p.tile, &p.dst_wire)?))).collect();
-            if let Some(driver) = (0..pips.len()).find(|&i| !keys.iter().any(|x| x.1 == keys[i].0)).filter(|_| keys.len() == pips.len()) {
-                let arrive = arrive_of(pips, &keys, driver, &[]);
-                for e in routed.net_pins.get(net).into_iter().flatten().filter(|e| !e.is_driver) {
-                    if let Some(&a) = device.wire_for_site_pin(&e.site, &e.pin).iter().find_map(|(t, w)| arrive.get(&key(t, w)?)) {
-                        routed.load_delays.insert((net.to_string(), e.site.clone(), e.pin.clone()), a);
-                    }
-                }
-            }
-        }
+        // Recompute fast-corner and downstream slow-corner pip delays for this net.
+        update_net_delays(routed, device, &key, net, ni);
+        protected.insert(net.to_string());
         done += 1;
     }
     // The index no longer matches any claim map: the next search rebuilds it.
@@ -4572,5 +4826,72 @@ mod tests {
         let (mut routed, mut claimed, mut delays) = (Vec::new(), HashMap::new(), HashMap::new());
         pathfinder(&net_eps, &HashSet::new(), &x, &mut routed, &mut claimed, &mut delays, queued).unwrap();
         assert_eq!(routed.len(), 2);
+    }
+
+    #[test]
+    fn hold_negotiates_around_congested_wires_and_reroutes_neighbor() {
+        use crate::device::{default_db_root, Device};
+        use crate::place::DeviceQuery;
+        use crate::xdevice::{build_node_map, XDevice};
+        let mut dev = Device::load_xc7z020(&default_db_root()).unwrap();
+        let maps = build_node_map(&mut dev);
+        let x = XDevice::new(&dev, maps);
+        let b0 = dev.bram18_sites().into_iter().find(|s| s.1 == "RAMB18_X1Y20" || s.1.ends_with("Y20")).unwrap();
+        let (bx, by) = x.tile_xy(&b0.0).unwrap();
+        let sl = dev.slices().into_iter().min_by_key(|s| x.tile_xy(&s.0).map(|(sx, sy)| (sx - bx).abs() + (sy - by).abs()).unwrap_or(999)).unwrap();
+        let sl2 = dev.slices().into_iter().filter(|s| s.1 != sl.1).min_by_key(|s| x.tile_xy(&s.0).map(|(sx, sy)| (sx - bx).abs() + (sy - by).abs()).unwrap_or(999)).unwrap();
+        let bufg = dev.bufg_sites()[0].clone();
+        let pad = dev.package_pins().find(|pp| pp.pin == "Y9").unwrap();
+        let mut p = Packed7::default();
+        p.iobs.push(crate::pack::PackedIob { name: "clk_iob".into(), port: "clk".into(), net: "clk_in".into(), dir: crate::pack::IobDir::In, loc: Some("Y9".into()), iostandard: "LVCMOS33".into(), drive: None, slew: None });
+        p.bufgs.push(crate::pack::PackedBufg { name: "clk_bufg".into(), in_net: "clk_in".into(), out_net: "clk".into(), ..Default::default() });
+        p.ffs.push(crate::pack::PackedFf { name: "cnt_8".into(), clk_net: "clk".into(), d_net: "a12".into(), q_net: "a12".into(), ce_net: None, sr_net: None, init: false, srval: false, sr_async: false });
+        p.ffs.push(crate::pack::PackedFf { name: "blk_drv".into(), clk_net: "clk".into(), d_net: "n_blk".into(), q_net: "n_blk".into(), ce_net: None, sr_net: None, init: false, srval: false, sr_async: false });
+        p.brams.push(crate::pack::PackedBram {
+            name: "ram0".into(),
+            kind: crate::pack::BramKind::Ramb18e1,
+            ram_mode: crate::pack::RamMode::Sdp,
+            read_width_a: 18, read_width_b: 0, write_width_a: 0, write_width_b: 18,
+            clka_net: Some("clk".into()), clkb_net: Some("clk".into()),
+            pins: vec![("CLKARDCLK".into(), "clk".into(), false), ("CLKBWRCLK".into(), "clk".into(), false), ("ADDRBWRADDR12".into(), "a12".into(), false)],
+            ..Default::default()
+        });
+        p.brams.push(crate::pack::PackedBram {
+            name: "ram1".into(),
+            kind: crate::pack::BramKind::Ramb18e1,
+            ram_mode: crate::pack::RamMode::Sdp,
+            read_width_a: 18, read_width_b: 0, write_width_a: 0, write_width_b: 18,
+            clka_net: Some("clk".into()), clkb_net: Some("clk".into()),
+            pins: vec![("CLKARDCLK".into(), "clk".into(), false), ("CLKBWRCLK".into(), "clk".into(), false), ("ADDRBWRADDR13".into(), "n_blk".into(), false)],
+            ..Default::default()
+        });
+        let mut placed = Placed7 { packed: p, ..Default::default() };
+        placed.iobs.push(crate::place::PlacedIob { name: "clk_iob".into(), port: "clk".into(), dir: crate::pack::IobDir::In, tile: pad.tile.clone(), site: pad.site.clone() });
+        placed.bufgs.push(crate::place::PlacedBufg { name: "clk_bufg".into(), tile: bufg.0, site: bufg.1 });
+        placed.ffs.push(crate::place::PlacedFf { name: "cnt_8".into(), tile: sl.0, site: sl.1, bel: "AFF".into() });
+        placed.ffs.push(crate::place::PlacedFf { name: "blk_drv".into(), tile: sl2.0, site: sl2.1, bel: "BFF".into() });
+        placed.brams.push(crate::place::PlacedBram { name: "ram0".into(), tile: b0.0.clone(), site: b0.1.clone(), read_width_a: 18, read_width_b: 0, write_width_a: 0, write_width_b: 18 });
+        placed.brams.push(crate::place::PlacedBram { name: "ram1".into(), tile: b0.0, site: b0.1, read_width_a: 18, read_width_b: 0, write_width_a: 0, write_width_b: 18 });
+        let mut routed = route(&placed, &x).unwrap();
+        routed.clock_lines.insert(placed.ffs[0].site.clone(), "HROW.R0".into());
+        routed.clock_lines.insert(placed.brams[0].site.clone(), "HROW.R10".into());
+        let fixed = fix_hold(&mut routed, &x);
+        assert!(fixed > 0, "expected hold fix to lengthen a12");
+        let a = crate::timing::analyze_clocks_async(&routed, &|_| Some(10_000), &|_, _| true).unwrap();
+        assert_eq!(a.hold.failing_endpoints, 0, "hold still failing: {:?}", a.hold);
+        // No two nets share a fabric node after hold negotiation.
+        let mut used_nodes: HashMap<u64, String> = HashMap::new();
+        for rn in &routed.nets {
+            let RouteKind::Pips(pips) = &rn.kind else { continue };
+            for p in pips {
+                for w in [&p.src_wire, &p.dst_wire] {
+                    if let Some(k) = x.node_key(&p.tile, w) {
+                        if let Some(prev) = used_nodes.insert(k, rn.net.clone()) {
+                            assert_eq!(prev, rn.net, "shared node between {prev} and {}", rn.net);
+                        }
+                    }
+                }
+            }
+        }
     }
 }

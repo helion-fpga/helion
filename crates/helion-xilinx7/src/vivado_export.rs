@@ -49,6 +49,9 @@ pub fn fixed_routes(f: &VivadoFiles, routed: &crate::route::Routed7) -> (String,
     let mut s = String::from("# Helion's routes for FIXED_ROUTE: {net {{tile src_wire dst_wire} ...}}. Generated; do not edit.\nset helion_routes {\n");
     let mut unnamed = 0;
     for rn in &routed.nets {
+        if is_const(&rn.net).is_some() {
+            continue;
+        }
         let crate::route::RouteKind::Pips(pips) = &rn.kind else { continue };
         let Some(name) = f.net_names.get(&rn.net) else {
             unnamed += 1;
@@ -785,7 +788,7 @@ pub fn export(
         }
         ir_instance(&mut o, &cell_pins, &r.module, &r.name, params, &[], &r_pins)?;
         let id = o.cell(&r.name);
-        o.fix(&id, placed.lutrams.iter().find(|x| x.name == r.name).map(|x| x.site.as_str()), None);
+        o.fix(&id, crate::lutram::site_of(placed, &r.name).map(|x| x.site.as_str()), None);
     }
 
 
@@ -812,7 +815,13 @@ pub fn export(
         let named = xdc_port_names(line);
         let foreign = !comment && !named.is_empty() && named.iter().all(|n| !n.contains(['*', '?']) && !port_names.contains(n.split('[').next().unwrap()));
         if internal {
-            let _ = writeln!(x, "# dropped: {line}");
+            if let Some(rewritten) = (!foreign).then(|| rewrite_xdc_internal(line, &o.names.map)).flatten() {
+                let _ = writeln!(x, "{rewritten}");
+            } else if foreign {
+                let _ = writeln!(x, "# dropped (no such port): {line}");
+            } else {
+                let _ = writeln!(x, "# dropped: {line}");
+            }
         } else if foreign {
             let _ = writeln!(x, "# dropped (no such port): {line}");
         } else {
@@ -1038,6 +1047,8 @@ fn ir_instance(
 
 /// The port names an XDC line passes to `get_ports` (`get_ports x`,
 /// `get_ports {a b[3]}`), as written.
+/// Names inside `get_ports ...` arguments of an XDC line (including
+/// wildcard and braced lists such as `{a led*}`).
 fn xdc_port_names(line: &str) -> Vec<&str> {
     let mut out = Vec::new();
     for (i, _) in line.match_indices("get_ports") {
@@ -1049,6 +1060,66 @@ fn xdc_port_names(line: &str) -> Vec<&str> {
         out.extend(arg.split_whitespace());
     }
     out
+}
+
+/// Rewrite `[get_pins <cell>/<pin>]` and `[get_cells <cell>]` queries in an
+/// XDC line using exported UNISIM instance names (`"c:<raw>" -> exported`).
+/// Returns `None` if the line references `get_nets` or any unexported cell.
+fn rewrite_xdc_internal(line: &str, names: &HashMap<String, String>) -> Option<String> {
+    if line.contains("get_nets") {
+        return None;
+    }
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(idx) = rest.find("get_pins").into_iter().chain(rest.find("get_cells")).min() {
+        let is_pins = rest[idx..].starts_with("get_pins");
+        let kw_len = if is_pins { "get_pins".len() } else { "get_cells".len() };
+        let before_ok = idx == 0 || (!rest.as_bytes()[idx - 1].is_ascii_alphanumeric() && rest.as_bytes()[idx - 1] != b'_');
+        let after_idx = idx + kw_len;
+        let after_ok = rest.get(after_idx..after_idx + 1).is_some_and(|c| c.chars().all(|ch| ch.is_ascii_whitespace()));
+        if !before_ok || !after_ok {
+            out.push_str(&rest[..after_idx]);
+            rest = &rest[after_idx..];
+            continue;
+        }
+        out.push_str(&rest[..after_idx]);
+        rest = &rest[after_idx..];
+        let ws_end = rest.find(|c: char| !c.is_ascii_whitespace()).unwrap_or(rest.len());
+        out.push_str(&rest[..ws_end]);
+        rest = &rest[ws_end..];
+        let (braced, body, tail) = if let Some(inner) = rest.strip_prefix('{') {
+            let end = inner.find('}')?;
+            (true, &inner[..end], &inner[end + 1..])
+        } else {
+            let end = rest.find(|c: char| c == ']' || c.is_ascii_whitespace()).unwrap_or(rest.len());
+            (false, &rest[..end], &rest[end..])
+        };
+        let toks: Vec<&str> = body.split_whitespace().collect();
+        if toks.is_empty() {
+            return None;
+        }
+        let mut mapped = Vec::with_capacity(toks.len());
+        for tok in toks {
+            if is_pins {
+                let (cell, pin) = tok.rsplit_once('/')?;
+                let exp = names.get(&format!("c:{cell}"))?;
+                mapped.push(format!("{exp}/{pin}"));
+            } else {
+                let exp = names.get(&format!("c:{tok}"))?;
+                mapped.push(exp.clone());
+            }
+        }
+        if braced {
+            out.push('{');
+            out.push_str(&mapped.join(" "));
+            out.push('}');
+        } else {
+            out.push_str(&mapped[0]);
+        }
+        rest = tail;
+    }
+    out.push_str(rest);
+    Some(out)
 }
 
 #[cfg(test)]
@@ -1500,5 +1571,137 @@ mod tests {
         for bel in ["A5FF", "B5FF", "C5FF", "D5FF"] {
             assert!(f.xdc.contains(&format!("set_property BEL {bel} ")), "missing {bel} in xdc:\n{}", f.xdc);
         }
+    }
+
+    #[test]
+    fn export_fixes_aliased_lutram_loc_and_skips_const_routes() {
+        let mut d = Design::new("t_alias");
+        for (p, dir) in [("clk", PortDir::In), ("we", PortDir::In), ("a", PortDir::In), ("di", PortDir::In), ("y0", PortDir::Out), ("y1", PortDir::Out)] {
+            d.add_port(p, dir);
+        }
+        let mut packed = Packed7::default();
+        let iob = |name: &str, dir, net: &str| PackedIob {
+            name: name.into(),
+            port: String::new(),
+            dir,
+            net: net.into(),
+            loc: Some("Y9".into()),
+            iostandard: "LVCMOS33".into(),
+            drive: None,
+            slew: None,
+        };
+        packed.iobs = vec![
+            iob("ib_clk", IobDir::In, "clk_ibuf"),
+            iob("ib_we", IobDir::In, "we"),
+            iob("ib_a", IobDir::In, "a"),
+            iob("ib_di", IobDir::In, "di"),
+            iob("ob_y0", IobDir::Out, "o0"),
+            iob("ob_y1", IobDir::Out, "o1"),
+        ];
+        packed.bufgs.push(crate::pack::PackedBufg { name: "bufg".into(), in_net: "clk_ibuf".into(), out_net: "clk_bufg".into(), ..Default::default() });
+        packed.lutrams.push(crate::lutram::PackedLutRam {
+            name: "u_ram0".into(),
+            module: "RAM32X1D".into(),
+            clk: "clk_bufg".into(),
+            ins: vec![("A0".into(), "a".into(), None), ("D".into(), "di".into(), None), ("WE".into(), "we".into(), None)],
+            outs: vec![("DPO".into(), "o0".into(), vec![], 0)],
+            features: vec![],
+            init: [None; 4],
+        });
+        packed.lutrams.push(crate::lutram::PackedLutRam {
+            name: "u_ram1".into(),
+            module: "RAM32X1D".into(),
+            clk: "clk_bufg".into(),
+            ins: vec![("A0".into(), "a".into(), None), ("D".into(), "di".into(), None), ("WE".into(), "we".into(), None)],
+            outs: vec![("DPO".into(), "o1".into(), vec![], 0)],
+            features: vec![],
+            init: [None; 4],
+        });
+        let placed = Placed7 {
+            lutrams: vec![crate::lutram::PlacedLutRam {
+                name: "u_ram0".into(),
+                tile: "CLBLM_L_X2Y2".into(),
+                site: "SLICE_X2Y2".into(),
+                aliases: vec!["u_ram1".into()],
+            }],
+            packed,
+            ..Default::default()
+        };
+        let ports: HashMap<String, String> = [("ib_clk", "clk"), ("ib_we", "we"), ("ib_a", "a"), ("ib_di", "di"), ("ob_y0", "y0"), ("ob_y1", "y1")]
+            .into_iter()
+            .map(|(a, b)| (a.into(), b.into()))
+            .collect();
+        let mut f = export(&d, &placed, &ports, "create_clock -period 10 [get_ports clk]\n", "t_alias", "xc7z020clg484-1", "t_alias").unwrap();
+        assert!(f.xdc.contains("set_property LOC SLICE_X2Y2 [get_cells u_ram0]"), "{}", f.xdc);
+        assert!(f.xdc.contains("set_property LOC SLICE_X2Y2 [get_cells u_ram1]"), "aliased LUTRAM missing LOC:\n{}", f.xdc);
+
+        // Even if net_names maps const0/const1, fixed_routes must omit constant tie-off nets.
+        f.net_names.insert("const0".into(), "const0".into());
+        f.net_names.insert("const1".into(), "const1".into());
+        use crate::route::{RouteKind, Routed7, RoutedNet7, RoutedPip};
+        let pip = |t: &str, a: &str, b: &str| RoutedPip { tile: t.into(), src_wire: a.into(), dst_wire: b.into(), is_pseudo: false };
+        let routed = Routed7 {
+            nets: vec![
+                RoutedNet7 { net: "a".into(), kind: RouteKind::Pips(vec![pip("INT_L_X2Y2", "IMUX_L0", "NE2BEG0")]) },
+                RoutedNet7 { net: "const0".into(), kind: RouteKind::Pips(vec![pip("INT_L_X2Y2", "GND_WIRE", "IMUX_L1")]) },
+                RoutedNet7 { net: "const1".into(), kind: RouteKind::Pips(vec![pip("INT_L_X2Y2", "VCC_WIRE", "IMUX_L2")]) },
+                RoutedNet7 { net: "0".into(), kind: RouteKind::Pips(vec![pip("INT_L_X2Y2", "GND_WIRE", "IMUX_L3")]) },
+            ],
+            ..Default::default()
+        };
+        let (text, unnamed) = fixed_routes(&f, &routed);
+        assert!(text.contains("{a_1 {{INT_L_X2Y2 IMUX_L0 NE2BEG0}}}") || text.contains("{a {{INT_L_X2Y2 IMUX_L0 NE2BEG0}}}"), "{text}");
+        assert!(!text.contains("const0") && !text.contains("const1"), "constant tie-offs emitted in helion_routes:\n{text}");
+        assert_eq!(unnamed, 0, "constant tie-offs must not count as unnamed");
+    }
+
+    #[test]
+    fn export_preserves_clock_groups_referencing_exported_mmcm_pins() {
+        let mut d = Design::new("t_mmcm");
+        d.add_port("clk", PortDir::In);
+        let mut packed = Packed7::default();
+        packed.iobs = vec![PackedIob {
+            name: "ib_clk".into(),
+            port: "clk".into(),
+            dir: IobDir::In,
+            net: "clk_ibuf".into(),
+            loc: Some("Y9".into()),
+            iostandard: "LVCMOS33".into(),
+            drive: None,
+            slew: None,
+        }];
+        packed.cmts.push(crate::pack::PackedCmt {
+            name: "u_mmcm".into(),
+            kind: crate::pack::CmtKind::MmcmE2Adv,
+            clkin1_net: Some("clk_ibuf".into()),
+            clkin1_period_ns: 10.0,
+            divclk_divide: 1,
+            clkfbout_mult_f: 10.0,
+            clkout0_divide_f: 10.0,
+            clkout_divide: [10, 20, 1, 1, 1, 1, 1],
+            clkout_nets: [Some("clk0".into()), Some("clk1".into()), None, None, None, None, None],
+            ..Default::default()
+        });
+        let placed = Placed7 {
+            cmts: vec![crate::place::PlacedCmt {
+                name: "u_mmcm".into(),
+                kind: crate::pack::CmtKind::MmcmE2Adv,
+                tile: "CMT_TOP_R_X1Y1".into(),
+                site: "MMCME2_ADV_X1Y1".into(),
+            }],
+            packed,
+            ..Default::default()
+        };
+        let ports: HashMap<String, String> = [("ib_clk", "clk")].into_iter().map(|(a, b)| (a.into(), b.into())).collect();
+        let xdc = "create_clock -period 10.000 -name sys_clk [get_ports {clk}]\n\
+                   set_clock_groups -asynchronous -group [get_clocks -of_objects [get_pins u_mmcm/CLKOUT0]] -group [get_clocks -of_objects [get_pins u_mmcm/CLKOUT1]]\n\
+                   set_false_path -to [get_cells missing_cell]\n";
+        let f = export(&d, &placed, &ports, xdc, "t_mmcm", "xc7z020clg484-1", "t_mmcm").unwrap();
+        assert!(
+            f.xdc.contains("set_clock_groups -asynchronous -group [get_clocks -of_objects [get_pins u_mmcm/CLKOUT0]] -group [get_clocks -of_objects [get_pins u_mmcm/CLKOUT1]]"),
+            "MMCM clock_groups dropped:\n{}",
+            f.xdc
+        );
+        assert!(f.xdc.contains("# dropped: set_false_path -to [get_cells missing_cell]"), "{}", f.xdc);
     }
 }

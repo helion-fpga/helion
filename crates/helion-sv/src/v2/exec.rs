@@ -33,6 +33,8 @@ pub struct Env {
     pub sig: HashMap<u32, N>,
     /// Pending non-blocking values.
     pub nba: HashMap<u32, N>,
+    /// Per-bit guard indicating where a pending `<=` executed (width of `nba[id]`).
+    pub nba_mask: HashMap<u32, N>,
     pub var: HashMap<u32, N>,
     /// Control flow that has left the current path: `None` is "no".
     pub ret: Option<N>,
@@ -1377,13 +1379,6 @@ impl Elab {
                     return self.err(format!("'{name}' is assigned outside a process"));
                 }
                 let total = self.sigs[id as usize].ty.w();
-                // `=` and `<=` on one register in a clocked block: built
-                // (see `after_blocking`) unless the old value could be read
-                // into a `<=` across an `=`, which that cannot tell apart.
-                if env.mode == Mode::Seq && if nonblocking { env.sig.contains_key(&id) && self.ends_in_reg(v, id) } else { env.nba.contains_key(&id) } {
-                    let name = self.sigs[id as usize].name.clone();
-                    return self.err(format!("'{name}' is assigned with both '=' and '<=' in one block, in an order Helion cannot build"));
-                }
                 let base = if env.mode == Mode::Comb { self.dag.hold(id, total) } else { self.dag.read(id, total) };
                 let map = if nonblocking { &mut env.nba } else { &mut env.sig };
                 let cur = map.get(&id).copied().unwrap_or(base);
@@ -1393,6 +1388,15 @@ impl Elab {
                 }
                 let map = if nonblocking { &mut env.nba } else { &mut env.sig };
                 map.insert(id, new);
+                if nonblocking {
+                    let cur_m = env.nba_mask.get(&id).copied().unwrap_or_else(|| self.dag.zero(total));
+                    let ones = self.dag.konst(vec![true; self.dag.w(v) as usize]);
+                    let mut new_m = self.write(cur_m, &lv.steps, ones);
+                    if let Some(l) = live {
+                        new_m = self.dag.mux(l, new_m, cur_m);
+                    }
+                    env.nba_mask.insert(id, new_m);
+                }
                 let (lo, w) = Self::touched(&lv.steps, total);
                 let mask = if nonblocking { &mut self.ps.nba } else { &mut self.ps.blk };
                 let m = mask.entry(id).or_insert_with(|| vec![false; total as usize]);
@@ -1452,37 +1456,41 @@ impl Elab {
 
     // ---------------------------------------------------------- statements
 
-    /// The `<=` value `n` of register `id`, with the `=` value `blk` on
-    /// every path where no `<=` ran: a `<=` lands after all the `=` of its
-    /// time step. Those paths are where the mux tree of `n` ends in the
-    /// register itself, whole or by the bits a part-select left alone.
-    fn after_blocking(&mut self, n: N, id: u32, blk: N) -> N {
+    /// Extract bit `b` from `n`, pushing through `Mux` so per-bit write
+    /// masks simplify cleanly against blocking/non-blocking branch conditions.
+    fn bit_of(&mut self, n: N, b: u32) -> N {
         match self.dag.op(n).clone() {
-            Op::Read(s) if s == id && self.dag.w(n) == self.dag.w(blk) => blk,
             Op::Mux(c, x, y) => {
-                let (x, y) = (self.after_blocking(x, id, blk), self.after_blocking(y, id, blk));
-                self.dag.mux(c, x, y)
+                let bx = self.bit_of(x, b);
+                let by = self.bit_of(y, b);
+                self.dag.mux(c, bx, by)
             }
-            Op::Concat(parts) => {
-                let parts = parts.into_iter().map(|p| self.after_blocking(p, id, blk)).collect();
-                self.dag.concat(parts)
-            }
-            Op::Slice(x, lo) => {
-                let x = self.after_blocking(x, id, blk);
-                self.dag.slice(x, lo, self.dag.w(n))
-            }
-            _ => n,
+            _ => self.dag.slice(n, b, 1),
         }
     }
 
-    /// True if `after_blocking` would replace something in `n`.
-    fn ends_in_reg(&self, n: N, id: u32) -> bool {
-        match self.dag.op(n) {
-            Op::Read(s) => *s == id,
-            Op::Mux(_, x, y) => self.ends_in_reg(*x, id) || self.ends_in_reg(*y, id),
-            Op::Concat(parts) => parts.iter().any(|p| self.ends_in_reg(*p, id)),
-            Op::Slice(x, _) => self.ends_in_reg(*x, id),
-            _ => false,
+    /// Merge blocking (`=`) and pending non-blocking (`<=`) writes of signal `id`
+    /// using the exact path/bit mask where a `<=` ran (`<=` lands after `=`).
+    fn resolve_sig(&mut self, id: u32, env: &Env) -> N {
+        match (env.sig.get(&id).copied(), env.nba.get(&id).copied()) {
+            (Some(blk), Some(nba)) => {
+                let Some(mask) = env.nba_mask.get(&id).copied() else {
+                    return blk;
+                };
+                let w = self.sigs[id as usize].ty.w();
+                let mbits: Vec<N> = (0..w).map(|b| self.bit_of(mask, b)).collect();
+                if mbits.iter().all(|&m| m == mbits[0]) {
+                    return self.dag.mux(mbits[0], nba, blk);
+                }
+                let mut parts = Vec::with_capacity(w as usize);
+                for b in (0..w).rev() {
+                    let nb = self.bit_of(nba, b);
+                    let bb = self.bit_of(blk, b);
+                    parts.push(self.dag.mux(mbits[b as usize], nb, bb));
+                }
+                self.dag.concat(parts)
+            }
+            (blk, nba) => blk.or(nba).unwrap(),
         }
     }
 
@@ -1518,17 +1526,22 @@ impl Elab {
             self.mem.init_branch = true;
         }
         let mut out = Env { mode, outer: a.outer, ..Default::default() };
-        for which in 0..3 {
+        for which in 0..4 {
             let (ma, mb) = match which {
                 0 => (&a.sig, &b.sig),
                 1 => (&a.nba, &b.nba),
+                2 => (&a.nba_mask, &b.nba_mask),
                 _ => (&a.var, &b.var),
             };
             let mut keys: Vec<u32> = ma.keys().chain(mb.keys()).copied().collect();
             keys.sort_unstable();
             keys.dedup();
             for k in keys {
-                let dflt = |s: &mut Self| if which == 2 { s.dag.zero(s.vars[k as usize].ty.w()) } else { s.base_of(k, mode) };
+                let dflt = |s: &mut Self| match which {
+                    2 => s.dag.zero(s.sigs[k as usize].ty.w()),
+                    3 => s.dag.zero(s.vars[k as usize].ty.w()),
+                    _ => s.base_of(k, mode),
+                };
                 let x = match ma.get(&k) {
                     Some(&x) => x,
                     None => dflt(self),
@@ -1541,6 +1554,7 @@ impl Elab {
                 match which {
                     0 => out.sig.insert(k, v),
                     1 => out.nba.insert(k, v),
+                    2 => out.nba_mask.insert(k, v),
                     _ => out.var.insert(k, v),
                 };
             }
@@ -1918,6 +1932,9 @@ impl Elab {
                                     miss.sig.insert(k, hv);
                                 } else {
                                     miss.nba.insert(k, hv);
+                                    if let Some(&hm) = hit.nba_mask.get(&k) {
+                                        miss.nba_mask.insert(k, hm);
+                                    }
                                 }
                             }
                         }
@@ -2195,7 +2212,7 @@ impl Elab {
                 ids.sort_unstable();
                 ids.dedup();
                 for id in ids {
-                    let d = env.sig.get(&id).or(env.nba.get(&id)).copied().unwrap();
+                    let d = self.resolve_sig(id, &env);
                     let mask = self.ps.blk.get(&id).or(self.ps.nba.get(&id)).cloned().unwrap();
                     let taint = self.dag.tainted_bits(d, &|op| matches!(op, Op::Hold(_)), &mut HashMap::new());
                     if taint.iter().any(|t| *t) || !mask.iter().all(|m| *m) {
@@ -2261,14 +2278,10 @@ impl Elab {
                 Some(s.concat(parts))
             };
             for id in ids {
-                if env.sig.contains_key(&id) && env.nba.contains_key(&id) {
-                    let name = self.sigs[id as usize].name.clone();
-                    return self.err(format!("'{name}' is assigned with both '=' and '<=' in one block"));
-                }
                 if self.second_loop_driver(id) {
                     continue;
                 }
-                let raw = env.sig.get(&id).or(env.nba.get(&id)).copied().unwrap();
+                let raw = self.resolve_sig(id, &env);
                 let v = self.dag.subst(raw, &mut fix, &mut memo);
                 let mask = &masks[&id];
                 // Another variable of this block read before its assignment
@@ -2375,10 +2388,7 @@ impl Elab {
         ids.dedup();
         let mut any_sync_reset = false;
         for id in ids {
-            let d = match (env.sig.get(&id).copied(), env.nba.get(&id).copied()) {
-                (Some(blk), Some(nba)) => self.after_blocking(nba, id, blk),
-                (blk, nba) => blk.or(nba).unwrap(),
-            };
+            let d = self.resolve_sig(id, &env);
             if self.is_hidden(id) {
                 self.hidden_comb(id, d)?;
                 continue;

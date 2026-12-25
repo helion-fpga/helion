@@ -613,7 +613,7 @@ pub fn read_output_slot<'a>(placed: &'a Placed7, net: &str) -> Option<(&'a str, 
     None
 }
 
-fn site_of<'a>(placed: &'a Placed7, name: &str) -> Option<&'a PlacedLutRam> {
+pub(crate) fn site_of<'a>(placed: &'a Placed7, name: &str) -> Option<&'a PlacedLutRam> {
     placed
         .lutrams
         .iter()

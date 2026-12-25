@@ -560,11 +560,64 @@ fn blocking_and_nonblocking_on_one_register() {
             part = (dv & 14) | en;
         }
     }
-    // Orders where the old value could reach a `<=` across an `=` are refused, not guessed.
-    for body in ["q <= q + 4'd1; q = 4'd5;", "t = q; q = 4'd5; q <= t;"] {
-        let src = format!("module m (input clk, output reg [3:0] q); reg [3:0] t; always @(posedge clk) begin {body} end endmodule");
-        let e = helion_sv::synth_sv_v2(&src, "t.sv", None).err().unwrap_or_else(|| panic!("'{body}' must be refused"));
-        assert!(e.contains("both '=' and '<='"), "{e}");
+    // G191 orders verified against Vivado 2017.3:
+    // a: `q <= q + 1; q = 5;` -> `q_reg <= q + 1` (NBA overwrites blocking write at step end).
+    {
+        let (d, _) = synth("module m (input clk, output reg [3:0] q); always @(posedge clk) begin q <= q + 4'd1; q = 4'd5; end endmodule");
+        let mut sim = Sim::new(&d);
+        for expected in 0..10u64 {
+            sim.settle();
+            assert_eq!(sim.get("q"), expected & 15);
+            sim.clock();
+        }
+    }
+    // b: `t = q; q = 5; q <= t;` -> `t` reads old `q`, `q` holds its value across the NBA.
+    {
+        let (d, _) = synth("module m (input clk, input en, input [3:0] d_in, output reg [3:0] q); reg [3:0] t; always @(posedge clk) begin if (en) q <= d_in; else begin t = q; q = 4'd5; q <= t; end end endmodule");
+        let mut sim = Sim::new(&d);
+        sim.set("en", 1, 1);
+        sim.set("d_in", 4, 11);
+        sim.settle();
+        sim.clock();
+        sim.set("en", 1, 0);
+        for _ in 0..5 {
+            sim.settle();
+            assert_eq!(sim.get("q"), 11);
+            sim.clock();
+        }
+    }
+    // c: `q <= q + 1; if (en) q = 5;` -> `q_reg <= q + 1` (NBA executes on every path, overrides `q = 5`).
+    {
+        let (d, _) = synth("module m (input clk, en, output reg [3:0] q); always @(posedge clk) begin q <= q + 4'd1; if (en) q = 4'd5; end endmodule");
+        let mut sim = Sim::new(&d);
+        for cycle in 0..12u64 {
+            sim.set("en", 1, (cycle & 1) as u64);
+            sim.settle();
+            assert_eq!(sim.get("q"), cycle & 15);
+            sim.clock();
+        }
+    }
+    // d: `always @(*) if (sel) y = a; else y <= b;` -> combinational `sel ? a : b`.
+    comb(
+        "module m (input sel, input [3:0] a, input [3:0] b, output reg [3:0] y); always @(*) if (sel) y = a; else y <= b; endmodule",
+        |v| vec![("y", if v["sel"] != 0 { v["a"] } else { v["b"] })],
+    );
+    // Conditional NBA after blocking write (`q = v; if (rst) q <= 0;`).
+    {
+        let (d, _) = synth("module m (input clk, rst, input [3:0] v, output reg [3:0] q); always @(posedge clk) begin q = v; if (rst) q <= 4'd0; end endmodule");
+        let mut sim = Sim::new(&d);
+        sim.set("rst", 1, 0);
+        sim.set("v", 4, 9);
+        sim.settle();
+        sim.clock();
+        sim.settle();
+        assert_eq!(sim.get("q"), 9);
+        sim.set("rst", 1, 1);
+        sim.set("v", 4, 7);
+        sim.settle();
+        sim.clock();
+        sim.settle();
+        assert_eq!(sim.get("q"), 0);
     }
 }
 
