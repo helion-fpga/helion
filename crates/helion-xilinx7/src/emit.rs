@@ -416,13 +416,18 @@ pub fn emit_fasm(routed: &Routed7, device: &dyn EmitDevice) -> Result<Bitstream7
             entry.0 = true;
         }
     }
-    // Tiles where the router already drives BYP_ALT (input corridor).
+    // Tiles where the router already drives BYP_ALT (input corridor) or GFAN
+    // (a clock routed as data into IMUX via GCLK_B -> GFAN -> IMUX).
     let mut byp_owned: HashSet<String> = HashSet::new();
+    let mut gfan_owned: HashSet<(String, u8)> = HashSet::new();
     for net in &routed.nets {
         if let RouteKind::Pips(pips) = &net.kind {
             for p in pips {
                 if p.dst_wire.contains("BYP_ALT") || p.src_wire.contains("BYP_ALT") {
                     byp_owned.insert(p.tile.clone());
+                }
+                if let Some(gfan) = p.dst_wire.strip_prefix("GFAN").and_then(|s| s.parse::<u8>().ok()) {
+                    gfan_owned.insert((p.tile.clone(), gfan));
                 }
             }
         }
@@ -461,8 +466,12 @@ pub fn emit_fasm(routed: &Routed7, device: &dyn EmitDevice) -> Result<Bitstream7
         }
     }
     for (int, (need_clk0, need_clk1)) in &int_arrival {
-        lines.push(format!("{int}.GFAN0.GND_WIRE"));
-        lines.push(format!("{int}.GFAN1.GND_WIRE"));
+        if !gfan_owned.contains(&(int.clone(), 0)) {
+            lines.push(format!("{int}.GFAN0.GND_WIRE"));
+        }
+        if !gfan_owned.contains(&(int.clone(), 1)) {
+            lines.push(format!("{int}.GFAN1.GND_WIRE"));
+        }
         // Fixed-recipe clock arrival; graph-routed clocks carry their own
         // INT clock-input pips.
         if *need_clk0 && !routed.graph_clocks {
@@ -473,7 +482,7 @@ pub fn emit_fasm(routed: &Routed7, device: &dyn EmitDevice) -> Result<Bitstream7
         }
         if !byp_owned.contains(int) {
             for (alt, gfan) in BYP_FROM_GFAN {
-                if keep_high.contains(&(int.clone(), alt)) {
+                if keep_high.contains(&(int.clone(), alt)) || gfan_owned.contains(&(int.clone(), gfan)) {
                     continue;
                 }
                 lines.push(format!("{int}.BYP_ALT{alt}.GFAN{gfan}"));
@@ -1779,6 +1788,31 @@ mod tests {
         assert!(text.contains("INT_L_X0Y0.GFAN0.GND_WIRE"), "got:\n{text}");
         assert!(text.contains("INT_L_X0Y0.CLK1.GCLK_B11"), "got:\n{text}");
         assert!(text.contains("CLBLL_L_X0Y0.SLICEL_X0.FFSYNC"), "got:\n{text}");
+    }
+
+    #[test]
+    fn emit_arrival_skips_router_owned_gfan() {
+        // When a clock is routed as data via GCLK_B0_EAST -> GFAN0 -> IMUX on
+        // an FF-arrival tile, arrival must not double-drive GFAN0 with
+        // GND_WIRE or tie BYP_ALT* to that routed GFAN0 wire.
+        use crate::route::RoutedPip;
+        let mut routed = routed_blinky();
+        routed.nets.push(RoutedNet7 {
+            net: "clk".into(),
+            kind: RouteKind::Pips(vec![RoutedPip {
+                tile: "INT_L_X0Y0".into(),
+                dst_wire: "GFAN0".into(),
+                src_wire: "GCLK_L_B0".into(),
+                is_pseudo: false,
+            }]),
+        });
+        let bs = emit_fasm(&routed, &FakeEmit).unwrap();
+        let text = bs.fasm.join("\n");
+        assert!(!text.contains("INT_L_X0Y0.GFAN0.GND_WIRE"), "double-drove GFAN0:\n{text}");
+        assert!(text.contains("INT_L_X0Y0.GFAN0.GCLK_L_B0"), "lost routed GFAN0:\n{text}");
+        assert!(text.contains("INT_L_X0Y0.GFAN1.GND_WIRE"), "GFAN1 should stay grounded:\n{text}");
+        assert!(!text.contains("BYP_ALT0.GFAN0"), "BYP_ALT0 tied to routed GFAN0:\n{text}");
+        assert!(text.contains("INT_L_X0Y0.BYP_ALT2.GFAN1"), "BYP_ALT2 on unowned GFAN1 missing:\n{text}");
     }
 
     #[test]
