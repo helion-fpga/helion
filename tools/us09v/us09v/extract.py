@@ -626,10 +626,11 @@ class Extractor:
                 f"{s.name}: F7/F8/F9 mux used (mapping A-F7F8 not yet "
                 "validated against Vivado)"
             )
-            f7["A"] = f"({X('A')} ? {lut_o6.get('B', "1'bx")} : {lut_o6.get('A', "1'bx")})"
-            f7["B"] = f"({X('C')} ? {lut_o6.get('D', "1'bx")} : {lut_o6.get('C', "1'bx")})"
-            f7["C"] = f"({X('E')} ? {lut_o6.get('F', "1'bx")} : {lut_o6.get('E', "1'bx")})"
-            f7["D"] = f"({X('G')} ? {lut_o6.get('H', "1'bx")} : {lut_o6.get('G', "1'bx")})"
+            o6 = lambda c: lut_o6.get(c, "1'bx")
+            f7["A"] = f"({X('A')} ? {o6('B')} : {o6('A')})"
+            f7["B"] = f"({X('C')} ? {o6('D')} : {o6('C')})"
+            f7["C"] = f"({X('E')} ? {o6('F')} : {o6('E')})"
+            f7["D"] = f"({X('G')} ? {o6('H')} : {o6('G')})"
             f8["A"] = f"({X('B')} ? {f7['B']} : {f7['A']})"
             f8["B"] = f"({X('F')} ? {f7['D']} : {f7['C']})"
             f9 = f"({X('H')} ? {f8['B']} : {f8['A']})"

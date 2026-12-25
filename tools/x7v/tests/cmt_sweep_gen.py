@@ -38,7 +38,8 @@ def table_design(name, bw, ms):
         v.append(f"  BUFG ub{i}(.I(ci[{i}]), .O(b{i}));")
         v.append(f"  {prim} #(.BANDWIDTH(\"{bw}\"), .CLKIN1_PERIOD({per:.3f}), .DIVCLK_DIVIDE(1), {mult}, .CLKOUT0_DIVIDE{'_F' if i<4 else ''}({'2.0' if i<4 else '2'}))")
         v.append(f"    u{i}(.CLKIN1(b{i}), .CLKIN2(1'b0), .CLKINSEL(1'b1), .CLKFBIN(fb{i}), .CLKFBOUT(fb{i}), .LOCKED(led[{i}]), .RST(1'b0), .PWRDWN(1'b0),")
-        v.append(f"     .DADDR(7'd0), .DCLK(1'b0), .DEN(1'b0), .DI(16'd0), .DWE(1'b0){', .PSCLK(1\'b0), .PSEN(1\'b0), .PSINCDEC(1\'b0)' if i<4 else ''});")
+        ps_pins = ", .PSCLK(1'b0), .PSEN(1'b0), .PSINCDEC(1'b0)" if i < 4 else ""
+        v.append(f"     .DADDR(7'd0), .DCLK(1'b0), .DEN(1'b0), .DI(16'd0), .DWE(1'b0){ps_pins});")
     v.append("endmodule")
     open(f"{out}/rtl/{name}.sv","w").write("\n".join(v)+"\n")
     open(f"{out}/rtl/{name}.xdc","w").write("\n".join(xdc+clocks)+"\n")

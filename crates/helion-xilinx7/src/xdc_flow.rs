@@ -927,14 +927,19 @@ fn clock_periods_with_untimed(
         // Out of context a clock port has no pad, and is constrained like one.
         .chain(packed.ooc_ports.iter().map(String::as_str))
         .collect();
+    let is_const = |n: &str| matches!(n, "0" | "1" | "gnd" | "GND" | "vcc" | "VCC" | "$false" | "$true" | "const0" | "const1");
     let mut pending = doms.clone();
     for _ in 0..8 {
         pending.retain(|dom| {
-            if untimed_fclk_nets.contains(dom.as_str()) || untimed_domains.contains(dom.as_str()) {
+            if is_const(dom.as_str()) || untimed_fclk_nets.contains(dom.as_str()) || untimed_domains.contains(dom.as_str()) {
                 untimed_domains.insert(dom.clone());
                 return false;
             }
             let Some(b) = packed.bufgs.iter().find(|b| &b.out_net == dom) else { return true };
+            if is_const(b.in_net.as_str()) {
+                untimed_domains.insert(dom.clone());
+                return false;
+            }
             if pads.contains(b.in_net.as_str()) {
                 periods.insert(dom.clone(), pin_period);
                 return false;
@@ -1160,6 +1165,65 @@ pub fn auto_pins(ports: &[(String, bool)], used: &std::collections::HashSet<Stri
     out
 }
 
+fn iob_rel(device: &crate::device::Device, tile: &str, site: &str) -> Option<String> {
+    let idx = device.tile_by_name(tile)?;
+    let t = device.tile(idx)?;
+    let pos = t.sites.iter().position(|s| s.name == site)?;
+    let stype = &t.sites[pos].site_type;
+    if !stype.starts_with("IOB") {
+        return None;
+    }
+    match stype.as_str() {
+        "IOB33M" | "IOB18M" => Some("IOB_Y0".to_string()),
+        "IOB33S" | "IOB18S" => Some("IOB_Y1".to_string()),
+        _ => Some(format!("IOB_Y{pos}")),
+    }
+}
+
+/// Allocate a legal `(P, N)` package-pin pair in the same IOB tile
+/// (`IOB_Y0` for P, `IOB_Y1` for N) for a differential I/O port in [`IoMode::Auto`].
+/// Updates `used` with both chosen pins on success. Deterministic for a given part.
+pub fn auto_diff_pin_pair(
+    is_clock: bool,
+    used: &mut std::collections::HashSet<String>,
+    device: &crate::device::Device,
+) -> Option<(String, String)> {
+    let mut by_tile: std::collections::BTreeMap<&str, (Vec<&crate::db::parse::PackagePin>, Vec<&crate::db::parse::PackagePin>)> =
+        std::collections::BTreeMap::new();
+    for p in device.package_pins() {
+        if used.contains(&p.pin) || !p.site.starts_with("IOB_") {
+            continue;
+        }
+        let Some(rel) = iob_rel(device, &p.tile, &p.site) else { continue };
+        let entry = by_tile.entry(p.tile.as_str()).or_default();
+        if rel == "IOB_Y0" {
+            entry.0.push(p);
+        } else if rel == "IOB_Y1" {
+            entry.1.push(p);
+        }
+    }
+    let clock_capable = |p: &&crate::db::parse::PackagePin| p.pin_function.contains("MRCC") || p.pin_function.contains("SRCC");
+    let mut cands: Vec<(&str, &str)> = Vec::new();
+    for (_tile, (mut ys0, mut ys1)) in by_tile {
+        ys0.sort_by(|a, b| a.pin.cmp(&b.pin));
+        ys1.sort_by(|a, b| a.pin.cmp(&b.pin));
+        for p in &ys0 {
+            if is_clock && !clock_capable(p) {
+                continue;
+            }
+            if let Some(n) = ys1.first() {
+                cands.push((p.pin.as_str(), n.pin.as_str()));
+                break;
+            }
+        }
+    }
+    cands.sort_unstable();
+    let (pp, np) = cands.into_iter().next()?;
+    used.insert(pp.to_string());
+    used.insert(np.to_string());
+    Some((pp.to_string(), np.to_string()))
+}
+
 pub fn run(
     design_path: &str,
     xdc_path: &str,
@@ -1354,11 +1418,57 @@ pub fn run_with_io(
         IoMode::Auto if !missing.is_empty() => {
             // A vendor run places an unconstrained port on a free pin of the
             // part; a clock cannot go on every pin, so its own clock-capable
-            // pin is chosen first. The ports keep the order of the design.
-            let used: std::collections::HashSet<String> = packed.iobs.iter().filter_map(|i| i.loc.clone()).collect();
+            // pin is chosen first. Differential pairs take legal same-tile
+            // `(IOB_Y0, IOB_Y1)` pairs first so `auto_pins` cannot grab a
+            // diff N pin or place a P pin on `IOB_Y1`.
+            let mut used: std::collections::HashSet<String> = packed
+                .iobs
+                .iter()
+                .filter_map(|i| i.loc.clone())
+                .chain(packed.diff_pairs.values().filter_map(|dp| dp.n_loc.clone()))
+                .collect();
+            for iob in &packed.iobs {
+                if let (Some(pin), Some(dp)) = (iob.loc.as_deref(), packed.diff_pairs.get(&iob.name)) {
+                    if dp.n_loc.is_none() {
+                        if let Some(pkg) = be.device().package_pin(pin) {
+                            if let Some(ti) = be.device().tile_by_name(&pkg.tile) {
+                                if let Some(t) = be.device().tile(ti) {
+                                    if let Some(ns) = t.sites.iter().find(|s| s.name.starts_with("IOB") && s.name != pkg.site) {
+                                        if let Some(np) = be.device().package_pins().find(|p| p.site == ns.name) {
+                                            used.insert(np.pin.clone());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let mut diff_assigned = 0usize;
+            for iob in packed.iobs.iter_mut() {
+                if iob.loc.is_some() {
+                    continue;
+                }
+                let Some(dp) = packed.diff_pairs.get_mut(&iob.name) else {
+                    continue;
+                };
+                if let Some((p_pin, n_pin)) = auto_diff_pin_pair(false, &mut used, be.device()) {
+                    iob.loc = Some(p_pin);
+                    dp.n_loc = Some(n_pin);
+                    let std_up = iob.iostandard.to_ascii_uppercase();
+                    if !matches!(std_up.as_str(), "LVDS_25" | "TMDS_33" | "DIFF_SSTL135" | "DIFF_SSTL15") {
+                        iob.iostandard = if dp.iostandard.is_empty() { "LVDS_25".into() } else { dp.iostandard.clone() };
+                    }
+                    if let Some(k) = iob_keys.get(&iob.name) {
+                        missing.retain(|m| m != k);
+                    }
+                    missing.retain(|m| m != &iob.port && m != &dp.n_port);
+                    diff_assigned += 1;
+                }
+            }
             let want: Vec<(String, bool)> = missing.iter().map(|k| (k.clone(), false)).collect();
-            let picks = auto_pins(&want, &used, be.device());
-            let mut assigned = 0usize;
+            let picks = if want.is_empty() { Vec::new() } else { auto_pins(&want, &used, be.device()) };
+            let mut assigned = diff_assigned;
             for (key, pin) in &picks {
                 let (base, bit) = match key.split_once('[') {
                     Some((b, r)) => (b, r.trim_end_matches(']').parse::<usize>().ok()),
@@ -1379,8 +1489,8 @@ pub fn run_with_io(
                     }
                 }
             }
-            if !picks.is_empty() {
-                say!(log, "zedbit: auto I/O: {} unbound port bits placed on free package pins ({} of {})", missing.len(), assigned, picks.len());
+            if diff_assigned > 0 || !picks.is_empty() {
+                say!(log, "zedbit: auto I/O: {} unbound port bits placed on free package pins ({} of {})", missing.len() + diff_assigned, assigned, picks.len() + diff_assigned);
             }
             let still: Vec<String> = packed.iobs.iter().filter(|i| i.loc.is_none()).map(|i| i.port.clone()).collect();
             if !still.is_empty() {
@@ -2116,5 +2226,94 @@ mod tests {
         p.ffs.push(ff("f_direct", "qd", "fclk_0"));
         let (_, untimed_doms2) = clock_periods_with_untimed(&p, 10_000, &fclk, &untimed_nets).unwrap();
         assert!(untimed_doms2.contains("fclk_0"));
+    }
+
+    #[test]
+    fn const_driven_bufg_is_untimed_and_builds_under_auto_io() {
+        use crate::pack::{PackedBufg, PackedFf, Packed7};
+        let p = Packed7 {
+            bufgs: vec![PackedBufg { name: "b_const".into(), in_net: "const0".into(), out_net: "const0_bufg".into(), ..Default::default() }],
+            ffs: vec![PackedFf {
+                name: "f_const".into(),
+                d_net: "d".into(),
+                q_net: "q".into(),
+                clk_net: "const0_bufg".into(),
+                ce_net: None,
+                sr_net: None,
+                init: false,
+                srval: false,
+                sr_async: false,
+            }],
+            ..Default::default()
+        };
+        let (periods, untimed) = clock_periods_with_untimed(&p, 10_000, &HashMap::new(), &std::collections::HashSet::new()).unwrap();
+        assert!(periods.is_empty(), "{periods:?}");
+        assert!(untimed.contains("const0_bufg"), "{untimed:?}");
+
+        let dir = std::env::temp_dir().join("helion_test_const0_bufg");
+        let _ = std::fs::create_dir_all(&dir);
+        let sv = dir.join("top.sv");
+        let xdc = dir.join("top.xdc");
+        let bit = dir.join("top.bit");
+        std::fs::write(
+            &sv,
+            "module top(input wire d, output reg q); always @(posedge 1'b0) q <= d; endmodule\n",
+        )
+        .unwrap();
+        std::fs::write(&xdc, "").unwrap();
+        let mut logs = Vec::new();
+        let res = run_with_io(
+            sv.to_str().unwrap(),
+            xdc.to_str().unwrap(),
+            bit.to_str().unwrap(),
+            Some("top"),
+            false,
+            "v2",
+            "xc7z020clg484-1",
+            None,
+            IoMode::Auto,
+            &mut |s| logs.push(s.to_string()),
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(res.is_ok(), "const0_bufg build failed: {:?}\nlogs:\n{}", res.err(), logs.join("\n"));
+    }
+
+    #[test]
+    fn auto_io_places_diff_pair_on_y0_y1_and_avoids_n_collision() {
+        let dev = crate::device::Device::load_xc7z020(&crate::device::default_db_root()).unwrap();
+        let mut used = std::collections::HashSet::new();
+        let (p_pin, n_pin) = auto_diff_pin_pair(false, &mut used, &dev).unwrap();
+        let pp = dev.package_pin(&p_pin).unwrap();
+        let np = dev.package_pin(&n_pin).unwrap();
+        assert_eq!(pp.tile, np.tile);
+        assert_eq!(iob_rel(&dev, &pp.tile, &pp.site).as_deref(), Some("IOB_Y0"));
+        assert_eq!(iob_rel(&dev, &np.tile, &np.site).as_deref(), Some("IOB_Y1"));
+
+        let dir = std::env::temp_dir().join("helion_test_auto_diff");
+        let _ = std::fs::create_dir_all(&dir);
+        let sv = dir.join("top.sv");
+        let xdc = dir.join("top.xdc");
+        let bit = dir.join("top.bit");
+        std::fs::write(
+            &sv,
+            "module top(input wire d, output wire tx_p, output wire tx_n);\n  OBUFDS #(.IOSTANDARD(\"LVDS_25\")) u_obuf (.I(d), .O(tx_p), .OB(tx_n));\nendmodule\n",
+        )
+        .unwrap();
+        std::fs::write(&xdc, "").unwrap();
+        let mut logs = Vec::new();
+        let res = run_with_io(
+            sv.to_str().unwrap(),
+            xdc.to_str().unwrap(),
+            bit.to_str().unwrap(),
+            Some("top"),
+            false,
+            "v2",
+            "xc7z020clg484-1",
+            None,
+            IoMode::Auto,
+            &mut |s| logs.push(s.to_string()),
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(res.is_ok(), "auto I/O OBUFDS failed: {:?}\nlogs:\n{}", res.err(), logs.join("\n"));
     }
 }

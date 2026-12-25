@@ -1089,10 +1089,30 @@ fn ensure_const_luts(packed: &mut Packed7) {
     }
     for f in &packed.ffs {
         check(&f.d_net);
+        check(&f.clk_net);
         if let Some(n) = &f.ce_net {
             check(n);
         }
         if let Some(n) = &f.sr_net {
+            check(n);
+        }
+    }
+    for b in &packed.brams {
+        for n in [&b.clka_net, &b.clkb_net].into_iter().flatten() {
+            check(n);
+        }
+    }
+    for d in &packed.dsps {
+        if let Some(n) = &d.clk_net {
+            check(n);
+        }
+    }
+    for r in &packed.lutrams {
+        check(&r.clk);
+    }
+    for b in &packed.bufgs {
+        check(&b.in_net);
+        if let Some(n) = &b.in1_net {
             check(n);
         }
     }

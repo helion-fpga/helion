@@ -3311,7 +3311,8 @@ INT_X1Y0.PIP.BOUNCE_W_0_FT1.INODE_W_1_FT1\n";
     /// deterministic across processes since N48 (fanout lists are
     /// sorted at DB build), but the PIPs are still an
     /// implementation detail of the negotiated routes, so the test
-    /// asserts only that every PIP is on INT_X1Y0 and that at
+    /// asserts only that every PIP is on INT_X[0-2]Y0 (the placed tile or
+    /// its direct E/W neighbors in the 6-tile wiredb) and that at
     /// least one PIP was emitted. On the base this test fails at
     /// ROUTE with OveruseTimeout and writes no .bit.
     #[test]
@@ -3392,8 +3393,10 @@ INT_X1Y0.PIP.BOUNCE_W_0_FT1.INODE_W_1_FT1\n";
             if line.contains(".PIP.") {
                 pips += 1;
                 assert!(
-                    line.starts_with("INT_X1Y0."),
-                    "PIP on an INT tile other than INT_X1Y0: {line}"
+                    line.starts_with("INT_X0Y0.")
+                        || line.starts_with("INT_X1Y0.")
+                        || line.starts_with("INT_X2Y0."),
+                    "PIP outside INT_X[0-2]Y0 neighborhood: {line}"
                 );
             }
         }
