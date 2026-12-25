@@ -1036,7 +1036,21 @@ pub fn pack(netlist: &Design) -> Result<Packed7, String> {
             .map(|i| i.port.clone())
             .chain(out.diff_pairs.values().map(|d| d.n_port.clone()))
             .collect();
-        out.iobs.retain(|i| out.diff_pairs.contains_key(&i.name) || !diff_ports.contains(&i.port));
+        let iob_bit_port: HashMap<String, String> = netlist
+            .cells
+            .iter()
+            .filter_map(|c| {
+                let p = c.attrs.get("PORT")?;
+                let b = c.attrs.get("BIT")?;
+                Some((resolve(c.name).to_string(), format!("{p}_{b}")))
+            })
+            .collect();
+        out.iobs.retain(|i| {
+            out.diff_pairs.contains_key(&i.name)
+                || (!diff_ports.contains(&i.port)
+                    && !diff_ports.contains(&i.net)
+                    && iob_bit_port.get(&i.name).is_none_or(|bp| !diff_ports.contains(bp)))
+        });
     }
 
     // G61: pair RAM32X1D primitives sharing a write port into one
@@ -3326,10 +3340,23 @@ fn pack_diff_io(
     let p_port = net(p_pin).ok_or_else(|| format!("pack: {prim} {cell_name} has no {p_pin} net"))?;
     let n_port = net(n_pin).ok_or_else(|| format!("pack: {prim} {cell_name} has no {n_pin} net"))?;
     let fab_net = net(fab_pin).ok_or_else(|| format!("pack: {prim} {cell_name} has no {fab_pin} net"))?;
-    let p_def = netlist.ports.iter().find(|p| resolve(p.name) == p_port);
-    let n_def = netlist.ports.iter().find(|p| resolve(p.name) == n_port);
+    let port_for_net = |pnet: &str| {
+        netlist.ports.iter().find(|p| {
+            let name = resolve(p.name);
+            name == pnet
+                || pnet
+                    .strip_prefix(name)
+                    .and_then(|r| r.strip_prefix('_'))
+                    .is_some_and(|r| !r.is_empty() && r.chars().all(|c| c.is_ascii_digit()))
+        })
+    };
+    let p_def = port_for_net(&p_port);
+    let n_def = port_for_net(&n_port);
+    let scalar_p = p_def.is_some_and(|p| resolve(p.name) == p_port);
+    let scalar_n = n_def.is_some_and(|p| resolve(p.name) == n_port);
     let attr = |k: &str| {
         p_def
+            .filter(|_| scalar_p || k != "LOC")
             .and_then(|p| p.attrs.get(k))
             .or_else(|| attrs.get(k))
             .map(str::to_string)
@@ -3351,8 +3378,24 @@ fn pack_diff_io(
     }
     let ibuf_low_pwr = parse_bool_attr(attrs, "IBUF_LOW_PWR", true)?;
     let diff_term = parse_bool_attr(attrs, "DIFF_TERM", false)?;
-    // Suppress any auto-inferred IOBUF created for top-level inout/out ports on P/N.
-    out.iobs.retain(|i| !(i.port == p_port || i.port == n_port));
+    // Suppress any auto-inferred IOBUF/IobOut created for top-level scalar or bus P/N ports.
+    let iob_bit_port: HashMap<String, String> = netlist
+        .cells
+        .iter()
+        .filter_map(|c| {
+            let p = c.attrs.get("PORT")?;
+            let b = c.attrs.get("BIT")?;
+            Some((resolve(c.name).to_string(), format!("{p}_{b}")))
+        })
+        .collect();
+    out.iobs.retain(|i| {
+        out.diff_pairs.contains_key(&i.name)
+            || !(i.port == p_port
+                || i.port == n_port
+                || i.net == p_port
+                || i.net == n_port
+                || iob_bit_port.get(&i.name).is_some_and(|bp| bp == &p_port || bp == &n_port))
+    });
     out.iobs.push(PackedIob {
         name: cell_name.to_string(),
         port: p_port.clone(),
@@ -3372,7 +3415,7 @@ fn pack_diff_io(
         cell_name.to_string(),
         PackedDiffPair {
             n_port,
-            n_loc: n_def.and_then(|p| p.attrs.get("LOC")).map(str::to_string),
+            n_loc: n_def.filter(|_| scalar_n).and_then(|p| p.attrs.get("LOC")).map(str::to_string),
             iostandard: std,
             ibuf_low_pwr,
             diff_term,

@@ -621,6 +621,13 @@ fn lengthen(
             .map(|(t, w, _)| (t, w))
             .collect();
         device.set_owner(&behind, Some(HOLD_BAN));
+        let kept_wires: Vec<(String, String)> = pips
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !out.contains(i))
+            .flat_map(|(_, p)| [(p.tile.clone(), p.src_wire.clone()), (p.tile.clone(), p.dst_wire.clone())])
+            .filter(|w| !is_power_wire(&w.1))
+            .collect();
         let mut found = None;
         let narrow = (need - old_ps).clamp(150, HOLD_NEAR_PS);
         let mut tries = vec![(narrow, HOLD_BBOX)];
@@ -712,6 +719,7 @@ fn lengthen(
                 device.set_owner(&wires_of(&path), Some(net));
 
                 let mut all_ok = true;
+                let mut new_displaced_wires: Vec<(String, String)> = Vec::new();
                 for s in &saved {
                     let dpips = &s.pips;
                     let dkeys: Vec<(u64, u64)> = dpips.iter().filter_map(|p| Some((key(&p.tile, &p.src_wire)?, key(&p.tile, &p.dst_wire)?))).collect();
@@ -815,7 +823,9 @@ fn lengthen(
                             }
                         }
                         if let Some(dpath) = rerouted_load {
-                            device.set_owner(&wires_of(&dpath), Some(&s.name));
+                            let dw = wires_of(&dpath);
+                            device.set_owner(&dw, Some(&s.name));
+                            new_displaced_wires.extend(dw);
                             d_kept.extend(dpath);
                         } else {
                             all_ok = false;
@@ -866,10 +876,16 @@ fn lengthen(
                         }
                         routed.nets[s.dni].kind = RouteKind::Pips(s.pips.clone());
                     }
-                    device.set_owner(&wires_of(&path), None);
+                    device.set_owner(&new_displaced_wires, None);
+                    let path_non_kept: Vec<(String, String)> = wires_of(&path)
+                        .into_iter()
+                        .filter(|(t, w)| key(t, w).is_some_and(|k| !kept.contains(&k)))
+                        .collect();
+                    device.set_owner(&path_non_kept, None);
                     for s in &saved {
                         device.set_owner(&wires_of(&s.pips), Some(&s.name));
                     }
+                    device.set_owner(&kept_wires, Some(net));
                     device.set_owner(&behind, Some(HOLD_BAN));
                     routed.load_delays = saved_delays;
                     routed.load_fast_delays = saved_fast;
@@ -4893,5 +4909,166 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn hold_negotiate_rollback_preserves_kept_tree_and_clears_partial_displaced_wires() {
+        use std::cell::RefCell;
+
+        struct RollbackMock {
+            owners: RefCell<HashMap<(String, String), String>>,
+        }
+
+        impl RollbackMock {
+            fn key(t: &str, w: &str) -> u64 {
+                let mut h = 14695981039346656037u64;
+                for b in t.bytes().chain([b':']).chain(w.bytes()) {
+                    h ^= b as u64;
+                    h = h.wrapping_mul(1099511628211);
+                }
+                h
+            }
+            fn owner_of(&self, t: &str, w: &str) -> Option<String> {
+                self.owners.borrow().get(&(t.to_string(), w.to_string())).cloned()
+            }
+        }
+
+        impl RouteQuery for RollbackMock {
+            fn pips_from(&self, _: &str, _: &str) -> Vec<(String, String, bool)> {
+                Vec::new()
+            }
+            fn node_wires(&self, _: &str, _: &str) -> Vec<(String, String)> {
+                Vec::new()
+            }
+            fn site_pin_wire(&self, site: &str, pin: &str) -> Option<(String, String)> {
+                match (site, pin) {
+                    ("SLICE_X0Y0", "A1") => Some(("INT_L_X0Y0".into(), "SINK_NET".into())),
+                    ("SLICE_X0Y0", "B1") => Some(("INT_L_X0Y0".into(), "SINK_OTHER".into())),
+                    ("SLICE_X1Y0", "A1") => Some(("INT_L_X1Y0".into(), "D_SINK1".into())),
+                    ("SLICE_X1Y0", "B1") => Some(("INT_L_X1Y0".into(), "D_SINK2".into())),
+                    _ => None,
+                }
+            }
+            fn wire_for_site_pin(&self, site: &str, pin: &str) -> Vec<(String, String)> {
+                self.site_pin_wire(site, pin).into_iter().collect()
+            }
+            fn sync_claims(&self, claimed: &HashMap<(String, String), String>) {
+                *self.owners.borrow_mut() = claimed.clone();
+            }
+            fn set_owner(&self, wires: &[(String, String)], net: Option<&str>) {
+                let mut m = self.owners.borrow_mut();
+                for (t, w) in wires {
+                    match net {
+                        Some(n) => {
+                            m.insert((t.clone(), w.clone()), n.to_string());
+                        }
+                        None => {
+                            m.remove(&(t.clone(), w.clone()));
+                        }
+                    }
+                }
+            }
+            fn node_key(&self, tile: &str, wire: &str) -> Option<u64> {
+                Some(Self::key(tile, wire))
+            }
+            fn pip_cost(&self, _: &str, _: &str, _: &str) -> Option<u32> {
+                Some(100)
+            }
+            fn route_fast(
+                &self,
+                _src: (&str, &str),
+                _tree: &[(String, String, u32)],
+                sinks: &[(String, String)],
+                opts: RouteOpts,
+                net: &str,
+                _claimed: &HashMap<(String, String), String>,
+            ) -> Option<Option<(Vec<RoutedPip>, Vec<(u32, u32)>)>> {
+                if net == "n_short" {
+                    if !opts.negotiate {
+                        return Some(None);
+                    }
+                    // Path starts from a kept branch wire ("KEPT_BRANCH") and crosses "INT_L_X1Y0.D_COLLIDE".
+                    return Some(Some((
+                        vec![
+                            RoutedPip { tile: "INT_L_X0Y0".into(), src_wire: "KEPT_BRANCH".into(), dst_wire: "PATH_MID".into(), is_pseudo: false },
+                            RoutedPip { tile: "INT_L_X1Y0".into(), src_wire: "D_COLLIDE".into(), dst_wire: "D_COLLIDE_OUT".into(), is_pseudo: false },
+                            RoutedPip { tile: "INT_L_X0Y0".into(), src_wire: "D_COLLIDE_OUT".into(), dst_wire: "SINK_NET".into(), is_pseudo: false },
+                        ],
+                        vec![(100, 300), (300, 600), (600, 950)],
+                    )));
+                }
+                if net == "d_neighbor" {
+                    let target = sinks.first().map(|(_, w)| w.as_str()).unwrap_or("");
+                    if target == "D_SINK1" {
+                        return Some(Some((
+                            vec![RoutedPip { tile: "INT_L_X1Y0".into(), src_wire: "D_NEW1".into(), dst_wire: "D_SINK1".into(), is_pseudo: false }],
+                            vec![(0, 100)],
+                        )));
+                    }
+                    // Second displaced sink fails, forcing rollback.
+                    return Some(None);
+                }
+                Some(None)
+            }
+            fn contested(&self, _net: &str, _pips: &[RoutedPip]) -> Vec<String> {
+                vec!["d_neighbor".into()]
+            }
+            fn is_clock_net(&self, _: &str) -> bool {
+                false
+            }
+            fn bufg_tieoff_pips(&self, _: &str) -> Result<BufgTieoff, String> {
+                unreachable!()
+            }
+            fn bufg_spine(&self, _: &str) -> Result<BufgSpine, String> {
+                unreachable!()
+            }
+        }
+
+        let dev = RollbackMock { owners: RefCell::new(HashMap::new()) };
+        let mut routed = Routed7 {
+            nets: vec![
+                RoutedNet7 {
+                    net: "n_short".into(),
+                    kind: RouteKind::Pips(vec![
+                        RoutedPip { tile: "INT_L_X0Y0".into(), src_wire: "SRC_NET".into(), dst_wire: "KEPT_BRANCH".into(), is_pseudo: false },
+                        RoutedPip { tile: "INT_L_X0Y0".into(), src_wire: "KEPT_BRANCH".into(), dst_wire: "SINK_OTHER".into(), is_pseudo: false },
+                        RoutedPip { tile: "INT_L_X0Y0".into(), src_wire: "KEPT_BRANCH".into(), dst_wire: "SINK_NET".into(), is_pseudo: false },
+                    ]),
+                },
+                RoutedNet7 {
+                    net: "d_neighbor".into(),
+                    kind: RouteKind::Pips(vec![
+                        RoutedPip { tile: "INT_L_X1Y0".into(), src_wire: "D_SRC".into(), dst_wire: "D_COLLIDE".into(), is_pseudo: false },
+                        RoutedPip { tile: "INT_L_X1Y0".into(), src_wire: "D_COLLIDE".into(), dst_wire: "D_SINK1".into(), is_pseudo: false },
+                        RoutedPip { tile: "INT_L_X1Y0".into(), src_wire: "D_COLLIDE".into(), dst_wire: "D_SINK2".into(), is_pseudo: false },
+                    ]),
+                },
+            ],
+            net_pins: HashMap::from([
+                (
+                    "d_neighbor".into(),
+                    vec![
+                        Endpoint { site: "SLICE_X1Y0".into(), pin: "A1".into(), is_driver: false },
+                        Endpoint { site: "SLICE_X1Y0".into(), pin: "B1".into(), is_driver: false },
+                    ],
+                ),
+            ]),
+            load_delays: HashMap::from([
+                (("n_short".into(), "SLICE_X0Y0".into(), "A1".into()), 200),
+            ]),
+            ..Default::default()
+        };
+        let short = vec![("n_short".into(), "SLICE_X0Y0".into(), "A1".into(), 100)];
+        let mut stuck = HashSet::new();
+        let mut protected = HashSet::new();
+        let mut displaced_prot = HashSet::new();
+        let fixed = lengthen(&mut routed, &dev, &short, &mut stuck, &mut protected, &mut displaced_prot);
+        assert_eq!(fixed, 0, "expected rollback when second displaced load fails");
+        // Kept-tree branch wire of `n_short` must remain owned by `n_short` after rollback.
+        assert_eq!(dev.owner_of("INT_L_X0Y0", "KEPT_BRANCH").as_deref(), Some("n_short"));
+        // Partial `dpath` wire (`D_NEW1`) claimed before the second load failed must be cleared.
+        assert_eq!(dev.owner_of("INT_L_X1Y0", "D_NEW1"), None);
+        // Displaced neighbor's original wire must be restored to `d_neighbor`.
+        assert_eq!(dev.owner_of("INT_L_X1Y0", "D_COLLIDE").as_deref(), Some("d_neighbor"));
     }
 }

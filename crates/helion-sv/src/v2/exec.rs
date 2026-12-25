@@ -1469,6 +1469,38 @@ impl Elab {
         }
     }
 
+    /// Select between `nba` (when `m == 1`) and `blk` (when `m == 0`), pushing
+    /// through nested `Mux(c, ...)` conditions in `m` so `Op::Hold` cancels
+    /// cleanly across nested `if` / `case` trees mixing `=` and `<=`.
+    fn select_by_mask(&mut self, m: N, nba: N, blk: N, memo: &mut HashMap<(N, N, N), N>) -> N {
+        if nba == blk {
+            return blk;
+        }
+        if let Some(c) = self.dag.as_const(m) {
+            return if c[0] { nba } else { blk };
+        }
+        if let Some(&cached) = memo.get(&(m, nba, blk)) {
+            return cached;
+        }
+        let r = if let Op::Mux(c, mx, my) = self.dag.op(m).clone() {
+            let (nx, ny) = match self.dag.op(nba).clone() {
+                Op::Mux(cn, a, b) if cn == c => (a, b),
+                _ => (nba, nba),
+            };
+            let (bx, by) = match self.dag.op(blk).clone() {
+                Op::Mux(cb, a, b) if cb == c => (a, b),
+                _ => (blk, blk),
+            };
+            let rx = self.select_by_mask(mx, nx, bx, memo);
+            let ry = self.select_by_mask(my, ny, by, memo);
+            self.dag.mux(c, rx, ry)
+        } else {
+            self.dag.mux(m, nba, blk)
+        };
+        memo.insert((m, nba, blk), r);
+        r
+    }
+
     /// Merge blocking (`=`) and pending non-blocking (`<=`) writes of signal `id`
     /// using the exact path/bit mask where a `<=` ran (`<=` lands after `=`).
     fn resolve_sig(&mut self, id: u32, env: &Env) -> N {
@@ -1479,14 +1511,15 @@ impl Elab {
                 };
                 let w = self.sigs[id as usize].ty.w();
                 let mbits: Vec<N> = (0..w).map(|b| self.bit_of(mask, b)).collect();
+                let mut memo = HashMap::new();
                 if mbits.iter().all(|&m| m == mbits[0]) {
-                    return self.dag.mux(mbits[0], nba, blk);
+                    return self.select_by_mask(mbits[0], nba, blk, &mut memo);
                 }
                 let mut parts = Vec::with_capacity(w as usize);
                 for b in (0..w).rev() {
                     let nb = self.bit_of(nba, b);
                     let bb = self.bit_of(blk, b);
-                    parts.push(self.dag.mux(mbits[b as usize], nb, bb));
+                    parts.push(self.select_by_mask(mbits[b as usize], nb, bb, &mut memo));
                 }
                 self.dag.concat(parts)
             }
@@ -2213,7 +2246,13 @@ impl Elab {
                 ids.dedup();
                 for id in ids {
                     let d = self.resolve_sig(id, &env);
-                    let mask = self.ps.blk.get(&id).or(self.ps.nba.get(&id)).cloned().unwrap();
+                    let w = self.sigs[id as usize].ty.w() as usize;
+                    let mut mask = vec![false; w];
+                    for src in [self.ps.blk.get(&id), self.ps.nba.get(&id)].into_iter().flatten() {
+                        for (i, b) in src.iter().enumerate() {
+                            mask[i] |= *b;
+                        }
+                    }
                     let taint = self.dag.tainted_bits(d, &|op| matches!(op, Op::Hold(_)), &mut HashMap::new());
                     if taint.iter().any(|t| *t) || !mask.iter().all(|m| *m) {
                         return self.err("a latch must assign the whole signal");

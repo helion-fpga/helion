@@ -1087,6 +1087,12 @@ fn place_hinted(
                 used_sites.insert(nsite);
             }
         }
+        if used_sites.contains(&site) {
+            return Err(format!(
+                "place: IOB site {site} (pin {pin}, port {}) is already used",
+                iob.port
+            ));
+        }
         used_sites.insert(site.clone());
         net_to_iob.insert(iob.net.clone(), (tile.clone(), site.clone(), bank));
         out.iobs.push(PlacedIob {

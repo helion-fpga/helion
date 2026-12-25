@@ -1322,7 +1322,11 @@ pub fn run_with_io(
             } else {
                 let (base, bit) = p.rsplit_once('_').unwrap_or((p, ""));
                 if !bit.is_empty() && bit.chars().all(|c| c.is_ascii_digit()) && port_names.iter().any(|n| n == base) {
-                    format!("{base}[{bit}]")
+                    if bit == "0" && lookup(&format!("{base}[0]"), "PACKAGE_PIN").is_none() && lookup(base, "PACKAGE_PIN").is_some() {
+                        base.to_string()
+                    } else {
+                        format!("{base}[{bit}]")
+                    }
                 } else {
                     fallback.to_string()
                 }
@@ -1340,52 +1344,70 @@ pub fn run_with_io(
             }
         };
         iob_keys.insert(iob.name.clone(), key.clone());
+        let port_attr = |pname: &str, k: &str| {
+            design
+                .ports
+                .iter()
+                .find(|p| {
+                    let n = resolve(p.name);
+                    n == pname
+                        || pname
+                            .strip_prefix(n)
+                            .and_then(|r| r.strip_prefix('_'))
+                            .is_some_and(|r| !r.is_empty() && r.chars().all(|c| c.is_ascii_digit()))
+                })
+                .and_then(|p| p.attrs.get(k))
+        };
+        // Resolve differential N pin and diff attributes even when P is unbound.
+        let mut n_key_opt = None;
+        if let Some(dp) = packed.diff_pairs.get_mut(&iob.name) {
+            let n_key = port_key(&dp.n_port, &dp.n_port);
+            if dp.n_loc.is_none() {
+                dp.n_loc = lookup(&n_key, "PACKAGE_PIN");
+            }
+            if let Some(std_xdc) = lookup(&key, "IOSTANDARD").or_else(|| lookup(&n_key, "IOSTANDARD")) {
+                iob.iostandard = std_xdc;
+            }
+            let std_up = iob.iostandard.to_ascii_uppercase();
+            let ok = if iob.dir == crate::pack::IobDir::In {
+                matches!(std_up.as_str(), "LVDS_25" | "TMDS_33" | "DIFF_SSTL135" | "DIFF_SSTL15")
+            } else {
+                matches!(std_up.as_str(), "LVDS_25" | "TMDS_33")
+            };
+            if !ok {
+                return Err(format!(
+                    "xdc_flow: unsupported differential IOSTANDARD `{}` for `{key}`",
+                    iob.iostandard
+                ));
+            }
+            iob.iostandard = std_up.clone();
+            dp.iostandard = std_up;
+            if let Some(dt) = lookup(&key, "DIFF_TERM").or_else(|| lookup(&n_key, "DIFF_TERM")) {
+                dp.diff_term = matches!(dt.to_ascii_lowercase().as_str(), "true" | "1" | "yes");
+            }
+            if let Some(lp) = lookup(&key, "IBUF_LOW_PWR").or_else(|| lookup(&n_key, "IBUF_LOW_PWR")) {
+                dp.ibuf_low_pwr = matches!(lp.to_ascii_lowercase().as_str(), "true" | "1" | "yes");
+            }
+            n_key_opt = Some(n_key);
+        }
         match lookup(&key, "PACKAGE_PIN") {
             Some(pin) => {
                 iob.loc = Some(pin);
-                iob.iostandard = lookup(&key, "IOSTANDARD").unwrap_or_else(|| iob.iostandard.clone());
-                if let Some(dp) = packed.diff_pairs.get_mut(&iob.name) {
-                    let std_up = iob.iostandard.to_ascii_uppercase();
-                    let ok = if iob.dir == crate::pack::IobDir::In {
-                        matches!(std_up.as_str(), "LVDS_25" | "TMDS_33" | "DIFF_SSTL135" | "DIFF_SSTL15")
-                    } else {
-                        matches!(std_up.as_str(), "LVDS_25" | "TMDS_33")
-                    };
-                    if !ok {
-                        return Err(format!(
-                            "xdc_flow: unsupported differential IOSTANDARD `{}` for `{key}`",
-                            iob.iostandard
-                        ));
-                    }
-                    iob.iostandard = std_up.clone();
-                    dp.iostandard = std_up;
-                    let n_key = port_key(&dp.n_port, &dp.n_port);
-                    if let Some(npin) = lookup(&n_key, "PACKAGE_PIN") {
-                        dp.n_loc = Some(npin);
-                    }
-                    if let Some(dt) = lookup(&key, "DIFF_TERM") {
-                        dp.diff_term = matches!(dt.to_ascii_lowercase().as_str(), "true" | "1" | "yes");
-                    }
-                    if let Some(lp) = lookup(&key, "IBUF_LOW_PWR") {
-                        dp.ibuf_low_pwr = matches!(lp.to_ascii_lowercase().as_str(), "true" | "1" | "yes");
-                    }
+                if n_key_opt.is_none() {
+                    iob.iostandard = lookup(&key, "IOSTANDARD").unwrap_or_else(|| iob.iostandard.clone());
                 }
                 // Pull resistor: `PULLUP true` / `PULLDOWN true` / `KEEPER true`, or `PULLTYPE <kind>`.
                 let on = |p: &str| lookup(&key, p).is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "yes"));
                 let pull = lookup(&key, "PULLTYPE").map(|v| v.to_ascii_uppercase()).filter(|v| matches!(v.as_str(), "PULLUP" | "PULLDOWN" | "KEEPER"))
                     .or_else(|| ["PULLUP", "PULLDOWN", "KEEPER"].into_iter().find(|p| on(p)).map(str::to_string))
                     // A PULLUP/PULLDOWN/KEEPER primitive in the source.
-                    .or_else(|| design.ports.iter().find(|p| resolve(p.name) == iob.port).and_then(|p| p.attrs.get("PULLTYPE")).map(str::to_string));
+                    .or_else(|| port_attr(&iob.port, "PULLTYPE").map(str::to_string));
                 if let Some(pull) = pull {
                     packed.iob_pull.insert(iob.name.clone(), pull);
                 }
             }
             None => {
-                let ps7_ded = design
-                    .ports
-                    .iter()
-                    .find(|p| resolve(p.name) == iob.port)
-                    .is_some_and(|p| p.attrs.get("PS7_DEDICATED").is_some());
+                let ps7_ded = port_attr(&iob.port, "PS7_DEDICATED").is_some();
                 if !ps7_ded {
                     missing.push(key);
                 }
@@ -1419,8 +1441,8 @@ pub fn run_with_io(
             // A vendor run places an unconstrained port on a free pin of the
             // part; a clock cannot go on every pin, so its own clock-capable
             // pin is chosen first. Differential pairs take legal same-tile
-            // `(IOB_Y0, IOB_Y1)` pairs first so `auto_pins` cannot grab a
-            // diff N pin or place a P pin on `IOB_Y1`.
+            // `(IOB_Y0, IOB_Y1)` pairs first (honoring half-pinned P or N!) so
+            // `auto_pins` cannot grab a diff sibling pin or place P on `IOB_Y1`.
             let mut used: std::collections::HashSet<String> = packed
                 .iobs
                 .iter()
@@ -1445,6 +1467,60 @@ pub fn run_with_io(
                 }
             }
             let mut diff_assigned = 0usize;
+            // First resolve half-pinned N-only differential pairs (N pinned in XDC, P unbound).
+            for iob in packed.iobs.iter_mut() {
+                if iob.loc.is_some() {
+                    continue;
+                }
+                let Some(dp) = packed.diff_pairs.get_mut(&iob.name) else {
+                    continue;
+                };
+                let Some(n_pin) = dp.n_loc.clone() else {
+                    continue;
+                };
+                let n_pkg = be.device().package_pin(&n_pin).ok_or_else(|| {
+                    format!("xdc_flow: no package pin {n_pin} for differential N port {}", dp.n_port)
+                })?;
+                if iob_rel(be.device(), &n_pkg.tile, &n_pkg.site).as_deref() != Some("IOB_Y1") {
+                    return Err(format!(
+                        "xdc_flow: differential N pin {n_pin} (port {}) maps to {:?} in {}, must be IOB_Y1",
+                        dp.n_port,
+                        iob_rel(be.device(), &n_pkg.tile, &n_pkg.site),
+                        n_pkg.tile
+                    ));
+                }
+                let ti = be.device().tile_by_name(&n_pkg.tile).unwrap();
+                let t = be.device().tile(ti).unwrap();
+                let p_site = t
+                    .sites
+                    .iter()
+                    .find(|s| s.name.starts_with("IOB") && s.name != n_pkg.site && iob_rel(be.device(), &n_pkg.tile, &s.name).as_deref() == Some("IOB_Y0"))
+                    .ok_or_else(|| format!("xdc_flow: no sibling IOB_Y0 site in {} for N pin {n_pin} ({})", n_pkg.tile, dp.n_port))?;
+                let p_pkg = be
+                    .device()
+                    .package_pins()
+                    .find(|p| p.site == p_site.name)
+                    .ok_or_else(|| format!("xdc_flow: sibling site {} in {} for N pin {n_pin} has no bonded package pin", p_site.name, n_pkg.tile))?;
+                if used.contains(&p_pkg.pin) {
+                    return Err(format!(
+                        "xdc_flow: differential N pin {n_pin} (port {}) requires sibling P pin {} ({}), which is already used",
+                        dp.n_port, p_pkg.pin, p_site.name
+                    ));
+                }
+                let p_pin = p_pkg.pin.clone();
+                used.insert(p_pin.clone());
+                iob.loc = Some(p_pin);
+                let std_up = iob.iostandard.to_ascii_uppercase();
+                if !matches!(std_up.as_str(), "LVDS_25" | "TMDS_33" | "DIFF_SSTL135" | "DIFF_SSTL15") {
+                    iob.iostandard = if dp.iostandard.is_empty() { "LVDS_25".into() } else { dp.iostandard.clone() };
+                }
+                if let Some(k) = iob_keys.get(&iob.name) {
+                    missing.retain(|m| m != k);
+                }
+                missing.retain(|m| m != &iob.port && m != &dp.n_port);
+                diff_assigned += 1;
+            }
+            // Next allocate legal `(IOB_Y0, IOB_Y1)` pairs for completely unbound diff pairs.
             for iob in packed.iobs.iter_mut() {
                 if iob.loc.is_some() {
                     continue;
@@ -1498,6 +1574,69 @@ pub fn run_with_io(
             }
         }
         _ => {}
+    }
+    if io != IoMode::None {
+        // Validate differential sibling exclusivity across both Strict and Auto modes:
+        // half-pinned P (or N) must not collide with any single-ended or other diff IOB site.
+        let mut claimed_sites: HashMap<String, String> = HashMap::new();
+        for iob in &packed.iobs {
+            let Some(pin) = iob.loc.as_deref() else { continue };
+            let Some(pkg) = be.device().package_pin(pin) else { continue };
+            if let Some(prev) = claimed_sites.insert(pkg.site.clone(), format!("{} (pin {pin})", iob.port)) {
+                return Err(format!(
+                    "xdc_flow: IOB site {} is claimed by both {prev} and {} (pin {pin})",
+                    pkg.site, iob.port
+                ));
+            }
+        }
+        for iob in &packed.iobs {
+            let Some(dp) = packed.diff_pairs.get(&iob.name) else { continue };
+            let Some(p_pin) = iob.loc.as_deref() else { continue };
+            let Some(p_pkg) = be.device().package_pin(p_pin) else { continue };
+            if iob_rel(be.device(), &p_pkg.tile, &p_pkg.site).as_deref() != Some("IOB_Y0") {
+                return Err(format!(
+                    "place: differential P pin {p_pin} (port {}) maps to {:?} in {}, must be IOB_Y0",
+                    iob.port,
+                    iob_rel(be.device(), &p_pkg.tile, &p_pkg.site),
+                    p_pkg.tile
+                ));
+            }
+            if let Some(n_pin) = dp.n_loc.as_deref() {
+                let Some(n_pkg) = be.device().package_pin(n_pin) else {
+                    return Err(format!("xdc_flow: no package pin {n_pin} for differential N port {}", dp.n_port));
+                };
+                if n_pkg.tile != p_pkg.tile {
+                    return Err(format!(
+                        "place: differential pair ({} on {p_pin} in {}, {} on {n_pin} in {}) must share one IOB tile",
+                        iob.port, p_pkg.tile, dp.n_port, n_pkg.tile
+                    ));
+                }
+                if iob_rel(be.device(), &n_pkg.tile, &n_pkg.site).as_deref() != Some("IOB_Y1") {
+                    return Err(format!(
+                        "place: differential N pin {n_pin} (port {}) maps to {:?}, must be IOB_Y1",
+                        dp.n_port,
+                        iob_rel(be.device(), &n_pkg.tile, &n_pkg.site)
+                    ));
+                }
+                if let Some(other) = claimed_sites.get(&n_pkg.site) {
+                    return Err(format!(
+                        "xdc_flow: differential N pin {n_pin} (port {}) conflicts with {other} on site {}",
+                        dp.n_port, n_pkg.site
+                    ));
+                }
+            } else if let Some(ti) = be.device().tile_by_name(&p_pkg.tile) {
+                if let Some(t) = be.device().tile(ti) {
+                    if let Some(ns) = t.sites.iter().find(|s| s.name.starts_with("IOB") && s.name != p_pkg.site) {
+                        if let Some(other) = claimed_sites.get(&ns.name) {
+                            return Err(format!(
+                                "xdc_flow: differential pair ({} on {p_pin}) requires sibling site {} in {}, which is already used by {other}",
+                                iob.port, ns.name, p_pkg.tile
+                            ));
+                        }
+                    }
+                }
+            }
+        }
     }
     let placed = be.place(&packed)?;
     let t_place = t0.elapsed();
@@ -2315,5 +2454,125 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&dir);
         assert!(res.is_ok(), "auto I/O OBUFDS failed: {:?}\nlogs:\n{}", res.err(), logs.join("\n"));
+    }
+
+    #[test]
+    fn diff_io_bussed_half_n_auto_and_half_p_collide_regressions() {
+        // 3a: Bussed differential pairs (`output [1:0] tx_p, tx_n`) must suppress single-ended IOBs
+        // under both Auto and Strict I/O modes.
+        let bus_sv = "module top (input logic [1:0] d, output logic [1:0] tx_p, tx_n);\n\
+                        OBUFDS #(.IOSTANDARD(\"LVDS_25\")) u0 (.I(d[0]), .O(tx_p[0]), .OB(tx_n[0]));\n\
+                        OBUFDS #(.IOSTANDARD(\"LVDS_25\")) u1 (.I(d[1]), .O(tx_p[1]), .OB(tx_n[1]));\n\
+                      endmodule\n";
+        let dir = std::env::temp_dir().join("helion_test_diff_regressions");
+        let _ = std::fs::create_dir_all(&dir);
+        let bsv = dir.join("bus.sv");
+        let bxdc = dir.join("bus.xdc");
+        let bbit = dir.join("bus.bit");
+        std::fs::write(&bsv, bus_sv).unwrap();
+        std::fs::write(&bxdc, "").unwrap();
+        let (design, _, _) = synth(bsv.to_str().unwrap(), Some("top"), "v2", &mut |_| {}).unwrap();
+        let packed = crate::pack::pack(&design).unwrap();
+        assert_eq!(packed.iobs.len(), 4, "expected 4 pads (2 d inputs + 2 OBUFDS), got {:?}", packed.iobs);
+        assert_eq!(packed.diff_pairs.len(), 2);
+        let res_auto = run_with_io(
+            bsv.to_str().unwrap(),
+            bxdc.to_str().unwrap(),
+            bbit.to_str().unwrap(),
+            Some("top"),
+            false,
+            "v2",
+            "xc7z020clg484-1",
+            None,
+            IoMode::Auto,
+            &mut |_| {},
+        );
+        assert!(res_auto.is_ok(), "bussed OBUFDS Auto failed: {:?}", res_auto.err());
+
+        let bxdc_strict = dir.join("bus_strict.xdc");
+        let bbit_strict = dir.join("bus_strict.bit");
+        std::fs::write(
+            &bxdc_strict,
+            "set_property PACKAGE_PIN F22 [get_ports {d[0]}]\n\
+             set_property PACKAGE_PIN G22 [get_ports {d[1]}]\n\
+             set_property IOSTANDARD LVCMOS33 [get_ports {d[*]}]\n\
+             set_property PACKAGE_PIN W6 [get_ports {tx_p[0]}]\n\
+             set_property PACKAGE_PIN W5 [get_ports {tx_n[0]}]\n\
+             set_property PACKAGE_PIN AB2 [get_ports {tx_p[1]}]\n\
+             set_property PACKAGE_PIN AB1 [get_ports {tx_n[1]}]\n",
+        )
+        .unwrap();
+        let res_strict = run_with_io(
+            bsv.to_str().unwrap(),
+            bxdc_strict.to_str().unwrap(),
+            bbit_strict.to_str().unwrap(),
+            Some("top"),
+            false,
+            "v2",
+            "xc7z020clg484-1",
+            None,
+            IoMode::Strict,
+            &mut |_| {},
+        );
+        assert!(res_strict.is_ok(), "bussed OBUFDS Strict failed: {:?}", res_strict.err());
+
+        // 3b: Half-pinned N (W5 = IOB_Y1) with P unbound under IoMode::Auto pairs tx_p with W6 (IOB_Y0).
+        let half_sv = dir.join("half.sv");
+        let half_xdc = dir.join("half_n.xdc");
+        let half_bit = dir.join("half_n.bit");
+        std::fs::write(
+            &half_sv,
+            "module top(input wire d, output wire se_out, output wire tx_p, output wire tx_n);\n\
+               assign se_out = ~d;\n\
+               OBUFDS #(.IOSTANDARD(\"LVDS_25\")) u_obuf (.I(d), .O(tx_p), .OB(tx_n));\n\
+             endmodule\n",
+        )
+        .unwrap();
+        std::fs::write(&half_xdc, "set_property PACKAGE_PIN W5 [get_ports tx_n]\n").unwrap();
+        let res_half_n = run_with_io(
+            half_sv.to_str().unwrap(),
+            half_xdc.to_str().unwrap(),
+            half_bit.to_str().unwrap(),
+            Some("top"),
+            false,
+            "v2",
+            "xc7z020clg484-1",
+            None,
+            IoMode::Auto,
+            &mut |_| {},
+        );
+        let built = res_half_n.unwrap_or_else(|e| panic!("half-pinned N Auto failed: {e}")).unwrap();
+        let dp_iob = built.routed.placed.iobs.iter().find(|i| i.port == "tx_p").expect("tx_p placed");
+        assert_eq!(dp_iob.tile, "LIOB33_X0Y1", "half-pinned N=W5 must force P into LIOB33_X0Y1 (W6), got {:?}", dp_iob);
+        assert!(built.routed.placed.iobs.iter().find(|i| i.port == "se_out").is_some_and(|s| s.tile != "LIOB33_X0Y1"));
+
+        // 3c: Half-pinned P (tx_p=W6, tx_n omitted) must fail if se_out pins sibling site W5 in Strict mode.
+        let collide_xdc = dir.join("half_p_collide.xdc");
+        let collide_bit = dir.join("half_p_collide.bit");
+        std::fs::write(
+            &collide_xdc,
+            "set_property PACKAGE_PIN F22 [get_ports d]\n\
+             set_property IOSTANDARD LVCMOS33 [get_ports d]\n\
+             set_property PACKAGE_PIN W6 [get_ports tx_p]\n\
+             set_property PACKAGE_PIN W5 [get_ports se_out]\n\
+             set_property IOSTANDARD LVCMOS33 [get_ports se_out]\n",
+        )
+        .unwrap();
+        let err_col = run_with_io(
+            half_sv.to_str().unwrap(),
+            collide_xdc.to_str().unwrap(),
+            collide_bit.to_str().unwrap(),
+            Some("top"),
+            false,
+            "v2",
+            "xc7z020clg484-1",
+            None,
+            IoMode::Strict,
+            &mut |_| {},
+        )
+        .err()
+        .expect("half-pinned P with colliding single-ended sibling N pin must fail");
+        assert!(err_col.contains("sibling") || err_col.contains("already used"), "{err_col}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -619,6 +619,31 @@ fn blocking_and_nonblocking_on_one_register() {
         sim.settle();
         assert_eq!(sim.get("q"), 0);
     }
+    // Nested `if` in `always @(*)` mixing `=` and `<=` on all paths: combinational, no spurious latch.
+    {
+        let src = "module m (input c1, input c2, input [3:0] a, input [3:0] b, input [3:0] c, output reg [3:0] y); always @(*) if (c1) begin if (c2) y = a; else y <= b; end else y = c; endmodule";
+        let (d, warnings) = synth(src);
+        assert!(warnings.is_empty(), "spurious latch warning on fully assigned nested if: {warnings:?}");
+        assert!(d.cells.iter().all(|cell| !matches!(cell.kind, CellKind::Hff)), "unexpected Hff/latch in {src}");
+        comb(src, |v| vec![("y", if v["c1"] != 0 { if v["c2"] != 0 { v["a"] } else { v["b"] } } else { v["c"] })]);
+    }
+    // `always_latch` mixing blocking and non-blocking bit-slice writes (`q[3:2] = a; q[1:0] <= b;`).
+    {
+        let (d, warnings) = synth("module m (input en, input [1:0] a, input [1:0] b, output reg [3:0] q); always_latch if (en) begin q[3:2] = a; q[1:0] <= b; end endmodule");
+        assert!(warnings.is_empty(), "unexpected warning: {warnings:?}");
+        let mut sim = Sim::new(&d);
+        assert_eq!(sim.latches.len(), 4, "expected 4 latch bits");
+        sim.set("en", 1, 1);
+        sim.set("a", 2, 2);
+        sim.set("b", 2, 1);
+        sim.settle();
+        assert_eq!(sim.get("q"), 0b1001);
+        sim.set("en", 1, 0);
+        sim.set("a", 2, 0);
+        sim.set("b", 2, 3);
+        sim.settle();
+        assert_eq!(sim.get("q"), 0b1001);
+    }
 }
 
 /// G190: a combinational block that leaves a signal unassigned on some path
