@@ -938,14 +938,15 @@ fn refine_impl(out: &mut Placed7, device: &dyn DeviceQuery, downhill_only: bool)
     let mut mark: Vec<u32> = vec![0; nets.len()];
     let mut stamp = 0u32;
 
-    // Encourage dense slice packing only when slice capacity is tight
-    // (> 37.5% of slice slots occupied, e.g. >53k FFs) or on compact
-    // co-packing blocks (`n_all <= 256`, G103); normal mid-size designs stay
-    // spread enough for clean INT switchbox routing.
-    let slice_penalty: i64 = if n_all <= 256 || n_all * 2 > sites.len() * 3 {
-        INTERNAL_WEIGHT * 2
-    } else {
+    // Encourage dense slice packing except on large LUT-dominated designs
+    // (`luts >= 2500 && luts > ffs`, e.g. ibex_soc) where slice capacity is not
+    // tight (`n_all * 2 <= sites.len()`): spreading LUT+FF pairs avoids
+    // overloading INT switchbox IMUX pins in dense LUT clusters.
+    let lut_congested = out.luts.len() >= 2500 && out.luts.len() > out.ffs.len() && n_all * 2 <= sites.len();
+    let slice_penalty: i64 = if lut_congested {
         0
+    } else {
+        INTERNAL_WEIGHT * 2
     };
     let mut moved: Vec<(u32, usize)> = Vec::new();
     // Helper: check if placing unit `u` (at `as_5ff` when `flex_ff`) into `slot`
@@ -1120,8 +1121,23 @@ fn refine_impl(out: &mut Placed7, device: &dyn DeviceQuery, downhill_only: bool)
                 b_fits && sub_ok
             };
 
-            if fs != ts_s && (!a_ok || !b_ok) {
-                // Incompatible control sets or slot shapes: try trading whole slices.
+            let ctrl_clash = |u: usize, slot: usize, leaving: &[u32]| -> bool {
+                let ts = slot / 4;
+                let Some(c) = units[u].ctrl else { return false };
+                let (have, mut cnt) = site_ctrl[ts];
+                for &lo in leaving {
+                    let li = lo as usize;
+                    if units[li].ctrl.is_some() && pos[li] / 4 == ts {
+                        cnt = cnt.saturating_sub(1);
+                    }
+                }
+                cnt > 0 && have != c
+            };
+            if fs != ts_s
+                && (!a_ok || !b_ok)
+                && (ctrl_clash(a, to, leaving_to) || (b_unit != FREE && ctrl_clash(b_unit as usize, from, &[a_u])))
+            {
+                // Incompatible control sets: try trading whole slices.
                 if (0..4).any(|k| {
                     let s = ts_s * 4 + k;
                     [lut_occ[s], ff_occ[s], ff5_occ[s]].into_iter().any(|o| o != FREE && o as usize >= n)

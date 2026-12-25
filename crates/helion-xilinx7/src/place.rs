@@ -2244,17 +2244,23 @@ fn place_hinted(
             (tile, site, 'A')
         } else {
             let mut found = None;
-            // Prefer non-LUTRAM letters without bypass FFs (avoids turning
-            // independent bypass FFs into coupled LUT+FF pairs when slices are
-            // plentiful), then fresh slices, then shared-letter/LUTRAM/carry slots.
-            for site in &open_lut_sites {
-                let e = &occ[site];
-                if e.lutram_ctrl.is_some() {
-                    continue;
-                }
-                if let Some(k) = (0..4).find(|&k| !e.lut[k] && e.ff[k].is_none() && e.ff5[k].is_none() && (!needs_xm || !e.xmux[k])) {
-                    found = Some((e.tile.clone(), site.clone(), BEL_LETTERS[k]));
+            // Prefer unused LUT slots on non-LUTRAM slices without FFs on that
+            // letter, then unused slots of LUTRAM SLICEMs (G61: co-pack logic
+            // LUTs into an existing LUTRAM SLICEM before opening a fresh slice),
+            // then a fresh slice, and finally shared-letter / carry slots.
+            for allow_lutram in [false, true] {
+                if found.is_some() {
                     break;
+                }
+                for site in &open_lut_sites {
+                    let e = &occ[site];
+                    if !allow_lutram && e.lutram_ctrl.is_some() {
+                        continue;
+                    }
+                    if let Some(k) = (0..4).find(|&k| !e.lut[k] && (allow_lutram || (e.ff[k].is_none() && e.ff5[k].is_none())) && (!needs_xm || !e.xmux[k])) {
+                        found = Some((e.tile.clone(), site.clone(), BEL_LETTERS[k]));
+                        break;
+                    }
                 }
             }
             if found.is_none() {
@@ -2264,13 +2270,10 @@ fn place_hinted(
                     found = Some((tile, site, 'A'));
                 }
             }
-            for allow_lutram in [false, true] {
-                if found.is_some() {
-                    break;
-                }
+            if found.is_none() {
                 for site in &open_lut_sites {
                     let e = &occ[site];
-                    if !allow_lutram && e.lutram_ctrl.is_some() {
+                    if e.lutram_ctrl.is_some() {
                         continue;
                     }
                     if let Some(k) = (0..4).find(|&k| !e.lut[k] && (!needs_xm || !e.xmux[k])) {
