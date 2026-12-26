@@ -1,13 +1,15 @@
 //! Spartan-7 parts (#153 step 2): XC7S6, XC7S15, XC7S50, XC7S75 and XC7S100
 //! next to the XC7S25 of `part_xc7s25.rs`. Every package of every part in
-//! the database resolves (or, for the two parts without a fabric, fails
-//! loudly); the parts that have one load with the frame count, tile grid,
+//! the database resolves; every part loads with the frame count, tile grid,
 //! resources and package pins below; and a counter builds to a bitstream
 //! with the part's IDCODE and nothing the encoder cannot place.
 //!
 //! Reference values are from openXC7/prjxray-db
-//! @837a9631e18f0ee28bd90036653787da19308bfb (`spartan7/<fabric>/tilegrid.json`,
-//! `spartan7/<part>/part.json` and `package_pins.csv`). The slice, block RAM,
+//! @837a9631e18f0ee28bd90036653787da19308bfb plus the `xc7s15` fabric
+//! (`spartan7/<fabric>/tilegrid.json`, `spartan7/<part>/part.json` and
+//! `package_pins.csv`). The XC7S6/XC7S15 fabric is not in that commit: it is
+//! derived with `utils/tilegrid_derive.py` from a Vivado grid dump and
+//! checked against a decoded Vivado bitstream (see the PR text). The slice, block RAM,
 //! DSP and user I/O counts of XC7S50 match Xilinx DS180 (7 Series Overview:
 //! 8,150 slices, 75 36Kb block RAMs, 120 DSP slices, 210 user I/Os in CSGA324
 //! and 250 in FGGA484).
@@ -15,12 +17,13 @@
 //! Die relationships the database records and these tests check:
 //!  * XC7S75 and XC7S100 are the same die (`devices.yaml` maps both onto the
 //!    `xc7s100` fabric; their part.json frame layouts are identical).
-//!  * XC7S6 and XC7S15 are a fourth, smaller die (1,324 frames) that has no
-//!    fabric in the database yet (no tilegrid.json), so Helion cannot load
-//!    them. `devices.yaml` leaves them unmapped on purpose: an error is the
-//!    right answer, silently using another die's fabric would address the
-//!    wrong frames. These tests pin the error and the part-level data, and
-//!    turn into the full checks (frame count 1,324) once a fabric lands.
+//!  * XC7S6 and XC7S15 are one die, a fourth one (1,324 frames, 4,823
+//!    tiles): `devices.yaml` maps both onto the `xc7s15` fabric, and Vivado
+//!    reports the same grid for both. Only the IDCODE differs. Note that the
+//!    XC7S6 datasheet has fewer resources (3,750 LUTs, 5 RAMB36, 10 DSP48)
+//!    than this die model shows (2,000 slices, 10 RAMB36, 20 DSP48): the model
+//!    is the XC7S15 die, so a design can be placed on XC7S6 that the part
+//!    cannot hold.
 //!  * The database's package pin tables for XC7S75/XC7S100 list 188 (FGGA484)
 //!    and 250 (FGGA676) user I/Os against DS180's 338/400: banks are missing,
 //!    so the I/O counts asserted here are the database's, not the datasheet's.
@@ -52,8 +55,8 @@ struct Dev {
 }
 
 const DEVS: &[Dev] = &[
-    Dev { device: "xc7s6", idcode: 0x0362_2093, fabric: None, frames: 1324, model: None, packages: &[("cpga196", 100), ("csga225", 100), ("ftgb196", 100)] },
-    Dev { device: "xc7s15", idcode: 0x0362_0093, fabric: None, frames: 1324, model: None, packages: &[("cpga196", 100), ("csga225", 100), ("ftgb196", 100)] },
+    Dev { device: "xc7s6", idcode: 0x0362_2093, fabric: Some("xc7s15"), frames: 1324, model: Some((4823, 91, 53, 2000, 10, 20, 16)), packages: &[("cpga196", 100), ("csga225", 100), ("ftgb196", 100)] },
+    Dev { device: "xc7s15", idcode: 0x0362_0093, fabric: Some("xc7s15"), frames: 1324, model: Some((4823, 91, 53, 2000, 10, 20, 16)), packages: &[("cpga196", 100), ("csga225", 100), ("ftgb196", 100)] },
     Dev { device: "xc7s25", idcode: 0x037C_4093, fabric: Some("xc7s25"), frames: 3060, model: Some((10710, 102, 105, 3650, 45, 80, 32)), packages: &[("csga225", 150), ("csga324", 150), ("ftgb196", 100)] },
     Dev { device: "xc7s50", idcode: 0x0362_F093, fabric: Some("xc7s50"), frames: 5408, model: Some((18055, 115, 157, 8150, 75, 120, 32)), packages: &[("csga324", 210), ("fgga484", 250), ("ftgb196", 100)] },
     Dev { device: "xc7s75", idcode: 0x037C_8093, fabric: Some("xc7s100"), frames: 9104, model: Some((28633, 137, 209, 16000, 120, 160, 32)), packages: &[("fgga484", 188), ("fgga676", 250)] },
@@ -128,11 +131,10 @@ fn part_name(d: &Dev, package: &str) -> String {
     format!("{}{}-1", d.device, package)
 }
 
-/// Every package of every Spartan-7 device that has a fabric is in
-/// `parts.yaml` for all four speed grades and resolves to it. XC7S6 and
-/// XC7S15 are not listed in `parts.yaml` at all (their part directories
-/// exist, but without a fabric the database does not offer them): resolving
-/// them is an "unknown part" error, never another die's fabric.
+/// Every package of every Spartan-7 device is in `parts.yaml` for all four
+/// speed grades and resolves to its fabric (XC7S6 and XC7S15 to `xc7s15`).
+/// A device the database ships without a fabric would be an "unknown part"
+/// error, never another die's fabric: the `None` arm keeps that check for it.
 #[test]
 fn every_spartan7_part_resolves_or_fails_loudly() {
     let Some(root) = root() else { return };
@@ -183,7 +185,7 @@ fn fabric_mapping() {
         (serde_json::from_str(&std::fs::read_to_string(a.join("part.json")).unwrap()).unwrap(), serde_json::from_str(&std::fs::read_to_string(b.join("part.json")).unwrap()).unwrap());
     assert_eq!(ja["global_clock_regions"], jb["global_clock_regions"]);
     assert_ne!(ja["idcode"], jb["idcode"]);
-    // The other three dies are distinct: no two share a frame count.
+    // The four dies are distinct: no two share a frame count.
     let mut frames: Vec<usize> = ["xc7s6", "xc7s25", "xc7s50", "xc7s100"].iter().map(|n| dev(n).frames).collect();
     frames.sort();
     frames.dedup();
@@ -223,27 +225,24 @@ fn part_files() {
     }
 }
 
-/// The devices without a fabric: an error that says why. If a database
-/// ever ships a fabric for them, the model must have the 1,324 frames.
+/// XC7S6 and XC7S15 are one die: the same tile grid, sites and frame count
+/// under their own IDCODEs, and not the fabric of any other device.
 #[test]
-fn no_fabric_devices() {
+fn xc7s6_and_xc7s15_are_one_die() {
     let Some(root) = root() else { return };
-    for name in ["xc7s6", "xc7s15"] {
-        let d = dev(name);
-        let part = format!("{}csga225-1", name);
-        match parts::resolve(&root, &part) {
-            Err(e) => {
-                assert!(e.contains(&part) && (e.contains("unknown part") || e.contains("no fabric") || e.contains("tilegrid")), "{e}");
-                // Not another die's fabric under a different name.
-                assert!(Device::load_part(&parts::resolve(&root, "xc7s25csga324-1").unwrap()).unwrap().part().frame_count().unwrap() as usize != d.frames);
-            }
-            Ok(p) => {
-                let dev = Device::load_part(&p).unwrap();
-                assert_eq!(dev.part().frame_count().unwrap() as usize, d.frames, "{part}");
-                assert_eq!(dev.part().idcode, d.idcode, "{part}");
-            }
-        }
-    }
+    let a = Device::load_part(&parts::resolve(&root, "xc7s6csga225-1").unwrap()).unwrap();
+    let b = Device::load_part(&parts::resolve(&root, "xc7s15csga225-1").unwrap()).unwrap();
+    assert_eq!(a.tile_count(), b.tile_count());
+    assert_eq!(a.slices().len(), b.slices().len());
+    assert_eq!(a.bram36_sites().len(), b.bram36_sites().len());
+    assert_eq!(a.dsp48_sites().len(), b.dsp48_sites().len());
+    assert_eq!(a.part().frame_count().unwrap(), b.part().frame_count().unwrap());
+    assert_eq!(a.part().frame_count().unwrap() as usize, dev("xc7s15").frames);
+    assert_ne!(a.part().idcode, b.part().idcode);
+    // Not another die's fabric under a different name.
+    let s25 = Device::load_part(&parts::resolve(&root, "xc7s25csga324-1").unwrap()).unwrap();
+    assert_ne!(a.tile_count(), s25.tile_count());
+    assert_ne!(a.part().frame_count().unwrap(), s25.part().frame_count().unwrap());
 }
 
 /// Device model of one package of each part that has a fabric: frame count,

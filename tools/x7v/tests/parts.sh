@@ -3,8 +3,8 @@
 # for parts that have no board: one package of each Spartan-7 part by default,
 # or the parts named on the command line. Pins come from the part's own
 # package table (x7v pins.part_board), so the bitstreams are for build and
-# verify runs only, never for a real board. Parts the database has no fabric
-# for (xc7s6, xc7s15) are reported as FAIL with the loader's error.
+# verify runs only, never for a real board. A part the database has no fabric
+# for is reported as FAIL with the loader's error.
 # Needs a release build of zedbit, iverilog, and the X-Ray database
 # (HELION_XILINX_DB for Helion, X7V_DB_ROOT for x7v). Work files go to
 # $X7V_BOARDS_WORK (default a temporary directory). Exit 0 only if every
