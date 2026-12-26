@@ -268,10 +268,26 @@ fn we_lanes18(pin: &str, bit: Option<u32>, b: &PackedBram) -> Vec<String> {
     }
 }
 
+fn claimed_site_pins(site: &str, b: &PackedBram) -> HashSet<String> {
+    b.pins
+        .iter()
+        .filter_map(|(pin, _, _)| block_site_pins(site, pin, b).ok())
+        .flatten()
+        .collect()
+}
+
 /// Site pins tied for a constant BRAM input: `0`-ties on `WEA` / `WEBWE` also
 /// cover unused physical lanes (`WEBWE4..7`, e.g. `FAN_ALT1`/`BYP_ALT6` in BRAM
 /// row 2) so the router reserves them when Vivado ties `.WEBWE(4'b0)` to `GNDNet`.
-fn tie_site_pins(site: &str, pin: &str, b: &PackedBram, value: bool) -> Result<Vec<String>, String> {
+/// Pins already claimed by active signal nets in `b.pins` are excluded, and
+/// `RAMB36E1` SDP leaves `WEA` unwired (matching `site_pins36`).
+fn tie_site_pins(
+    site: &str,
+    pin: &str,
+    b: &PackedBram,
+    value: bool,
+    claimed: &HashSet<String>,
+) -> Result<Vec<String>, String> {
     let mut out = block_site_pins(site, pin, b)?;
     if !value {
         let (base, bit) = split_bus(pin);
@@ -279,13 +295,17 @@ fn tie_site_pins(site: &str, pin: &str, b: &PackedBram, value: bool) -> Result<V
             let extra = match b.kind {
                 BramKind::Ramb18e1 => site_pins(site, pin)?,
                 BramKind::Ramb36e1 => match (base, bit) {
-                    ("WEA", Some(k)) if k < 4 => vec![format!("WEAL{k}"), format!("WEAU{k}")],
-                    ("WEBWE", Some(k)) if k < 8 => vec![format!("WEBWEL{k}"), format!("WEBWEU{k}")],
+                    ("WEA", Some(k)) if k < 4 && b.ram_mode != crate::pack::RamMode::Sdp => {
+                        vec![format!("WEAL{k}"), format!("WEAU{k}")]
+                    }
+                    ("WEBWE", Some(k)) if k < 8 => {
+                        vec![format!("WEBWEL{k}"), format!("WEBWEU{k}")]
+                    }
                     _ => Vec::new(),
                 },
             };
             for sp in extra {
-                if !out.contains(&sp) {
+                if !claimed.contains(&sp) && !out.contains(&sp) {
                     out.push(sp);
                 }
             }
@@ -610,12 +630,13 @@ pub fn tie_lines(placed: &Placed7, nets: &[crate::route::RoutedNet7], device: &D
             continue;
         }
         let Some(pb) = placed.brams.iter().find(|p| p.name == b.name) else { continue };
+        let claimed = claimed_site_pins(&pb.site, b);
         for (pin, value) in &b.ties {
             // A clock tied to a constant never ticks; leaving it unrouted is the same.
             if pin.starts_with("CLK") || pin.starts_with("REGCLK") {
                 continue;
             }
-            for sp in tie_site_pins(&pb.site, pin, b, *value)? {
+            for sp in tie_site_pins(&pb.site, pin, b, *value, &claimed)? {
                 // Routed as a tie-off net (`tie0_endpoints` for 0,
                 // `tie1_endpoints` for 1): the net carries the value, so
                 // there is no implicit default left to hold.
@@ -688,14 +709,18 @@ pub fn tie1_endpoints(placed: &Placed7, device: &Device, rq: &dyn RouteQuery) ->
 
 fn tie_endpoints(placed: &Placed7, device: &Device, rq: &dyn RouteQuery, value: bool) -> Vec<(String, String, String, bool)> {
     let mut pins: Vec<(String, String)> = Vec::new();
+    let mut seen_pins: HashSet<(String, String)> = HashSet::new();
     for b in &placed.packed.brams {
         let Some(pb) = placed.brams.iter().find(|p| p.name == b.name) else { continue };
+        let claimed = claimed_site_pins(&pb.site, b);
         for (pin, v) in &b.ties {
             if *v != value || pin.starts_with("CLK") || pin.starts_with("REGCLK") {
                 continue;
             }
-            for sp in tie_site_pins(&pb.site, pin, b, value).unwrap_or_default() {
-                pins.push((pb.site.clone(), sp));
+            for sp in tie_site_pins(&pb.site, pin, b, value, &claimed).unwrap_or_default() {
+                if seen_pins.insert((pb.site.clone(), sp.clone())) {
+                    pins.push((pb.site.clone(), sp));
+                }
             }
         }
     }
@@ -1020,5 +1045,302 @@ mod tests {
         let lines = tie_lines(&placed, &[], &dev, &xdev).expect("tie_lines");
         assert!(lines.iter().any(|l| l.contains(".FAN_ALT1.GFAN1")), "missing FAN_ALT1 tie: {lines:?}");
         assert!(lines.iter().any(|l| l.contains(".BYP_ALT6.GFAN1")), "missing BYP_ALT6 tie: {lines:?}");
+    }
+
+    #[test]
+    fn mixed_we_and_ramb36_sdp_wea_ties_never_collide_and_decode_cleanly() {
+        let mut dev = match Device::load_xc7z020(&crate::device::default_db_root()) {
+            Ok(d) => d,
+            Err(_) => return,
+        };
+        let maps = crate::xdevice::build_node_map(&mut dev);
+        let xdev = crate::xdevice::XDevice::new(&dev, maps);
+
+        let r18_site = dev.bram18_sites().into_iter().find(|(_, s)| half(s).ok() == Some("RAMB18_Y0")).unwrap();
+        let r36_sites: Vec<(String, String)> = crate::place::DeviceQuery::ramb36_sites(&xdev).into_iter().take(2).collect();
+
+        // 1. Unit checks: mixed active+0 WEA/WEBWE on RAMB18 width=9 and RAMB36 width=18, plus RAMB36 SDP WEA=0.
+        let mut placed = Placed7::default();
+        placed.brams.push(PlacedBram {
+            name: "r18_w9_mix".into(),
+            tile: r18_site.0.clone(),
+            site: r18_site.1.clone(),
+            read_width_a: 9,
+            read_width_b: 9,
+            write_width_a: 9,
+            write_width_b: 9,
+        });
+        placed.packed.brams.push(crate::pack::PackedBram {
+            name: "r18_w9_mix".into(),
+            kind: BramKind::Ramb18e1,
+            ram_mode: crate::pack::RamMode::Tdp,
+            read_width_a: 9,
+            read_width_b: 9,
+            write_width_a: 9,
+            write_width_b: 9,
+            pins: vec![
+                ("WEA0".into(), "wea_sig".into(), false),
+                ("WEBWE0".into(), "web_sig".into(), false),
+            ],
+            ties: vec![
+                ("WEA1".into(), false),
+                ("WEBWE1".into(), false),
+                ("WEBWE2".into(), false),
+                ("WEBWE3".into(), false),
+            ],
+            ..Default::default()
+        });
+
+        placed.brams.push(PlacedBram {
+            name: "r36_w18_mix".into(),
+            tile: r36_sites[0].0.clone(),
+            site: r36_sites[0].1.clone(),
+            read_width_a: 18,
+            read_width_b: 18,
+            write_width_a: 18,
+            write_width_b: 18,
+        });
+        placed.packed.brams.push(crate::pack::PackedBram {
+            name: "r36_w18_mix".into(),
+            kind: BramKind::Ramb36e1,
+            ram_mode: crate::pack::RamMode::Tdp,
+            read_width_a: 18,
+            read_width_b: 18,
+            write_width_a: 18,
+            write_width_b: 18,
+            pins: vec![
+                ("WEA0".into(), "wea36_0".into(), false),
+                ("WEBWE0".into(), "web36_0".into(), false),
+            ],
+            ties: vec![
+                ("WEA1".into(), false),
+                ("WEA2".into(), false),
+                ("WEA3".into(), false),
+                ("WEBWE1".into(), false),
+                ("WEBWE2".into(), false),
+                ("WEBWE3".into(), false),
+            ],
+            ..Default::default()
+        });
+
+        placed.brams.push(PlacedBram {
+            name: "r36_sdp".into(),
+            tile: r36_sites[1].0.clone(),
+            site: r36_sites[1].1.clone(),
+            read_width_a: 72,
+            read_width_b: 72,
+            write_width_a: 72,
+            write_width_b: 72,
+        });
+        placed.packed.brams.push(crate::pack::PackedBram {
+            name: "r36_sdp".into(),
+            kind: BramKind::Ramb36e1,
+            ram_mode: crate::pack::RamMode::Sdp,
+            read_width_a: 72,
+            read_width_b: 72,
+            write_width_a: 72,
+            write_width_b: 72,
+            ties: vec![
+                ("WEA0".into(), false),
+                ("WEA1".into(), false),
+                ("WEA2".into(), false),
+                ("WEA3".into(), false),
+                ("WEBWE0".into(), false),
+            ],
+            ..Default::default()
+        });
+
+        placed.tie_eps = tie0_endpoints(&placed, &dev, &xdev);
+        let all_eps = endpoints(&placed).expect("endpoints");
+        // Assert zero (site, site_pin) collisions across active pins and tie0 endpoints.
+        let mut seen_site_pins: HashSet<(String, String)> = HashSet::new();
+        for (net, site, sp, drv) in &all_eps {
+            assert!(
+                seen_site_pins.insert((site.clone(), sp.clone())),
+                "collision on {site}.{sp} (net={net}, drv={drv})"
+            );
+        }
+        // r18_w9_mix still reserves WEBWE4..7 while not colliding on WEA2..3 / WEBWE2..3.
+        for pin in ["WEBWE4", "WEBWE5", "WEBWE6", "WEBWE7"] {
+            assert!(
+                placed.tie_eps.iter().any(|(_, s, p, drv)| !drv && s == &r18_site.1 && p == pin),
+                "expected {pin} reserved on r18_w9_mix"
+            );
+        }
+        // r36_sdp leaves WEA unwired (no WEAL*/WEAU* tie0 endpoints).
+        assert!(
+            !placed.tie_eps.iter().any(|(_, s, p, _)| s == &r36_sites[1].1 && p.starts_with("WEA")),
+            "RAMB36E1 SDP must not tie WEA site pins: {:?}",
+            placed.tie_eps
+        );
+
+        // 2. End-to-end pack -> place -> route -> bitstream -> x7v verify/decode check.
+        use helion_ir::{CellKind, Design, PortDir, intern};
+        let mut d = Design::new("bram_mix_guard");
+        for (p, dir) in [
+            ("clk", PortDir::In),
+            ("wea18", PortDir::In),
+            ("web18", PortDir::In),
+            ("wea36", PortDir::In),
+            ("web36", PortDir::In),
+            ("sdp_en", PortDir::In),
+            ("d18", PortDir::In),
+            ("d36", PortDir::In),
+            ("q18", PortDir::Out),
+            ("q36", PortDir::Out),
+            ("qsdp", PortDir::Out),
+        ] {
+            d.add_port(p, dir);
+        }
+        d.add_cell("r18_w9_mix", CellKind::BlackBox { module: intern("RAMB18E1") });
+        for (k, v) in [
+            ("RAM_MODE", "TDP"),
+            ("READ_WIDTH_A", "9"),
+            ("READ_WIDTH_B", "9"),
+            ("WRITE_WIDTH_A", "9"),
+            ("WRITE_WIDTH_B", "9"),
+        ] {
+            d.set_cell_attr("r18_w9_mix", k, v).unwrap();
+        }
+        for (pin, net) in [
+            ("CLKARDCLK", "clk"),
+            ("CLKBWRCLK", "clk"),
+            ("ENARDEN", "1"),
+            ("ENBWREN", "1"),
+            ("WEA[0]", "wea18"),
+            ("WEA[1]", "0"),
+            ("WEBWE[0]", "web18"),
+            ("WEBWE[1]", "0"),
+            ("WEBWE[2]", "0"),
+            ("WEBWE[3]", "0"),
+            ("DIADI[0]", "d18"),
+            ("DOADO[0]", "q18"),
+        ] {
+            d.connect(net, "r18_w9_mix", pin);
+        }
+
+        d.add_cell("r36_w18_mix", CellKind::BlackBox { module: intern("RAMB36E1") });
+        for (k, v) in [
+            ("RAM_MODE", "TDP"),
+            ("READ_WIDTH_A", "18"),
+            ("READ_WIDTH_B", "18"),
+            ("WRITE_WIDTH_A", "18"),
+            ("WRITE_WIDTH_B", "18"),
+        ] {
+            d.set_cell_attr("r36_w18_mix", k, v).unwrap();
+        }
+        for (pin, net) in [
+            ("CLKARDCLK", "clk"),
+            ("CLKBWRCLK", "clk"),
+            ("ENARDEN", "1"),
+            ("ENBWREN", "1"),
+            ("WEA[0]", "wea36"),
+            ("WEA[1]", "0"),
+            ("WEA[2]", "0"),
+            ("WEA[3]", "0"),
+            ("WEBWE[0]", "web36"),
+            ("WEBWE[1]", "0"),
+            ("WEBWE[2]", "0"),
+            ("WEBWE[3]", "0"),
+            ("DIADI[0]", "d36"),
+            ("DOADO[0]", "q36"),
+        ] {
+            d.connect(net, "r36_w18_mix", pin);
+        }
+
+        d.add_cell("r36_sdp", CellKind::BlackBox { module: intern("RAMB36E1") });
+        for (k, v) in [
+            ("RAM_MODE", "SDP"),
+            ("READ_WIDTH_A", "72"),
+            ("WRITE_WIDTH_B", "72"),
+        ] {
+            d.set_cell_attr("r36_sdp", k, v).unwrap();
+        }
+        for (pin, net) in [
+            ("CLKARDCLK", "clk"),
+            ("CLKBWRCLK", "clk"),
+            ("ENARDEN", "1"),
+            ("ENBWREN", "sdp_en"),
+            ("WEA[0]", "0"),
+            ("WEA[1]", "0"),
+            ("WEA[2]", "0"),
+            ("WEA[3]", "0"),
+            ("WEBWE[0]", "1"),
+            ("DIBDI[0]", "d36"),
+            ("DOADO[0]", "qsdp"),
+        ] {
+            d.connect(net, "r36_sdp", pin);
+        }
+
+        let mut packed = crate::pack::pack(&d).expect("pack mixed BRAMs");
+        let pins_xdc = [
+            ("clk", "Y9"),
+            ("wea18", "F22"),
+            ("web18", "G22"),
+            ("wea36", "H22"),
+            ("web36", "F21"),
+            ("sdp_en", "H19"),
+            ("d18", "H18"),
+            ("d36", "H17"),
+            ("q18", "T22"),
+            ("q36", "T21"),
+            ("qsdp", "U22"),
+        ];
+        for iob in &mut packed.iobs {
+            let loc = pins_xdc.iter().find(|(n, _)| *n == iob.port).expect("pin").1;
+            iob.loc = Some(loc.into());
+            iob.iostandard = "LVCMOS33".into();
+        }
+        let placed_flow = crate::place::place(&packed, &xdev).expect("place mixed BRAMs");
+        let routed_flow = crate::route::route(&placed_flow, &xdev).expect("route mixed BRAMs");
+        let bs = crate::emit::emit_fasm(&routed_flow, &xdev).expect("emit_fasm mixed BRAMs");
+        let rep = crate::bitgen::fasm_to_bit(&bs.fasm.join("\n"), "xc7z020clg484-1", "bram_mix_guard")
+            .expect("bitgen mixed BRAMs");
+        assert!(rep.rejected.is_empty(), "rejected FASM: {:?}", rep.rejected);
+
+        let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let tmp = std::env::temp_dir().join(format!("helion_bram_mix_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("create temp dir");
+        struct CleanDir(std::path::PathBuf);
+        impl Drop for CleanDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _guard = CleanDir(tmp.clone());
+        let bit_path = tmp.join("bram_mix_guard.bit");
+        std::fs::write(&bit_path, &rep.bit).expect("write .bit");
+
+        let py_check = r#"
+import sys
+from pathlib import Path
+repo = Path(sys.argv[1])
+bit_path = sys.argv[2]
+sys.path.insert(0, str(repo / "tools" / "x7v"))
+from x7v import verify
+from x7v.db import Db
+
+db = Db.for_part("xc7z020clg484-1")
+r = verify.verify(db, "bram_mix_guard", bit_path)
+s = r.summary()
+assert r.ok, s
+assert "0 frames with wrong ECC" in s, s
+assert "0 unexplained bits" in s, s
+"#;
+        let out = std::process::Command::new("python3")
+            .arg("-c")
+            .arg(py_check)
+            .arg(&repo)
+            .arg(&bit_path)
+            .env("PYTHONDONTWRITEBYTECODE", "1")
+            .output()
+            .expect("run python3 x7v check");
+        assert!(
+            out.status.success(),
+            "x7v verify failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 }

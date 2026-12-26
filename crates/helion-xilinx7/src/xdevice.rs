@@ -175,6 +175,8 @@ struct SearchBuf {
     closed: Vec<u32>,
     /// Wire ids whose stamp equals `generation` (current search targets).
     target_stamp: Vec<u32>,
+    /// Wire ids whose stamp equals `generation` (wires/nodes already in the kept route tree).
+    kept_stamp: Vec<u32>,
     /// Node ids whose stamp equals `generation` (nodes of current targets).
     target_node_stamp: Vec<u32>,
 }
@@ -667,6 +669,7 @@ impl<'a> XDevice<'a> {
             sb.parent = vec![u32::MAX; n];
             sb.closed = vec![0; n];
             sb.target_stamp = vec![0; n];
+            sb.kept_stamp = vec![0; n];
             sb.target_node_stamp = vec![0; self.node_off.len().max(n)];
             sb.generation = 0;
         }
@@ -675,6 +678,7 @@ impl<'a> XDevice<'a> {
             sb.stamp.fill(0);
             sb.closed.fill(0);
             sb.target_stamp.fill(0);
+            sb.kept_stamp.fill(0);
             sb.target_node_stamp.fill(0);
             sb.generation = 1;
         }
@@ -695,6 +699,7 @@ impl<'a> XDevice<'a> {
             parent,
             closed,
             target_stamp,
+            kept_stamp,
             target_node_stamp,
             ..
         } = &mut *sb;
@@ -792,15 +797,20 @@ impl<'a> XDevice<'a> {
             if d == u32::MAX {
                 continue;
             }
-            if !clock && flags[id as usize] & 8 == 0 {
-                continue;
-            }
-            if clock && flags[id as usize] & 4 != 0 {
-                continue;
-            }
-            let dist = h(id);
-            if dist < near.0 {
-                near = (dist, id);
+            let nid = self.wire_to_node[id as usize];
+            let one = [id];
+            let members: &[u32] = if nid == u32::MAX { &one } else { self.node_wires(nid) };
+            for &sib in members {
+                if !clock && flags[sib as usize] & 8 == 0 {
+                    continue;
+                }
+                if clock && flags[sib as usize] & 4 != 0 {
+                    continue;
+                }
+                let dist = h(sib);
+                if dist < near.0 {
+                    near = (dist, sib);
+                }
             }
         }
         let bbox = opts.bbox;
@@ -876,39 +886,52 @@ impl<'a> XDevice<'a> {
         heap.push(Reverse((h_start, 0, start)));
         for &(id, d) in tree_wids {
             if d == u32::MAX {
-                // Guarded far tree wire in a focused search: block re-entry
-                // without pushing it onto the A* heap so later loads cannot
-                // double-drive an existing wire's mux.
-                if target_stamp[id as usize] != stampv && stamp[id as usize] != stampv {
-                    stamp[id as usize] = stampv;
-                    best[id as usize] = 0;
+                continue;
+            }
+            let nid = self.wire_to_node[id as usize];
+            let one = [id];
+            let members: &[u32] = if nid == u32::MAX { &one } else { self.node_wires(nid) };
+            for &sib in members {
+                // Guard every sibling wire on the node against PIP re-entry
+                // (`kept_stamp`), while branching only from general interconnect
+                // (or non-CLB clock) and preserving node-hop traversal from `start`
+                // through non-INT site-interface wires.
+                kept_stamp[sib as usize] = stampv;
+                let branch = if clock { flags[sib as usize] & 4 == 0 } else { flags[sib as usize] & 8 != 0 };
+                if branch && (stamp[sib as usize] != stampv || (hold_neg && pen[sib as usize] > 0) || d < best[sib as usize]) {
+                    stamp[sib as usize] = stampv;
+                    best[sib as usize] = d;
                     if hold_neg {
-                        pen[id as usize] = 0;
+                        pen[sib as usize] = 0;
                     }
-                    parent[id as usize] = u32::MAX;
+                    parent[sib as usize] = u32::MAX;
+                    let (ti, wi) = self.wire_to_tile[sib as usize];
+                    let (x, y) = self.tile_xy[ti];
+                    let dist = h_xy(ti, wi, x, y);
+                    heap.push(Reverse((d.saturating_add(dist), d, sib)));
                 }
+            }
+        }
+        for &(id, d) in tree_wids {
+            if d != u32::MAX {
                 continue;
             }
-            // Branch only from general interconnect: wires past a site
-            // pin (IOI/OLOGIC route-throughs, CLB pins) are not fanout
-            // points.
-            if !clock && flags[id as usize] & 8 == 0 {
-                continue;
-            }
-            if clock && flags[id as usize] & 4 != 0 {
-                continue;
-            }
-            if stamp[id as usize] != stampv || (hold_neg && pen[id as usize] > 0) || d < best[id as usize] {
-                stamp[id as usize] = stampv;
-                best[id as usize] = d;
-                if hold_neg {
-                    pen[id as usize] = 0;
+            // Guarded far tree wire in a focused search: block re-entry
+            // across all node siblings without pushing onto the A* heap so
+            // later loads cannot double-drive any sibling wire's mux.
+            let nid = self.wire_to_node[id as usize];
+            let one = [id];
+            let members: &[u32] = if nid == u32::MAX { &one } else { self.node_wires(nid) };
+            for &sib in members {
+                if target_stamp[sib as usize] != stampv && stamp[sib as usize] != stampv {
+                    kept_stamp[sib as usize] = stampv;
+                    stamp[sib as usize] = stampv;
+                    best[sib as usize] = 0;
+                    if hold_neg {
+                        pen[sib as usize] = 0;
+                    }
+                    parent[sib as usize] = u32::MAX;
                 }
-                parent[id as usize] = u32::MAX;
-                let (ti, wi) = self.wire_to_tile[id as usize];
-                let (x, y) = self.tile_xy[ti];
-                let dist = h_xy(ti, wi, x, y);
-                heap.push(Reverse((d.saturating_add(dist), d, id)));
             }
         }
         let mut found = None;
@@ -1008,7 +1031,7 @@ impl<'a> XDevice<'a> {
                         ng = ng.saturating_add(SECOND_LINE_PS);
                     }
                 }
-                if stamp[dst as usize] == stampv && parent[dst as usize] == u32::MAX {
+                if kept_stamp[dst as usize] == stampv || (stamp[dst as usize] == stampv && parent[dst as usize] == u32::MAX) {
                     continue;
                 }
                 if closed[dst as usize] == stampv || early(id, ng, dst) {
@@ -3268,6 +3291,40 @@ mod tests {
             "guarded far tree wire {}.{} was re-entered and double-driven",
             mid_pip.tile,
             mid_pip.dst_wire
+        );
+    }
+
+    /// Reproduces the `BRKH_INT_X40Y49/BRKH_INT_SR1END3` double-drive bug from
+    /// `zedboard_fill` seed 0: a kept tree containing `INT_L_X40Y50/SR1BEG3` (before
+    /// `BRKH_INT`) and `BRKH_INT_X40Y49/BRKH_INT_SR1END3` (`flags & 8 == 0`) plus
+    /// `INT_L_X40Y50/SR1END_N3_3` must guard `BRKH_INT_SR1END3` across `node_wires`
+    /// and branch off the `INT_L_X40Y49/SR1END3` sibling without re-driving `BRKH_INT`.
+    #[test]
+    fn brkh_int_kept_tree_branches_from_int_sibling_without_redriving() {
+        let (dev, maps) = test_z020();
+        let xdev = XDevice::new(dev, maps.clone());
+        let src = xdev.site_pin_wire("SLICE_X65Y50", "CQ").expect("src");
+        let dst = xdev.site_pin_wire("SLICE_X64Y49", "A1").expect("dst");
+        let start = xdev.wire_id_of(&src.0, &src.1).expect("start wid");
+        let target = xdev.wire_id_of(&dst.0, &dst.1).expect("target wid");
+        let tree_wires = [
+            ("INT_L_X40Y50", "LOGIC_OUTS_L2", 0u32),
+            ("INT_L_X40Y50", "SR1BEG3", 100u32),
+            ("BRKH_INT_X40Y49", "BRKH_INT_SR1END3_SLOW", 100u32),
+            ("BRKH_INT_X40Y49", "BRKH_INT_SR1END3", 300u32),
+            ("INT_L_X40Y50", "SR1END_N3_3", 300u32),
+        ];
+        let tree_wids: Vec<(u32, u32)> = tree_wires
+            .iter()
+            .map(|(t, w, d)| (xdev.wire_id_of(t, w).expect("tree wire"), *d))
+            .collect();
+        let (pips, _) = xdev
+            .astar_ids(start, &tree_wids, &[target], &[], crate::route::RouteOpts { bbox: 8, ..Default::default() }, "n", &HashMap::new())
+            .expect("supported")
+            .expect("route from INT sibling");
+        assert!(
+            !pips.iter().any(|p| p.tile == "BRKH_INT_X40Y49" && p.dst_wire == "BRKH_INT_SR1END3"),
+            "must branch from INT_L_X40Y49/SR1END3 without re-driving BRKH_INT_X40Y49/BRKH_INT_SR1END3: {pips:?}"
         );
     }
 }

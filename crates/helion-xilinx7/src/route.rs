@@ -555,6 +555,18 @@ fn lengthen(
         let e = want.entry((net, site, pin)).or_insert(0);
         *e = (*e).max(*ps);
     }
+    let extend_unique_pips = |dst: &mut Vec<RoutedPip>, extra: Vec<RoutedPip>| {
+        let mut seen: HashSet<(String, String, String, bool)> = dst
+            .iter()
+            .map(|p| (p.tile.clone(), p.dst_wire.clone(), p.src_wire.clone(), p.is_pseudo))
+            .collect();
+        for p in extra {
+            let k = (p.tile.clone(), p.dst_wire.clone(), p.src_wire.clone(), p.is_pseudo);
+            if seen.insert(k) {
+                dst.push(p);
+            }
+        }
+    };
     let wires_of = |pips: &[RoutedPip]| -> Vec<(String, String)> { pips.iter().flat_map(|p| [(p.tile.clone(), p.src_wire.clone()), (p.tile.clone(), p.dst_wire.clone())]).filter(|w| !is_power_wire(&w.1)).collect() };
     // Arrival at every wire the driver reaches over a net's pips less `skip`.
     let arrive_of = |pips: &[RoutedPip], keys: &[(u64, u64)], driver: usize, skip: &[usize]| -> HashMap<u64, u32> {
@@ -861,7 +873,7 @@ fn lengthen(
                                 let dw = wires_of(&dpath);
                                 device.set_owner(&dw, Some(&s.name));
                                 new_displaced_wires.extend(dw);
-                                d_kept.extend(dpath);
+                                extend_unique_pips(&mut d_kept, dpath);
                             } else {
                                 all_ok = false;
                                 failed_dni = Some(s.dni);
@@ -965,7 +977,7 @@ fn lengthen(
             i += 1;
             !out.contains(&(i - 1))
         });
-        pips.extend(path);
+        extend_unique_pips(pips, path);
         routed.load_delays.insert((net.to_string(), site.to_string(), pin.to_string()), ps);
         // Recompute fast-corner and downstream slow-corner pip delays for this net.
         update_net_delays(routed, device, &key, net, ni);
