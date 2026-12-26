@@ -5314,4 +5314,149 @@ mod tests {
         // And it must only be attempted once before being avoided instead of failing 4x identically.
         assert_eq!(*dev.en_attempts.borrow(), 2); // 2 d_bbox tries on the single attempt
     }
+
+    #[test]
+    fn multiload_non_clock_iob_fanout_routes_without_duplicate_nodes() {
+        use crate::device::{Device, default_db_root};
+        use crate::pack::{CmtKind, IobDir, IodelayKind, Packed7, PackedBufg, PackedCmt, PackedFf, PackedIob, PackedIodelay};
+        use crate::place::{DeviceQuery, Placed7, PlacedBufg, PlacedCmt, PlacedFf, PlacedIob, PlacedIodelay};
+        use crate::xdevice::{XDevice, build_node_map};
+
+        let mut dev = match Device::load_xc7z020(&default_db_root()) {
+            Ok(d) => d,
+            Err(_) => return,
+        };
+        let maps = build_node_map(&mut dev);
+        let xdev = XDevice::new(&dev, maps);
+        let assert_no_dup_or_multi_root = |routed: &Routed7| {
+            for rn in &routed.nets {
+                let RouteKind::Pips(pips) = &rn.kind else { continue };
+                let mut up: HashMap<u64, (&str, &str)> = HashMap::new();
+                let mut seen: HashSet<u64> = HashSet::new();
+                for p in pips {
+                    let u = xdev.node_key(&p.tile, &p.src_wire).expect("src node");
+                    let v = xdev.node_key(&p.tile, &p.dst_wire).expect("dst node");
+                    if u == v {
+                        continue;
+                    }
+                    assert!(
+                        up.insert(v, (&p.tile, &p.dst_wire)).is_none(),
+                        "net `{}` drove node twice at {}.{}",
+                        rn.net,
+                        p.tile,
+                        p.dst_wire
+                    );
+                    seen.insert(u);
+                    seen.insert(v);
+                }
+                if !seen.is_empty() && !rn.net.starts_with("__spine_") {
+                    let roots = seen.iter().filter(|k| !up.contains_key(k)).count();
+                    assert_eq!(roots, 1, "net `{}` has {roots} roots", rn.net);
+                }
+            }
+        };
+
+        // Resolve real xc7z020 sites on Y9 (LIOB33_X0Y25) + F22 (RIOB33) + CMT/BUFG/IDELAY.
+        let iob_y9 = xdev.iob_site_for_pin("Y9").expect("Y9");
+        let iob_f22 = xdev.iob_site_for_pin("F22").expect("F22");
+        let (f22_idelay_tile, f22_idelay_site) = xdev.io_logic_site(&iob_f22.1, "IDELAY").expect("IDELAYE2 on F22");
+        let slice_y9 = "SLICE_X0Y25".to_string();
+        let slice_tile_y9 = xdev.site_tile(&slice_y9).expect("slice tile Y9").0;
+        let slice_f22 = "SLICE_X113Y50".to_string();
+        let slice_tile_f22 = xdev.site_tile(&slice_f22).expect("slice tile F22").0;
+        let cmt_site = xdev
+            .cmt_sites(CmtKind::MmcmE2Adv)
+            .into_iter()
+            .find(|(t, _)| t.contains("CMT_TOP_L") || t.contains("CMT_L"))
+            .or_else(|| xdev.cmt_sites(CmtKind::MmcmE2Adv).into_iter().next())
+            .expect("MMCM");
+        let bufgs = xdev.bufg_sites();
+
+        // Case 1: IOB -> {BUFGCTRL_0, BUFGCTRL_1}
+        {
+            let mut placed = Placed7::default();
+            placed.packed.iobs.push(PackedIob { name: "pad_in".into(), port: "clk".into(), dir: IobDir::In, net: "pad_net".into(), loc: Some("Y9".into()), iostandard: "LVCMOS33".into(), drive: None, slew: None });
+            placed.iobs.push(PlacedIob { name: "pad_in".into(), port: "clk".into(), dir: IobDir::In, tile: iob_y9.0.clone(), site: iob_y9.1.clone() });
+            for (k, out) in ["c0", "c1"].into_iter().enumerate() {
+                let bname = format!("bufg_{k}");
+                placed.packed.bufgs.push(PackedBufg { name: bname.clone(), in_net: "pad_net".into(), out_net: out.into(), ..Default::default() });
+                placed.bufgs.push(PlacedBufg { name: bname, tile: bufgs[k].0.clone(), site: bufgs[k].1.clone() });
+            }
+            let r = route(&placed, &xdev).expect("IOB -> {BUFG0, BUFG1} routes");
+            assert_no_dup_or_multi_root(&r);
+        }
+
+        // Case 2: IOB -> {MMCME2.CLKIN1, BUFGCTRL_0}
+        {
+            let mut placed = Placed7::default();
+            placed.packed.iobs.push(PackedIob { name: "pad_in".into(), port: "clk".into(), dir: IobDir::In, net: "pad_net".into(), loc: Some("Y9".into()), iostandard: "LVCMOS33".into(), drive: None, slew: None });
+            placed.iobs.push(PlacedIob { name: "pad_in".into(), port: "clk".into(), dir: IobDir::In, tile: iob_y9.0.clone(), site: iob_y9.1.clone() });
+            placed.packed.cmts.push(PackedCmt { name: "u_mmcm".into(), kind: CmtKind::MmcmE2Adv, clkin1_net: Some("pad_net".into()), ..Default::default() });
+            placed.cmts.push(PlacedCmt { name: "u_mmcm".into(), kind: CmtKind::MmcmE2Adv, tile: cmt_site.0.clone(), site: cmt_site.1.clone() });
+            placed.packed.bufgs.push(PackedBufg { name: "bufg0".into(), in_net: "pad_net".into(), out_net: "c0".into(), ..Default::default() });
+            placed.bufgs.push(PlacedBufg { name: "bufg0".into(), tile: bufgs[0].0.clone(), site: bufgs[0].1.clone() });
+            let r = route(&placed, &xdev).expect("IOB -> {MMCM.CLKIN1, BUFG} routes");
+            assert_no_dup_or_multi_root(&r);
+        }
+
+        // Case 3: IOB -> {BUFGCTRL_0, fabric FF}
+        {
+            let mut placed = Placed7::default();
+            placed.packed.iobs.push(PackedIob { name: "pad_in".into(), port: "clk".into(), dir: IobDir::In, net: "pad_net".into(), loc: Some("Y9".into()), iostandard: "LVCMOS33".into(), drive: None, slew: None });
+            placed.iobs.push(PlacedIob { name: "pad_in".into(), port: "clk".into(), dir: IobDir::In, tile: iob_y9.0.clone(), site: iob_y9.1.clone() });
+            placed.packed.bufgs.push(PackedBufg { name: "bufg0".into(), in_net: "pad_net".into(), out_net: "c0".into(), ..Default::default() });
+            placed.bufgs.push(PlacedBufg { name: "bufg0".into(), tile: bufgs[0].0.clone(), site: bufgs[0].1.clone() });
+            placed.packed.ffs.push(PackedFf { name: "ff_fab".into(), d_net: "pad_net".into(), q_net: "q".into(), clk_net: "c0".into(), ce_net: None, sr_net: None, init: false, srval: false, sr_async: false });
+            placed.ffs.push(PlacedFf { name: "ff_fab".into(), tile: slice_tile_y9.clone(), site: slice_y9.clone(), bel: "AFF".into() });
+            let r = route(&placed, &xdev).expect("IOB -> {BUFG, fabric FF} routes");
+            assert_no_dup_or_multi_root(&r);
+        }
+
+        // Case 4: IOB -> {IDELAYE2, fabric FF}
+        {
+            let mut placed = Placed7::default();
+            placed.packed.iobs.push(PackedIob { name: "pad_f22".into(), port: "din".into(), dir: IobDir::In, net: "din_net".into(), loc: Some("F22".into()), iostandard: "LVCMOS33".into(), drive: None, slew: None });
+            placed.iobs.push(PlacedIob { name: "pad_f22".into(), port: "din".into(), dir: IobDir::In, tile: iob_f22.0.clone(), site: iob_f22.1.clone() });
+            placed.packed.iodelays.push(PackedIodelay {
+                name: "u_idelay".into(),
+                kind: IodelayKind::IdelayE2,
+                delay_type: "FIXED".into(),
+                delay_value: 0,
+                delay_src: "IDATAIN".into(),
+                refclk_frequency: 200.0,
+                high_performance_mode: false,
+                cinvctrl_sel: false,
+                pipe_sel: false,
+                iodelay_group: String::new(),
+                c_net: None,
+                rst_net: None,
+                ce_net: None,
+                inc_net: None,
+                ld_net: None,
+                data_in_net: Some("din_net".into()),
+                data_out_net: Some("dly_out".into()),
+                cntvaluein_nets: Default::default(),
+                cntvalueout_nets: Default::default(),
+                rdy_net: None,
+                bank: None,
+                loc: Some("F22".into()),
+            });
+            placed.iodelays.push(PlacedIodelay {
+                name: "u_idelay".into(),
+                tile: f22_idelay_tile.clone(),
+                site: f22_idelay_site.clone(),
+                kind: IodelayKind::IdelayE2,
+                bank: String::new(),
+                iodelay_group: String::new(),
+            });
+            placed.packed.ffs.push(PackedFf { name: "ff_d".into(), d_net: "din_net".into(), q_net: "q".into(), clk_net: "unused_clk".into(), ce_net: None, sr_net: None, init: false, srval: false, sr_async: false });
+            placed.ffs.push(PlacedFf { name: "ff_d".into(), tile: slice_tile_f22.clone(), site: slice_f22.clone(), bel: "AFF".into() });
+            placed.packed.iobs.push(PackedIob { name: "pad_clk".into(), port: "clk".into(), dir: IobDir::In, net: "clk_in".into(), loc: Some("Y9".into()), iostandard: "LVCMOS33".into(), drive: None, slew: None });
+            placed.iobs.push(PlacedIob { name: "pad_clk".into(), port: "clk".into(), dir: IobDir::In, tile: iob_y9.0.clone(), site: iob_y9.1.clone() });
+            placed.packed.bufgs.push(PackedBufg { name: "bufg0".into(), in_net: "clk_in".into(), out_net: "unused_clk".into(), ..Default::default() });
+            placed.bufgs.push(PlacedBufg { name: "bufg0".into(), tile: bufgs[0].0.clone(), site: bufgs[0].1.clone() });
+            let r = route(&placed, &xdev).expect("IOB -> {IDELAYE2, fabric FF} routes");
+            assert_no_dup_or_multi_root(&r);
+        }
+    }
 }

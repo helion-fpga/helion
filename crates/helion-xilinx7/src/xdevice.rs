@@ -801,10 +801,7 @@ impl<'a> XDevice<'a> {
             let one = [id];
             let members: &[u32] = if nid == u32::MAX { &one } else { self.node_wires(nid) };
             for &sib in members {
-                if !clock && flags[sib as usize] & 8 == 0 {
-                    continue;
-                }
-                if clock && flags[sib as usize] & 4 != 0 {
+                if flags[sib as usize] & (4 | 64 | 128) != 0 || !allowed(sib) {
                     continue;
                 }
                 let dist = h(sib);
@@ -893,11 +890,11 @@ impl<'a> XDevice<'a> {
             let members: &[u32] = if nid == u32::MAX { &one } else { self.node_wires(nid) };
             for &sib in members {
                 // Guard every sibling wire on the node against PIP re-entry
-                // (`kept_stamp`), while branching only from general interconnect
-                // (or non-CLB clock) and preserving node-hop traversal from `start`
-                // through non-INT site-interface wires.
+                // (`kept_stamp`), while branching from any kept non-CLB,
+                // non-BUFGCTRL-sink, non-dead-end allowed wire (so multi-load
+                // IOB/IOI/CMT fanouts can branch cleanly without double-driving).
                 kept_stamp[sib as usize] = stampv;
-                let branch = if clock { flags[sib as usize] & 4 == 0 } else { flags[sib as usize] & 8 != 0 };
+                let branch = flags[sib as usize] & (4 | 64 | 128) == 0 && allowed(sib);
                 if branch && (stamp[sib as usize] != stampv || (hold_neg && pen[sib as usize] > 0) || d < best[sib as usize]) {
                     stamp[sib as usize] = stampv;
                     best[sib as usize] = d;
