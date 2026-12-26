@@ -10,10 +10,12 @@ from __future__ import annotations
 import csv
 import json
 import os
+import re
 
 BOARDS_JSON = os.environ.get(
     "X7V_BOARDS", os.path.join(os.path.dirname(__file__), "..", "..", "..", "boards", "boards.json"))
 DEFAULT_BOARD = "zedboard"
+DEFAULT_BOARD_PART = "xc7z020clg484-1"
 
 
 def boards() -> dict:
@@ -33,6 +35,24 @@ def board(name: str | None) -> dict:
     return b
 
 
+def part_board(db) -> dict:
+    """A board-shaped pin pool for a part that has no board: the clock on a
+    MRCC pin (the first, so the same one every time), every user I/O pin of
+    the part spare. For parts without a board in boards.json (the other
+    Spartan-7 parts); only for build/verify runs, never for a real board."""
+    clk = None
+    with open(os.path.join(db.root, db.package, "package_pins.csv")) as f:
+        rows = list(csv.DictReader(f))
+    for r in rows:
+        if r["site"].startswith("IOB") and "MRCC" in r["pin_function"] \
+                and re.search(r"L\d+P_", r["pin_function"]):
+            clk = r["pin"]
+            break
+    banks = sorted({r["bank"] for r in rows if r["site"].startswith("IOB")}, key=int)
+    return {"name": f"part:{db.package}", "part": db.package, "clock": clk, "switches": [], "buttons": [],
+            "leds": [], "in_pmods": {}, "out_pmods": {}, "spare_banks": banks}
+
+
 def _spare_pins(db, b: dict) -> list[str]:
     out = []
     with open(os.path.join(db.root, db.package, "package_pins.csv")) as f:
@@ -44,10 +64,12 @@ def _spare_pins(db, b: dict) -> list[str]:
 
 def assign(ports, db=None, board_name: str | None = None) -> tuple[dict[str, str], str | None]:
     """ports: cosim.Port list. Returns ({bit name: package pin}, clock port)."""
-    import re
     from .db import Db
-    b = board(board_name)
-    db = db or Db.for_part(b["part"])
+    if board_name is None and db is not None and db.package != DEFAULT_BOARD_PART:
+        b = part_board(db)  # a part with no board
+    else:
+        b = board(board_name)
+        db = db or Db.for_part(b["part"])
     used: set[str] = set()
     pins: dict[str, str] = {}
     clock = None
