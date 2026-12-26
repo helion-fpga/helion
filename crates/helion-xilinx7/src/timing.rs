@@ -1274,7 +1274,7 @@ fn analyze_impl(
             continue;
         }
         let period = period_of(dom).ok_or_else(|| format!("timing: no period known for clock `{dom}`"))?;
-        let a = analyze_domain(routed, dom, period, period_of, &flop_gens, untimed)?;
+        let a = analyze_domain(routed, dom, period, period_of, is_async, &flop_gens, untimed)?;
         endpoint_slacks.extend(a.endpoint_slacks.iter().cloned());
         hold.merge(a.hold.clone());
         endpoints += a.endpoints;
@@ -1509,6 +1509,7 @@ fn analyze_domain(
     domain: &str,
     period_ps: u32,
     period_of: &dyn Fn(&str) -> Option<u32>,
+    is_async: &dyn Fn(&str, &str) -> bool,
     flop_gens: &HashMap<String, FlopClockGen>,
     untimed: &HashSet<String>,
 ) -> Result<Analysis, String> {
@@ -1754,7 +1755,7 @@ fn analyze_domain(
             dsp_comb.insert(n, arc);
         }
     }
-    let (mut ends, hold) = endpoints_of(routed, domain, period_ps, period_of, flop_gens, &bram_in, &bram_out, &dsp_in, &dsp_out, &lr, &dsp_comb, &site_of, &lut_by_out, &ff_by_q, &carry_by_net, &lut_letter, &route, &route_min, &drv_site, &xy_of, untimed)?;
+    let (mut ends, hold) = endpoints_of(routed, domain, period_ps, period_of, is_async, flop_gens, &bram_in, &bram_out, &dsp_in, &dsp_out, &lr, &dsp_comb, &site_of, &lut_by_out, &ff_by_q, &carry_by_net, &lut_letter, &route, &route_min, &drv_site, &xy_of, untimed)?;
     // Clock path delay from this domain's clock pin to its flops, charged
     // once per path launch. The vendor models it as clock latency on both
     // sides and then assumes the two are equal, so a routed design's slack
@@ -1823,6 +1824,7 @@ fn hold_of<'a>(
     routed: &'a Routed7,
     packed: &'a Packed7,
     domain: &str,
+    is_async: &dyn Fn(&str, &str) -> bool,
     flop_gens: &HashMap<String, FlopClockGen>,
     bram_in: &[(&'a str, &'a str, String)],
     dsp_in: &[(&'a str, &'a str, String, u32, &'a str)],
@@ -1881,7 +1883,7 @@ fn hold_of<'a>(
         // clock's branch pays the small clock spread, the other the large.
         let worst = min_arrival(net, &mut hmemo, &ctx)
             .into_iter()
-            .filter(|c| !untimed.contains(&c.clk))
+            .filter(|c| !untimed.contains(&c.clk) && (c.clk == domain || !is_async(&c.clk, domain)))
             .map(|c| {
                 // Capture clock arrival from routed clock tree (`clock_arrival_ps`).
                 // For a crossing between a flop-made clock and its source clock (G198),
@@ -2171,6 +2173,7 @@ fn endpoints_of<'a>(
     domain: &str,
     period_ps: u32,
     period_of: &dyn Fn(&str) -> Option<u32>,
+    is_async: &dyn Fn(&str, &str) -> bool,
     flop_gens: &HashMap<String, FlopClockGen>,
     bram_in: &[(&'a str, &'a str, String)],
     bram_out: &HashMap<&'a str, (&'a str, &'a str, &'a str)>,
@@ -2268,7 +2271,7 @@ fn endpoints_of<'a>(
         let w = route(net, site, &pin, internal);
         ends.push((endpoint_name.clone(), site.to_string(), EndpointProduct { t: t + w, w, path: p, ep_site: site.to_string(), ep_xy: xy_of.get(site).copied() }, setup));
     }
-    let hold = hold_of(routed, packed, domain, flop_gens, bram_in, dsp_in, &site_of, route_min, &lut_by_out, &ff_by_q, &carry_by_net, &lut_letter, bram_out, dsp_out, lr, dsp_comb, untimed);
+    let hold = hold_of(routed, packed, domain, is_async, flop_gens, bram_in, dsp_in, &site_of, route_min, &lut_by_out, &ff_by_q, &carry_by_net, &lut_letter, bram_out, dsp_out, lr, dsp_comb, untimed);
     Ok((ends, hold))
 }
 
@@ -4258,6 +4261,44 @@ mod tests {
         assert_eq!(a.clocks.iter().find(|x| x.0 == "clk_bufg").unwrap().1, exp_wns_src);
         // Hold into div_bufg (src_q -> f_src_to_div) sees late capture (FF_CKQ_FAST_MAX + bufg_fmax + BUFG_FAST_MAX) -> fails hold on short hop!
         assert!(a.hold.whs_ps < 0, "short src -> div crossing must fail hold because capture div_clk sits FF_CKQ + BUFG later: {:?}", a.hold);
+    }
+
+    #[test]
+    fn hold_skips_async_crossings() {
+        let ff = |name: &str, d: &str, q: &str, clk: &str| crate::pack::PackedFf {
+            name: name.into(), d_net: d.into(), q_net: q.into(), clk_net: clk.into(),
+            ce_net: None, sr_net: None, init: false, srval: false, sr_async: false,
+        };
+        let pff = |name: &str, site: &str| crate::place::PlacedFf { name: name.into(), tile: "CLBLL_L_X2Y0".into(), site: site.into(), bel: "AFF".into() };
+        let mut r = Routed7::default();
+        let p = &mut r.placed;
+        p.packed.cmts.push(crate::pack::PackedCmt {
+            name: "u_mmcm".into(),
+            kind: crate::pack::CmtKind::MmcmE2Adv,
+            clkout_nets: [Some("clk_a".into()), Some("clk_b".into()), None, None, None, None, None],
+            ..Default::default()
+        });
+        p.packed.ffs = vec![
+            ff("f_a", "pad_a", "qa", "clk_a"),
+            ff("f_sync", "qa", "qb", "clk_b"),
+            ff("f_intra", "qb", "qc", "clk_b"),
+        ];
+        p.ffs = vec![pff("f_a", "SLICE_X0Y0"), pff("f_sync", "SLICE_X2Y0"), pff("f_intra", "SLICE_X3Y0")];
+        r.clock_lines.insert("SLICE_X2Y0".into(), "HROW.R0".into());
+        r.clock_lines.insert("SLICE_X3Y0".into(), "HROW.R0".into());
+        r.load_delays.insert(("qa".into(), "SLICE_X2Y0".into(), "AX".into()), 100);
+        r.load_fast_delays.insert(("qa".into(), "SLICE_X2Y0".into(), "AX".into()), 30);
+        r.load_delays.insert(("qb".into(), "SLICE_X3Y0".into(), "AX".into()), 600);
+        r.load_fast_delays.insert(("qb".into(), "SLICE_X3Y0".into(), "AX".into()), 220);
+
+        let a_sync = analyze_clocks_async(&r, &|_| Some(10_000), &|_, _| true).unwrap();
+        // With clk_a <-> clk_b declared asynchronous, only the intra-clock path qb -> qc is hold-checked.
+        assert_eq!(a_sync.hold.endpoints, 1, "{:?}", a_sync.hold);
+        assert!(a_sync.hold.whs_ps > 0, "async CDC crossing must not fail hold: {:?}", a_sync.hold);
+
+        let a_checked = analyze_clocks_async(&r, &|_| Some(10_000), &|_, _| false).unwrap();
+        assert_eq!(a_checked.hold.endpoints, 2, "{:?}", a_checked.hold);
+        assert!(a_checked.hold.whs_ps < 0, "non-async short MMCM crossing fails hold: {:?}", a_checked.hold);
     }
 
     /// G100: a flop whose D comes from its own slice's LUT pays no setup; the

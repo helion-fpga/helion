@@ -268,6 +268,32 @@ fn we_lanes18(pin: &str, bit: Option<u32>, b: &PackedBram) -> Vec<String> {
     }
 }
 
+/// Site pins tied for a constant BRAM input: `0`-ties on `WEA` / `WEBWE` also
+/// cover unused physical lanes (`WEBWE4..7`, e.g. `FAN_ALT1`/`BYP_ALT6` in BRAM
+/// row 2) so the router reserves them when Vivado ties `.WEBWE(4'b0)` to `GNDNet`.
+fn tie_site_pins(site: &str, pin: &str, b: &PackedBram, value: bool) -> Result<Vec<String>, String> {
+    let mut out = block_site_pins(site, pin, b)?;
+    if !value {
+        let (base, bit) = split_bus(pin);
+        if matches!(base, "WEA" | "WEBWE") {
+            let extra = match b.kind {
+                BramKind::Ramb18e1 => site_pins(site, pin)?,
+                BramKind::Ramb36e1 => match (base, bit) {
+                    ("WEA", Some(k)) if k < 4 => vec![format!("WEAL{k}"), format!("WEAU{k}")],
+                    ("WEBWE", Some(k)) if k < 8 => vec![format!("WEBWEL{k}"), format!("WEBWEU{k}")],
+                    _ => Vec::new(),
+                },
+            };
+            for sp in extra {
+                if !out.contains(&sp) {
+                    out.push(sp);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// Site pins of placed block RAM `b` on `site` that primitive pin `pin` uses.
 pub fn block_site_pins(site: &str, pin: &str, b: &PackedBram) -> Result<Vec<String>, String> {
     match b.kind {
@@ -589,7 +615,7 @@ pub fn tie_lines(placed: &Placed7, nets: &[crate::route::RoutedNet7], device: &D
             if pin.starts_with("CLK") || pin.starts_with("REGCLK") {
                 continue;
             }
-            for sp in block_site_pins(&pb.site, pin, b)? {
+            for sp in tie_site_pins(&pb.site, pin, b, *value)? {
                 // Routed as a tie-off net (`tie0_endpoints` for 0,
                 // `tie1_endpoints` for 1): the net carries the value, so
                 // there is no implicit default left to hold.
@@ -668,7 +694,7 @@ fn tie_endpoints(placed: &Placed7, device: &Device, rq: &dyn RouteQuery, value: 
             if *v != value || pin.starts_with("CLK") || pin.starts_with("REGCLK") {
                 continue;
             }
-            for sp in block_site_pins(&pb.site, pin, b).unwrap_or_default() {
+            for sp in tie_site_pins(&pb.site, pin, b, value).unwrap_or_default() {
                 pins.push((pb.site.clone(), sp));
             }
         }
@@ -946,5 +972,53 @@ mod tests {
         assert!(site_pins("RAMB36_X0Y2", "WEA0").is_err());
         assert_eq!(half("RAMB18_X3Y10").unwrap(), "RAMB18_Y0");
         assert_eq!(half("RAMB18_X3Y11").unwrap(), "RAMB18_Y1");
+    }
+
+    #[test]
+    fn ramb18_zero_tie_covers_unused_webwe_lanes_to_prevent_gnd_conflict() {
+        let mut dev = match Device::load_xc7z020(&crate::device::default_db_root()) {
+            Ok(d) => d,
+            Err(_) => return,
+        };
+        let maps = crate::xdevice::build_node_map(&mut dev);
+        let xdev = crate::xdevice::XDevice::new(&dev, maps);
+        let all = dev.bram18_sites();
+        let y0 = all.iter().find(|(_, s)| half(s).ok() == Some("RAMB18_Y0")).cloned().unwrap();
+        let y1 = all.iter().find(|(_, s)| half(s).ok() == Some("RAMB18_Y1")).cloned().unwrap();
+        let mut placed = Placed7::default();
+        for (idx, (tile, site)) in [y0.clone(), y1.clone()].into_iter().enumerate() {
+            let name = format!("mem{idx}");
+            placed.brams.push(PlacedBram {
+                name: name.clone(),
+                tile,
+                site,
+                read_width_a: 18,
+                read_width_b: 18,
+                write_width_a: 18,
+                write_width_b: 18,
+            });
+            placed.packed.brams.push(crate::pack::PackedBram {
+                name,
+                read_width_a: 18,
+                read_width_b: 18,
+                write_width_a: 18,
+                write_width_b: 18,
+                ties: vec![("WEBWE2".into(), false), ("WEBWE3".into(), false)],
+                ..Default::default()
+            });
+        }
+        let eps = tie0_endpoints(&placed, &dev, &xdev);
+        for (site, expected_pins) in [(&y0.1, ["WEBWE6", "WEBWE7"]), (&y1.1, ["WEBWE4", "WEBWE5"])] {
+            for pin in expected_pins {
+                assert!(
+                    eps.iter().any(|(_, s, p, drv)| !drv && s == site && p == pin),
+                    "expected tie0 endpoint for {site}.{pin}: {eps:?}"
+                );
+            }
+        }
+        // Without tie_eps, tie_lines still emits GFAN ties for FAN_ALT1 (WEBWE4 on Y1) and BYP_ALT6 (WEBWE7 on Y0).
+        let lines = tie_lines(&placed, &[], &dev, &xdev).expect("tie_lines");
+        assert!(lines.iter().any(|l| l.contains(".FAN_ALT1.GFAN1")), "missing FAN_ALT1 tie: {lines:?}");
+        assert!(lines.iter().any(|l| l.contains(".BYP_ALT6.GFAN1")), "missing BYP_ALT6 tie: {lines:?}");
     }
 }

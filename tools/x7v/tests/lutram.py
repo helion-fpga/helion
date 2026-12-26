@@ -48,7 +48,11 @@ def main() -> int:
     print(f"lutram: {len(bits)} Vivado builds decode with 0 unexplained bits and 0 ECC mismatches ({plain_bad} without the LUT RAM rule)")
 
     name = "lutram_prims"
-    rtl = [f"{REPO}/tools/svcheck/tests_hard/{name}.sv"] + sorted(glob.glob(f"{ref}/unisim/RAM*.v"))
+    lutram_unisims = ("RAM32M", "RAM64M", "RAM32X1D", "RAM64X1D", "RAM128X1D", "RAM256X1S", "RAM32X1S", "RAM64X1S", "RAM128X1S")
+    unisim_files = [f"{ref}/unisim/{p}.v" for p in lutram_unisims if os.path.isfile(f"{ref}/unisim/{p}.v")]
+    if not unisim_files:
+        unisim_files = sorted(glob.glob(f"{ref}/unisim/RAM*.v"))
+    rtl = [f"{REPO}/tools/svcheck/tests_hard/{name}.sv"] + unisim_files
     good = f"{ref}/{name}/{name}.bit"
     with tempfile.TemporaryDirectory() as wd:
         r = verify.verify(db, name, good, rtl, name, f"{ref}/rtl/{name}.xdc", None, f"{wd}/good", 3000)
