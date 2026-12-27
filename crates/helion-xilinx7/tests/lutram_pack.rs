@@ -448,3 +448,74 @@ fn g61_ram32x1d_alias_reg_read_ff_uses_ffmux_o6() {
     assert_eq!(batch2.get("u_qb").copied(), Some(FfDSource::LutO6));
     route(&pl2, &xdev).expect("route alias pair without AX bypass pin conflict");
 }
+
+/// Vivado expands `RAM32M` across all four LUTs (`A6LUT..D6LUT`) even when
+/// `DOC*` is left unconnected; logic LUTs must never co-pack onto its SLICEM.
+#[test]
+fn ram32m_with_unused_doc_blocks_all_four_lut_slots() {
+    use helion_xilinx7::device::{default_db_root, Device};
+    use helion_xilinx7::place::place;
+    use helion_xilinx7::route::route;
+    use helion_xilinx7::xdevice::{build_node_map, XDevice};
+
+    let mut d = Design::new("ram32m_unused_doc");
+    for p in ["clk", "we", "l_in"] {
+        d.add_port(p, PortDir::In);
+    }
+    for i in 0..5 {
+        d.add_port(&format!("a{i}"), PortDir::In);
+    }
+    for l in ['A', 'B', 'C', 'D'] {
+        for j in 0..2 {
+            d.add_port(&format!("d{l}{j}"), PortDir::In);
+            if l != 'C' {
+                d.add_port(&format!("q{l}{j}"), PortDir::Out);
+            }
+        }
+    }
+    for k in 0..4 {
+        d.add_port(&format!("lo{k}"), PortDir::Out);
+    }
+
+    d.add_cell("u_ram32m", CellKind::BlackBox { module: intern("RAM32M") });
+    d.connect("clk", "u_ram32m", "WCLK");
+    d.connect("we", "u_ram32m", "WE");
+    for l in ['A', 'B', 'C', 'D'] {
+        for i in 0..5 {
+            d.connect(&format!("a{i}"), "u_ram32m", &format!("ADDR{l}{i}"));
+        }
+        for j in 0..2 {
+            d.connect(&format!("d{l}{j}"), "u_ram32m", &format!("DI{l}{j}"));
+            if l != 'C' {
+                d.connect(&format!("q{l}{j}"), "u_ram32m", &format!("DO{l}{j}"));
+            }
+        }
+    }
+
+    for k in 0..4 {
+        let cname = format!("u_logic{k}");
+        d.add_cell(&cname, CellKind::Lut6 { init: 0x5555_5555_5555_5555 });
+        d.connect("l_in", &cname, "I0");
+        d.connect(&format!("lo{k}"), &cname, "O");
+    }
+
+    let mut p = pack::pack(&d).expect("pack ram32m + logic");
+    assert_eq!(p.lutrams.len(), 1);
+    assert!(p.lutrams[0].init[2].is_none(), "DOC unused leaves init[2] None");
+    let db_root = default_db_root();
+    let mut dev = Device::load_xc7z020(&db_root).expect("load xc7z020");
+    let maps = build_node_map(&mut dev);
+    let mut xdev = XDevice::new(&dev, maps);
+    assign_test_iobs(&mut p, &mut xdev);
+    let pl = place(&p, &xdev).expect("place ram32m + logic");
+    let lr = &pl.lutrams[0];
+    assert_eq!(lutram::site_used_letters(&p, lr), [true; 4]);
+    for lut in &pl.luts {
+        assert_ne!(
+            lut.site, lr.site,
+            "logic LUT {} ({}) must not co-locate onto RAM32M site {}",
+            lut.name, lut.bel, lr.site
+        );
+    }
+    route(&pl, &xdev).expect("route ram32m + logic");
+}

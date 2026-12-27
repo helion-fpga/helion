@@ -149,8 +149,16 @@ fn ramb18_and_dsp_inputs_tied_to_0_are_routed_tieoffs() {
     let placed = backend.place(&backend.pack(&d).unwrap()).unwrap();
     let ram_site = &placed.brams[0].site;
     let loads: Vec<&(String, String, String, bool)> = placed.tie_eps.iter().filter(|e| !e.3).collect();
-    // WEBWE0/1 cover four site lanes; DIADI0 and the reset one pin each.
-    assert_eq!(loads.iter().filter(|e| e.1 == *ram_site).count(), 6, "{:?}", placed.tie_eps);
+    // All 8 physical WEBWE0..WEBWE7 lanes are tied to 0, plus DIADI0 and the reset.
+    assert_eq!(loads.iter().filter(|e| e.1 == *ram_site).count(), 10, "{:?}", placed.tie_eps);
+    for l in 0..8 {
+        let pin = format!("WEBWE{l}");
+        assert!(
+            loads.iter().any(|e| e.1 == *ram_site && e.2 == pin),
+            "missing {pin} tie0 load on {ram_site}: {:?}",
+            placed.tie_eps
+        );
+    }
     // The DSP's unconnected C, D-less pins and resets held at 0 are tied too.
     assert!(loads.iter().any(|e| e.1 == placed.dsps[0].site && e.2 == "C0"));
     // Pins held at 1 ride `tie1_<INT>` nets from HARD1 the same way (G43).

@@ -523,10 +523,15 @@ pub fn place(
 }
 
 /// Letters (`A..D`) occupied by LUT RAMs on a placed SLICEM entry.
+/// Vivado always expands `RAM32M` and `RAM64M` across all four LUTs
+/// (`RAMA_D1..RAMD_D1` in `A6LUT..D6LUT`) even when some `DO*` ports are unused.
 pub fn site_used_letters(packed: &crate::pack::Packed7, placed: &PlacedLutRam) -> [bool; 4] {
     let mut used = [false; 4];
     for r in &packed.lutrams {
         if r.name == placed.name || placed.aliases.iter().any(|a| a == &r.name) {
+            if r.module == "RAM32M" || r.module == "RAM64M" {
+                return [true; 4];
+            }
             for (k, init) in r.init.iter().enumerate() {
                 if init.is_some() {
                     used[k] = true;
