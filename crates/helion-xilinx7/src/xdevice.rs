@@ -801,7 +801,7 @@ impl<'a> XDevice<'a> {
             let one = [id];
             let members: &[u32] = if nid == u32::MAX { &one } else { self.node_wires(nid) };
             for &sib in members {
-                if flags[sib as usize] & (4 | 64 | 128) != 0 || !allowed(sib) {
+                if flags[sib as usize] & (4 | 64) != 0 || !allowed(sib) {
                     continue;
                 }
                 let dist = h(sib);
@@ -891,10 +891,10 @@ impl<'a> XDevice<'a> {
             for &sib in members {
                 // Guard every sibling wire on the node against PIP re-entry
                 // (`kept_stamp`), while branching from any kept non-CLB,
-                // non-BUFGCTRL-sink, non-dead-end allowed wire (so multi-load
-                // IOB/IOI/CMT fanouts can branch cleanly without double-driving).
+                // non-BUFGCTRL-sink allowed wire (including `flags & 128` leaf
+                // IOI/HCLK_IOI3 clock wires such as `BUFIO -> ILOGIC.CLK/CLKB`).
                 kept_stamp[sib as usize] = stampv;
-                let branch = flags[sib as usize] & (4 | 64 | 128) == 0 && allowed(sib);
+                let branch = flags[sib as usize] & (4 | 64) == 0 && allowed(sib);
                 if branch && (stamp[sib as usize] != stampv || (hold_neg && pen[sib as usize] > 0) || d < best[sib as usize]) {
                     stamp[sib as usize] = stampv;
                     best[sib as usize] = d;
@@ -3322,6 +3322,38 @@ mod tests {
         assert!(
             !pips.iter().any(|p| p.tile == "BRKH_INT_X40Y49" && p.dst_wire == "BRKH_INT_SR1END3"),
             "must branch from INT_L_X40Y49/SR1END3 without re-driving BRKH_INT_X40Y49/BRKH_INT_SR1END3: {pips:?}"
+        );
+    }
+
+    #[test]
+    fn bufio_fanout_to_ilogic_clk_and_clkb_branches_through_dead_end_ioi_wires() {
+        let (dev, maps) = test_z020();
+        let xdev = XDevice::new(dev, maps.clone());
+        let src = xdev.site_pin_wire("BUFIO_X1Y4", "O").expect("BUFIO O");
+        let clk_sinks = xdev.wire_for_site_pin("ILOGIC_X1Y68", "CLK");
+        let clkb_sinks = xdev.wire_for_site_pin("ILOGIC_X1Y68", "CLKB");
+        let start = xdev.wire_id_of(&src.0, &src.1).expect("start wid");
+        let t_clk: Vec<u32> = clk_sinks.iter().filter_map(|(t, w)| xdev.wire_id_of(t, w)).collect();
+        let t_clkb: Vec<u32> = clkb_sinks.iter().filter_map(|(t, w)| xdev.wire_id_of(t, w)).collect();
+        let opts = crate::route::RouteOpts { clock: true, ..Default::default() };
+        let (p1, arr1) = xdev
+            .astar_ids(start, &[(start, 0)], &t_clk, &[], opts, "u_bufio", &HashMap::new())
+            .expect("supported")
+            .expect("Load 1 BUFIO -> ILOGIC.CLK");
+        let mut tree_wids = vec![(start, 0u32)];
+        for (p, (sa, da)) in p1.iter().zip(&arr1) {
+            tree_wids.push((xdev.wire_id_of(&p.tile, &p.src_wire).unwrap(), *sa));
+            tree_wids.push((xdev.wire_id_of(&p.tile, &p.dst_wire).unwrap(), *da));
+        }
+        let (p2, _) = xdev
+            .astar_ids(start, &tree_wids, &t_clkb, &[], opts, "u_bufio", &HashMap::new())
+            .expect("supported")
+            .expect("Load 2 BUFIO -> ILOGIC.CLKB must branch from kept flags&128 HCLK_IOI3/IOI wires");
+        assert!(!p2.is_empty());
+        let p1_dsts: HashSet<(String, String)> = p1.iter().map(|p| (p.tile.clone(), p.dst_wire.clone())).collect();
+        assert!(
+            !p2.iter().any(|p| p1_dsts.contains(&(p.tile.clone(), p.dst_wire.clone()))),
+            "Load 2 re-drove Load 1 wire: {p2:?}"
         );
     }
 }
