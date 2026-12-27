@@ -761,6 +761,8 @@ fn ug953_multiload_bufio_bufr_slots_iddr_iserdes_bitstream_roundtrip() {
         d.connect(clkdiv, name, "CLKDIV");
         d.connect(din, name, "D");
         d.connect("0", name, "DDLY");
+        d.connect("const0", name, "SHIFTIN1");
+        d.connect("const0", name, "SHIFTIN2");
         d.connect(q0, name, "Q1");
         d.connect(q1, name, "Q2");
     }
@@ -777,6 +779,8 @@ fn ug953_multiload_bufio_bufr_slots_iddr_iserdes_bitstream_roundtrip() {
         d.connect(clkdiv, name, "CLKDIV");
         d.connect(d1, name, "D1");
         d.connect(d2, name, "D2");
+        d.connect("const0", name, "SHIFTIN1");
+        d.connect("const0", name, "SHIFTIN2");
         d.connect(oq, name, "OQ");
     }
 

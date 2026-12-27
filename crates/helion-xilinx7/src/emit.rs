@@ -86,17 +86,18 @@ fn obuf_drive_prefix(iostandard: &str, drive: &str) -> Result<&'static str, Stri
         ("LVCMOS15", "I8" | "I12") => "LVCMOS15",
         ("LVCMOS15", "I4") => "LVCMOS15_LVCMOS18_LVCMOS25",
         ("LVCMOS15", "I16") => "LVCMOS15_SSTL15",
-        ("LVCMOS18", "I12" | "I16" | "I24") => "LVCMOS18",
+        ("LVCMOS18", "I8" | "I12" | "I16" | "I24") => "LVCMOS18",
         ("LVCMOS18", "I4") => "LVCMOS15_LVCMOS18_LVCMOS25",
         ("LVCMOS25", "I12" | "I16") => "LVCMOS25",
         ("LVCMOS25", "I4") => "LVCMOS15_LVCMOS18_LVCMOS25",
         ("LVCMOS25", "I8") => "LVCMOS12_LVCMOS25",
         ("LVCMOS33", "I16") => "LVCMOS33",
-        ("LVCMOS33", "I4" | "I12") => "LVCMOS33_LVTTL",
+        ("LVCMOS33", "I4" | "I8" | "I12") => "LVCMOS33_LVTTL",
         ("LVTTL", "I24") => "LVTTL",
-        ("LVTTL", "I4" | "I12") => "LVCMOS33_LVTTL",
+        ("LVTTL", "I4" | "I8" | "I12" | "I16") => "LVCMOS33_LVTTL",
         ("LVDS_25", "I") => "LVDS_25",
         ("SSTL135", "I") => "SSTL135",
+        ("SSTL15", "I") => "LVCMOS15_SSTL15",
         ("TMDS_33", "I") => "TMDS_33",
         _ => {
             return Err(format!(
@@ -108,13 +109,19 @@ fn obuf_drive_prefix(iostandard: &str, drive: &str) -> Result<&'static str, Stri
 }
 
 /// FASM drive value for an (IOSTANDARD, DRIVE) pair. Usually the drive
-/// string itself, but the LVCMOS33 12mA selection lives in the shared
-/// LVCMOS33_LVTTL family as I12_I16 (Vivado ground truth, ZB-10).
+/// string itself, but shared/combined drive entries in `segbits_{l,r}iob33.db`
+/// use their combined token (`I12_I8`, `I12_I16`, `I16_I_FIXED`, `I_FIXED`).
 fn obuf_drive_value(iostandard: &str, drive: &str) -> String {
     let std = iostandard.to_ascii_uppercase();
     let drv = drive.to_ascii_uppercase();
     match (std.as_str(), drv.as_str()) {
+        ("LVCMOS18", "I8" | "I12") => "I12_I8".to_string(),
+        ("LVCMOS33", "I8") => "I12_I8".to_string(),
         ("LVCMOS33", "I12") => "I12_I16".to_string(),
+        ("LVTTL", "I8" | "I12") => "I12_I8".to_string(),
+        ("LVTTL", "I16") => "I12_I16".to_string(),
+        ("LVCMOS15", "I16") | ("SSTL15", "I") => "I16_I_FIXED".to_string(),
+        ("LVDS_25" | "SSTL135" | "TMDS_33", "I") => "I_FIXED".to_string(),
         _ => drv,
     }
 }
@@ -2403,6 +2410,65 @@ mod tests {
             assert!(text.contains("IDDR.IN_USE"), "missing IDDR.IN_USE for {edge:?}:\n{text}");
             let r = fasm_to_bit(&text, "xc7z020clg484-1", "iddr_modes").expect("fasm_to_bit");
             assert!(r.rejected.is_empty(), "{edge:?} rejected: {:?}", r.rejected);
+        }
+    }
+
+    #[test]
+    fn lvcmos18_and_combined_obuf_drive_tokens_roundtrip_bitgen() {
+        use crate::bitgen::fasm_to_bit;
+        use crate::device::{default_db_root, Device};
+        use crate::pack::{IobDir, PackedIob};
+        use crate::place::{DeviceQuery, PlacedIob};
+        use crate::xdevice::{build_node_map, XDevice};
+
+        let mut dev = Device::load_xc7z020(&default_db_root()).unwrap();
+        let maps = build_node_map(&mut dev);
+        let x = XDevice::new(&dev, maps);
+        let (tile, site) = x.iob_site_for_pin("B17").expect("B17");
+
+        for (std, drive, expected_feat) in [
+            ("LVCMOS18", None, "LVCMOS18.DRIVE.I12_I8"),
+            ("LVCMOS18", Some("I8"), "LVCMOS18.DRIVE.I12_I8"),
+            ("LVCMOS18", Some("I12"), "LVCMOS18.DRIVE.I12_I8"),
+            ("LVCMOS33", Some("I8"), "LVCMOS33_LVTTL.DRIVE.I12_I8"),
+            ("LVCMOS33", None, "LVCMOS33_LVTTL.DRIVE.I12_I16"),
+            ("LVTTL", Some("I12"), "LVCMOS33_LVTTL.DRIVE.I12_I8"),
+            ("LVTTL", Some("I16"), "LVCMOS33_LVTTL.DRIVE.I12_I16"),
+            ("LVCMOS15", Some("I16"), "LVCMOS15_SSTL15.DRIVE.I16_I_FIXED"),
+        ] {
+            let mut packed = Packed7::default();
+            let mut placed = Placed7::default();
+            packed.iobs.push(PackedIob {
+                name: "ob".into(),
+                port: "q".into(),
+                dir: IobDir::Out,
+                net: "q_net".into(),
+                loc: Some("B17".into()),
+                iostandard: std.into(),
+                drive: drive.map(str::to_string),
+                slew: None,
+            });
+            placed.iobs.push(PlacedIob {
+                name: "ob".into(),
+                port: "q".into(),
+                dir: IobDir::Out,
+                tile: tile.clone(),
+                site: site.clone(),
+            });
+            placed.packed = packed;
+            let routed = Routed7 { placed, ..Default::default() };
+            let bs = emit_fasm(&routed, &x).expect("emit_fasm");
+            let text = bs.fasm.join("\n");
+            assert!(
+                text.contains(expected_feat),
+                "({std}, {drive:?}) missing {expected_feat} in:\n{text}"
+            );
+            let r = fasm_to_bit(&text, "xc7z020clg484-1", "iob_drive").expect("fasm_to_bit");
+            assert!(
+                r.rejected.is_empty(),
+                "({std}, {drive:?}) rejected: {:?}",
+                r.rejected
+            );
         }
     }
 }

@@ -3245,7 +3245,9 @@ fn pack_serdes(
         .map(|s| resolve(s).to_string())
         .ok_or_else(|| format!("pack: {prim} {cell_name} has no CLK net"))?;
     let clkb_net = if is_input {
-        pins.net_on(cell_name, "CLKB").map(|s| resolve(s).to_string())
+        pins.net_on(cell_name, "CLKB")
+            .map(|s| resolve(s).to_string())
+            .filter(|n| !n.is_empty() && !is_const_tie(n, const_nets))
     } else {
         None
     };
@@ -3301,18 +3303,10 @@ fn pack_serdes(
         rst_net,
         serial_net,
         parallel_nets,
-        shiftin1_net: pins
-            .net_on(cell_name, "SHIFTIN1")
-            .map(|s| resolve(s).to_string()),
-        shiftin2_net: pins
-            .net_on(cell_name, "SHIFTIN2")
-            .map(|s| resolve(s).to_string()),
-        shiftout1_net: pins
-            .net_on(cell_name, "SHIFTOUT1")
-            .map(|s| resolve(s).to_string()),
-        shiftout2_net: pins
-            .net_on(cell_name, "SHIFTOUT2")
-            .map(|s| resolve(s).to_string()),
+        shiftin1_net: live_pin("SHIFTIN1"),
+        shiftin2_net: live_pin("SHIFTIN2"),
+        shiftout1_net: live_pin("SHIFTOUT1"),
+        shiftout2_net: live_pin("SHIFTOUT2"),
         oce_net: pins.net_on(cell_name, "OCE").map(|s| resolve(s).to_string()),
         tce_net: pins.net_on(cell_name, "TCE").map(|s| resolve(s).to_string()),
         t_nets: [
@@ -3321,7 +3315,7 @@ fn pack_serdes(
             pins.net_on(cell_name, "T3").map(|s| resolve(s).to_string()),
             pins.net_on(cell_name, "T4").map(|s| resolve(s).to_string()),
         ],
-        tq_net: pins.net_on(cell_name, "TQ").map(|s| resolve(s).to_string()),
+        tq_net: live_pin("TQ"),
         bitslip_net: pins.net_on(cell_name, "BITSLIP").map(|s| resolve(s).to_string()),
         ce1_net: pins.net_on(cell_name, "CE1").map(|s| resolve(s).to_string()),
         ce2_net: pins.net_on(cell_name, "CE2").map(|s| resolve(s).to_string()),
@@ -6386,5 +6380,46 @@ mod tests {
 
         let s2 = packed.serdes.iter().find(|s| s.name == "u_iser_ifd_live").unwrap();
         assert_eq!(s2.serial_net.as_deref(), Some("dly_live"));
+    }
+
+    #[test]
+    fn pack_serdes_filters_const_shiftin_and_cascade_pins() {
+        let mut d = Design::new("serdes_const_shift");
+        d.add_port("clk_io", PortDir::In);
+        d.add_port("clk_div", PortDir::In);
+        d.add_port("d_ser0", PortDir::In);
+        d.set_loc("d_ser0", "A16").unwrap();
+        d.add_port("q_ser0", PortDir::Out);
+        d.set_loc("q_ser0", "B17").unwrap();
+
+        d.add_cell("u_iser", CellKind::BlackBox { module: intern("ISERDESE2") });
+        d.set_cell_attr("u_iser", "DATA_RATE", "DDR").unwrap();
+        d.set_cell_attr("u_iser", "DATA_WIDTH", "4").unwrap();
+        d.set_cell_attr("u_iser", "INTERFACE_TYPE", "NETWORKING").unwrap();
+        d.connect("clk_io", "u_iser", "CLK");
+        d.connect("clk_div", "u_iser", "CLKDIV");
+        d.connect("d_ser0", "u_iser", "D");
+        d.connect("const0", "u_iser", "SHIFTIN1");
+        d.connect("const0", "u_iser", "SHIFTIN2");
+        d.connect("const0", "u_iser", "CLKB");
+        d.connect("iq1", "u_iser", "Q1");
+
+        d.add_cell("u_oser", CellKind::BlackBox { module: intern("OSERDESE2") });
+        d.set_cell_attr("u_oser", "DATA_RATE_OQ", "DDR").unwrap();
+        d.set_cell_attr("u_oser", "DATA_WIDTH", "4").unwrap();
+        d.connect("clk_io", "u_oser", "CLK");
+        d.connect("clk_div", "u_oser", "CLKDIV");
+        d.connect("iq1", "u_oser", "D1");
+        d.connect("const0", "u_oser", "SHIFTIN1");
+        d.connect("0", "u_oser", "SHIFTIN2");
+        d.connect("q_ser0", "u_oser", "OQ");
+
+        let packed = pack(&d).unwrap();
+        for s in &packed.serdes {
+            assert_eq!(s.shiftin1_net, None, "{} kept const SHIFTIN1", s.name);
+            assert_eq!(s.shiftin2_net, None, "{} kept const SHIFTIN2", s.name);
+        }
+        let iser = packed.serdes.iter().find(|s| s.is_input).unwrap();
+        assert_eq!(iser.clkb_net, None);
     }
 }
