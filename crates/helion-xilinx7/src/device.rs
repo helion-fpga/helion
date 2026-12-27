@@ -449,13 +449,28 @@ impl Device {
         Ok(dev)
     }
 
+    fn site_sort_key(name: &str) -> (u8, &str, i32, i32, &str) {
+        if let Some(x_pos) = name.rfind("_X") {
+            let rest = &name[x_pos + 2..];
+            if let Some(y_rel) = rest.find('Y') {
+                if let (Ok(x), Ok(y)) = (
+                    rest[..y_rel].parse::<i32>(),
+                    rest[y_rel + 1..].parse::<i32>(),
+                ) {
+                    return (0, &name[..x_pos], x, y, name);
+                }
+            }
+        }
+        (1, name, 0, 0, name)
+    }
+
     /// Match tilegrid site instances against the tile type's site templates.
     fn instantiate_sites(
         tdata: &TileTypeData,
         sites: &HashMap<String, String>,
     ) -> Result<Vec<SiteInst>, String> {
         let mut names: Vec<&String> = sites.keys().collect();
-        names.sort();
+        names.sort_by(|a, b| Self::site_sort_key(a).cmp(&Self::site_sort_key(b)));
         // Group template indices by site_type, preserving template order.
         // Template types may be more specific than tilegrid types
         // (e.g. `IOB33S`/`IOB33M` vs `IOB33`); match by prefix.
@@ -1963,5 +1978,73 @@ mod tests {
         }
         assert!(n > 0, "zynq7_clock_segbits.db is empty");
         eprintln!("{n} measured zynq7 clock features, all absent from X-Ray segbits");
+    }
+
+    #[test]
+    fn instantiate_sites_sorts_numerically_for_hclk_ioi3_and_ioi3() {
+        let dev = test_z020_device();
+        // HCLK_IOI3_X185Y130 holds BUFR_X1Y8..11 and BUFIO_X1Y8..11.
+        // Numeric (prefix, x, y) sorting must align Y%4 == 0..3 with BUFR_X0Y0..3
+        // (`BEFORE_DIV2/3/0/1`, matching segbits `BUFR_Y0..3.IN_USE`).
+        let expected_before_div = [
+            ("BUFR_X1Y8", "HCLK_IOI_RCLK_BEFORE_DIV2", "HCLK_IOI3.BUFR_Y0.IN_USE"),
+            ("BUFR_X1Y9", "HCLK_IOI_RCLK_BEFORE_DIV3", "HCLK_IOI3.BUFR_Y1.IN_USE"),
+            ("BUFR_X1Y10", "HCLK_IOI_RCLK_BEFORE_DIV0", "HCLK_IOI3.BUFR_Y2.IN_USE"),
+            ("BUFR_X1Y11", "HCLK_IOI_RCLK_BEFORE_DIV1", "HCLK_IOI3.BUFR_Y3.IN_USE"),
+            ("BUFR_X1Y4", "HCLK_IOI_RCLK_BEFORE_DIV2", "HCLK_IOI3.BUFR_Y0.IN_USE"),
+            ("BUFR_X1Y5", "HCLK_IOI_RCLK_BEFORE_DIV3", "HCLK_IOI3.BUFR_Y1.IN_USE"),
+            ("BUFR_X1Y6", "HCLK_IOI_RCLK_BEFORE_DIV0", "HCLK_IOI3.BUFR_Y2.IN_USE"),
+            ("BUFR_X1Y7", "HCLK_IOI_RCLK_BEFORE_DIV1", "HCLK_IOI3.BUFR_Y3.IN_USE"),
+        ];
+        for (site, expected_wire, bufr_feat) in expected_before_div {
+            let (ti, si) = dev.site_by_name(site).expect(site);
+            let t = &dev.tiles[ti];
+            let td = &dev.types[t.type_id as usize];
+            let tmpl_idx = t.sites[si].template.expect("template") as usize;
+            let tmpl = &td.site_templates[tmpl_idx];
+            let i_wire = tmpl
+                .pins
+                .iter()
+                .find(|(p, _)| p == "I")
+                .map(|(_, w)| w.as_str())
+                .expect("BUFR I pin");
+            assert_eq!(i_wire, expected_wire, "{site} mapped to wrong template {}", tmpl.name);
+            // The segbits for HCLK_IOI_RCLK_BEFORE_DIV* and BUFR_Y{y%4}.IN_USE share their enable bit.
+            let bufr_bits = dev.segbits("HCLK_IOI3", bufr_feat).expect(bufr_feat);
+            let pip_feat = format!("HCLK_IOI3.{expected_wire}.HCLK_IOI_RCLK0");
+            let pip_bits = dev.segbits("HCLK_IOI3", &pip_feat).expect(&pip_feat);
+            assert!(
+                bufr_bits.iter().all(|b| pip_bits.contains(b)),
+                "{site}: {bufr_feat} bits {bufr_bits:?} do not match {pip_feat} bits {pip_bits:?}"
+            );
+        }
+        // BUFIO_X1Y8..11 align with IO_PLL_CLK2/3/0/1.
+        for (site, expected_wire) in [
+            ("BUFIO_X1Y8", "HCLK_IOI_IO_PLL_CLK2"),
+            ("BUFIO_X1Y9", "HCLK_IOI_IO_PLL_CLK3"),
+            ("BUFIO_X1Y10", "HCLK_IOI_IO_PLL_CLK0"),
+            ("BUFIO_X1Y11", "HCLK_IOI_IO_PLL_CLK1"),
+        ] {
+            let (ti, si) = dev.site_by_name(site).expect(site);
+            let t = &dev.tiles[ti];
+            let td = &dev.types[t.type_id as usize];
+            let tmpl = &td.site_templates[t.sites[si].template.expect("template") as usize];
+            let i_wire = tmpl.pins.iter().find(|(p, _)| p == "I").map(|(_, w)| w.as_str()).unwrap();
+            assert_eq!(i_wire, expected_wire, "{site} template mismatch");
+        }
+        // LIOI3_X0Y9 / RIOI3_X73Y9 place Y9 (slave = ILOGIC1) before Y10 (master = ILOGIC0).
+        for (site, expected_d) in [
+            ("ILOGIC_X0Y9", "LIOI_ILOGIC1_D"),
+            ("ILOGIC_X0Y10", "LIOI_ILOGIC0_D"),
+            ("ILOGIC_X1Y9", "RIOI_ILOGIC1_D"),
+            ("ILOGIC_X1Y10", "RIOI_ILOGIC0_D"),
+        ] {
+            let (ti, si) = dev.site_by_name(site).expect(site);
+            let t = &dev.tiles[ti];
+            let td = &dev.types[t.type_id as usize];
+            let tmpl = &td.site_templates[t.sites[si].template.expect("template") as usize];
+            let d_wire = tmpl.pins.iter().find(|(p, _)| p == "D").map(|(_, w)| w.as_str()).unwrap();
+            assert_eq!(d_wire, expected_d, "{site} D wire {d_wire}");
+        }
     }
 }

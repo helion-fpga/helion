@@ -1403,11 +1403,11 @@ fn pack_blackbox_primitive(
         }
         "ISERDESE2" => {
             out.serdes
-                .push(pack_serdes(cell_name, true, netlist, pins, attrs)?);
+                .push(pack_serdes(cell_name, true, netlist, pins, attrs, const_nets)?);
         }
         "OSERDESE2" => {
             out.serdes
-                .push(pack_serdes(cell_name, false, netlist, pins, attrs)?);
+                .push(pack_serdes(cell_name, false, netlist, pins, attrs, const_nets)?);
         }
         "IDELAYE2" => {
             out.iodelays.push(pack_iodelay(
@@ -3142,12 +3142,21 @@ fn pack_ioddr(
     })
 }
 
+fn is_const_tie(net: &str, const_nets: &HashMap<String, bool>) -> bool {
+    const_nets.contains_key(net)
+        || matches!(
+            net,
+            "0" | "1" | "const0" | "const1" | "$false" | "$true" | "GND" | "VCC" | "gnd" | "vcc"
+        )
+}
+
 fn pack_serdes(
     cell_name: &str,
     is_input: bool,
     netlist: &Design,
     pins: &PinIndex,
     attrs: &Attrs,
+    const_nets: &HashMap<String, bool>,
 ) -> Result<PackedSerdes, String> {
     let prim = if is_input { "ISERDESE2" } else { "OSERDESE2" };
     let data_rate = attrs
@@ -3249,14 +3258,18 @@ fn pack_serdes(
         .ok_or_else(|| format!("pack: {prim} {cell_name} has no CLKDIV net"))?;
     let rst_net = pins.net_on(cell_name, "RST").map(|s| resolve(s).to_string());
 
+    let live_pin = |pin: &str| -> Option<String> {
+        pins.net_on(cell_name, pin)
+            .map(|s| resolve(s).to_string())
+            .filter(|n| !n.is_empty() && !is_const_tie(n, const_nets))
+    };
     let serial_net = if is_input {
-        pins.net_on(cell_name, "DDLY")
-            .or_else(|| pins.net_on(cell_name, "D"))
-            .map(|s| resolve(s).to_string())
+        match iobdelay.as_str() {
+            "IFD" | "BOTH" => live_pin("DDLY").or_else(|| live_pin("D")),
+            _ => live_pin("D").or_else(|| live_pin("DDLY")),
+        }
     } else {
-        pins.net_on(cell_name, "OQ")
-            .or_else(|| pins.net_on(cell_name, "OFB"))
-            .map(|s| resolve(s).to_string())
+        live_pin("OQ").or_else(|| live_pin("OFB"))
     };
     let mut parallel_nets: [Option<String>; 8] = Default::default();
     for i in 0..8 {
@@ -6313,5 +6326,65 @@ mod tests {
         d.connect("clk_out", "u_mmcm", "CLKOUT0");
         let packed = pack(&d).unwrap();
         assert_eq!(packed.cmts.len(), 1);
+    }
+
+    #[test]
+    fn pack_serdes_ignores_const_ddly_and_respects_iobdelay() {
+        let mut d = Design::new("serdes_const_ddly");
+        d.add_port("clk_io", PortDir::In);
+        d.add_port("clk_div", PortDir::In);
+        d.add_port("d_ser0", PortDir::In);
+        d.set_loc("d_ser0", "A16").unwrap();
+        d.add_port("d_ser1", PortDir::In);
+        d.set_loc("d_ser1", "A17").unwrap();
+
+        // Constant LUT driver simulating v2 frontend materializing `.DDLY(1'b0)`
+        d.add_cell("u_const_ddly", CellKind::Lut6 { init: 0 });
+        d.connect("n_const0", "u_const_ddly", "O");
+
+        d.add_cell("u_iser_none", CellKind::BlackBox { module: intern("ISERDESE2") });
+        d.set_cell_attr("u_iser_none", "DATA_RATE", "DDR").unwrap();
+        d.set_cell_attr("u_iser_none", "DATA_WIDTH", "4").unwrap();
+        d.set_cell_attr("u_iser_none", "INTERFACE_TYPE", "NETWORKING").unwrap();
+        d.set_cell_attr("u_iser_none", "IOBDELAY", "NONE").unwrap();
+        d.connect("clk_io", "u_iser_none", "CLK");
+        d.connect("clk_div", "u_iser_none", "CLKDIV");
+        d.connect("d_ser0", "u_iser_none", "D");
+        d.connect("0", "u_iser_none", "DDLY");
+        d.connect("q0_1", "u_iser_none", "Q1");
+
+        d.add_cell("u_iser_lut_const", CellKind::BlackBox { module: intern("ISERDESE2") });
+        d.set_cell_attr("u_iser_lut_const", "DATA_RATE", "DDR").unwrap();
+        d.set_cell_attr("u_iser_lut_const", "DATA_WIDTH", "4").unwrap();
+        d.set_cell_attr("u_iser_lut_const", "INTERFACE_TYPE", "NETWORKING").unwrap();
+        d.set_cell_attr("u_iser_lut_const", "IOBDELAY", "IFD").unwrap();
+        d.connect("clk_io", "u_iser_lut_const", "CLK");
+        d.connect("clk_div", "u_iser_lut_const", "CLKDIV");
+        d.connect("d_ser1", "u_iser_lut_const", "D");
+        d.connect("n_const0", "u_iser_lut_const", "DDLY");
+        d.connect("q1_1", "u_iser_lut_const", "Q1");
+
+        d.add_cell("u_iser_ifd_live", CellKind::BlackBox { module: intern("ISERDESE2") });
+        d.set_cell_attr("u_iser_ifd_live", "DATA_RATE", "DDR").unwrap();
+        d.set_cell_attr("u_iser_ifd_live", "DATA_WIDTH", "4").unwrap();
+        d.set_cell_attr("u_iser_ifd_live", "INTERFACE_TYPE", "NETWORKING").unwrap();
+        d.set_cell_attr("u_iser_ifd_live", "IOBDELAY", "IFD").unwrap();
+        d.connect("clk_io", "u_iser_ifd_live", "CLK");
+        d.connect("clk_div", "u_iser_ifd_live", "CLKDIV");
+        d.connect("d_ser1", "u_iser_ifd_live", "D");
+        d.connect("dly_live", "u_iser_ifd_live", "DDLY");
+        d.connect("q2_1", "u_iser_ifd_live", "Q1");
+
+        let packed = pack(&d).unwrap();
+        let s0 = packed.serdes.iter().find(|s| s.name == "u_iser_none").unwrap();
+        assert_eq!(s0.serial_net.as_deref(), Some("d_ser0"));
+        assert_eq!(s0.loc.as_deref(), Some("A16"));
+
+        let s1 = packed.serdes.iter().find(|s| s.name == "u_iser_lut_const").unwrap();
+        assert_eq!(s1.serial_net.as_deref(), Some("d_ser1"));
+        assert_eq!(s1.loc.as_deref(), Some("A17"));
+
+        let s2 = packed.serdes.iter().find(|s| s.name == "u_iser_ifd_live").unwrap();
+        assert_eq!(s2.serial_net.as_deref(), Some("dly_live"));
     }
 }

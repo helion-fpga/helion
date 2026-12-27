@@ -757,19 +757,13 @@ pub fn emit_fasm(routed: &Routed7, device: &dyn EmitDevice) -> Result<Bitstream7
         let kind = pbufg.map(|b| b.kind).unwrap_or(ClockBufKind::Bufg);
         match kind {
             ClockBufKind::Bufio => {
-                let rel = if bufg.site.ends_with("Y0") || bufg.site.ends_with("Y2") {
-                    "BUFIO_X0Y0"
-                } else {
-                    "BUFIO_X0Y1"
-                };
-                lines.push(format!("{}.{}.IN_USE", bufg.tile, rel));
+                // BUFIO uses routing PIPs/muxes only; prjxray-db segbits_hclk_ioi3.db has no BUFIO segbits.
             }
             ClockBufKind::Bufr => {
-                let rel = if bufg.site.ends_with("Y0") || bufg.site.ends_with("Y2") {
-                    "BUFR_Y0"
-                } else {
-                    "BUFR_Y1"
-                };
+                let y_slot = crate::place::parse_site_xy(&bufg.site)
+                    .map(|(_, y)| y.rem_euclid(4))
+                    .unwrap_or(0);
+                let rel = format!("BUFR_Y{y_slot}");
                 lines.push(format!("{}.{}.IN_USE", bufg.tile, rel));
                 if let Some(pb) = pbufg {
                     let div_tok = if pb.bufr_divide.starts_with(|c: char| c.is_ascii_digit()) {
@@ -1113,7 +1107,7 @@ pub fn emit_fasm(routed: &Routed7, device: &dyn EmitDevice) -> Result<Bitstream7
         };
         if ddr.is_input {
             let bel = format!("ILOGIC_{y_suffix}");
-            lines.push(format!("{}.{}.IDDR_OR_ISERDES.IN_USE", ddr.tile, bel));
+            lines.push(format!("{}.{}.IDDR.IN_USE", ddr.tile, bel));
             lines.push(format!("{}.{}.IFF.ZINV_C", ddr.tile, bel));
             match pddr.ddr_clk_edge {
                 DdrClkEdge::OppositeEdge => {
@@ -1126,10 +1120,7 @@ pub fn emit_fasm(routed: &Routed7, device: &dyn EmitDevice) -> Result<Bitstream7
                     lines.push(format!("{}.{}.IFF.DDR_CLK_EDGE.SAME_EDGE", ddr.tile, bel));
                 }
                 DdrClkEdge::SameEdgePipelined => {
-                    lines.push(format!(
-                        "{}.{}.IFF.DDR_CLK_EDGE.SAME_EDGE_PIPELINED",
-                        ddr.tile, bel
-                    ));
+                    // SAME_EDGE_PIPELINED is the all-zero default in segbits_{l,r}ioi3.db.
                 }
             }
             if pddr.srtype == SrType::Sync {
@@ -2299,5 +2290,119 @@ mod tests {
         assert!(x.pudc_b_bank(&[(pudc.tile.clone(), pudc.site.clone(), "LVCMOS33".into())]).is_empty());
         // When PUDC_B's tile holds a differential pair (`*`) -> no auto pull-up lines.
         assert!(x.pudc_b_bank(&[(pudc.tile.clone(), "*".into(), "LVDS_25".into())]).is_empty());
+    }
+
+    #[test]
+    fn bufio_omits_in_use_and_bufr_y4_to_y11_emit_y0_to_y3_through_bitgen() {
+        use crate::bitgen::fasm_to_bit;
+        use crate::pack::{ClockBufKind, PackedBufg};
+        use crate::place::PlacedBufg;
+
+        let mut packed = Packed7::default();
+        let mut placed = Placed7::default();
+        packed.bufgs.push(PackedBufg {
+            name: "u_bufio".into(),
+            kind: ClockBufKind::Bufio,
+            in_net: "clk_in".into(),
+            out_net: "clk_io".into(),
+            ..Default::default()
+        });
+        placed.bufgs.push(PlacedBufg {
+            name: "u_bufio".into(),
+            tile: "HCLK_IOI3_X185Y130".into(),
+            site: "BUFIO_X1Y9".into(),
+        });
+        for (i, (site, div)) in [
+            ("BUFR_X1Y8", "4"),
+            ("BUFR_X1Y9", "2"),
+            ("BUFR_X1Y10", "BYPASS"),
+            ("BUFR_X1Y11", "8"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let name = format!("u_bufr_{i}");
+            packed.bufgs.push(PackedBufg {
+                name: name.clone(),
+                kind: ClockBufKind::Bufr,
+                in_net: "clk_in".into(),
+                out_net: format!("clk_r_{i}"),
+                bufr_divide: div.into(),
+                ..Default::default()
+            });
+            placed.bufgs.push(PlacedBufg {
+                name,
+                tile: "HCLK_IOI3_X185Y130".into(),
+                site: site.into(),
+            });
+        }
+        placed.packed = packed;
+        let routed = Routed7 { placed, ..Default::default() };
+        let bs = emit_fasm(&routed, &FakeEmit).unwrap();
+        let text = bs.fasm.join("\n");
+        assert!(!text.contains("BUFIO_X0Y"), "BUFIO must not emit IN_USE:\n{text}");
+        for want in [
+            "HCLK_IOI3_X185Y130.BUFR_Y0.IN_USE",
+            "HCLK_IOI3_X185Y130.BUFR_Y0.BUFR_DIVIDE.D4",
+            "HCLK_IOI3_X185Y130.BUFR_Y1.IN_USE",
+            "HCLK_IOI3_X185Y130.BUFR_Y1.BUFR_DIVIDE.D2",
+            "HCLK_IOI3_X185Y130.BUFR_Y2.IN_USE",
+            "HCLK_IOI3_X185Y130.BUFR_Y2.BUFR_DIVIDE.BYPASS",
+            "HCLK_IOI3_X185Y130.BUFR_Y3.IN_USE",
+            "HCLK_IOI3_X185Y130.BUFR_Y3.BUFR_DIVIDE.D8",
+        ] {
+            assert!(text.lines().any(|l| l == want), "missing {want} in:\n{text}");
+        }
+        let r = fasm_to_bit(&text, "xc7z020clg484-1", "bufr_slots").expect("fasm_to_bit");
+        assert!(r.rejected.is_empty(), "rejected FASM lines: {:?}", r.rejected);
+    }
+
+    #[test]
+    fn iddr_all_ddr_clk_edge_modes_encode_cleanly() {
+        use crate::bitgen::fasm_to_bit;
+        use crate::pack::{DdrClkEdge, PackedIoddr, SrType};
+        use crate::place::PlacedIoddr;
+
+        for edge in [
+            DdrClkEdge::OppositeEdge,
+            DdrClkEdge::SameEdge,
+            DdrClkEdge::SameEdgePipelined,
+        ] {
+            let mut packed = Packed7::default();
+            let mut placed = Placed7::default();
+            packed.ioddrs.push(PackedIoddr {
+                name: "u_iddr".into(),
+                is_input: true,
+                ddr_clk_edge: edge,
+                srtype: SrType::Sync,
+                init_q1: 0,
+                init_q2: 0,
+                c_net: "clk".into(),
+                ce_net: None,
+                sr_net: None,
+                d_net: Some("d".into()),
+                d1_net: None,
+                d2_net: None,
+                q_net: None,
+                q1_net: Some("q1".into()),
+                q2_net: Some("q2".into()),
+                bank: Some("35".into()),
+                loc: Some("C17".into()),
+            });
+            placed.ioddrs.push(PlacedIoddr {
+                name: "u_iddr".into(),
+                is_input: true,
+                tile: "RIOI3_X73Y127".into(),
+                site: "ILOGIC_X1Y128".into(),
+                bank: "35".into(),
+            });
+            placed.packed = packed;
+            let routed = Routed7 { placed, ..Default::default() };
+            let bs = emit_fasm(&routed, &FakeEmit).unwrap();
+            let text = bs.fasm.join("\n");
+            assert!(text.contains("IDDR.IN_USE"), "missing IDDR.IN_USE for {edge:?}:\n{text}");
+            let r = fasm_to_bit(&text, "xc7z020clg484-1", "iddr_modes").expect("fasm_to_bit");
+            assert!(r.rejected.is_empty(), "{edge:?} rejected: {:?}", r.rejected);
+        }
     }
 }

@@ -1128,8 +1128,32 @@ fn place_hinted(
 
     // 2. Clock buffers (BUFG / BUFGCE / BUFGCTRL / BUFIO / BUFR).
     // G150: a BUFIO/BUFR must sit in the clock region of the I/O logic it
-    // clocks, so pick the region nearest the pads: the mean position of the
-    // design's IOBs (the IOI logic sits just inside them).
+    // clocks. Compute each buffer's affinity from its own `in_net` pad and the
+    // pads/IO-logic of `ioddrs`/`serdes`/`iodelays` clocked by its `out_net`,
+    // falling back to `cmt_xy` / `iob_near` only when no buffer-specific IO
+    // affinity exists (so unrelated fabric IOBs never drag it out of region).
+    let mut delay_pad_tile: HashMap<&str, String> = HashMap::new();
+    for d in &packed.iodelays {
+        let pad_net = match d.kind {
+            IodelayKind::IdelayE2 => d.data_in_net.as_deref(),
+            IodelayKind::OdelayE2 => d.data_out_net.as_deref().or(d.data_in_net.as_deref()),
+            IodelayKind::IdelayCtrl => None,
+        };
+        let tile = pad_net
+            .and_then(|n| net_to_iob.get(n))
+            .map(|(t, _, _)| t.clone())
+            .or_else(|| {
+                d.loc
+                    .as_deref()
+                    .and_then(|pin| device.iob_site_for_pin(pin))
+                    .map(|(t, _)| t)
+            });
+        if let Some(t) = tile {
+            for n in [&d.data_in_net, &d.data_out_net].into_iter().flatten() {
+                delay_pad_tile.insert(n.as_str(), t.clone());
+            }
+        }
+    }
     let iob_near: Option<(i32, i32)> = {
         let pts: Vec<(i32, i32)> = net_to_iob
             .values()
@@ -1140,6 +1164,80 @@ fn place_hinted(
         } else {
             let n = pts.len() as i32;
             Some((pts.iter().map(|p| p.0).sum::<i32>() / n, pts.iter().map(|p| p.1).sum::<i32>() / n))
+        }
+    };
+    let io_buf_near = |bufg: &crate::pack::PackedBufg| -> Option<(i32, i32)> {
+        let mut pts: Vec<(i32, i32)> = Vec::new();
+        let mut push_tile = |tile: &str| {
+            if let Some(xy) = device.tile_xy(tile) {
+                pts.push(xy);
+            }
+        };
+        if let Some((t, _, _)) = net_to_iob.get(&bufg.in_net) {
+            push_tile(t);
+        }
+        let clk = bufg.out_net.as_str();
+        for ddr in &packed.ioddrs {
+            if ddr.c_net == clk {
+                let pad_net = if ddr.is_input {
+                    ddr.d_net.as_deref()
+                } else {
+                    ddr.q_net.as_deref()
+                };
+                if let Some((t, _, _)) = pad_net.and_then(|n| net_to_iob.get(n)) {
+                    push_tile(t);
+                } else if let Some((t, _)) = ddr.loc.as_deref().and_then(|p| device.iob_site_for_pin(p)) {
+                    push_tile(&t);
+                }
+            }
+        }
+        for ser in &packed.serdes {
+            if ser.clk_net == clk
+                || ser.clkb_net.as_deref() == Some(clk)
+                || ser.clkdiv_net == clk
+            {
+                if let Some((t, _)) = ser.loc.as_deref().and_then(|p| device.iob_site_for_pin(p)) {
+                    push_tile(&t);
+                } else if let Some((t, _, _)) = ser.serial_net.as_deref().and_then(|n| net_to_iob.get(n)) {
+                    push_tile(t);
+                } else if let Some(t) = ser.serial_net.as_deref().and_then(|n| delay_pad_tile.get(n)) {
+                    push_tile(t);
+                }
+            }
+        }
+        for dly in &packed.iodelays {
+            if dly.c_net.as_deref() == Some(clk) {
+                let pad_net = match dly.kind {
+                    IodelayKind::IdelayE2 => dly.data_in_net.as_deref(),
+                    IodelayKind::OdelayE2 => dly.data_out_net.as_deref().or(dly.data_in_net.as_deref()),
+                    IodelayKind::IdelayCtrl => None,
+                };
+                if let Some((t, _, _)) = pad_net.and_then(|n| net_to_iob.get(n)) {
+                    push_tile(t);
+                } else if let Some((t, _)) = dly.loc.as_deref().and_then(|p| device.iob_site_for_pin(p)) {
+                    push_tile(&t);
+                }
+            }
+        }
+        if pts.is_empty() {
+            if let Some(bank) = bufg.bank.as_deref() {
+                for (t, _, b) in net_to_iob.values() {
+                    if b == bank {
+                        if let Some(xy) = device.tile_xy(t) {
+                            pts.push(xy);
+                        }
+                    }
+                }
+            }
+        }
+        if pts.is_empty() {
+            None
+        } else {
+            let n = pts.len() as i32;
+            Some((
+                pts.iter().map(|p| p.0).sum::<i32>() / n,
+                pts.iter().map(|p| p.1).sum::<i32>() / n,
+            ))
         }
     };
     let bufg_candidates = device.bufg_sites();
@@ -1153,7 +1251,8 @@ fn place_hinted(
         match bufg.kind {
             crate::pack::ClockBufKind::Bufio => {
                 let _ = idx;
-                let (tile, site) = io_clkbuf_site(device, &used_sites, "BUFIO", cmt_xy.or(iob_near))?;
+                let near = io_buf_near(bufg).or(cmt_xy).or(iob_near);
+                let (tile, site) = io_clkbuf_site(device, &used_sites, "BUFIO", near)?;
                 used_sites.insert(site.clone());
                 out.bufgs.push(PlacedBufg {
                     name: bufg.name.clone(),
@@ -1163,7 +1262,8 @@ fn place_hinted(
             }
             crate::pack::ClockBufKind::Bufr => {
                 let _ = idx;
-                let (tile, site) = io_clkbuf_site(device, &used_sites, "BUFR", cmt_xy.or(iob_near))?;
+                let near = io_buf_near(bufg).or(cmt_xy).or(iob_near);
+                let (tile, site) = io_clkbuf_site(device, &used_sites, "BUFR", near)?;
                 used_sites.insert(site.clone());
                 out.bufgs.push(PlacedBufg {
                     name: bufg.name.clone(),
@@ -4705,5 +4805,131 @@ mod tests {
         let fclk_route = routed.nets.iter().find(|n| n.net == "fclk0").expect("fclk0 routed");
         let crate::route::RouteKind::Pips(pips) = &fclk_route.kind else { panic!("expected pips for fclk0") };
         assert!(pips.iter().any(|pip| pip.src_wire.contains("CLK_HROW_CK_IN_L") && pip.dst_wire.contains("CLK_HROW_TOP_R_CK_BUFG_CASCO")), "expected CLK_HROW_CK_IN_L* pip in {pips:?}");
+    }
+
+    #[test]
+    fn bufio_and_bufr_place_in_clocked_io_region_amidst_unrelated_fabric_iobs() {
+        use crate::device::{default_db_root, Device};
+        use crate::xdevice::{build_node_map, XDevice};
+        let mut dev = Device::load_xc7z020(&default_db_root()).unwrap();
+        let maps = build_node_map(&mut dev);
+        let x = XDevice::new(&dev, maps);
+
+        let mut p = crate::pack::Packed7::default();
+        // Bank 35 clock input + SERDES + IDDR pins
+        for (name, pin, dir, net) in [
+            ("ib_clk_io", "D18", crate::pack::IobDir::In, "clk_io_in"),
+            ("ib_ser0", "A16", crate::pack::IobDir::In, "d_ser0"),
+            ("ib_ser1", "A17", crate::pack::IobDir::In, "d_ser1"),
+            ("ib_iddr", "C17", crate::pack::IobDir::In, "d_iddr"),
+        ] {
+            p.iobs.push(crate::pack::PackedIob {
+                name: name.into(),
+                port: net.into(),
+                dir,
+                net: net.into(),
+                loc: Some(pin.into()),
+                iostandard: "LVCMOS33".into(),
+                drive: None,
+                slew: None,
+            });
+        }
+        // Many unrelated fabric IOBs in Bank 34 and Bank 13 that would pull global mean `iob_near` out of Bank 35.
+        for (idx, pin) in [
+            "J15", "J16", "J17", "J18", "J20", "J21", "J22", "K15", "K16",
+            "U12", "V12", "W12", "R7", "Y9", "T22", "T21", "U22", "U21",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            p.iobs.push(crate::pack::PackedIob {
+                name: format!("ib_fab_{idx}"),
+                port: format!("fab_{idx}"),
+                dir: crate::pack::IobDir::In,
+                net: format!("fab_{idx}"),
+                loc: Some(pin.into()),
+                iostandard: "LVCMOS33".into(),
+                drive: None,
+                slew: None,
+            });
+        }
+        p.bufgs.push(crate::pack::PackedBufg {
+            name: "u_bufio".into(),
+            kind: crate::pack::ClockBufKind::Bufio,
+            in_net: "clk_io_in".into(),
+            out_net: "clk_io".into(),
+            ..Default::default()
+        });
+        p.bufgs.push(crate::pack::PackedBufg {
+            name: "u_bufr".into(),
+            kind: crate::pack::ClockBufKind::Bufr,
+            in_net: "clk_io_in".into(),
+            out_net: "clk_div".into(),
+            bufr_divide: "4".into(),
+            ..Default::default()
+        });
+        for (name, net, pin) in [("u_iser0", "d_ser0", "A16"), ("u_iser1", "d_ser1", "A17")] {
+            p.serdes.push(crate::pack::PackedSerdes {
+                name: name.into(),
+                is_input: true,
+                data_rate: "DDR".into(),
+                data_width: 4,
+                interface_type: "NETWORKING".into(),
+                serdes_mode: "MASTER".into(),
+                iobdelay: "NONE".into(),
+                tristate_width: 1,
+                clk_net: "clk_io".into(),
+                clkb_net: Some("clk_io".into()),
+                clkdiv_net: "clk_div".into(),
+                is_clk_inv: false,
+                is_clkb_inv: true,
+                is_clkdiv_inv: false,
+                rst_net: None,
+                serial_net: Some(net.into()),
+                parallel_nets: Default::default(),
+                shiftin1_net: None,
+                shiftin2_net: None,
+                shiftout1_net: None,
+                shiftout2_net: None,
+                oce_net: None,
+                tce_net: None,
+                t_nets: Default::default(),
+                tq_net: None,
+                bitslip_net: None,
+                ce1_net: None,
+                ce2_net: None,
+                ofb_used: false,
+                srtype_sync: true,
+                init_oq: 0,
+                srval_oq: 0,
+                data_rate_tq: "BUF".into(),
+                bank: Some("35".into()),
+                loc: Some(pin.into()),
+            });
+        }
+        p.ioddrs.push(crate::pack::PackedIoddr {
+            name: "u_iddr".into(),
+            is_input: true,
+            ddr_clk_edge: crate::pack::DdrClkEdge::SameEdge,
+            srtype: crate::pack::SrType::Sync,
+            init_q1: 0,
+            init_q2: 0,
+            c_net: "clk_div".into(),
+            ce_net: None,
+            sr_net: None,
+            d_net: Some("d_iddr".into()),
+            d1_net: None,
+            d2_net: None,
+            q_net: None,
+            q1_net: Some("q1".into()),
+            q2_net: Some("q2".into()),
+            bank: Some("35".into()),
+            loc: Some("C17".into()),
+        });
+
+        let placed = place_with_pools(&p, &x, (dev.bram18_sites(), dev.bram36_sites(), dev.dsp48_sites())).unwrap();
+        for b in &placed.bufgs {
+            assert_eq!(b.tile, "HCLK_IOI3_X185Y130", "{} placed in wrong bank/region tile {}", b.name, b.tile);
+        }
     }
 }

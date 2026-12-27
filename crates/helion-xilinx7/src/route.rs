@@ -1282,17 +1282,22 @@ pub fn route_with_timing(placed: &Placed7, device: &dyn RouteQuery, timing_drive
     for ddr in &packed.ioddrs {
         let site = ioddr_site.get(ddr.name.as_str()).copied().unwrap_or("");
         add_ep(ddr.c_net.clone(), site.to_string(), "CLK", false);
-        // G150: an ODDR drives its Q into the pad's OBUF, so Q is a driver.
-        // Without it the net from Q to the IOB has no driver at all.
-        if let Some(n) = &ddr.q_net {
-            if !ddr.is_input {
+        if ddr.is_input {
+            for (n, pin) in [(&ddr.q1_net, "Q1"), (&ddr.q2_net, "Q2")] {
+                if let Some(n) = n {
+                    add_ep(n.clone(), site.to_string(), pin, true);
+                }
+            }
+            add_ep(ddr.c_net.clone(), site.to_string(), "CLKB", false);
+        } else {
+            // G150: an ODDR drives its Q into the pad's OBUF, so Q is a driver.
+            // Without it the net from Q to the IOB has no driver at all.
+            if let Some(n) = &ddr.q_net {
                 add_ep(n.clone(), site.to_string(), "OQ", true);
             }
-        }
-        // G172 plasma: the ODDR's data inputs and its inverted clock (Vivado
-        // routes CLKB from the same leaf clock through IOI_OCLKM). CE and
-        // R/S stay unrouted: tied, as Vivado leaves them.
-        if !ddr.is_input {
+            // G172 plasma: the ODDR's data inputs and its inverted clock (Vivado
+            // routes CLKB from the same leaf clock through IOI_OCLKM). CE and
+            // R/S stay unrouted: tied, as Vivado leaves them.
             for (n, pin) in [(&ddr.d1_net, "D1"), (&ddr.d2_net, "D2")] {
                 if let Some(n) = n {
                     add_ep(n.clone(), site.to_string(), pin, false);
@@ -5457,6 +5462,93 @@ mod tests {
             placed.bufgs.push(PlacedBufg { name: "bufg0".into(), tile: bufgs[0].0.clone(), site: bufgs[0].1.clone() });
             let r = route(&placed, &xdev).expect("IOB -> {IDELAYE2, fabric FF} routes");
             assert_no_dup_or_multi_root(&r);
+        }
+    }
+
+    #[test]
+    fn iddr_routes_q1_q2_drivers_and_clkb_and_roundtrips_bitgen() {
+        use crate::bitgen::fasm_to_bit;
+        use crate::device::{default_db_root, Device};
+        use crate::pack::{ClockBufKind, DdrClkEdge, IobDir, PackedBufg, PackedIob, PackedIoddr, SrType};
+        use crate::place::place_with_pools;
+        use crate::xdevice::{build_node_map, XDevice};
+
+        let mut dev = Device::load_xc7z020(&default_db_root()).unwrap();
+        let maps = build_node_map(&mut dev);
+        let mut xdev = XDevice::new(&dev, maps);
+        xdev.clock_nets.insert("clk_div".into());
+
+        for edge in [
+            DdrClkEdge::OppositeEdge,
+            DdrClkEdge::SameEdge,
+            DdrClkEdge::SameEdgePipelined,
+        ] {
+            let mut p = crate::pack::Packed7::default();
+            for (name, pin, dir, net) in [
+                ("ib_clk", "D18", IobDir::In, "clk_in"),
+                ("ib_d", "C17", IobDir::In, "din"),
+                ("ob_q1", "J15", IobDir::Out, "q1"),
+                ("ob_q2", "J16", IobDir::Out, "q2"),
+            ] {
+                p.iobs.push(PackedIob {
+                    name: name.into(),
+                    port: net.into(),
+                    dir,
+                    net: net.into(),
+                    loc: Some(pin.into()),
+                    iostandard: "LVCMOS33".into(),
+                    drive: None,
+                    slew: None,
+                });
+            }
+            p.bufgs.push(PackedBufg {
+                name: "u_bufr".into(),
+                kind: ClockBufKind::Bufr,
+                in_net: "clk_in".into(),
+                out_net: "clk_div".into(),
+                bufr_divide: "2".into(),
+                ..Default::default()
+            });
+            p.ioddrs.push(PackedIoddr {
+                name: "u_iddr".into(),
+                is_input: true,
+                ddr_clk_edge: edge,
+                srtype: SrType::Sync,
+                init_q1: 0,
+                init_q2: 0,
+                c_net: "clk_div".into(),
+                ce_net: None,
+                sr_net: None,
+                d_net: Some("din".into()),
+                d1_net: None,
+                d2_net: None,
+                q_net: None,
+                q1_net: Some("q1".into()),
+                q2_net: Some("q2".into()),
+                bank: Some("35".into()),
+                loc: Some("C17".into()),
+            });
+            let placed = place_with_pools(&p, &xdev, (dev.bram18_sites(), dev.bram36_sites(), dev.dsp48_sites())).unwrap();
+            let routed = route(&placed, &xdev).expect("IDDR Q1/Q2 + CLK/CLKB routes");
+            for rn in &routed.nets {
+                let RouteKind::Pips(pips) = &rn.kind else { continue };
+                let mut up: HashMap<u64, (&str, &str)> = HashMap::new();
+                for pip in pips {
+                    let u = xdev.node_key(&pip.tile, &pip.src_wire).expect("src node");
+                    let v = xdev.node_key(&pip.tile, &pip.dst_wire).expect("dst node");
+                    if u != v {
+                        assert!(up.insert(v, (&pip.tile, &pip.dst_wire)).is_none(), "dup node on {}", rn.net);
+                    }
+                }
+            }
+            assert!(routed.nets.iter().any(|n| n.net == "q1"), "q1 not routed");
+            assert!(routed.nets.iter().any(|n| n.net == "q2"), "q2 not routed");
+            let bs = crate::emit::emit_fasm(&routed, &xdev).expect("emit_fasm");
+            let text = bs.fasm.join("\n");
+            assert!(text.contains("IOI_ILOGIC0_CLK."), "CLK pip missing:\n{text}");
+            assert!(text.contains("IOI_ILOGIC0_CLKB."), "CLKB pip missing:\n{text}");
+            let r = fasm_to_bit(&text, "xc7z020clg484-1", "iddr_route").expect("fasm_to_bit");
+            assert!(r.rejected.is_empty(), "{edge:?} rejected: {:?}", r.rejected);
         }
     }
 }

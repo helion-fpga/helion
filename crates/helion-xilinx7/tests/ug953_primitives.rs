@@ -477,8 +477,8 @@ fn ug953_io_primitives_iddr_oddr_serdes_iodelay_clock_buffers() {
     );
     assert!(text.contains("OSERDES.DATA_WIDTH.DDR.W8"), "got:\n{text}");
     assert!(
-        text.contains("IFF.DDR_CLK_EDGE.SAME_EDGE_PIPELINED"),
-        "got:\n{text}"
+        text.contains("IDDR.IN_USE") && !text.contains("IFF.DDR_CLK_EDGE.SAME_EDGE_PIPELINED"),
+        "SAME_EDGE_PIPELINED is the all-zero default in segbits_{{l,r}}ioi3.db, got:\n{text}"
     );
     assert!(
         text.contains("ODDR.DDR_CLK_EDGE.SAME_EDGE") && text.contains("ODDR_TDDR.IN_USE"),
@@ -701,4 +701,121 @@ fn ug953_iddr_on_both_banks_of_xc7z020_encodes() {
         .expect("fasm_to_bit");
     assert!(r.rejected.is_empty(), "lines the encoder could not place: {:?}", r.rejected);
     assert!(r.applied > 0, "no FASM features applied");
+}
+
+#[test]
+fn ug953_multiload_bufio_bufr_slots_iddr_iserdes_bitstream_roundtrip() {
+    let mut d = Design::new("b35_regression");
+    for (p, pin) in [
+        ("clk_io_in", "D18"),
+        ("d_ser0", "A16"),
+        ("d_ser1", "A17"),
+        ("d_iddr", "C17"),
+        ("fab_in0", "J15"),
+        ("fab_in1", "J16"),
+        ("fab_in2", "J17"),
+        ("fab_in3", "J18"),
+    ] {
+        d.add_port(p, PortDir::In);
+        d.set_loc(p, pin).unwrap();
+    }
+    for (p, pin) in [
+        ("q_oser0", "B17"),
+        ("q_oser1", "A22"),
+        ("q_oddr", "C18"),
+        ("q_iddr1", "U12"),
+        ("q_iddr2", "V12"),
+        ("fab_out0", "T22"),
+        ("fab_out1", "T21"),
+    ] {
+        d.add_port(p, PortDir::Out);
+        d.set_loc(p, pin).unwrap();
+    }
+
+    add_blackbox(&mut d, "u_bufio", "BUFIO");
+    d.connect("clk_io_in", "u_bufio", "I");
+    d.connect("clk_io", "u_bufio", "O");
+
+    // Four BUFRs in Bank 35 so BUFR_X1Y8..11 (BUFR_Y0..Y3) are all exercised.
+    for (idx, div) in ["4", "2", "BYPASS", "8"].into_iter().enumerate() {
+        let name = format!("u_bufr_{idx}");
+        add_blackbox(&mut d, &name, "BUFR");
+        d.set_cell_attr(&name, "BUFR_DIVIDE", div).unwrap();
+        d.connect("clk_io_in", &name, "I");
+        d.connect(&format!("clk_div_{idx}"), &name, "O");
+    }
+
+    for (name, din, clkdiv, q0, q1) in [
+        ("u_iser0", "d_ser0", "clk_div_0", "ser0_q1", "ser0_q2"),
+        ("u_iser1", "d_ser1", "clk_div_1", "ser1_q1", "ser1_q2"),
+    ] {
+        add_blackbox(&mut d, name, "ISERDESE2");
+        d.set_cell_attr(name, "DATA_RATE", "DDR").unwrap();
+        d.set_cell_attr(name, "DATA_WIDTH", "4").unwrap();
+        d.set_cell_attr(name, "INTERFACE_TYPE", "NETWORKING").unwrap();
+        d.set_cell_attr(name, "SERDES_MODE", "MASTER").unwrap();
+        d.set_cell_attr(name, "IOBDELAY", "NONE").unwrap();
+        d.set_cell_attr(name, "IS_CLKB_INVERTED", "1").unwrap();
+        d.connect("clk_io", name, "CLK");
+        d.connect("clk_io", name, "CLKB");
+        d.connect(clkdiv, name, "CLKDIV");
+        d.connect(din, name, "D");
+        d.connect("0", name, "DDLY");
+        d.connect(q0, name, "Q1");
+        d.connect(q1, name, "Q2");
+    }
+
+    for (name, clkdiv, d1, d2, oq) in [
+        ("u_oser0", "clk_div_2", "ser0_q1", "ser0_q2", "q_oser0"),
+        ("u_oser1", "clk_div_3", "ser1_q1", "ser1_q2", "q_oser1"),
+    ] {
+        add_blackbox(&mut d, name, "OSERDESE2");
+        d.set_cell_attr(name, "DATA_RATE_OQ", "DDR").unwrap();
+        d.set_cell_attr(name, "DATA_WIDTH", "4").unwrap();
+        d.set_cell_attr(name, "SERDES_MODE", "MASTER").unwrap();
+        d.connect("clk_io", name, "CLK");
+        d.connect(clkdiv, name, "CLKDIV");
+        d.connect(d1, name, "D1");
+        d.connect(d2, name, "D2");
+        d.connect(oq, name, "OQ");
+    }
+
+    add_blackbox(&mut d, "u_iddr", "IDDR");
+    d.set_cell_attr("u_iddr", "DDR_CLK_EDGE", "SAME_EDGE").unwrap();
+    d.connect("clk_div_0", "u_iddr", "C");
+    d.connect("d_iddr", "u_iddr", "D");
+    d.connect("q_iddr1", "u_iddr", "Q1");
+    d.connect("q_iddr2", "u_iddr", "Q2");
+
+    add_blackbox(&mut d, "u_oddr", "ODDR");
+    d.set_cell_attr("u_oddr", "DDR_CLK_EDGE", "SAME_EDGE").unwrap();
+    d.connect("clk_div_0", "u_oddr", "C");
+    d.connect("fab_in0", "u_oddr", "D1");
+    d.connect("fab_in1", "u_oddr", "D2");
+    d.connect("q_oddr", "u_oddr", "Q");
+
+    d.add_cell("u_l0", CellKind::Lut6 { init: 0x6666_6666_6666_6666 });
+    d.connect("fab_in0", "u_l0", "I0");
+    d.connect("fab_in1", "u_l0", "I1");
+    d.connect("fab_out0", "u_l0", "O");
+    d.add_cell("u_l1", CellKind::Lut6 { init: 0x6666_6666_6666_6666 });
+    d.connect("fab_in2", "u_l1", "I0");
+    d.connect("fab_in3", "u_l1", "I1");
+    d.connect("fab_out1", "u_l1", "O");
+
+    let backend = Xilinx7Backend::open("xc7z020").unwrap();
+    let bs = backend.run(&d).unwrap();
+    let text = bs.fasm.join("\n");
+    for want in [
+        "HCLK_IOI3_X185Y130.BUFR_Y0.IN_USE",
+        "HCLK_IOI3_X185Y130.BUFR_Y1.IN_USE",
+        "HCLK_IOI3_X185Y130.BUFR_Y2.IN_USE",
+        "HCLK_IOI3_X185Y130.BUFR_Y3.IN_USE",
+    ] {
+        assert!(text.lines().any(|l| l == want), "missing {want}:\n{text}");
+    }
+    assert!(!text.contains("BUFIO_X0Y"), "invalid BUFIO IN_USE:\n{text}");
+    let r = helion_xilinx7::bitgen::fasm_to_bit(&text, "xc7z020clg484-1", "b35_regression")
+        .expect("fasm_to_bit");
+    assert!(r.rejected.is_empty(), "rejected FASM lines: {:?}", r.rejected);
 }
