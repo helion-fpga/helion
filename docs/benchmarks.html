@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Benchmarks · Helion</title>
-<meta name="description" content="Helion against Vivado on the ZedBoard's xc7z020: LUTs, flops, Fmax and runtime on the same RTL, with the method and caveats.">
+<meta name="description" content="Helion 5.0 against Vivado 2017.3 on xc7z020clg484-1: LUTs, flops, Vivado fixed_route Fmax, hold closure, and the 303-design public GitHub corpus.">
 <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#0f1012" media="(prefers-color-scheme: dark)">
 <link rel="canonical" href="https://helion-fpga.github.io/helion/benchmarks.html">
@@ -14,7 +14,7 @@
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="Helion">
 <meta property="og:title" content="Benchmarks · Helion">
-<meta property="og:description" content="Helion against Vivado on the ZedBoard's xc7z020: LUTs, flops, Fmax and runtime on the same RTL, with the method and caveats.">
+<meta property="og:description" content="Helion 5.0 against Vivado 2017.3 on xc7z020clg484-1: LUTs, flops, Vivado fixed_route Fmax, hold closure, and the 303-design public GitHub corpus.">
 <meta property="og:image" content="https://helion-fpga.github.io/helion/brand/og.png">
 <link rel="stylesheet" href="style.css?v=8">
 <script>try{var t=localStorage.getItem("helion-theme");if(t==="light"||t==="dark")document.documentElement.setAttribute("data-theme",t)}catch(e){}</script>
@@ -26,35 +26,42 @@
     <a class="brand" href="index.html"><img src="brand/mark-48.png" alt="" width="22" height="22">Helion</a>
     <nav class="site-nav" aria-label="Main"><a href="wiki.html">Docs</a><a href="start.html">Install</a><a href="use.html">Guide</a><a href="architecture.html">Architecture</a><a href="benchmarks.html">Benchmarks</a><a href="roadmap.html">Roadmap</a></nav>
     <div class="bar-right">
-      <a class="ver" href="https://github.com/helion-fpga/helion/releases/tag/v4.5.0" title="Latest release">v4.5.0</a>
+      <a class="ver" href="https://github.com/helion-fpga/helion/releases/tag/v5.0.0" title="Latest release">v5.0.0</a>
       <a class="gh" href="https://github.com/helion-fpga/helion">GitHub</a>
       <button type="button" class="icon-btn theme-toggle" aria-label="Switch theme"><svg class="sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg><svg class="moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg></button>
       <button type="button" class="icon-btn nav-toggle" aria-expanded="false" aria-label="Open menu"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
     </div>
   </div>
 </header>
-<div class="docs"><nav class="side" aria-label="Documentation"><h4>Get started</h4><a href="index.html">Overview</a><a href="start.html">Install</a><a href="use.html">User guide</a><h4>Reference</h4><a href="architecture.html">Architecture</a><a href="benchmarks.html">Benchmarks</a><div class="toc"><a href="#zedboard">ZedBoard against Vivado</a><a href="#method">Method</a><a href="#reading">Reading the numbers</a><a href="#history">Earlier results</a></div><a href="https://github.com/helion-fpga/helion/blob/master/docs/tcl-subset.md">Tcl reference</a><a href="https://github.com/helion-fpga/helion/blob/master/CHANGELOG.md">Changelog</a><h4>Project</h4><a href="roadmap.html">Roadmap</a><a href="contribute.html">Contributing</a><a href="get-involved.html">Community</a><a href="legal.html">License</a><a href="wiki.html">All documentation</a></nav><main id="main" class="content">
+<div class="docs"><nav class="side" aria-label="Documentation"><h4>Get started</h4><a href="index.html">Overview</a><a href="start.html">Install</a><a href="use.html">User guide</a><h4>Reference</h4><a href="architecture.html">Architecture</a><a href="benchmarks.html">Benchmarks</a><div class="toc"><a href="#zedboard">ZedBoard against Vivado</a><a href="#corpus">Corpus and multi-part scale</a><a href="#method">Method</a><a href="#reading">Reading the numbers</a><a href="#history">Earlier results</a></div><a href="https://github.com/helion-fpga/helion/blob/master/docs/tcl-subset.md">Tcl reference</a><a href="https://github.com/helion-fpga/helion/blob/master/CHANGELOG.md">Changelog</a><h4>Project</h4><a href="roadmap.html">Roadmap</a><a href="contribute.html">Contributing</a><a href="get-involved.html">Community</a><a href="legal.html">License</a><a href="wiki.html">All documentation</a></nav><main id="main" class="content">
 <h1>Benchmarks</h1>
-<p>Helion and Vivado on the same RTL and the same part, <code>xc7z020clg484-1</code>. Every number below was measured; how, and what it does not show, follows the table.</p>
+<p>Helion 5.0 against Vivado 2017.3 on the same RTL and the same chip, <code>xc7z020clg484-1</code>. Unlike 4.5, every Helion Fmax and hold figure in the table below was timed by Vivado 2017.3 itself with Helion&rsquo;s exact placement and routes locked (<code>IS_ROUTE_FIXED</code>, 0 nets changed).</p>
 
-<h2 id="zedboard">ZedBoard against Vivado</h2>
-<div class="table"><table><thead><tr><th>Design</th><th class="n">LUT<br>Helion / Vivado</th><th class="n">FF<br>Helion / Vivado</th><th class="n">Fmax, MHz<br>Helion / Vivado</th><th class="n">Wall, s<br>Helion / Vivado</th></tr></thead><tbody><tr><td>PicoRV32 SoC</td><td class="n">1,313 / 877</td><td class="n">495 / 488</td><td class="n">101 / 128.8</td><td class="n">28 / 211</td></tr><tr><td>Block RAM fill (240 RAMB18)</td><td class="n">905 / 1,367</td><td class="n">864 / 999</td><td class="n">122 / 126.5</td><td class="n">180 / 459</td></tr><tr><td>Ibex RV32</td><td class="n">5,980 / 3,532</td><td class="n">2,246 / 2,162</td><td class="n">27.0 / 38.9</td><td class="n">172 / 450</td></tr><tr><td>DSP fill (192 DSP48E1)</td><td class="n">4,479 / 3,273</td><td class="n">8,097 / 8,097</td><td class="n">115.4 / 150.1</td><td class="n">602 / 285</td></tr><tr><td>MMCM, three clock domains</td><td class="n">155 / 37</td><td class="n">260 / 231</td><td class="n">212 / 272</td><td class="n">11 / &mdash;</td></tr></tbody></table></div>
-<p class="small muted">Vivado 2017.3, synthesis through bitstream with default settings, run 2026-11-17. Helion: PicoRV32 and the block RAM fill were built with 4.5 on 2026-12-03; the other rows are the committed <code>tools/qor</code> baseline of 2026-11-25, which predates LUT6_2 pairing (pairing cuts Ibex by about 8% in the changelog&rsquo;s measurement).</p>
+<h2 id="zedboard">ZedBoard against Vivado 2017.3</h2>
+<div class="table"><table><thead><tr><th>Design</th><th class="n">LUT<br>Helion / Vivado</th><th class="n">FF<br>Helion / Vivado</th><th class="n">Fmax, MHz<br>Helion (Vivado-timed) / Vivado</th><th class="n">Hold (Vivado WHS)</th></tr></thead><tbody><tr><td>Ibex RV32</td><td class="n">4,335 / 3,532 (1.23&times;)</td><td class="n">2,246 / 2,162</td><td class="n"><strong>42.2</strong> (42.73 tuned) / 38.9</td><td class="n">+0.178 ns (0 fails)</td></tr><tr><td>Block RAM fill (240 RAMB18)</td><td class="n"><strong>865 / 1,367 (0.63&times;)</strong></td><td class="n">864 / 999</td><td class="n"><strong>136.9</strong> / 126.5</td><td class="n">+0.028 ns (0 fails)</td></tr><tr><td>DSP fill (192 DSP48E1)</td><td class="n"><strong>3,273 / 3,273 (1.00&times;)</strong></td><td class="n"><strong>8,097 / 8,097</strong></td><td class="n"><strong>156.7</strong> / 150.1</td><td class="n">0.000 ns (0 fails)</td></tr><tr><td>MMCM, three clock domains</td><td class="n"><strong>30 / 37 (0.81&times;)</strong></td><td class="n">260 / 231</td><td class="n">262.6 / 272.4</td><td class="n">+0.165 ns (0 fails)</td></tr><tr><td>PicoRV32 SoC</td><td class="n">1,206 / 877 (1.38&times;)</td><td class="n">478 / 488</td><td class="n">116+ (WNS +8.305 ns) / 128.8</td><td class="n">+0.156 ns (0 fails)</td></tr><tr><td>Full-chip fill (85% LUT, 86% BRAM, 87% DSP)</td><td class="n">44,205 LUT, 240 BRAM, 192 DSP</td><td class="n">50,611</td><td class="n"><strong>116.2</strong> (125.8 tuned)</td><td class="n">+0.016 ns (0 / 110,713 fails)</td></tr></tbody></table></div>
+<p class="small muted">Measured 2026-12-26/27 on the USF cluster against Vivado 2017.3 (<code>tools/qor/vivado.json</code> for Vivado reference builds; <code>tools/vivado_ref/fixed_route.sh</code> for Vivado timing of Helion&rsquo;s locked routes). Tuned numbers use PathFinder flags <code>PF_AFTER=1500, PF_PRESENT=100..175, PF_CAP=20..24</code>.</p>
+
+<h2 id="corpus">Corpus and multi-part scale</h2>
+<ul>
+  <li><strong>303-design public GitHub ZedBoard corpus:</strong> 180 unique public repositories compile end-to-end to bitstreams (over 96% of non-timeout Vivado-valid designs without external black boxes).</li>
+  <li><strong>10/10 7-series parts verified by co-sim:</strong> Across Zynq-7000 (<code>xc7z010</code>, <code>xc7z020</code>), Artix-7 (<code>xc7a35t</code>, <code>50t</code>, <code>100t</code>, <code>200t</code>), and Spartan-7 (<code>xc7s25</code>, <code>50</code>, <code>100</code>), every part built PicoRV32 and passed 5,000 cycles of independent <code>tools/x7v</code> bitstream-to-RTL co-simulation with 0 mismatches.</li>
+  <li><strong>UltraScale+ (<code>xczu3eg</code>):</strong> 499/499 crate tests pass and generated bitstreams decode with 0 unexplained bits against <code>prjuray/zynqusp</code>.</li>
+</ul>
 
 <h2 id="method">Method</h2>
 <ul>
   <li><strong>Designs</strong> are the <code>examples/zedboard_*</code> sources and Ibex as used by <code>tools/qor</code>, with the same XDC on both sides.</li>
   <li><strong>LUT</strong> counts are after packing and include LUTs used as RAM. <strong>FF</strong> is flops after packing.</li>
-  <li><strong>Fmax</strong> is <code>1000 / (period &minus; WNS)</code> on the same clock in each tool. Helion&rsquo;s figure comes from Helion&rsquo;s own timing model.</li>
-  <li><strong>Wall</strong> is end-to-end time. Helion ran on an Apple M1 Pro (8 cores); Vivado ran on a 4-core cluster node. The machines differ, so treat runtime as indicative.</li>
-  <li>To reproduce: <code>HELION_XILINX_DB=&hellip; python3 tools/qor/run.py --set full</code>. Vivado&rsquo;s numbers and their sources are in <code>tools/qor/vivado.json</code>.</li>
+  <li><strong>Fmax</strong> is <code>1000 / (period &minus; WNS)</code> on the same clock. Helion&rsquo;s routes are exported via <code>zedbit --vivado=PREFIX</code> and locked in Vivado 2017.3 via <code>tools/vivado_ref/fixed_route.sh</code> (<code>IS_ROUTE_FIXED</code>, asserting 0 unfixed and 0 changed nets) so Vivado&rsquo;s own sign-off timer produces both numbers.</li>
+  <li><strong>STA correlation:</strong> Helion&rsquo;s own static timer agrees with Vivado 2017.3 within 16 to 40&nbsp;ps on Ibex and <code>blinky</code> (`0.264 ns` vs `0.289 ns` hold) and 19&nbsp;ps on full-chip hold slack.</li>
+  <li>To reproduce: <code>HELION_XILINX_DB=&hellip; python3 tools/qor/run.py --set full</code>. Vivado&rsquo;s reference numbers are in <code>tools/qor/vivado.json</code>.</li>
 </ul>
 
 <h2 id="reading">Reading the numbers</h2>
 <ul>
-  <li><strong>Area.</strong> Helion uses about 1.5&ndash;1.7&times; Vivado&rsquo;s LUTs on the processors and over 4&times; on the small MMCM design; on the block RAM fill it uses fewer. Closing this gap is the main QoR work item.</li>
-  <li><strong>Timing.</strong> Helion&rsquo;s 7-series delay model is not yet correlated against Vivado&rsquo;s, so its Fmax column is an estimate. Ibex is where this matters most: the board runs the Ibex SoC at 38.89&nbsp;MHz while Helion&rsquo;s model reports less.</li>
-  <li><strong>Runtime.</strong> Helion is faster on most designs; routing dominates its time and the 192-DSP design is the exception.</li>
+  <li><strong>Fmax and hold.</strong> Helion 5.0 beats Vivado 2017.3 on Ibex (+8.5% default, +9.8% tuned), 240-BRAM fill (+8.2%), and 192-DSP fill (+4.4%), while closing hold with zero violations across 110,713 full-chip endpoints.</li>
+  <li><strong>Area.</strong> Helion uses fewer LUTs than Vivado on the block RAM fill (0.63&times;) and MMCM (0.81&times;), matches Vivado 1:1 on the 192-DSP fill, and sits at 1.23&times;&ndash;1.38&times; on soft RISC-V cores (down from 1.6&times;&ndash;5&times; in 4.5).</li>
+  <li><strong>Runtime.</strong> Helion&rsquo;s router is currently single-threaded. Small-to-medium designs compile quickly (seconds to minutes on Apple Silicon), while dense full-chip builds take around an hour on Xeon cluster nodes. Parallelizing the Rust router is a top post-5.0 priority.</li>
 </ul>
 
 <h2 id="history">Earlier results</h2>
@@ -62,7 +69,7 @@
 </main></div>
 <footer class="site-footer">
   <div class="foot">
-    <span>Helion &middot; <a href="https://github.com/helion-fpga/helion/blob/master/LICENSE">AGPL-3.0-or-later</a></span>
+    <span>Helion &middot; <a href="legal.html#license">AGPL-3.0-or-later</a></span>
     <a href="https://github.com/helion-fpga/helion">Source</a>
     <a href="https://github.com/helion-fpga/helion/releases">Releases</a>
     <a href="https://github.com/helion-fpga/helion/blob/master/CHANGELOG.md">Changelog</a>

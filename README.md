@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <strong>Build ZedBoard designs on your Mac. Helion is an open-source FPGA toolchain<br>that takes SystemVerilog or VHDL to a working Zynq-7020 bitstream, with no Vivado.</strong>
+  <strong>Open-source FPGA toolchain written from scratch in Rust.<br>SystemVerilog and VHDL to verified silicon bitstreams on macOS (Apple Silicon), Linux and Windows, with no Vivado.</strong>
 </p>
 
 <p align="center">
@@ -17,270 +17,201 @@
 <p align="center">
   <a href="https://helion-fpga.github.io/helion/">Website</a> &middot;
   <a href="https://helion-fpga.github.io/helion/start.html">Install</a> &middot;
+  <a href="https://helion-fpga.github.io/helion/benchmarks.html">Benchmarks</a> &middot;
   <a href="https://helion-fpga.github.io/helion/use.html">User guide</a> &middot;
   <a href="CHANGELOG.md">Changelog</a> &middot;
-  <a href="ROADMAP.md">Roadmap</a> &middot;
-  <a href="CONTRIBUTING.md">Contributing</a>
+  <a href="ROADMAP.md">Roadmap</a>
 </p>
 
 ## What Helion is
 
-Helion is an FPGA toolchain: it turns your SystemVerilog, VHDL or C into a
-bitstream that configures an FPGA, the job Vivado does for AMD/Xilinx chips.
-It is open source, written from scratch in Rust, and runs natively on macOS
-(Apple Silicon), Linux and Windows. Vivado does not run on macOS at all;
-Helion does.
+Helion is a complete, open-source FPGA CAD suite written from scratch in Rust:
+synthesis, packing, placement, routing, static timing analysis, power and DRC
+reporting, bitstream generation, RTL simulation, and a native desktop IDE
+(`helion-ide`), CLI (`helion`), and Tcl console in one self-contained install.
 
-You drive it from a desktop IDE (`helion-ide`), a command-line tool
-(`helion`) or a Tcl console. All three use the same engines.
+It targets real **AMD/Xilinx 7-series** (Zynq-7000, Artix-7, Spartan-7),
+**AMD/Xilinx UltraScale+**, and **Lattice ECP5 / iCE40** FPGAs, running
+natively on **macOS Apple Silicon**, **Linux**, and **Windows** with no vendor
+tools anywhere in the build flow.
 
-## The ZedBoard, from a Mac
+## Verified against Vivado 2017.3 (5.0)
 
-Helion's main target is the **Digilent ZedBoard (Zynq-7020,
-`xc7z020clg484-1`)**. Helion synthesizes, places, routes, times and writes
-the `.bit`, and programs the board, with no AMD software anywhere in the
-flow. These designs, built by Helion alone, have run on a ZedBoard:
+In Helion 5.0, every major 7-series benchmark is cross-checked by locking
+Helion's exact placement and routes inside Vivado 2017.3 (`IS_ROUTE_FIXED`,
+0 nets moved or changed) and reading Vivado's own timing sign-off, alongside
+independent bitstream-to-RTL co-simulation (`tools/x7v`).
 
-| Part of the chip | What ran on the board |
-|---|---|
-| Logic | LUTs, flip-flops and CARRY4 carry chains, in every design below |
-| Processors in the fabric | Ibex RISC-V SoC at 38.89 MHz (Vivado's own Fmax for it); PicoRV32 SoC at 50 MHz |
-| Block RAM | 240 RAMB18 (86% of the chip) with initial contents, at 100 MHz |
-| DSP | 192 DSP48E1 (87% of the chip), at 100 MHz |
-| Clocking | An MMCM making 50, 125 and 25 MHz, global clock buffers, and a checked clock-domain crossing |
-| I/O | Board pins from your XDC file, including tri-state pins (the I2C bus that sets up the HDMI chip) |
-| Peripherals | OLED display, and HDMI video on a monitor (including a third-party VHDL design that Vivado builds, built unchanged). VGA, Pmod and audio designs build and pass `x7v`, but their outputs have not been watched on the board yet |
-| ARM (PS7) | The ARM reads and writes fabric registers over AXI (15/15 checks, driven by openocd) |
+| Design (`xc7z020clg484-1`) | LUTs (Helion / Vivado) | Vivado-timed Fmax (Helion routes / Vivado) | Hold (Vivado WHS) |
+|---|---|---|---|
+| **Ibex RV32 SoC** | 4,335 / 3,532 (1.23x) | **42.2 MHz** (42.73 MHz tuned) / 38.9 MHz (**+8.5% to +9.8%**) | +0.178 ns (0 fails) |
+| **Block RAM fill** (240 RAMB18, 86%) | **865 / 1,367 (0.63x)** | **136.9 MHz** / 126.5 MHz (**+8.2%**) | +0.028 ns (0 fails) |
+| **DSP fill** (192 DSP48E1, 87%) | **3,273 / 3,273 (1.00x)** | **156.7 MHz** / 150.1 MHz (**+4.4%**) | 0.000 ns (0 fails) |
+| **MMCM** (3 clock domains) | **30 / 37 (0.81x)** | 262.6 MHz / 272.4 MHz | +0.165 ns (0 fails) |
+| **PicoRV32 SoC** | 1,206 / 877 (1.38x) | 116+ MHz (WNS +8.305 ns) / 128.8 MHz | +0.156 ns (0 fails) |
+| **Full-chip ZedBoard fill** (85% LUT + 86% BRAM + 87% DSP) | 44,205 LUT, 50,611 FF, 240 BRAM, 192 DSP | **116.2 MHz** (125.8 MHz tuned) across 63,772 locked nets | **+0.016 ns (0 / 110,713 fails)** |
 
-Every 7-series bitstream can also be checked by
-[`tools/x7v`](tools/x7v), an independent decoder that simulates the
-bitstream against your RTL.
+- **Picosecond STA agreement:** Helion's 7-series static timer agrees with
+  Vivado within **16 to 40 ps** on Ibex and `blinky`, and **19 ps** on
+  full-chip `zedboard_fill` hold slack.
+- **303-design real-world corpus:** 180 public GitHub ZedBoard repositories
+  compile start-to-end to bitstreams (over 96% of non-timeout Vivado-valid
+  designs without external black boxes).
+- **10/10 7-series parts verified by co-sim:** Across `xc7z010`, `xc7z020`,
+  `xc7a35t`, `xc7a50t`, `xc7a100t`, `xc7a200t`, `xc7s25`, `xc7s50`, and
+  `xc7s100`, every part built PicoRV32 and passed 5,000 cycles of independent
+  `x7v` bitstream-to-RTL co-simulation with 0 mismatches.
 
-**Getting started on a Mac:**
+Full benchmark methodology and caveats are in
+[Benchmarks](https://helion-fpga.github.io/helion/benchmarks.html).
 
-1. Download `Helion-X.Y.Z-macos-arm64.zip` from the
-   [latest release](https://github.com/helion-fpga/helion/releases/latest),
-   move `Helion.app` to Applications, and run `xattr -cr /Applications/Helion.app`
-   once (the app is not notarized).
-2. Install the programmer: `brew install openfpgaloader`.
-3. Open Helion, then **Create Project**, pick the ZedBoard part and press
-   **Download database**. This fetches the open
-   [Project X-Ray](https://github.com/f4pga/prjxray) database (about 44 MB),
-   which Helion needs for 7-series chips. `helion-ide --fetch-xray-db` does the
-   same from a terminal.
-4. Open the bundled `zedboard_oled_demo` example from the Start page
-   (`examples/zedboard_oled_demo.prj` in a source checkout), press **Run**,
-   plug in the board's USB-JTAG port, and press **Program Device**. The OLED shows text and a
-   moving ball.
+## Supported devices and status
 
-**Not there yet on the ZedBoard:**
-
-- A single design that fills the whole chip (85% of LUTs, 86% of block RAM
-  and 87% of DSPs at once) does not finish routing.
-- Helion uses about 1.6x to 5x the LUTs Vivado uses for the same RTL.
-- Helion's timing numbers have not been checked against Vivado's. Its model
-  currently reports the Ibex SoC 7.0 ns short of 38.89 MHz, although the
-  board runs it at that speed (G166).
-- Program Device loads the FPGA fabric only. Software for the ARM is built
-  and loaded with your own tools.
-- ECO edits, partial reconfiguration, out-of-context runs, the power report
-  and the ILA/VIO debug cores work on the HL10 simulator only (see below),
-  not on 7-series parts.
-
-## Other boards and chips
-
-| Target | Status |
-|---|---|
-| Xilinx 7-series: Arty S7-25 (`xc7s25`) | A counter and the PicoRV32 SoC run on the board ([tested by a contributor](https://github.com/helion-fpga/helion/pull/155) on a Rev. E board). The contributor's board bisect also found a missing clock-buffer bit that broke block RAM in one clock row; 4.5 fixes it, and a bitstream patched by hand with that bit passed all 80 block RAMs on the board. The fixed Helion build itself has not been back on the board yet |
-| Xilinx 7-series: Arty A7-35T, Basys 3, Nexys A7-100T | Builds and passes `x7v`; not yet run on hardware |
-| Lattice iCE40 (`ice40-hx8k`) and ECP5 (`LFE5U-85F`) | Writes bitstreams the open IceStorm and Trellis tools accept; not yet run on hardware. Helion does not program Lattice boards yet; it prints the `iceprog`/`openFPGALoader` command to use |
-| Xilinx UltraScale+ (`xczu3eg`, `xcku3p`, `xcvu3p`) | Experimental, command line only. Small designs produce bitstreams checked by decode and simulation; none has run on hardware |
-
-Helion also has a built-in simulated test fabric, HL10, which the examples
-and tests use when no board is involved. It is not a chip and not a product:
-its bitstreams run only on Helion's own simulator.
+| Family | Parts and boards | Status |
+|---|---|---|
+| **Xilinx 7-series: Zynq-7000** | ZedBoard (`xc7z020`), `xc7z010` | Helion-only bitstreams verified on real ZedBoard hardware (Ibex, PicoRV32, 240 BRAM, 192 DSP, 3-domain MMCM, OLED, HDMI including third-party VHDL, ARM PS7 AXI 15/15) and Vivado 2017.3 `fixed_route` sign-off on full-chip 5.0 builds |
+| **Xilinx 7-series: Spartan-7** | Arty S7-25 (`xc7s25`), `xc7s6`, `xc7s15`, `xc7s50`, `xc7s75`, `xc7s100` | Counter and PicoRV32 verified on real Arty S7-25 hardware ([#155](https://github.com/helion-fpga/helion/pull/155)); full Spartan-7 part coverage through `xc7s6`/`xc7s15` contributed by [@AssassinK786](https://github.com/AssassinK786) ([#158](https://github.com/helion-fpga/helion/pull/158), [#159](https://github.com/helion-fpga/helion/pull/159)) |
+| **Xilinx 7-series: Artix-7** | Arty A7-35T, Basys 3, Nexys A7-100T, `xc7a50t`, `xc7a200t` | Builds and passes 5,000-cycle `x7v` bitstream-to-RTL co-sim; hardware board run pending |
+| **Xilinx UltraScale+** | `xczu3eg`, `xcku3p`, `xcvu3p` | CLI backend: `xczu3eg` bitstreams pass 499/499 tests and decode with 0 unexplained bits against `prjuray/zynqusp`; hardware board run pending |
+| **Lattice iCE40 and ECP5** | `ice40-hx8k`, `LFE5U-85F` | Self-contained flows accepted by `icepack` and `ecppack`; hardware board run pending |
 
 <p align="center">
-  <img src="docs/screenshots/ide-summary.png" alt="Helion IDE Project Summary after a complete implementation run of the counter example" width="900"><br>
-  <em>The IDE's Project Summary after a full run of <code>examples/counter.prj</code>.</em>
+  <img src="docs/screenshots/ide-summary.png" alt="Helion IDE Project Summary" width="900"><br>
+  <em>The native Rune desktop IDE (<code>helion-ide</code>): Flow Navigator, Project Summary, Device floorplan, Schematic, Timing, Waveforms, and Tcl console.</em>
 </p>
 
-## Features
+## What ships in Helion 5.0
 
-**On every target, including the ZedBoard**
-
-- **Languages:** SystemVerilog (synthesizable IEEE 1800 subset) and
-  VHDL-2008 subset. Designs that use unsupported constructs stop with an
-  error and a line number. C goes through high-level synthesis, which writes
-  SystemVerilog.
-- **Synthesis:** LUT6 mapping, with carry chains, block RAM, LUT RAM, shift
-  registers and DSPs inferred from plain RTL; Xilinx primitives such as
-  `RAMB36E1`, `DSP48E1` and `MMCME2_ADV` can also be instantiated directly.
-- **Implementation:** packing, placement, routing and bitstream writing, with
-  XDC pin and clock constraints.
-- **IDE views:** utilization, timing, schematic, the device floorplan, and
-  the Hardware Manager.
-- **Simulation and verification:** an event simulator, SystemVerilog and VHDL
-  testbenches (including a UVM subset), waveforms with protocol decoders,
-  coverage, assertions and SAT-based equivalence checking. These work on the
-  RTL, so they do not depend on the chip.
-
-**On the HL10 simulator only, for now:** ECO edits with incremental
-bitstreams, partial reconfiguration, out-of-context runs, the power report,
-and the ILA/VIO debug cores.
-
-The [user guide](https://helion-fpga.github.io/helion/use.html) covers each
-one.
+- **Front ends and Vivado IP flows:** SystemVerilog (v2 default elaborator with
+  depth-primary AIG rewriting and required-time LUT6 mapping), VHDL-2008 subset,
+  and C HLS. Native Vivado `.xci` and `.bd` block-design parsing and generation
+  (PS7, AXI interconnect, FIFOs, floating-point, clocking wizard, DDS, FFT, FIR).
+- **7-series implementation:** Dual-flop `A5FF..D5FF` slice packing (unlocking
+  all 106,400 flops on `xc7z020`), `LUT6_2` pairing, carry chains, block RAM,
+  LUT RAM, `SRL16E`/`SRLC32E`, DSP48E1, MMCM/PLL, differential I/O (`LVDS_25`,
+  `TMDS_33`), `OSERDESE2`/`ISERDESE2`/`IDDR`/`ODDR`/`BUFIO`/`BUFR`, hold-safe
+  PathFinder routing, Vivado-correlated STA, DRC, and power reporting.
+- **Verification built in:** Independent 7-series bitstream decoder and RTL
+  co-simulator (`tools/x7v`), Verilator netlist co-sim (`tools/svcheck`), event
+  simulator, SystemVerilog/VHDL/UVM testbench runner, waveforms, coverage,
+  assertions, and SAT equivalence checking.
+- **Open items still in progress:** Re-running the updated 5.0 bitstreams and
+  native FTDI MPSSE JTAG programmer on physical ZedBoard silicon, closing the
+  last 6 non-timeout corpus designs, bringing ECO/DFX/ILA debug cores from the
+  internal simulator to 7-series silicon, and parallelizing the Rust router for
+  faster wall time on dense chips.
 
 ## Install
 
 ### Prebuilt binaries
 
-Every tagged release on the
-[releases page](https://github.com/helion-fpga/helion/releases/latest) has:
+Download from [GitHub Releases](https://github.com/helion-fpga/helion/releases/latest):
 
 | File | Contents |
 |---|---|
 | `Helion-X.Y.Z-macos-arm64.zip` | `Helion.app` for Apple Silicon |
 | `helion-X.Y.Z-aarch64-apple-darwin.tar.gz` | `helion`, `helion-ide`, `helion-prog`, device data, examples |
 | `helion-X.Y.Z-x86_64-unknown-linux-gnu.tar.gz` | The same for Linux x86_64 |
-| `helion-X.Y.Z-x86_64-pc-windows-msvc.zip` | The same for Windows x86_64 (not code-signed; see `README-WINDOWS.txt` inside) |
+| `helion-X.Y.Z-x86_64-pc-windows-msvc.zip` | The same for Windows x86_64 (not code-signed; see `README-WINDOWS.txt`) |
 | `SHA256SUMS.txt` | Checksums |
 
-The Linux IDE needs `libxkbcommon0`, `libwayland-client0` and
-`libusb-1.0-0`, which desktop distributions already have. The macOS app is
-ad-hoc signed, not notarized; clear the quarantine flag once after
-downloading:
+On macOS, clear the quarantine flag once (the app is ad-hoc signed, not notarized)
+and install `openfpgaloader` to flash boards:
 
 ```bash
 xattr -cr /Applications/Helion.app
+brew install openfpgaloader
 ```
+
+Then open Helion, click **Create Project**, pick a 7-series part, and press
+**Download database** (or run `helion-ide --fetch-xray-db` in a terminal) to
+fetch the open Project X-Ray database (~44 MB).
 
 ### From source
 
-Prerequisites: [rustup](https://rustup.rs). The repository's
-`rust-toolchain.toml` pins Rust 1.99.1 and rustup installs it on the first
-build. Everything else comes with the clone: the Rune UI framework the IDE is
-built on is vendored in `third_party/rune` (MIT), and `Cargo.lock` pins every
-crates.io dependency.
-
-On Linux, install the system libraries the IDE and the native JTAG driver
-link against:
+Requires [rustup](https://rustup.rs) (pinned to Rust 1.99.1 in
+`rust-toolchain.toml`). Rune is vendored in `third_party/rune` and `Cargo.lock`
+pins every dependency.
 
 ```bash
+# Linux desktop and USB JTAG dependencies
 sudo apt-get install pkg-config libxkbcommon-dev libwayland-dev libusb-1.0-0-dev   # Debian/Ubuntu
 sudo dnf install pkgconf libxkbcommon-devel wayland-devel libusb1-devel            # Fedora
-```
 
-```bash
 git clone https://github.com/helion-fpga/helion.git
 cd helion
 cargo build --release --locked -p helion-cli -p helion-rune
 # CLI:  ./target/release/helion
-# IDE:  ./target/release/helion-ide   (--help lists the windowless modes)
+# IDE:  ./target/release/helion-ide
 ```
 
 On macOS, `./scripts/build-macos-app.sh` assembles `dist/Helion.app`.
 
 ## Quickstart
 
-**Try it with no board.** The counter example builds for HL10, the
-simulated test fabric, so it needs nothing but Helion:
+**Build and flash a ZedBoard design:**
 
 ```bash
-helion run examples/counter.sv --cycles 16
-# LED[16]=0000000111111110  (same bits in the fabric model and the event simulator)
+# In the IDE:
+helion-ide examples/zedboard_oled_demo.prj
 
-helion impl examples/counter.sv            # synthesize, place, route, time, write the bitstream
-helion report_timing examples/counter.sv   # timing report
-helion --help                              # every command
-```
-
-**Build for a ZedBoard.** With the Project X-Ray database installed
-([`docs/xilinx-db.md`](docs/xilinx-db.md)), open a ZedBoard project in the
-IDE, press Run, then Program Device (programming uses
-[openFPGALoader](https://github.com/trabucayre/openFPGALoader)):
-
-```bash
-helion-ide examples/zedboard_oled_demo.prj   # text and a moving ball on the OLED
-```
-
-From the command line, the same flow takes a design, its pin file and an
-output path:
-
-```bash
+# Or from the command line:
 cargo run --release -p helion-xilinx7 --example zedbit -- \
     examples/zedboard_oled.sv examples/zedboard_oled.xdc oled.bit
 helion hw program --cable auto --part xc7z020clg484-1 --bitstream oled.bit
 ```
 
-**Scripts and CI**, with no window, on the IDE's own Tcl interpreter:
+**Verify any 7-series bitstream against its RTL with `x7v`:**
 
 ```bash
-helion-ide --headless examples/counter.sv   # full flow + report_timing; prints WNS_PS=9640
-helion-ide --source flow.tcl                # run a Tcl script, exit 1 on the first error
-helion-ide --doctor                         # check the install and device data
+PYTHONPATH=tools/x7v python3 -m x7v verify \
+    --rtl examples/zedboard_pico_soc.sv third_party/picorv32/picorv32.v \
+    --top zedboard_pico_soc pico.bit --cycles 2000
 ```
 
-`WNS_PS=9640` on `examples/counter.sv` is the project's gold number: CI fails
-if it changes without a reason recorded in the same commit.
+**Headless scripts and CI (no board or database required):**
+
+```bash
+helion-ide --headless examples/counter.sv   # prints WNS_PS=9640
+helion run examples/counter.sv --cycles 16  # prints LED[16]=0000000111111110
+helion-ide --source flow.tcl                # run Tcl batch script
+helion-ide --doctor                         # check install and device data
+```
+
+*(Note: empty-XDC `examples/counter.sv` builds against HL10, Helion's internal
+regression test fabric, so CI can lock `WNS_PS=9640` and `LED[16]=0000000111111110`
+without external device data. HL10 is strictly a test fabric, not a chip.)*
 
 ## Documentation
 
 | | |
 |---|---|
 | [Getting started](https://helion-fpga.github.io/helion/start.html) | Install, build, first run |
-| [User guide](https://helion-fpga.github.io/helion/use.html) | The IDE and the CLI, view by view |
-| [Architecture](https://helion-fpga.github.io/helion/architecture.html) | Pipeline, crates, HAD parts, IR, constraints |
-| [Tcl reference](docs/tcl-subset.md) | The Tcl language and commands the console supports |
-| [Benchmarks](https://helion-fpga.github.io/helion/benchmarks.html) | Speed and size against Yosys + nextpnr (from 2.0.5, October 2026) |
-| [Changelog](CHANGELOG.md) | What changed in each release |
-| [ZedBoard Level 2](docs/zedboard-handoff/LEVEL2.md) | The "fill the ZedBoard" standard and rung status; open gaps in [GAPS.md](docs/zedboard-handoff/GAPS.md) |
-
-## Roadmap
-
-The next big steps are routing a design that fills the whole ZedBoard,
-closing the LUT-count gap with Vivado, checking Helion's timing against
-Vivado's and calibrating it to real silicon, running the other boards and
-UltraScale+ on hardware, and verifying programming through Helion's own JTAG
-driver. [ROADMAP.md](ROADMAP.md) has the full list.
-
-### ZedBoard progress
-
-The current goal is **Level 2: Helion alone fills the ZedBoard's Zynq-7020**
-(85%+ of the LUTs, 80%+ of the block RAM and DSPs, timing met, and seen
-working on the board). Every rung needs five proofs: a Helion-only build,
-Verilator co-simulation equal to the RTL (`tools/svcheck`), the bitstream
-decoded and co-simulated equal to the RTL (`tools/x7v`), timing met, and the
-design running on the board.
-
-| Rung | What | Status |
-|---|---|---|
-| 1 | Ibex RISC-V SoC at 38.89 MHz (Vivado's own Fmax for it) | runs on the board |
-| 2 | 240 RAMB18 (86%) with init data, 100 MHz | runs on the board |
-| 3 | 192 DSP48E1 (87%), 100 MHz | runs on the board |
-| 4 | MMCM, three clock domains, safe crossings | runs on the board |
-| 5 | Board peripherals: OLED, HDMI, VGA, Pmods, audio | OLED and HDMI seen working; VGA, Pmod and audio build, pass `x7v` and run on the board, but their outputs were not observed |
-| 6 | One design at 85% LUTs + 86% RAM + 87% DSP | synthesizes, places and simulates; routing does not converge yet |
-| 7 | The ARM (PS7) reading and writing logic over AXI | runs on the board (`tools/zynq/ps7_axi_check.tcl`, 15/15) |
-
-Helion's timing model now reports the Ibex SoC 7.0 ns short of 38.89 MHz,
-although it ran on the board at that speed; the model is being corrected
-(G166). The full standard is in [`docs/zedboard-handoff/LEVEL2.md`](docs/zedboard-handoff/LEVEL2.md)
-and every known gap is in [`docs/zedboard-handoff/GAPS.md`](docs/zedboard-handoff/GAPS.md).
+| [Benchmarks](https://helion-fpga.github.io/helion/benchmarks.html) | Helion 5.0 vs Vivado 2017.3 (`fixed_route` sign-off, area, Fmax, corpus) |
+| [User guide](https://helion-fpga.github.io/helion/use.html) | IDE, CLI, Tcl console, hardware programming |
+| [Architecture](https://helion-fpga.github.io/helion/architecture.html) | Pipeline, crates, 7-series and UltraScale+ backends, verification |
+| [Tcl reference](docs/tcl-subset.md) | Supported Tcl commands and object model |
+| [Changelog](CHANGELOG.md) | Release history |
+| [Roadmap](ROADMAP.md) | Shipped milestones and next priorities |
 
 ## Contributing
 
-Contributions are welcome: Rust, SystemVerilog, STA, the IDE, docs or
-testing. Start with [CONTRIBUTING.md](CONTRIBUTING.md), the
-[good first issues](https://github.com/helion-fpga/helion/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22)
+Contributions are welcome across Rust, SystemVerilog, STA, the IDE, docs, and
+board testing. Start with [CONTRIBUTING.md](CONTRIBUTING.md),
+[good first issues](https://github.com/helion-fpga/helion/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22),
 and [Discussions](https://github.com/helion-fpga/helion/discussions).
-Please read the [Code of Conduct](CODE_OF_CONDUCT.md). Security issues go
-through [SECURITY.md](SECURITY.md).
+Please read the [Code of Conduct](CODE_OF_CONDUCT.md) and
+[SECURITY.md](SECURITY.md).
 
 ## License and trademarks
 
-Helion is licensed under [AGPL-3.0-or-later](LICENSE).
+Helion is open source under [AGPL-3.0-or-later](LICENSE).
+
+**Commercial licensing:** Organizations that want to embed Helion in
+proprietary products, cloud flows, or commercial toolchains without AGPL
+copyleft obligations can contact [Saksham Srivastava](https://github.com/saksham-45)
+or open a thread in [GitHub Discussions](https://github.com/helion-fpga/helion/discussions)
+for commercial licensing options.
 
 "Helion" and the Helion logo are trademarks of Saksham Srivastava; see
 [TRADEMARKS.md](TRADEMARKS.md). The license covers the code, not the brand:
@@ -288,18 +219,17 @@ if you distribute a modified version, give it a different name.
 
 ## Acknowledgements
 
-- [Rune](https://github.com/anomalyco/rune) (MIT), the UI framework the IDE
-  is built on, vendored in [`third_party/rune`](third_party/rune).
+- [Rune](https://github.com/anomalyco/rune) (MIT), the UI framework behind
+  `helion-ide`, vendored in [`third_party/rune`](third_party/rune).
 - [Project X-Ray](https://github.com/f4pga/prjxray),
-  [Project IceStorm](https://github.com/YosysHQ/icestorm) and
-  [Project Trellis](https://github.com/YosysHQ/prjtrellis), whose open
-  bitstream documentation the vendor backends are built on.
-- [sv-parser](https://github.com/dalance/sv-parser) and
-  [varisat](https://github.com/jix/varisat), among the crates.io
-  dependencies listed in `Cargo.lock`.
-- The open-source cores used as examples and benchmarks, including
-  [Ibex](https://github.com/lowRISC/ibex),
-  [PicoRV32](https://github.com/YosysHQ/picorv32) and
+  [openXC7/prjxray-db](https://github.com/openXC7/prjxray-db),
+  [Project IceStorm](https://github.com/YosysHQ/icestorm), and
+  [Project Trellis](https://github.com/YosysHQ/prjtrellis) for open bitstream
+  documentation.
+- [@AssassinK786](https://github.com/AssassinK786) (Khush Patil) for Arty S7-25
+  board testing and full Spartan-7 part support.
+- Open-source benchmark cores including [Ibex](https://github.com/lowRISC/ibex),
+  [PicoRV32](https://github.com/YosysHQ/picorv32), and
   [SERV](https://github.com/olofk/serv), under their own licenses.
 
 <details>

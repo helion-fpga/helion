@@ -7,7 +7,82 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
-[Unreleased]: https://github.com/helion-fpga/helion/compare/v4.5.0...HEAD
+[Unreleased]: https://github.com/helion-fpga/helion/compare/v5.0.0...HEAD
+
+## [5.0.0] - 2026-12-27
+
+Helion 5.0 closes the three main gaps left open in 4.5: full-chip `xc7z020`
+routing now converges out of the box, LUT usage drops from 1.6x-5x down to
+0.63x-1.38x Vivado across benchmarks, and 7-series static timing is verified
+directly against Vivado 2017.3 by locking Helion's exact placement and routes
+(`IS_ROUTE_FIXED`, 0 nets changed). On Ibex RV32, 240-BRAM fill, and 192-DSP
+fill, Vivado 2017.3 times Helion 5.0's routes faster than Vivado's own builds
+with zero hold violations. The empty-XDC `examples/counter.sv` gold is
+unchanged: `WNS_PS=9640`, `LED[16]=0000000111111110`.
+
+### Added
+
+- **Full-chip ZedBoard routing and Vivado 2017.3 `fixed_route` sign-off.**
+  The full-chip `zedboard_fill` benchmark (44,205 LUTs / 85%, 50,611 FFs, 240
+  RAMB18 / 86%, 192 DSP48E1 / 87%, 110,713 timing endpoints) routes cleanly
+  with default settings (`+1.585 ns` Helion STA, 0 unexplained bits, 0 ECC
+  mismatches). Exporting and locking all 63,772 nets inside Vivado 2017.3
+  (`IS_ROUTE_FIXED`, 0 unfixed, 0 changed, 0 `Route 35-341` warnings) signs off
+  at 116.2 MHz (`WNS +1.396 ns`, `WHS +0.016 ns`, 0 hold fails) on default
+  settings and 125.8 MHz (`WNS +2.052 ns`, `WHS +0.019 ns`) with tuned
+  PathFinder flags.
+- **Vivado-correlated 7-series STA and hold closure.**
+  Calibrated interconnect, carry-chain, BRAM, DSP, and clock-tree setup/hold
+  delays against Vivado 2017.3. Helion's STA matches Vivado within 16 to 40 ps
+  on Ibex and `blinky` (`0.264 ns` vs `0.289 ns` hold) and 19 ps on full-chip
+  hold slack. Hold-safe routing negotiation eliminates hold violations across
+  `blinky`, `pico`, `bram_fill`, `mmcm`, `dsp_prims`, `ibex`, and
+  `zedboard_fill`.
+- **Faster-than-Vivado Fmax on Ibex, BRAM fill, and DSP fill.**
+  With Helion's placement and routes locked inside Vivado 2017.3:
+  - Ibex RV32: 42.2 MHz default (42.73 MHz tuned) vs Vivado's 38.9 MHz (+8.5% to +9.8%), 0 hold fails.
+  - 240-BRAM fill: 136.9 MHz vs Vivado's 126.5 MHz (+8.2%), at 0.63x Vivado LUTs.
+  - 192-DSP fill (`dsp_fill_prims`): 156.7 MHz vs Vivado's 150.1 MHz (+4.4%), at 1.00x exact LUT/FF count.
+  - 3-domain MMCM: 262.6 MHz vs 272.4 MHz, at 0.81x Vivado LUTs (30 vs 37).
+- **Area parity optimizations.**
+  Depth-primary AIG rewriting, required-time LUT6 mapping, and dual-flop
+  `A5FF..D5FF` slice packing (unlocking all 106,400 flops on `xc7z020`). Ibex
+  drops from 5,980 (pre-pairing) / 5,028 (4.5) to 4,335 LUTs; PicoRV32 drops
+  from 1,313 to 1,206 LUTs; MMCM drops from 155 to 30 LUTs.
+- **Native Vivado `.xci` and `.bd` IP flows.**
+  Direct parsing and synthesis/elaboration of Vivado `.xci` IP configs and `.bd`
+  block designs (PS7, AXI interconnect, FIFOs, floating-point, clocking wizard,
+  DDS, FFT, FIR) with automated co-simulation (`tools/x7v/tests/bd_xci_cosim.py`).
+- **Expanded 7-series primitives, I/O, DRC, and power reporting.**
+  Differential I/O (`LVDS_25`, `TMDS_33`), `SSTL15`/`SSTL135`/`LVCMOS18` full
+  drive-strength tables, `OSERDESE2`, `ISERDESE2`, `IDDR`, `ODDR`, `BUFIO`,
+  `BUFR`, clock-as-data `GFAN` routing, 7-series DRC checks, and power reports
+  checked against Vivado golden reports (`golden_reports`, `golden_vivado`).
+- **303-design public GitHub ZedBoard corpus.**
+  180 of 303 public ZedBoard repositories now build end-to-end to bitstreams
+  (over 96% of non-timeout Vivado-valid designs without external black boxes).
+- **Broader 7-series and UltraScale+ verification.**
+  - Full Spartan-7 part coverage added through `XC7S50`, `XC7S75`, `XC7S100`,
+    `XC7S6`, and `XC7S15` plus boardless `x7v` pin pools by `@AssassinK786`
+    (PRs #158, #159).
+  - 10/10 tested 7-series parts (`xc7z010`, `xc7z020`, `xc7a35t`, `50t`, `100t`,
+    `200t`, `xc7s25`, `50`, `100`) passed PicoRV32 build + 5,000-cycle `x7v`
+    co-simulation with 0 mismatches.
+  - UltraScale+ (`xczu3eg`) passes 499/499 crate tests and decodes with 0
+    unexplained bits against `prjuray/zynqusp`.
+
+### Fixed
+
+- **macOS CI `helion-rune` `snap` test without X-Ray DB.**
+  `schematic::stage_tabs` now renders a non-zero fallback label when
+  `runs.impl_view` is absent, fixing `keyed_regions_layout_inside_the_shell_with_nonzero_rects`
+  on runners without a pre-installed Project X-Ray database.
+- **7-series routing and hard-block edge cases.**
+  Fixed BRAM `WEBWE` tie-0 routing and CLB `BYP_ALT*` bounce protection
+  (eliminating Vivado `[Route 35-341] GNDTerm` warnings), `BRKH_INT` double-drive
+  dedup, multi-load non-clock `IOB` branching, `BUFIO`/`BUFR`/`IDDR`/`ISERDESE2`
+  slot/bitstream bugs, SERDES cascade constant-tie filtering, and `RAM32M`/
+  `RAM64M` 4-LUT slot reservation in `lutram.rs`.
 
 ## [4.5.0] — 2026-12-02
 
