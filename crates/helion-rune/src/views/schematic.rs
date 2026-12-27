@@ -818,9 +818,11 @@ fn fit_on_open(s: &mut AppState) {
 fn stage_tabs(s: &AppState, t: &VivadoTheme) -> El {
     let mut r = row().key("schematic-stages").role("tablist").gap(2.0).items_center();
     let Some(v) = s.runs.impl_view.as_ref() else {
-        return r;
+        return r.child(dim_label("No stages", t).key("schematic-stage-empty"));
     };
+    let mut has_any = false;
     for n in &v.schematic {
+        has_any = true;
         let st = n.stage;
         r = r.child(
             crate::views::cad::tab(format!("schematic-stage-{}", st.label().to_ascii_lowercase()), st.label(), s.schematic.stage == Some(st), t, move |s: &mut AppState| set_stage(s, st))
@@ -829,8 +831,12 @@ fn stage_tabs(s: &AppState, t: &VivadoTheme) -> El {
     }
     for st in helion_targets::view::NetlistStage::ALL.into_iter().filter(|st| v.netlist(*st).is_none()) {
         if let Some(why) = v.missing.get(st.section()) {
+            has_any = true;
             r = r.child(dim_label(&format!("{}: {why}", st.label()), t).key(format!("schematic-stage-missing-{}", st.label().to_ascii_lowercase())).max_w(260.0).truncate().help(why.clone()));
         }
+    }
+    if !has_any {
+        r = r.child(dim_label("No stages", t).key("schematic-stage-empty"));
     }
     r
 }
