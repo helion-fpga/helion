@@ -1023,19 +1023,33 @@ pub fn route_with_timing(placed: &Placed7, device: &dyn RouteQuery, timing_drive
     // (`FAN_ALT` or `BYP_ALT`). With the bypass bounce closed, dense local logic
     // ran out of the other kind and did not route (G75). A bypass wire also
     // drives the slice's AX..DX pin, which a carry chain reads as a constant
-    // (emit ties them), so tiles with a carry stay closed.
+    // (emit ties them), so tiles with a carry, LUTRAM, or BRAM row-2 INT keep
+    // `BYP_ALT` closed as a bounce.
     if std::env::var("HELION_ROUTE_NO_BYP_BOUNCE").is_err() {
-        let closed: Vec<String> = placed
+        let int_of_tile = |tile: &str| -> Option<String> {
+            let mut parts = tile.split('_');
+            match (parts.next(), parts.next(), parts.next(), parts.next()) {
+                (Some("BRAM"), Some(side), Some(xy), None) => {
+                    let (x_str, y_str) = xy.strip_prefix('X')?.split_once('Y')?;
+                    let x: u32 = x_str.parse().ok()?;
+                    let y: u32 = y_str.parse().ok()?;
+                    let row2_y = y - (y % 5) + 2;
+                    Some(format!("INT_{side}_X{x}Y{row2_y}"))
+                }
+                (Some(_), Some(side), Some(xy), None) => Some(format!("INT_{side}_{xy}")),
+                _ => None,
+            }
+        };
+        let mut closed: Vec<String> = placed
             .carries
             .iter()
-            .filter_map(|c| {
-                let mut parts = c.tile.split('_');
-                match (parts.next(), parts.next(), parts.next(), parts.next()) {
-                    (Some(_), Some(side), Some(xy), None) => Some(format!("INT_{side}_{xy}")),
-                    _ => None,
-                }
-            })
+            .map(|c| c.tile.as_str())
+            .chain(placed.lutrams.iter().map(|l| l.tile.as_str()))
+            .chain(placed.brams.iter().map(|b| b.tile.as_str()))
+            .filter_map(int_of_tile)
             .collect();
+        closed.sort();
+        closed.dedup();
         device.open_bypass_bounce(&closed);
     }
     let packed = &placed.packed;
@@ -1631,12 +1645,15 @@ pub fn route_with_timing(placed: &Placed7, device: &dyn RouteQuery, timing_drive
     let mut graph_clocks = false;
     let mut net_names: Vec<String> = net_eps.keys().cloned().collect();
     net_names.sort();
-    // Most critical first (ties by name): a critical net routed into an
-    // empty device takes the direct wires; routed late, it detoured around
-    // everything else (G76: a 107-tile hop at 9.7 to 10.9 ns).
+    // Route `tie0_*` and `tie1_*` nets first so 1-tile tie-offs claim
+    // `FAN_ALT1`/`BYP_ALT6`/`IMUX*` immediately without fighting high-fanout
+    // nets in PathFinder; normal nets follow by criticality (ties by name).
     NET_CRIT.with(|m| {
         let m = m.borrow();
-        net_names.sort_by_key(|n| std::cmp::Reverse(m.get(n).copied().unwrap_or(0)));
+        net_names.sort_by_key(|n| {
+            let is_tie = n.starts_with("tie0_") || n.starts_with("tie1_");
+            (!is_tie, std::cmp::Reverse(m.get(n).copied().unwrap_or(0)))
+        });
     });
     // Negotiated congestion: a net with no free path takes the cheapest
     // path through other nets' wires; those nets are ripped up and queued
@@ -2481,10 +2498,14 @@ fn is_site_internal_pin(pin: &str) -> bool {
     pin.ends_with("FF_D") || matches!(pin, "S0" | "S1" | "S2" | "S3" | "F7F8_I0" | "F7F8_I1")
 }
 
-/// Slice bypass inputs (`AX`..`DX`): reached through the INT tile's
+/// Slice bypass inputs (`AX`..`DX`) and BRAM `BYP`-fed write-enable pins
+/// (`WEBWE3`, `WEBWE7`, `WEBWEL3`, `WEBWEL7`): reached through the INT tile's
 /// `BYP_ALT` muxes, which only these loads may use.
 fn is_bypass_pin(pin: &str) -> bool {
-    matches!(pin, "AX" | "BX" | "CX" | "DX")
+    matches!(
+        pin,
+        "AX" | "BX" | "CX" | "DX" | "WEBWE3" | "WEBWE7" | "WEBWEL3" | "WEBWEL7"
+    )
 }
 
 /// A DSP48E1 site (`DSP48_X0Y0`, ...): its non-`A` inputs are fed from

@@ -502,6 +502,33 @@ pub const FF_CKQ_MIN_PS: u32 = 141;
 pub const FF_CKQ_MIN_SLICEM_PS: u32 = 164;
 pub const LUT_MIN_PS: u32 = 45;
 pub const CARRY_MIN_PS: u32 = 60;
+/// Fast-corner CARRY4 S0..S3 -> O0..O3, CO0..CO3 arcs from X-Ray `CLBLL_L.sdf`.
+pub const CARRY_S_MIN_PS: [[u32; 8]; 4] = [
+    [60, 96, 136, 156, 89, 118, 144, 142],
+    [0, 56, 143, 163, 0, 126, 153, 146],
+    [0, 0, 57, 90, 0, 0, 72, 106],
+    [0, 0, 0, 54, 0, 0, 0, 106],
+];
+/// Fast-corner CARRY4 DI0..DI3 -> O0..O3, CO0..CO3 arcs when driven by O5 (`CARRY4_O5`).
+pub const CARRY_DI_O5_MIN_PS: [[u32; 8]; 4] = [
+    [0, 94, 122, 143, 85, 103, 129, 129],
+    [0, 0, 110, 131, 0, 92, 118, 115],
+    [0, 0, 0, 98, 0, 0, 71, 88],
+    [0, 0, 0, 0, 0, 0, 0, 88],
+];
+/// Fast-corner CARRY4 DI0..DI3 -> O0..O3, CO0..CO3 arcs via external AX..DX (`CARRY4_AX..DX`).
+pub const CARRY_DI_MIN_PS: [[u32; 8]; 4] = [
+    [0, 124, 157, 178, 112, 134, 160, 161],
+    [0, 0, 146, 167, 0, 124, 150, 147],
+    [0, 0, 0, 127, 0, 0, 99, 117],
+    [0, 0, 0, 0, 0, 0, 0, 113],
+];
+pub const CARRY_CI_MIN_PS: [u32; 8] = [54, 90, 65, 90, 76, 44, 64, 39];
+pub const CARRY_CYINIT_MIN_PS: [u32; 8] = [147, 175, 167, 189, 165, 144, 168, 173];
+/// Fast-corner D hold for same-slice internal LUT/CARRY feedback (`p50 = 99 ps`
+/// across 15,087 Vivado hold paths, `105 ps` on `blinky`, avoiding double-charging
+/// `SITE_INTERNAL_PS` + cross-slice worst-case `134 ps` when `launch_site == site`).
+pub const FF_HOLD_SAME_SITE_INTERNAL_PS: u32 = 105;
 /// D hold at the fast corner, by the flop's BEL letter (G101). The hold
 /// analysis runs at the fast corner (every data arc is scaled by the
 /// vendor's 0.452 ratio), and the vendor checks hold there too: over 15,087
@@ -1889,8 +1916,21 @@ fn hold_of<'a>(
                 // For a crossing between a flop-made clock and its source clock (G198),
                 // include the generated clock's `FF_CKQ + bufg_route + BUFG` offset
                 // relative to the source clock on launch or capture.
+                let same_site = c.clk == domain && !c.launch_site.is_empty() && c.launch_site == site;
                 let same_branch = c.clk == domain && c.launch == clock_branch(&routed.clock_lines, site);
-                let mut clock = clock_arrival_ps(routed, domain, site) + if same_branch { HOLD_CLOCK_LINE_PS } else { HOLD_CLOCK_OCV_PS };
+                let eff_hold_ps = if same_site && internal {
+                    FF_HOLD_SAME_SITE_INTERNAL_PS
+                } else {
+                    hold_ps
+                };
+                let mut clock = clock_arrival_ps(routed, domain, site)
+                    + if same_site {
+                        0
+                    } else if same_branch {
+                        HOLD_CLOCK_LINE_PS
+                    } else {
+                        HOLD_CLOCK_OCV_PS
+                    };
                 let mut launch_at = c.at;
                 if c.clk != domain && same_flop_clock_family(flop_gens, &c.clk, domain) {
                     if let Some(g) = flop_gens.get(&c.clk) {
@@ -1910,10 +1950,10 @@ fn hold_of<'a>(
                         }
                     }
                 }
-                ((launch_at + w) as i64 - hold_ps as i64 - clock as i64, c)
+                ((launch_at + w) as i64 - eff_hold_ps as i64 - clock as i64, c, eff_hold_ps)
             })
             .min_by_key(|x| x.0);
-        let Some((slack, c)) = worst else { continue };
+        let Some((slack, c, eff_hold_ps)) = worst else { continue };
         hold.endpoints += 1;
         if slack < 0 {
             hold.failing_endpoints += 1;
@@ -1926,7 +1966,7 @@ fn hold_of<'a>(
         if hold.endpoints == 1 || slack < hold.whs_ps {
             hold.whs_ps = slack;
             let mut p = c.path;
-            p.push(PathStep { what: format!("{what} (hold {hold_ps} ps)"), arrival_ps: c.at + w, wire_ps: w, xy: None });
+            p.push(PathStep { what: format!("{what} (hold {eff_hold_ps} ps)"), arrival_ps: c.at + w, wire_ps: w, xy: None });
             hold.worst_path = p;
         }
     }
@@ -2305,6 +2345,7 @@ struct HoldCand {
     at: u32,
     path: Vec<PathStep>,
     launch: String,
+    launch_site: String,
     clk: String,
     conn: Option<(String, String, String)>,
 }
@@ -2324,26 +2365,28 @@ fn min_arrival(net: &str, memo: &mut HashMap<String, Vec<HoldCand>>, c: &HoldCtx
         at: t + clock_arrival_ps(c.routed, clk, site),
         path: vec![step(what, t, 0)],
         launch: clock_branch(c.lines, site),
+        launch_site: site.to_string(),
         clk: clk.to_string(),
         conn: None,
     };
     // A cell's timed inputs: each candidate through a connection of delay
-    // `w` (routed to `to` unless inside the site), keeping the two earliest
-    // from different clock leaves; the `u32` is the kept candidate's wire.
+    // `w` (routed to `to` unless inside the site), keeping the earliest
+    // per (clock leaf, launch site) up to 4 entries so a same-site path
+    // cannot mask a slightly later cross-site path on the same leaf.
     fn keep(best: &mut Vec<(HoldCand, u32)>, cands: Vec<HoldCand>, w: u32, to: Option<(&str, &str, &str)>) {
         for mut cand in cands {
             cand.at += w;
             if let Some((n, s, p)) = to {
                 cand.conn = Some((n.to_string(), s.to_string(), p.to_string()));
             }
-            match best.iter().position(|b| b.0.launch == cand.launch) {
+            match best.iter().position(|b| b.0.launch == cand.launch && b.0.launch_site == cand.launch_site) {
                 Some(i) if cand.at < best[i].0.at => best[i] = (cand, w),
                 Some(_) => {}
                 None => best.push((cand, w)),
             }
         }
         best.sort_by_key(|b| b.0.at);
-        best.truncate(2);
+        best.truncate(4);
     }
     let through = |best: Vec<(HoldCand, u32)>, what: &dyn Fn() -> String, cell: u32| -> Vec<HoldCand> {
         best.into_iter()
@@ -2389,6 +2432,7 @@ fn min_arrival(net: &str, memo: &mut HashMap<String, Vec<HoldCand>>, c: &HoldCtx
         // flop itself (PicoRV32's divide-by-two, -0.055 ns in job 27040).
         if c.clock_src.contains(net) {
             l.launch = format!("source of clock {net}");
+            l.launch_site.clear();
         }
         vec![l]
     } else if let Some(l) = c.lut_by_out.get(net) {
@@ -2403,13 +2447,39 @@ fn min_arrival(net: &str, memo: &mut HashMap<String, Vec<HoldCand>>, c: &HoldCtx
         through(best, &|| format!("{} (LUT, {site})", l.name), LUT_MIN_PS)
     } else if let Some((carry, j)) = c.carry_by_net.get(net) {
         let site = c.site_of.get(carry.name.as_str()).copied().unwrap_or("");
+        let out = match j {
+            Some(i) if carry.o_nets.get(*i).and_then(|o| o.as_deref()) == Some(net) => *i,
+            Some(i) => 4 + *i,
+            None => 7,
+        };
         let mut best = Vec::new();
-        for s in carry.s_nets.iter().take(j.map(|j| j + 1).unwrap_or(4)).flatten() {
-            keep(&mut best, min_arrival(s, memo, c), fast_ps(CARRY_S_PIN_PS), None);
+        for (k, s) in carry.s_nets.iter().enumerate() {
+            let Some(s) = s else { continue };
+            let arc = CARRY_S_MIN_PS[k][out];
+            if arc == 0 {
+                continue;
+            }
+            let cands = min_arrival(s, memo, c)
+                .into_iter()
+                .map(|mut cand| {
+                    cand.at += arc;
+                    cand
+                })
+                .collect();
+            keep(&mut best, cands, fast_ps(CARRY_S_PIN_PS), None);
         }
-        for (k, di) in carry.di_nets.iter().enumerate().take(j.map(|j| j + 1).unwrap_or(4)) {
+        let is_adder = c.routed.placed.packed.adder_carries.contains(&carry.name);
+        for (k, di) in carry.di_nets.iter().enumerate() {
             let Some(di) = di else { continue };
-            if c.routed.placed.packed.adder_carries.contains(&carry.name) {
+            let o5_di = is_adder
+                || c.lut_by_out
+                    .get(di.as_str())
+                    .is_some_and(|l| l.name.ends_with("/O5") && c.site_of.get(l.name.as_str()).copied() == Some(site));
+            let arc = if o5_di { CARRY_DI_O5_MIN_PS[k][out] } else { CARRY_DI_MIN_PS[k][out] };
+            if arc == 0 {
+                continue;
+            }
+            if is_adder {
                 if let Some(s_lut) = carry.s_nets[k].as_deref().and_then(|s| c.lut_by_out.get(s)) {
                     let s_site = c.site_of.get(s_lut.name.as_str()).copied().unwrap_or(site);
                     let s_letter = c.lut_letter.get(s_lut.name.as_str()).copied().unwrap_or(['A', 'B', 'C', 'D'][k]);
@@ -2417,35 +2487,49 @@ fn min_arrival(net: &str, memo: &mut HashMap<String, Vec<HoldCand>>, c: &HoldCtx
                         let Some(inn) = inn else { continue };
                         let pin = format!("{s_letter}{}", slot + 1);
                         let w = (c.route)(inn, s_site, &pin, false) + fast_ps(LUT_O5_PS[slot.min(4)]);
-                        keep(&mut best, min_arrival(inn, memo, c), w, Some((inn, s_site, &pin)));
+                        let cands = min_arrival(inn, memo, c)
+                            .into_iter()
+                            .map(|mut cand| {
+                                cand.at += arc;
+                                cand
+                            })
+                            .collect();
+                        keep(&mut best, cands, w, Some((inn, s_site, &pin)));
                     }
                 }
                 continue;
             }
-            let internal_di = c.lut_by_out.get(di.as_str()).is_some_and(|l| l.name.ends_with("/O5") && c.site_of.get(l.name.as_str()).copied() == Some(site));
             let bpin = format!("{}X", ['A', 'B', 'C', 'D'][k]);
-            let to = (!internal_di).then_some((di.as_str(), site, bpin.as_str()));
-            let w = (c.route)(di, site, &bpin, internal_di);
-            for mut cand in min_arrival(di, memo, c) {
-                cand.at += w;
-                if let Some((n, s, p)) = to {
-                    cand.conn = Some((n.to_string(), s.to_string(), p.to_string()));
-                }
-                match best.iter().position(|b| b.0.launch == cand.launch) {
-                    Some(i) if cand.at < best[i].0.at => best[i] = (cand, w),
-                    Some(_) => {}
-                    None => best.push((cand, w)),
-                }
-            }
-            best.sort_by_key(|b| b.0.at);
-            best.truncate(2);
+            let to = (!o5_di).then_some((di.as_str(), site, bpin.as_str()));
+            let w = (c.route)(di, site, &bpin, o5_di);
+            let cands = min_arrival(di, memo, c)
+                .into_iter()
+                .map(|mut cand| {
+                    cand.at += arc;
+                    cand
+                })
+                .collect();
+            keep(&mut best, cands, w, to);
         }
         if carry.cyinit.is_none() && !carry.ci_net.is_empty() {
             let cascade = c.carry_by_net.get(carry.ci_net.as_str()).map(|(_, j)| j.is_none()).unwrap_or(false);
-            let (w, to) = if cascade { (0, None) } else { ((c.route)(&carry.ci_net, site, "AX", false), Some((carry.ci_net.as_str(), site, "AX"))) };
-            keep(&mut best, min_arrival(&carry.ci_net, memo, c), w, to);
+            let (w, arc, to) = if cascade {
+                (0, CARRY_CI_MIN_PS[out], None)
+            } else {
+                ((c.route)(&carry.ci_net, site, "AX", false), CARRY_CYINIT_MIN_PS[out], Some((carry.ci_net.as_str(), site, "AX")))
+            };
+            if arc > 0 {
+                let cands = min_arrival(&carry.ci_net, memo, c)
+                    .into_iter()
+                    .map(|mut cand| {
+                        cand.at += arc;
+                        cand
+                    })
+                    .collect();
+                keep(&mut best, cands, w, to);
+            }
         }
-        through(best, &|| format!("{} (CARRY4, {site})", carry.name), CARRY_MIN_PS)
+        through(best, &|| format!("{} (CARRY4, {site})", carry.name), 0)
     } else {
         Vec::new()
     };
@@ -4504,5 +4588,58 @@ mod tests {
         let exp_diff = (LUT_XMUX_PS as i64 - LUT_PS as i64) + (ff_setup_ps("B5FF") as i64 - ff_setup_ps("BFF") as i64);
         assert_eq!(norm.wns_ps - f5.wns_ps, exp_diff, "norm={} f5={}", norm.wns_ps, f5.wns_ps);
         assert_eq!(f5.hold.endpoints, 1);
+    }
+
+    #[test]
+    fn same_site_hold_charges_zero_clock_skew() {
+        let ff = |name: &str, d: &str, q: &str| crate::pack::PackedFf {
+            name: name.into(), d_net: d.into(), q_net: q.into(), clk_net: "clk".into(),
+            ce_net: None, sr_net: None, init: false, srval: false, sr_async: false,
+        };
+        let mk = |dst_site: &str| {
+            let mut r = Routed7::default();
+            r.placed.packed.ffs = vec![ff("a", "pa", "qa"), ff("b", "qa", "qb")];
+            r.placed.ffs = vec![
+                crate::place::PlacedFf { name: "a".into(), tile: "CLBLL_L_X0Y0".into(), site: "SLICE_X0Y0".into(), bel: "AFF".into() },
+                crate::place::PlacedFf { name: "b".into(), tile: "CLBLL_L_X0Y0".into(), site: dst_site.into(), bel: "BFF".into() },
+            ];
+            r.load_delays.insert(("qa".into(), dst_site.into(), "BX".into()), 400);
+            analyze(&r, 10_000).unwrap().hold.whs_ps
+        };
+        let w_same_site = mk("SLICE_X0Y0");
+        let w_same_leaf = mk("SLICE_X1Y0");
+        let w_other_leaf = mk("SLICE_X2Y0");
+        assert_eq!(w_same_site - w_same_leaf, HOLD_CLOCK_LINE_PS as i64);
+        assert_eq!(w_same_site - w_other_leaf, HOLD_CLOCK_OCV_PS as i64);
+    }
+
+    #[test]
+    fn blinky_hold_matches_vivado_within_50ps() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let tmp = std::env::temp_dir().join(format!("helion_blinky_hold_{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let bit = tmp.join("blinky.bit");
+        let mut log = |_: &str| {};
+        let built = crate::xdc_flow::run(
+            root.join("examples/zedboard_blinky.sv").to_str().unwrap(),
+            root.join("examples/zedboard.xdc").to_str().unwrap(),
+            bit.to_str().unwrap(),
+            Some("zedboard_blinky"),
+            false,
+            "auto",
+            "xc7z020clg484-1",
+            None,
+            &mut log,
+        )
+        .expect("blinky xdc_flow")
+        .expect("blinky built");
+        let _ = std::fs::remove_dir_all(&tmp);
+        let a = analyze_clocks(&built.routed, &|_| Some(10_000)).expect("blinky timing");
+        assert!(
+            (239..=289).contains(&a.hold.whs_ps),
+            "blinky WHS {} ps must be within 50 ps of Vivado 289 ps (239..=289): {:?}",
+            a.hold.whs_ps,
+            a.hold.worst_path
+        );
     }
 }

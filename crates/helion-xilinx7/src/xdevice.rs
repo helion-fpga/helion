@@ -596,35 +596,6 @@ impl<'a> XDevice<'a> {
         };
         let flags = self.wire_flags();
         let byp_closed = self.byp_closed.borrow();
-        let allowed = |id: u32| -> bool {
-            let f = flags[id as usize];
-            if !allow_power && !opts.allow_gfan && f & 1 != 0 {
-                return false;
-            }
-            if !allow_power && !clock && !opts.allow_gclk && f & 16 != 0 {
-                return false;
-            }
-            // A clock stays on clock wires inside INT tiles.
-            if clock && f & 8 != 0 && f & 32 == 0 {
-                return false;
-            }
-            // A row clock enters a tile's leaves through that tile's own
-            // buffer, not the neighbouring tile's.
-            if clock && !opts.hclk_link && self.is_hclk_link(id) {
-                return false;
-            }
-            if !allow_power && !allow_byp && f & 2 != 0 {
-                match byp_closed.as_ref() {
-                    Some(closed) if !closed.contains(&self.wire_to_tile[id as usize].0) => {}
-                    _ => return false,
-                }
-            }
-            if no_int && f & 8 != 0 {
-                return false;
-            }
-            let o = own.0.get(id as usize).copied().unwrap_or(0);
-            o == 0 || o == my || (opts.negotiate && !locked.contains(&o))
-        };
         // Extra cost of taking `id`: congestion history, plus the price of
         // displacing another net when negotiating.
         const PRESENT_PS: u32 = 1500;
@@ -703,6 +674,85 @@ impl<'a> XDevice<'a> {
             target_node_stamp,
             ..
         } = &mut *sb;
+        let is_byp_closed_tile = |ti: usize| -> bool {
+            byp_closed.as_ref().is_none_or(|closed_tiles| closed_tiles.contains(&ti))
+        };
+        let in_target = |u: u32| -> bool {
+            target_stamp[u as usize] == stampv || {
+                let un = self.wire_to_node[u as usize];
+                un != u32::MAX && target_node_stamp.get(un as usize).copied().unwrap_or(0) == stampv
+            }
+        };
+        let byp_alt_feeds_target = |id: u32| -> bool {
+            if in_target(id) {
+                return true;
+            }
+            let (ti, wi) = self.wire_to_tile[id as usize];
+            let Some(ws) = self.device.wires(ti) else { return false };
+            let base = self.tile_wire_base[ti];
+            for p in self.device.pips_from_idx(ti, wi) {
+                if !p.usable && !opts.any_pip {
+                    continue;
+                }
+                let wname = ws[p.dst as usize].as_str();
+                if wname.starts_with("BYP_BOUNCE") || !wname.starts_with("BYP") {
+                    continue;
+                }
+                let dst = base + p.dst;
+                if in_target(dst) {
+                    return true;
+                }
+                let nid = self.wire_to_node[dst as usize];
+                let one = [dst];
+                let members: &[u32] = if nid == u32::MAX { &one } else { self.node_wires(nid) };
+                for &m in members {
+                    if in_target(m) {
+                        return true;
+                    }
+                    if flags[m as usize] & 8 == 0 {
+                        let (mti, mwi) = self.wire_to_tile[m as usize];
+                        let clb = flags[m as usize] & 4 != 0;
+                        let mbase = self.tile_wire_base[mti];
+                        if self
+                            .device
+                            .pips_from_idx(mti, mwi)
+                            .any(|mp| (mp.usable || opts.any_pip) && !(mp.is_pseudo && clb) && in_target(mbase + mp.dst))
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+            false
+        };
+        let allowed = |id: u32| -> bool {
+            let f = flags[id as usize];
+            if !allow_power && !opts.allow_gfan && f & 1 != 0 {
+                return false;
+            }
+            if !allow_power && !clock && !opts.allow_gclk && f & 16 != 0 {
+                return false;
+            }
+            // A clock stays on clock wires inside INT tiles.
+            if clock && f & 8 != 0 && f & 32 == 0 {
+                return false;
+            }
+            // A row clock enters a tile's leaves through that tile's own
+            // buffer, not the neighbouring tile's.
+            if clock && !opts.hclk_link && self.is_hclk_link(id) {
+                return false;
+            }
+            if !allow_power && f & 2 != 0 && is_byp_closed_tile(self.wire_to_tile[id as usize].0) {
+                if !allow_byp || !byp_alt_feeds_target(id) {
+                    return false;
+                }
+            }
+            if no_int && f & 8 != 0 {
+                return false;
+            }
+            let o = own.0.get(id as usize).copied().unwrap_or(0);
+            o == 0 || o == my || (opts.negotiate && !locked.contains(&o))
+        };
         // Whether a dead-end wire's node leads into a target within a few
         // pips (memoized per node for this search).
         fn reaches(
@@ -856,9 +906,14 @@ impl<'a> XDevice<'a> {
                         let r2 = r + step;
                         let in_int = flags[s as usize] & 8 != 0 && flags[m as usize] & 8 != 0;
                         let int_d2 = if in_int { int_d + step } else { int_d };
+                        let byp_bounce_blocked = !allow_power
+                            && flags[s as usize] & 2 != 0
+                            && is_byp_closed_tile(self.wire_to_tile[s as usize].0)
+                            && name.starts_with("BYP_BOUNCE");
                         if p.usable
                             && !(p.is_pseudo && flags[s as usize] & 4 != 0)
                             && flags[s as usize] & 64 == 0
+                            && !byp_bounce_blocked
                             && (allowed(s) || is_target(s))
                             && inside(s)
                             && int_d2 <= opts.near_ps
@@ -1005,6 +1060,17 @@ impl<'a> XDevice<'a> {
             let has_lines = clock && !lines.is_empty() && lines.iter().any(|l| l.0 == ti);
             for pip in self.device.pips_from_idx(ti, wi) {
                 if (!pip.usable && !opts.any_pip) || (pip.is_pseudo && clb) {
+                    continue;
+                }
+                if !allow_power
+                    && flags[id as usize] & 2 != 0
+                    && is_byp_closed_tile(ti)
+                    && self
+                        .device
+                        .wires(ti)
+                        .and_then(|ws| ws.get(pip.dst as usize))
+                        .is_some_and(|w| w.starts_with("BYP_BOUNCE"))
+                {
                     continue;
                 }
                 let dst = base + pip.dst;
@@ -3354,6 +3420,87 @@ mod tests {
         assert!(
             !p2.iter().any(|p| p1_dsts.contains(&(p.tile.clone(), p.dst_wire.clone()))),
             "Load 2 re-drove Load 1 wire: {p2:?}"
+        );
+    }
+
+    #[test]
+    fn byp_closed_allows_target_byp_only_and_blocks_byp_alt_bounce() {
+        let (dev, maps) = test_z020();
+        let xdev = XDevice::new(dev, maps.clone());
+        xdev.open_bypass_bounce(&["INT_L_X10Y20".to_string()]);
+
+        // 1. Target is a BYP-fed slice pin (SLICE_X12Y20.CX): allow_byp=true can take
+        // INT_L_X10Y20.BYP_ALT* -> BYP* -> CLBLM_BYP* -> CX without entering BYP_BOUNCE*.
+        let src_byp = xdev.site_pin_wire("SLICE_X12Y20", "AQ").expect("AQ");
+        let dst_cx = xdev.site_pin_wire("SLICE_X12Y20", "CX").expect("CX");
+        let start_byp = xdev.wire_id_of(&src_byp.0, &src_byp.1).expect("start AQ");
+        let target_cx = xdev.wire_id_of(&dst_cx.0, &dst_cx.1).expect("target CX");
+        let opts_byp = crate::route::RouteOpts {
+            bbox: 2,
+            allow_byp: true,
+            allow_gfan: false,
+            ..Default::default()
+        };
+        let (pips_cx, _) = xdev
+            .astar_ids(start_byp, &[], &[target_cx], &[], opts_byp, "cx_net", &HashMap::new())
+            .expect("supported")
+            .expect("route to CX via BYP_ALT->BYP");
+        assert!(
+            !pips_cx.iter().any(|p| p.tile == "INT_L_X10Y20" && p.dst_wire.starts_with("BYP_BOUNCE")),
+            "closed tile must never enter BYP_BOUNCE*: {pips_cx:?}"
+        );
+
+        // 2. Target is a LUT pin (SLICE_X12Y20.A1), NOT fed by BYP*: even with allow_byp=true
+        // in both normal routing and fix_hold (min_ps > 0), INT_L_X10Y20.BYP_ALT* is blocked.
+        let src_lo = ("INT_L_X10Y20".to_string(), "LOGIC_OUTS_L0".to_string());
+        let dst_a1 = xdev.site_pin_wire("SLICE_X12Y20", "A1").expect("A1");
+        let start_lo = xdev.wire_id_of(&src_lo.0, &src_lo.1).expect("start LO");
+        let target_a1 = xdev.wire_id_of(&dst_a1.0, &dst_a1.1).expect("target A1");
+        for min_ps in [0u32, 500] {
+            let opts = crate::route::RouteOpts {
+                bbox: 1,
+                allow_byp: true,
+                allow_gfan: false,
+                min_ps,
+                near_ps: if min_ps > 0 { 800 } else { 0 },
+                ..Default::default()
+            };
+            if let Some((pips, _)) = xdev
+                .astar_ids(start_lo, &[], &[target_a1], &[], opts, "a1_net", &HashMap::new())
+                .expect("supported")
+            {
+                assert!(
+                    !pips.iter().any(|p| p.tile == "INT_L_X10Y20"
+                        && (p.dst_wire.starts_with("BYP_ALT") || p.dst_wire.starts_with("BYP_BOUNCE"))),
+                    "closed tile (min_ps={min_ps}) bounced via BYP_ALT/BYP_BOUNCE: {pips:?}"
+                );
+            }
+        }
+
+        // 3. In an open tile (INT_L_X10Y22), allow_byp=true CAN bounce via BYP_ALT* -> BYP_BOUNCE*.
+        let src_open = ("INT_L_X10Y22".to_string(), "LOGIC_OUTS_L0".to_string());
+        let dst_open_a1 = xdev.site_pin_wire("SLICE_X12Y22", "A1").expect("X12Y22 A1");
+        let start_open = xdev.wire_id_of(&src_open.0, &src_open.1).expect("start open");
+        let target_open = xdev.wire_id_of(&dst_open_a1.0, &dst_open_a1.1).expect("target open");
+        let mut claimed_non_byp = HashMap::new();
+        for w in dev.wires(xdev.tile_idx("INT_L_X10Y22").unwrap()).unwrap_or(&[]) {
+            if !w.starts_with("BYP") && !w.starts_with("IMUX") && w != "LOGIC_OUTS_L0" {
+                claimed_non_byp.insert(("INT_L_X10Y22".to_string(), w.clone()), "blocker".to_string());
+            }
+        }
+        let opts_open = crate::route::RouteOpts {
+            bbox: 0,
+            allow_byp: true,
+            allow_gfan: false,
+            ..Default::default()
+        };
+        let (pips_open, _) = xdev
+            .astar_ids(start_open, &[], &[target_open], &[], opts_open, "open_net", &claimed_non_byp)
+            .expect("supported")
+            .expect("open tile can bounce via BYP_ALT->BYP_BOUNCE");
+        assert!(
+            pips_open.iter().any(|p| p.tile == "INT_L_X10Y22" && p.dst_wire.starts_with("BYP_ALT")),
+            "expected BYP_ALT bounce in open tile: {pips_open:?}"
         );
     }
 }

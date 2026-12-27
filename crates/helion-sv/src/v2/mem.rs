@@ -1005,8 +1005,11 @@ impl Elab {
                             }
                         }
                         // The 72-bit SDP write has eight byte enables; the
-                        // other ports one per byte lane of this RAM.
-                        let n_we_p = if sdp72 { 8 } else { n_we };
+                        // other ports one per byte lane of this RAM (still
+                        // tying unused upper WEBWE lanes to zero so all
+                        // physical site pins are driven).
+                        let n_we_port = if pi == 1 { n_we * 2 } else { n_we };
+                        let n_we_p = if sdp72 { 8 } else { n_we_port };
                         for k in 0..n_we_p {
                             // Byte lane `k` of this RAM is element byte
                             // `col * colw / 8 + k`; a narrower RAM uses
@@ -1018,7 +1021,7 @@ impl Elab {
                             } else {
                                 (col * colw) / 8
                             };
-                            let lane = if !sdp72 && dw >= 16 && k >= dw / 8 { zero } else if byte < nb {
+                            let lane = if !sdp72 && (k >= n_we || (dw >= 16 && k >= dw / 8)) { zero } else if byte < nb {
                                 let b = self.dag.slice(wen, byte, 1);
                                 self.dag.and(b, ok)
                             } else {
@@ -1027,7 +1030,8 @@ impl Elab {
                             ins.push((format!("{we_pin}{k}"), lane, 0));
                         }
                     } else {
-                        for k in 0..n_we {
+                        let n_we_port = if pi == 1 { n_we * 2 } else { n_we };
+                        for k in 0..n_we_port {
                             ins.push((format!("{we_pin}{k}"), zero, 0));
                         }
                     }

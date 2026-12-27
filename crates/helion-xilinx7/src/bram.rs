@@ -619,6 +619,44 @@ pub fn endpoints(placed: &Placed7) -> Result<Vec<(String, String, String, bool)>
     Ok(out)
 }
 
+fn tied_one_site_pins(site: &str, b: &PackedBram, claimed: &HashSet<String>) -> HashSet<String> {
+    let mut out = HashSet::new();
+    for (pin, v) in &b.ties {
+        if !*v || pin.starts_with("CLK") || pin.starts_with("REGCLK") {
+            continue;
+        }
+        for sp in tie_site_pins(site, pin, b, true, claimed).unwrap_or_default() {
+            out.insert(sp);
+        }
+    }
+    out
+}
+
+fn unclaimed_webwe_zero_lanes(
+    b: &PackedBram,
+    claimed: &HashSet<String>,
+    tied_one: &HashSet<String>,
+) -> Vec<String> {
+    let mut candidates = Vec::new();
+    match b.kind {
+        BramKind::Ramb18e1 => {
+            for l in 0..8 {
+                candidates.push(format!("WEBWE{l}"));
+            }
+        }
+        BramKind::Ramb36e1 => {
+            for l in 0..8 {
+                candidates.push(format!("WEBWEL{l}"));
+                candidates.push(format!("WEBWEU{l}"));
+            }
+        }
+    }
+    candidates
+        .into_iter()
+        .filter(|sp| !claimed.contains(sp) && !tied_one.contains(sp))
+        .collect()
+}
+
 /// FASM lines that give every constant BRAM input its value (see the
 /// module doc). Fails loudly when a tie would meet a routed net or a pin
 /// has no INT-tile wire to tie.
@@ -626,9 +664,6 @@ pub fn tie_lines(placed: &Placed7, nets: &[crate::route::RoutedNet7], device: &D
     let routed = routed_wires(nets);
     let mut lines = Vec::new();
     for b in &placed.packed.brams {
-        if b.ties.is_empty() {
-            continue;
-        }
         let Some(pb) = placed.brams.iter().find(|p| p.name == b.name) else { continue };
         let claimed = claimed_site_pins(&pb.site, b);
         for (pin, value) in &b.ties {
@@ -645,6 +680,13 @@ pub fn tie_lines(placed: &Placed7, nets: &[crate::route::RoutedNet7], device: &D
                 }
                 lines.extend(tie(device, rq, &routed, &pb.site, &sp, *value, pin)?);
             }
+        }
+        let tied_one = tied_one_site_pins(&pb.site, b, &claimed);
+        for sp in unclaimed_webwe_zero_lanes(b, &claimed, &tied_one) {
+            if placed.tie_eps.iter().any(|(_, s, p, drv)| !drv && *s == pb.site && *p == sp) {
+                continue;
+            }
+            lines.extend(tie(device, rq, &routed, &pb.site, &sp, false, &sp)?);
         }
     }
     lines.sort();
@@ -718,6 +760,14 @@ fn tie_endpoints(placed: &Placed7, device: &Device, rq: &dyn RouteQuery, value: 
                 continue;
             }
             for sp in tie_site_pins(&pb.site, pin, b, value, &claimed).unwrap_or_default() {
+                if seen_pins.insert((pb.site.clone(), sp.clone())) {
+                    pins.push((pb.site.clone(), sp));
+                }
+            }
+        }
+        if !value {
+            let tied_one = tied_one_site_pins(&pb.site, b, &claimed);
+            for sp in unclaimed_webwe_zero_lanes(b, &claimed, &tied_one) {
                 if seen_pins.insert((pb.site.clone(), sp.clone())) {
                     pins.push((pb.site.clone(), sp));
                 }
@@ -1342,5 +1392,126 @@ assert "0 unexplained bits" in s, s
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
+    }
+
+    #[test]
+    fn ramb18_1024x16_tdp_ties_all_webwe_and_routes_tie0_first() {
+        let sv = r#"
+module top(
+    input  logic       clk,
+    input  logic       we,
+    input  logic [3:0] din,
+    output logic [7:0] dout
+);
+    logic [9:0] addr_a, addr_b;
+    logic [15:0] mem [0:1023];
+    logic [15:0] q_a, q_b;
+    always_ff @(posedge clk) begin
+        addr_a <= addr_a + 10'd1;
+        addr_b <= addr_b + 10'd3;
+        if (we)
+            mem[addr_a] <= {4{din}};
+        q_a <= mem[addr_a];
+        q_b <= mem[addr_b];
+    end
+    assign dout = q_a[7:0] ^ q_b[15:8];
+endmodule
+"#;
+        let xdc = "\
+set_property PACKAGE_PIN Y9 [get_ports clk]
+set_property IOSTANDARD LVCMOS33 [get_ports clk]
+create_clock -period 10.000 [get_ports clk]
+set_property PACKAGE_PIN F22 [get_ports we]
+set_property IOSTANDARD LVCMOS33 [get_ports we]
+set_property PACKAGE_PIN G22 [get_ports {din[0]}]
+set_property PACKAGE_PIN H22 [get_ports {din[1]}]
+set_property PACKAGE_PIN F21 [get_ports {din[2]}]
+set_property PACKAGE_PIN H19 [get_ports {din[3]}]
+set_property IOSTANDARD LVCMOS33 [get_ports {din[*]}]
+set_property PACKAGE_PIN T22 [get_ports {dout[0]}]
+set_property PACKAGE_PIN T21 [get_ports {dout[1]}]
+set_property PACKAGE_PIN U22 [get_ports {dout[2]}]
+set_property PACKAGE_PIN U21 [get_ports {dout[3]}]
+set_property PACKAGE_PIN V22 [get_ports {dout[4]}]
+set_property PACKAGE_PIN W22 [get_ports {dout[5]}]
+set_property PACKAGE_PIN U19 [get_ports {dout[6]}]
+set_property PACKAGE_PIN U14 [get_ports {dout[7]}]
+set_property IOSTANDARD LVCMOS33 [get_ports {dout[*]}]
+";
+        let tmp = std::env::temp_dir().join(format!("helion_ramb18_1024x16_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("create temp dir");
+        struct CleanDir(std::path::PathBuf);
+        impl Drop for CleanDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _guard = CleanDir(tmp.clone());
+        let sv_path = tmp.join("top.sv");
+        let xdc_path = tmp.join("pins.xdc");
+        let bit_path = tmp.join("top.bit");
+        std::fs::write(&sv_path, sv).expect("write sv");
+        std::fs::write(&xdc_path, xdc).expect("write xdc");
+        let mut log = |_: &str| {};
+        let built = crate::xdc_flow::run(
+            sv_path.to_str().unwrap(),
+            xdc_path.to_str().unwrap(),
+            bit_path.to_str().unwrap(),
+            Some("top"),
+            false,
+            "v2",
+            "xc7z020clg484-1",
+            None,
+            &mut log,
+        )
+        .expect("xdc_flow 1024x16")
+        .expect("built 1024x16");
+
+        let routed = &built.routed;
+        let placed = &routed.placed;
+        assert_eq!(placed.packed.brams.len(), 1, "expected 1 BRAM: {:?}", placed.packed.brams);
+        assert_eq!(placed.packed.brams[0].kind, BramKind::Ramb18e1);
+        assert_eq!(placed.brams.len(), 1);
+        let pb = &placed.brams[0];
+        let mut parts = pb.tile.split('_');
+        let (Some("BRAM"), Some(side), Some(xy), None) = (parts.next(), parts.next(), parts.next(), parts.next()) else {
+            panic!("unexpected BRAM tile name {}", pb.tile);
+        };
+        let (xs, ys) = xy.strip_prefix('X').unwrap().split_once('Y').unwrap();
+        let x: u32 = xs.parse().unwrap();
+        let y: u32 = ys.parse().unwrap();
+        let row2_int = format!("INT_{side}_X{x}Y{}", y - (y % 5) + 2);
+        let mut tie0_nets: HashSet<String> = HashSet::new();
+        for l in 0..8 {
+            let sp = format!("WEBWE{l}");
+            let ep_net = placed
+                .tie_eps
+                .iter()
+                .find_map(|(net, site, pin, drv)| (!drv && net.starts_with("tie0_") && site == &pb.site && pin == &sp).then(|| net.clone()));
+            let net = ep_net.unwrap_or_else(|| panic!("missing tie0 endpoint for {}.{} in {:?}", pb.site, sp, placed.tie_eps));
+            tie0_nets.insert(net);
+        }
+
+        for tie0_net in &tie0_nets {
+            assert!(routed.nets.iter().any(|n| n.net == *tie0_net), "missing routed net {tie0_net}");
+        }
+        for rn in &routed.nets {
+            if rn.net.starts_with("tie0_") || rn.net.starts_with("tie1_") {
+                continue;
+            }
+            if let RouteKind::Pips(pips) = &rn.kind {
+                for p in pips {
+                    assert!(
+                        !(p.tile == row2_int && (p.dst_wire == "FAN_ALT1" || p.dst_wire == "BYP_ALT6")),
+                        "signal net `{}` claimed reserved {}.{}",
+                        rn.net,
+                        p.tile,
+                        p.dst_wire
+                    );
+                }
+            }
+        }
+        assert!(bit_path.exists(), "bitstream not written");
     }
 }

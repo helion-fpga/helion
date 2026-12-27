@@ -619,7 +619,13 @@ pub fn emit_fasm(routed: &Routed7, device: &dyn EmitDevice) -> Result<Bitstream7
                 // depends on the pair (see obuf_drive_value). Vivado
                 // default drive for LVCMOS33 is 12mA (ground truth:
                 // LVCMOS33_LVTTL.DRIVE.I12_I16 on the LD0 output).
-                let drive = p.drive.as_deref().unwrap_or("I12");
+                let drive = p.drive.as_deref().unwrap_or_else(|| {
+                    if matches!(p.iostandard.to_ascii_uppercase().as_str(), "SSTL15" | "SSTL135") {
+                        "I"
+                    } else {
+                        "I12"
+                    }
+                });
                 let prefix = obuf_drive_prefix(&p.iostandard, drive)?;
                 let value = obuf_drive_value(&p.iostandard, drive);
                 lines.push(format!(
@@ -2435,6 +2441,8 @@ mod tests {
             ("LVTTL", Some("I12"), "LVCMOS33_LVTTL.DRIVE.I12_I8"),
             ("LVTTL", Some("I16"), "LVCMOS33_LVTTL.DRIVE.I12_I16"),
             ("LVCMOS15", Some("I16"), "LVCMOS15_SSTL15.DRIVE.I16_I_FIXED"),
+            ("SSTL15", None, "LVCMOS15_SSTL15.DRIVE.I16_I_FIXED"),
+            ("SSTL135", None, "SSTL135.DRIVE.I_FIXED"),
         ] {
             let mut packed = Packed7::default();
             let mut placed = Placed7::default();
